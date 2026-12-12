@@ -256,7 +256,9 @@ export function explainProjectAuditRoute(raw: unknown) {
   const { route, options } = projectPlan(input);
   const policy = input.policy?.project === input.project ? input.policy : undefined;
   const labels = [input.project, policy?.revision, ...options.map((option) => option.account)];
-  if (labels.some((label) => label && /[\p{Cc}\p{Cf}\p{Cs}]/u.test(label))) {
+  // Programa's v1 readers reject hidden scalars and measure identifiers in UTF-16 units.
+  const hidden = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u{1D159}\uFFFC]/u;
+  if (labels.some((label) => label && (label.length > 256 || hidden.test(label)))) {
     throw new Error("Invalid display identifier");
   }
   return {
