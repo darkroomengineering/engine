@@ -159,7 +159,7 @@ jobs:
       - run: bun test tests/tool-cadence.test.ts
         env:
           CC_SETTINGS_HOME: ${{ runner.temp }}/inherited-runtime
-      - run: bun test tests/session-continuity.test.ts -t 'artifact trail, capped'
+      - run: bun test tests/session-continuity.test.ts
       - run: bun test tests/safety-net.test.ts -t 'protects repo metadata'
 
   install-bash-bootstrap:
