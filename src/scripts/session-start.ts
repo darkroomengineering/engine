@@ -28,6 +28,7 @@ import { gitTransportAwareness } from "../lib/git-transport.ts";
 import { getClaudeMdMonitor } from "../lib/hook-config.ts";
 import { readHookInput, readState, writeState } from "../lib/hook-runtime.ts";
 import { readJsonOrNull } from "../lib/json-io.ts";
+import { KNOWLEDGE_REPO } from "../lib/knowledge-index.ts";
 import { CLAUDE_DIR, hasCommand, hookBunArgv, localDatetime } from "../lib/platform.ts";
 import { projectAwareness } from "../lib/project-awareness.ts";
 import { reconcileReviewQueue } from "../lib/review-queue.ts";
@@ -385,17 +386,16 @@ const mcpPrune = Bun.spawn(
 );
 mcpPrune.unref?.();
 
-// Warm the team-knowledge TTL cache in the background. The TTL gate inside
-// refreshKnowledgeIndex means this only calls `gh api` when the cache is stale
-// (>6h), so spawning it every session is cheap.
-const knowledgeRefresh = Bun.spawn(
-  [...hookBunArgv(), join(CLAUDE_DIR, "src", "scripts", "refresh-knowledge-index.ts")],
-  {
-    stdout: "ignore",
-    stderr: "ignore",
-  },
-);
-knowledgeRefresh.unref?.();
+if (KNOWLEDGE_REPO) {
+  const knowledgeRefresh = Bun.spawn(
+    [...hookBunArgv(), join(CLAUDE_DIR, "src", "scripts", "refresh-knowledge-index.ts")],
+    {
+      stdout: "ignore",
+      stderr: "ignore",
+    },
+  );
+  knowledgeRefresh.unref?.();
+}
 
 const logRotations = [
   rotateLog(join(CLAUDE_DIR, "sessions.log")),

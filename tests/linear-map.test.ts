@@ -71,7 +71,7 @@ describe("linearLines", () => {
   });
 
   test("unmapped org repo asks for an entry", () => {
-    const [line, ...rest] = linearLines("darkroomengineering/new-thing", MAP);
+    const [line, ...rest] = linearLines("darkroomengineering/new-thing", MAP, CORPUS);
     expect(rest).toEqual([]);
     expect(line).toContain("darkroomengineering/new-thing has no entry in linear-map.json");
     expect(line).toContain("by PR");
@@ -188,7 +188,7 @@ const LIVE = JSON.stringify(MAP);
 interface Reply {
   body?: string | null;
   host?: string;
-  repo?: string;
+  repo?: string | null;
   response?: "late" | "failed" | "held";
   account?: string;
 }
@@ -250,7 +250,7 @@ async function fakeGh(home: string, reply: Reply = {}) {
       PATH: prependTestPath(bin),
       GH_CONFIG_DIR: join(home, reply.account ?? "a"),
       GH_HOST: reply.host ?? "github.com",
-      KNOWLEDGE_REPO: reply.repo ?? CORPUS,
+      KNOWLEDGE_REPO: reply.repo === null ? undefined : (reply.repo ?? CORPUS),
       FAKE_GH_LOG: gitBashPath(log),
       FAKE_MAP: reply.body === null ? "" : Buffer.from(reply.body ?? LIVE).toString("base64"),
       FAKE_INDEX: Buffer.from(note).toString("base64"),
@@ -280,6 +280,43 @@ async function expectNoWrite(home: string) {
 }
 
 describe("session-start Linear access", () => {
+  test.each([null, "", " ", "owner/..", "org/repo/extra", "org/name?ref=main"])(
+    "no shared lookup or cached notes without a valid knowledge repository (%s)",
+    async (repo) => {
+      const home = await tempDir("cc-linear-home");
+      const disabled = await fakeGh(home, { repo });
+      const refresh = ["bun", "--no-env-file", REFRESH];
+      expect((await spawnCapture(refresh, { env: disabled.env })).exit).toBe(0);
+      expect(await disabled.calls()).toEqual([]);
+
+      const enabled = await fakeGh(home);
+      expect((await spawnCapture(refresh, { env: enabled.env })).exit).toBe(0);
+      expect(await enabled.calls()).toHaveLength(1);
+      await writeCache(home, new Date());
+      const { stdout, requests } = await sessionStart(home, { repo });
+      expect(requests).toEqual([]);
+      expect(stdout).not.toContain("team-knowledge:");
+      expect(stdout).not.toContain("Linear:");
+      await expectNoWrite(home);
+    },
+  );
+
+  test("a local override still works without a shared source", async () => {
+    const home = await tempDir("cc-linear-home");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(
+      join(home, ".claude", "linear-teams.json"),
+      JSON.stringify({ "other/site": { team: "ABC", project: "Local" } }),
+    );
+    const { stdout, requests } = await sessionStart(
+      home,
+      { repo: null },
+      "https://github.com/other/site.git",
+    );
+    expect(requests).toEqual([]);
+    expect(stdout).toContain('Linear: team ABC, project "Local"');
+  });
+
   test("rechecks access after logout, account switch and withdrawal in one HOME", async () => {
     const home = await tempDir("cc-linear-home");
     const first = await sessionStart(home);
@@ -324,6 +361,21 @@ describe("session-start Linear access", () => {
     ]);
     expect(stdout).toContain('Linear: team OSS, project "Open Source"');
     await expectNoWrite(home);
+  });
+
+  test("only the configured owner gets requests for missing project mappings", async () => {
+    const home = await tempDir("cc-linear-home");
+    const custom = { repo: "Studio/notes" };
+    const elsewhere = await sessionStart(
+      home,
+      custom,
+      "git@github.com:darkroomengineering/other.git",
+    );
+    expect(elsewhere.requests).toHaveLength(1);
+    expect(elsewhere.stdout).not.toContain("Linear:");
+    const owned = await sessionStart(home, custom, "git@github.com:studio/other.git");
+    expect(owned.stdout).toContain("studio/other has no entry in linear-map.json (Studio/notes)");
+    expect(owned.stdout).not.toContain("darkroomengineering/team-knowledge");
   });
 
   test("an authorized unmapped org repo gets an entry request", async () => {

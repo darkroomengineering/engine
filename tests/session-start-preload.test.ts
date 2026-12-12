@@ -48,7 +48,7 @@ describe("session-start background scripts", () => {
 
       const proc = Bun.spawn(["bun", "--no-env-file", `--config=${BUNFIG}`, SESSION_START], {
         cwd: project,
-        env: { ...process.env, HOME: home, USERPROFILE: home },
+        env: { ...process.env, HOME: home, USERPROFILE: home, KNOWLEDGE_REPO: "studio/notes" },
         stdin: new Blob(["{}"]),
         stdout: "ignore",
         stderr: "ignore",
