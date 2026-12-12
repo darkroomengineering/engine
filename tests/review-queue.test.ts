@@ -2,7 +2,7 @@
 // (spawned with a sandboxed HOME so its ~/.claude/tmp/ state is isolated — the
 // HOME-sandbox pattern from tests/scripts-smoke.test.ts).
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,6 +32,9 @@ import { GIT_ISOLATION_ENV } from "./support/git.ts";
 // A Bash tool_response that looks like a successful `git commit` (the
 // locale-independent `[branch sha]` summary line git prints on success).
 const OK_COMMIT = { stdout: "[main 1a2b3c4] wip\n 1 file changed, 2 insertions(+)", stderr: "" };
+
+// Some cases start four hooks in sequence. A cold Windows process can take over a second.
+if (process.platform === "win32") setDefaultTimeout(30_000);
 
 describe("review-queue lib", () => {
   test("disk states parse into the union and serialize with the existing fields", () => {
@@ -302,7 +305,7 @@ function restore(name: string, saved: string | undefined): void {
 
 const HOOK = resolve(import.meta.dir, "..", "src", "hooks", "tool-cadence.ts");
 
-async function runHook(payload: unknown, home: string): Promise<{ stdout: string; exit: number }> {
+async function runHook(payload: unknown, home: string): Promise<{ stdout: string }> {
   const proc = Bun.spawn(["bun", HOOK], {
     env: {
       ...process.env,
@@ -318,8 +321,8 @@ async function runHook(payload: unknown, home: string): Promise<{ stdout: string
   proc.stdin.write(JSON.stringify(payload));
   proc.stdin.end();
   const stdout = await new Response(proc.stdout).text();
-  const exit = await proc.exited;
-  return { stdout, exit };
+  expect(await proc.exited).toBe(0);
+  return { stdout };
 }
 
 async function readQueue(home: string): Promise<{ awaiting: number; lastHead?: string } | null> {
