@@ -121,6 +121,38 @@ test("runs Windows tree cleanup in one PowerShell launch before killing the root
   }
 });
 
+test.each([
+  { exitCode: 0, signalCode: null },
+  { exitCode: null, signalCode: "SIGTERM" },
+] as const)("Windows only targets helpers after launcher exit %o", (status) => {
+  const platform = process.platform;
+  const spawn = spyOn(Bun, "spawnSync").mockImplementation(() => {
+    throw new Error("PowerShell unavailable");
+  });
+  const kill = mock<(signal: NodeJS.Signals) => void>();
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    killProcessTree({ pid: 100, ...status, kill });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    const [command, options] = spawn.mock.calls[0] ?? [];
+    expect(command?.slice(0, 3)).toEqual(["powershell", "-NoProfile", "-Command"]);
+    expect(options).toMatchObject({ timeout: 10_000 });
+    const script = command?.[3];
+    expect(script).not.toContain("taskkill");
+    expect(script).toContain(
+      "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate",
+    );
+    expect(script).toContain("if ($processId -eq $rootId) { return }");
+    expect(script).toMatch(
+      /Get-CimInstance Win32_Process -Filter [^\n]+ -Property CreationDate[\s\S]*\.CreationDate\.ToFileTimeUtc\(\) -eq \$createdById\[\$processId\][\s\S]*Stop-Process -Id \$processId/,
+    );
+    expect(kill).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    spawn.mockRestore();
+  }
+});
+
 test.each([null, 0])("Windows recovery keeps the deadline (exit %s)", async (exitCode) => {
   const platform = process.platform;
   const failure = Bun.spawnSync([process.execPath, "-e", "process.exit(1)"]);
