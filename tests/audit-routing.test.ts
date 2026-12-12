@@ -383,6 +383,37 @@ test("explain distinguishes review from preview-only and manual decisions withou
   }
 });
 
+test.each([0x034f, 0x2800, 0x1d159, 0xfffc, 0xe0100])(
+  "explain rejects hidden scalar %i in every displayed identifier",
+  (code) => {
+    const hidden = String.fromCodePoint(code);
+    const allowed = [{ ...available[0], account: `team${hidden}seat` }];
+    for (const input of [
+      { ...project, project: hidden },
+      { ...project, policy: { ...policy, revision: hidden } },
+      { ...project, policy: { ...policy, allowed } },
+    ]) {
+      expect(() => explainProjectAuditRoute(input)).toThrow("Invalid display identifier");
+    }
+  },
+);
+
+test("explain preserves visible identifiers through the 256 UTF-16 unit limit", () => {
+  const label = "\u2801\u{1d15a}\ufffde\u0301".padStart(256, "a");
+  const allowed = [{ ...available[0], account: label }];
+  const input = {
+    ...project,
+    project: label,
+    available: allowed,
+    policy: { ...policy, project: label, revision: label, allowed },
+  };
+  const report = explainProjectAuditRoute(input);
+  expect(report.project).toBe(label);
+  expect(report.revision).toBe(label);
+  expect(report.options[0]?.account).toBe(label);
+  expect(() => explainProjectAuditRoute({ ...input, project: `${label}a` })).toThrow();
+});
+
 test("explain rejects malformed metadata and oversized output without echoing fields", async () => {
   const allowed = Array.from({ length: 190 }, (_, index) => ({
     harness: "codex",
