@@ -27,6 +27,12 @@ async function writeFragment(
 }
 
 describe("composeSettings — repo dogfood", () => {
+  test("the public settings leave the source-control environment to the user", async () => {
+    const settings = await composeSettings(ROOT);
+    expect(settings).not.toHaveProperty("autoMode.environment");
+    expect(settings).not.toHaveProperty("env.KNOWLEDGE_REPO");
+  });
+
   test("real config/ composes cleanly today", async () => {
     const out = await composeSettings(ROOT);
     expect(typeof out).toBe("object");
