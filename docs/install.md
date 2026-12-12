@@ -32,6 +32,26 @@ refreshes. Check the registered source and the clone's Git origin. Re-enroll
 the marketplace from `darkroomengineering/engine` through Claude Code's plugin
 manager and rerun setup. Preserve personal plugin configurations.
 
+### Repair an enrolled macOS updater after moving a manual clone
+
+Use this only when Claude's daily updates are already enabled and setup reports
+`Unsafe auto-update snapshot repository path` after moving the clone from
+`cc-settings` to `engine`. Keep `cc-settings` as a direct symlink to the adjacent
+`engine` directory. From the verified physical Engine clone, with its dependencies
+installed, run the following command as the user who enrolled the job.
+
+```bash
+bun --no-env-file src/scripts/auto-update.ts --repair-checkout
+```
+
+The command checks the official Git origin, managed updater and exact LaunchAgent
+before updating the checkout paths in the install record and plist. It leaves
+the schedule and loaded job alone. Keep the alias through the next login so the
+running job can still resolve its pin. Then retry the original setup command.
+If the repair was interrupted, wait ten minutes for the install lock to expire
+and rerun the repair. If verification fails, leave both files intact and check
+the reported mismatch before continuing.
+
 ## Requirements
 
 Install and authenticate at least one supported product first:

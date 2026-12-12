@@ -342,7 +342,11 @@ async function readScheduledOwnership(
 /** The exact plist texts registerAutoUpdate could have written on this
  *  machine for a given repo path: plain bun, and bun exec'd through the
  *  Darkroom Helpers wrapper. */
-function canonicalPlistCandidates(homeDir: string, claudeDir: string, repoPath: string): string[] {
+export function canonicalPlistCandidates(
+  homeDir: string,
+  claudeDir: string,
+  repoPath: string,
+): string[] {
   const common = {
     bunPath: process.execPath,
     scriptPath: join(claudeDir, "src", "scripts", "auto-update.ts"),
