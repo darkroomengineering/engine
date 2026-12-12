@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { runGit } from "./git.ts";
 import {
   KNOWLEDGE_HOST,
+  KNOWLEDGE_REPO,
   type KnowledgeIndex,
   type LinearMap,
   NON_NOTE_FILES,
@@ -25,10 +26,6 @@ import {
 } from "./knowledge-index.ts";
 import { isPlainObject } from "./merge-keyed.ts";
 import { CLAUDE_DIR } from "./platform.ts";
-
-const LINEAR_ORG = "darkroomengineering";
-
-const KNOWLEDGE_REPO = process.env.KNOWLEDGE_REPO ?? "darkroomengineering/team-knowledge";
 
 /** Lines to print at session start advertising the shared corpus, or [] when
  *  there's nothing to surface (no clone configured, empty, or unreadable).
@@ -39,6 +36,7 @@ const KNOWLEDGE_REPO = process.env.KNOWLEDGE_REPO ?? "darkroomengineering/team-k
 export async function teamKnowledgeAwareness(
   repoPath: string | undefined = process.env.KNOWLEDGE_REPO_PATH,
   readIndex: () => Promise<KnowledgeIndex | null> = readKnowledgeIndex,
+  source = KNOWLEDGE_REPO,
 ): Promise<string[]> {
   // Branch A: explicit repoPath — use the local clone directly (existing behavior,
   // preserves all current tests). Cache is bypassed in this branch.
@@ -62,13 +60,13 @@ export async function teamKnowledgeAwareness(
   // Branch B: no local clone — try the TTL cache written by refresh-knowledge-index.ts.
   try {
     const index = await readIndex();
-    if (index && index.notes.length > 0) {
+    if (source && index && index.notes.length > 0) {
       const count = index.notes.length;
       const label = count === 1 ? "note" : "notes";
       return [
         "",
         `team-knowledge: ${count} shared ${label} — matching notes surface before Bash/Edit calls; ` +
-          `read one with: gh api repos/${KNOWLEDGE_REPO}/contents/<name>.md --jq .content | base64 -d`,
+          `read one with: gh api repos/${source}/contents/<name>.md --jq .content | base64 -d`,
       ];
     }
   } catch {
@@ -135,7 +133,7 @@ export async function readTeamsFile(): Promise<Record<string, LinearTarget | nul
 /** The session line for a repo and a Linear map. A mapped repo gets its team
  *  and project; an unmapped repo in the org gets a request to add it; a repo
  *  mapped to null, or outside the org, gets nothing. */
-export function linearLines(slug: string, map: LinearMap): string[] {
+export function linearLines(slug: string, map: LinearMap, source = KNOWLEDGE_REPO): string[] {
   const key = slug.toLowerCase();
   const found = Object.entries(map).find(([k]) => k.toLowerCase() === key);
   if (found) {
@@ -144,9 +142,9 @@ export function linearLines(slug: string, map: LinearMap): string[] {
       ? [`Linear: team ${entry.team}, project "${entry.projectName ?? entry.project}"`]
       : [];
   }
-  if (!key.startsWith(`${LINEAR_ORG}/`)) return [];
+  if (!source || key.split("/", 1)[0] !== source.toLowerCase().split("/", 1)[0]) return [];
   return [
-    `Linear: ${slug} has no entry in linear-map.json (${KNOWLEDGE_REPO}); ask the user to add its team and project by PR.`,
+    `Linear: ${slug} has no entry in linear-map.json (${source}); ask the user to add its team and project by PR.`,
   ];
 }
 

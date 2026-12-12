@@ -20,12 +20,19 @@ export const NON_NOTE_FILES = new Set(["README.md", "INDEX.md", "CONTRIBUTING.md
 
 const KNOWLEDGE_INDEX_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const CACHE_FILE = "knowledge-index.json";
-const KNOWLEDGE_REPO = process.env.KNOWLEDGE_REPO ?? "darkroomengineering/team-knowledge";
+const repo = process.env.KNOWLEDGE_REPO;
+export const KNOWLEDGE_REPO =
+  repo &&
+  /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) &&
+  !repo.split("/").some((part) => part === "." || part === "..")
+    ? repo
+    : undefined;
 
 export const KNOWLEDGE_HOST = process.env.GH_HOST || "github.com";
-const SOURCE = `${KNOWLEDGE_HOST}/${KNOWLEDGE_REPO}`.toLowerCase();
+const SOURCE = KNOWLEDGE_REPO && `${KNOWLEDGE_HOST}/${KNOWLEDGE_REPO}`.toLowerCase();
 
 async function readCorpusCache(file: string): Promise<unknown> {
+  if (!SOURCE) return null;
   const raw = await readState<unknown>(file, null);
   if (!raw || typeof raw !== "object" || !("source" in raw) || raw.source !== SOURCE) return null;
   return raw;
@@ -120,6 +127,7 @@ export async function readKnowledgeIndex(): Promise<KnowledgeIndex | null> {
  *  Null on a non-zero exit (404, no access, network). Throws on spawn errors and
  *  timeouts; callers wrap it in try/catch. */
 async function fetchCorpusFile(path: string, timeout = 10_000): Promise<string | null> {
+  if (!KNOWLEDGE_REPO || !hasCommand("gh")) return null;
   const proc = Bun.spawn(
     [
       "gh",
@@ -153,7 +161,7 @@ async function fetchCorpusFile(path: string, timeout = 10_000): Promise<string |
 
 export async function refreshKnowledgeIndex(): Promise<KnowledgeIndex | null> {
   const existing = await readKnowledgeIndex();
-  if (existing || !hasCommand("gh")) return existing;
+  if (existing) return existing;
 
   try {
     const md = await fetchCorpusFile("INDEX.md");
@@ -181,7 +189,6 @@ export async function refreshKnowledgeIndex(): Promise<KnowledgeIndex | null> {
 /** Shared project names are private. The contents request checks the current
  *  account and returns its data in one step, even on a shared workstation. */
 export async function readLinearMap(): Promise<LinearMap | null> {
-  if (!hasCommand("gh")) return null;
   try {
     const text = await fetchCorpusFile("linear-map.json", 1_500);
     if (text === null) return null;
