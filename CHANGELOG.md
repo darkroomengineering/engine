@@ -2,7 +2,14 @@
 
 All notable changes to Engine are documented here.
 
-> **Versioning** — cc-settings uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
+> **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
+
+## [17.1.0] — 2026-12-12
+
+- Run [`--explain`](docs/engine-routing.md#explain-a-recommendation) to see the approved audit options, selected models, quota snapshots and reasons a route is blocked. This local report sends no work to a provider. Antigravity includes the offline preview.
+- Usage totals count each repeated Claude request or Codex response once, using its most complete record.
+- Engine checks GitHub access to the shared project map on each lookup and keeps the map in memory. If access fails, Engine leaves the shared project unset. Personal mappings still take precedence.
+- Windows provider timeouts bound how long callers wait and clean up surviving helpers when a launcher exits.
 
 ## [17.0.0] — 2026-12-11
 
