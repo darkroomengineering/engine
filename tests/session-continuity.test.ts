@@ -14,7 +14,7 @@
 // This file does NOT duplicate tests/context-continuity-gaps.test.ts (G1-G3),
 // which documents the original pre-ledger gaps as permanent regressions.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -39,6 +39,9 @@ import { spawnCapture } from "./support/proc.ts";
 const HANDOFF = resolve(import.meta.dir, "..", "src", "scripts", "handoff.ts");
 const POST_COMPACT = resolve(import.meta.dir, "..", "src", "scripts", "post-compact.ts");
 const SESSION_START = resolve(import.meta.dir, "..", "src", "scripts", "session-start.ts");
+
+// Git setup and cold hook processes share one test deadline on the Windows runner.
+if (process.platform === "win32") setDefaultTimeout(30_000);
 
 // --- Shared helpers ---------------------------------------------------------
 
