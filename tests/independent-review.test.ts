@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -55,6 +55,190 @@ console.log(name === "agy" ? process.env.GEMINI_REPLY : \`Opinion from \${name}\
 afterAll(async () => {
   if (bin) await rm(bin, { recursive: true, force: true });
 });
+
+// Runs a public audit script in a child whose PATH holds only the provider stubs
+// and whose home is `dir`, so no real provider CLI or user state is reachable.
+async function auditChild(dir: string, code: string) {
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", code], {
+    cwd: resolve(import.meta.dir, ".."),
+    env: {
+      PATH: bin,
+      HOME: dir,
+      USERPROFILE: dir,
+      TMPDIR: dir,
+      TEMP: dir,
+      TMP: dir,
+      CC_SETTINGS_HOME: dir,
+      REVIEW_TRACE: join(dir, "trace.jsonl"),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 10_000,
+  });
+  const [exit, stdout, stderr] = await Promise.all([
+    child.exited,
+    child.stdout.text(),
+    child.stderr.text(),
+  ]);
+  expect(exit, stderr).toBe(0);
+  return { stdout: stdout.trim(), launched: await Bun.file(join(dir, "trace.jsonl")).exists() };
+}
+
+const AUDIT_PROVIDERS = [
+  ["codex", "gpt-6.3-astra"],
+  ["claude", "claude-opus-5-5"],
+  ["agy", "gemini-4-hydrogen-medium"],
+] as const;
+
+// Shared by the child scripts: an approved route whose policy `profile` the caller picks.
+const AUDIT_FIXTURE = (harness: string, model: string) => `
+  import { runPublicAudit } from "./src/scripts/audit-route.ts";
+  const available = [{ harness: ${JSON.stringify(harness)}, account: "current", models: [${JSON.stringify(model)}] }];
+  const route = (profile) => ({
+    project: "demo", performance: false, available,
+    evidenceSha256: Bun.SHA256.hash("fixture", "hex"),
+    policy: { project: "demo", revision: "r7", expiresAt: Number.MAX_SAFE_INTEGER, allowed: available, profile },
+  });
+`;
+
+test.each([
+  ["codex", "gpt-6.3-astra"],
+  ["claude", "claude-opus-5-5"],
+] as const)(
+  "public audit still reaches a single approved %s harness while approval stands",
+  async (harness, model) => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-public-"));
+    try {
+      const code = `
+        ${AUDIT_FIXTURE(harness, model)}
+        const result = await runPublicAudit("demo", "r7", async () => route("approved-cloud"), async () => "fixture");
+        console.log(JSON.stringify(result.report));
+      `;
+      const { stdout, launched } = await auditChild(dir, code);
+      expect(launched).toBe(true);
+      expect(JSON.parse(stdout)).toBe(`Opinion from ${harness}`);
+      const trace = (await readFile(join(dir, "trace.jsonl"), "utf8")).trim().split("\n");
+      expect(trace).toHaveLength(1);
+      expect(traceEntry.parse(JSON.parse(trace[0] ?? "")).input).toContain("fixture");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.each(AUDIT_PROVIDERS)(
+  "public audit stops on withdrawal during %s setup",
+  async (harness, model) => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-public-"));
+    try {
+      // Withdraw only once the real bridge has prepared its isolated context or login verdict.
+      const code = `
+        import { existsSync, readdirSync } from "node:fs";
+        import { join } from "node:path";
+        ${AUDIT_FIXTURE(harness, model)}
+        const home = process.env.CC_SETTINGS_HOME;
+        function prepared() {
+          if (${JSON.stringify(harness)} === "codex") return existsSync(join(home, "tmp", "codex-verdict.json"));
+          const dir = readdirSync(home).find(name => name.startsWith("engine-audit-"));
+          if (!dir || ${JSON.stringify(harness)} === "claude") return Boolean(dir);
+          return existsSync(join(home, dir, ".agents", "agents", "darkroom-independent-review.md"));
+        }
+        try {
+          await runPublicAudit("demo", "r7", async () => route(prepared() ? "disabled" : "approved-cloud"), async () => "fixture");
+        } catch (error) {
+          console.log(error.message);
+        }
+      `;
+      const { stdout, launched } = await auditChild(dir, code);
+      expect(launched).toBe(false);
+      expect(stdout).toBe("Unavailable route");
+      expect((await readdir(dir)).filter((name) => name.startsWith("engine-audit-"))).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.each(AUDIT_PROVIDERS)(
+  "public audit never delivers the prompt to %s when approval is withdrawn at launch",
+  async (harness, model) => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-public-"));
+    try {
+      // A fresh "available" verdict skips the login probe, so only a launch could change it.
+      const verdict = join(dir, "tmp", "codex-verdict.json");
+      const seeded = `${JSON.stringify({ state: "available", checkedAt: new Date().toISOString() })}\n`;
+      await mkdir(join(dir, "tmp"));
+      await writeFile(verdict, seeded);
+      // Reads 1 and 2 are the plan and the pre-send check; read 3 is the launch recheck.
+      const code = `
+        ${AUDIT_FIXTURE(harness, model)}
+        let reads = 0;
+        try {
+          await runPublicAudit("demo", "r7", async () => route(++reads < 3 ? "approved-cloud" : "disabled"), async () => "fixture");
+        } catch (error) {
+          console.log(JSON.stringify({ message: error.message, reads }));
+        }
+      `;
+      const { stdout, launched } = await auditChild(dir, code);
+      expect(JSON.parse(stdout)).toEqual({ message: "Unavailable route", reads: 3 });
+      expect(launched).toBe(false);
+      expect(await readFile(verdict, "utf8")).toBe(seeded);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.each(AUDIT_PROVIDERS)(
+  "public audit never delivers the prompt to %s when approval is withdrawn during the capacity read",
+  async (harness, model) => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-public-"));
+    try {
+      await mkdir(join(dir, ".engine"));
+      // The third settings read is the launch recheck. The approval is withdrawn while
+      // that read is still loading the separate capacity snapshot.
+      const code = `
+        import { spyOn } from "bun:test";
+        import * as fs from "node:fs/promises";
+        import { join } from "node:path";
+        import { readSettings } from "./src/scripts/audit-route.ts";
+        ${AUDIT_FIXTURE(harness, model)}
+        const engine = join(process.env.CC_SETTINGS_HOME, ".engine");
+        const policyFile = join(engine, "public-audit.json");
+        const snapshot = join(engine, "programa-capacity.json");
+        const write = (profile) =>
+          Bun.write(policyFile, JSON.stringify({ ...route(profile), capacitySource: "programa" }));
+        await Bun.write(snapshot, JSON.stringify({ capacity: [] }));
+        await write("approved-cloud");
+        let reads = 0;
+        let snapshotReads = 0;
+        const open = fs.open;
+        spyOn(fs, "open").mockImplementation(async (file, ...args) => {
+          if (file === snapshot && ++snapshotReads === 3) await write("disabled");
+          return open(file, ...args);
+        });
+        try {
+          await runPublicAudit("demo", "r7", () => { reads++; return readSettings(engine); }, async () => "fixture");
+        } catch (error) {
+          console.log(JSON.stringify({ message: error.message, reads, snapshotReads }));
+        }
+      `;
+      const { stdout, launched } = await auditChild(dir, code);
+      expect(JSON.parse(stdout)).toEqual({
+        message: "Settings changed",
+        reads: 3,
+        snapshotReads: 3,
+      });
+      expect(launched).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
 
 async function fixture(
   args: string[],

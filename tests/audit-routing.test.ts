@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -461,6 +462,36 @@ test("saved audit metadata must be bounded and valid UTF-8 before routing", asyn
     await Bun.write(path, JSON.stringify({ ...approved, capacitySource: "programa" }));
     await Bun.write(snapshot, JSON.stringify({ capacity: [] }).padEnd(65537));
     await expect(readSettings(dir)).rejects.toThrow();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects an approval changed while reading Programa capacity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "engine-change-"));
+  const path = join(dir, "public-audit.json");
+  const snapshot = join(dir, "programa-capacity.json");
+  const initial = { ...approved, capacitySource: "programa" };
+  const open = fs.open;
+  try {
+    await Bun.write(snapshot, JSON.stringify({ capacity: [] }));
+    for (const changed of [
+      { ...initial, policy: { ...initial.policy, profile: "disabled" } },
+      { ...initial, policy: { ...initial.policy, revision: "r8" } },
+      { ...initial, evidenceSha256: "0".repeat(64) },
+      approved,
+    ]) {
+      await Bun.write(path, JSON.stringify(initial));
+      const read = spyOn(fs, "open").mockImplementation(async (file, ...args) => {
+        if (file === snapshot) await Bun.write(path, JSON.stringify(changed));
+        return open(file, ...args);
+      });
+      try {
+        await expect(readSettings(dir)).rejects.toThrow("Settings changed");
+      } finally {
+        read.mockRestore();
+      }
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
