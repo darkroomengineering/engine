@@ -58,6 +58,7 @@ export const ProjectAuditInput = z.strictObject({
       effectiveAt: Timestamp.optional(),
       expiresAt: Timestamp,
       allowed: z.array(Destination),
+      fallback: z.boolean().optional(),
     })
     .optional(),
   requested: z.strictObject({ director: Id.optional(), performance: Id.optional() }).optional(),
@@ -160,6 +161,9 @@ function projectPlan(input: ProjectInput) {
       return null;
     }
     const eligible: { option: Option; seat: Selection }[] = [];
+    // Without an opted-in fallback, the approval covers only the highest-ranked
+    // approved model, so an exhausted provider never hands the packet to another one.
+    let approvedModels = 0;
     for (const { harness, model } of candidates) {
       if (policyReason) {
         blocked.push({ stage, model, reason: policyReason });
@@ -168,7 +172,7 @@ function projectPlan(input: ProjectInput) {
       const allowed = input.policy?.allowed.filter(
         (entry) => entry.harness === harness && entry.models.includes(model),
       );
-      if (!allowed?.length) {
+      if (!allowed?.length || (approvedModels++ > 0 && !input.policy?.fallback)) {
         blocked.push({ stage, model, reason: "denied" });
         continue;
       }
