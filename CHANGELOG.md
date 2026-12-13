@@ -4,6 +4,13 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.1.1] — 2026-12-13
+
+- Public audits approved for several models stop when the top-ranked model for a stage is missing or out of quota, instead of moving to the next one. Set `policy.fallback: true` in the approval to allow [fallback](docs/engine-routing.md). Single-model approvals and explicitly requested models work as before.
+- Engine checks audit approval again right before each provider starts, after any Programa capacity read. Withdrawing approval stops the prompt from reaching Claude, Codex or Antigravity and leaves the saved Codex status unchanged.
+- The `current` account label is documented as unverified: Engine cannot check who owns a signed-in account.
+- Usage totals skip Codex rows with missing, negative or inconsistent token counts, and malformed turn IDs no longer stop a report.
+
 ## [17.1.0] — 2026-12-12
 
 - Run [`--explain`](docs/engine-routing.md#explain-a-recommendation) to see the approved audit options, selected models, quota snapshots and reasons a route is blocked. This local report sends no work to a provider. Antigravity includes the offline preview.
