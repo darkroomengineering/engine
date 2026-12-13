@@ -4,6 +4,12 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.1.2] — 2026-12-13
+
+- Public audits (`--run-public`) verify per-user provider account identity before reading evidence and before every launch across Claude (`claude auth status --json`), Codex (`codex app-server` `account/read`, bypassing `codex-verdict.json`), and Antigravity (`agy login --status`), using ephemeral per-run HMAC fingerprints that never export account identifiers. Unprovable CLIs stop `--run-public` with a clear limitation message while keeping `--preview-public` and `--explain` offline and named seats `preview-only`.
+- Routed `/audit` performance specialist consultations run exclusively through `audit-route.ts --run-public`, removing the ungated `independent-review.ts ask` path from `skills/audit/references/audit-contract.md`.
+- Review test stubs build outside the repository checkout so test runs leave no untracked build artifacts.
+
 ## [17.1.1] — 2026-12-13
 
 - Public audits approved for several models stop when the top-ranked model for a stage is missing or out of quota, instead of moving to the next one. Set `policy.fallback: true` in the approval to allow [fallback](docs/engine-routing.md). Single-model approvals and explicitly requested models work as before.
