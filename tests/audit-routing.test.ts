@@ -1,8 +1,16 @@
 import { expect, spyOn, test } from "bun:test";
+import { createHmac, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  ACCOUNT_EVIDENCE_FRESHNESS_MS,
+  ACCOUNT_EVIDENCE_MAX_FUTURE_SKEW_MS,
+  AuditAccountError,
+  type Family,
+  type ProviderAccountEvidence,
+} from "../src/lib/audit-account.ts";
 import {
   AuditRouteInput,
   explainProjectAuditRoute,
@@ -212,6 +220,58 @@ test("without opted-in fallback, a stage uses only its highest-ranked approved m
   expect(optedIn.director?.model).toBe("claude-opus-5-5");
 });
 
+test.each([undefined, false] as const)(
+  "exhausted preferred performance specialist stops without fallback (%j)",
+  async (fallback) => {
+    const strict = { ...project, policy: { ...policy, fallback } };
+    const exhausted = [{ account: "studio", observedAt: now, pool: "agy-gemini", remaining: 0 }];
+    const route = resolveProjectAuditRoute({ ...strict, capacity: exhausted });
+    expect(route.director?.model).toBe("gpt-6.3-astra");
+    expect(route.performance).toBeNull();
+    expect(route.blocked.filter((entry) => entry.stage === "performance")).toEqual([
+      { stage: "performance", model: "gemini-4-neon-high", reason: "exhausted" },
+      { stage: "performance", model: "gpt-6.2-sol", reason: "denied" },
+      { stage: "performance", model: "claude-sonnet-5-5", reason: "denied" },
+      { stage: "performance", model: "claude-sonnet-5-5-medium", reason: "denied" },
+    ]);
+    expect(explainProjectAuditRoute({ ...strict, capacity: exhausted }).outcome).toBe("manual");
+
+    const publicStrict = {
+      ...approved,
+      policy: { ...approved.policy, fallback },
+      capacity: [{ account: "current", observedAt: Date.now(), pool: "agy-gemini", remaining: 0 }],
+    };
+    let touched = false;
+    const touch = async () => {
+      touched = true;
+      return "fixture";
+    };
+    await expect(
+      runPublicAudit("demo", "r7", async () => publicStrict, touch, touch, verifiedAccount()),
+    ).rejects.toThrow("Unavailable route");
+    expect(touched).toBe(false);
+  },
+);
+
+test.each([undefined, false] as const)(
+  "stale preferred capacity keeps the preferred model instead of jumping to a fresh secondary (%j)",
+  (fallback) => {
+    const route = resolveProjectAuditRoute({
+      ...project,
+      policy: { ...policy, fallback },
+      capacity: [
+        { account: "studio", observedAt: now - 600_001, pool: "codex", remaining: 0 },
+        { account: "studio", observedAt: now, pool: "claude", remaining: 90 },
+        { account: "studio", observedAt: now - 600_001, pool: "agy-gemini", remaining: 0 },
+      ],
+    });
+    expect(route.director?.model).toBe("gpt-6.3-astra");
+    expect(route.director?.capacity).toBe("stale");
+    expect(route.performance?.model).toBe("gemini-4-neon-high");
+    expect(route.performance?.capacity).toBe("stale");
+  },
+);
+
 test("without opted-in fallback, single-harness approvals and explicit models still route", () => {
   const claude = available.filter(({ harness }) => harness === "claude");
   const single = resolveProjectAuditRoute({
@@ -359,6 +419,22 @@ const approved = {
   available: seats,
   policy: { ...policy, effectiveAt: 0, expiresAt: Number.MAX_SAFE_INTEGER, allowed: seats },
 };
+
+function syntheticFingerprint(provider: Family, identity: string, key: Buffer): string {
+  return createHmac("sha256", key).update(`synthetic\0${provider}\0${identity}`).digest("hex");
+}
+
+function verifiedAccount(
+  identities: Partial<Record<Family, string>> = {},
+  clock: () => number = Date.now,
+) {
+  return async (provider: Family, key: Buffer): Promise<ProviderAccountEvidence> => ({
+    status: "verified",
+    provider,
+    fingerprint: syntheticFingerprint(provider, identities[provider] ?? `${provider}-default`, key),
+    observedAt: clock(),
+  });
+}
 
 test("explain reports only approved accounts and the reading used to rank each pool", () => {
   const codex = { harness: "codex", models: ["gpt-6.3-astra"] };
@@ -632,6 +708,7 @@ test("Programa can affect capacity only and cannot redirect an in-flight investi
           );
           return "brief";
         },
+        verifiedAccount(),
       ),
     ).rejects.toThrow("Route changed");
     expect(calls).toBe(1);
@@ -656,6 +733,7 @@ test("revalidate before each public stage and synthesize on the director", async
       calls.push(model);
       return "report";
     },
+    verifiedAccount(),
   );
   expect(reads).toBe(4);
   expect(calls).toEqual(["gpt-6.3-astra", "gemini-4-neon-high", "gpt-6.3-astra"]);
@@ -679,7 +757,9 @@ test("no evidence read or provider call on an ineligible public route", async ()
       touched = true;
       return "fixture";
     };
-    await expect(runPublicAudit("demo", "r7", async () => input, touch, touch)).rejects.toThrow();
+    await expect(
+      runPublicAudit("demo", "r7", async () => input, touch, touch, verifiedAccount()),
+    ).rejects.toThrow();
     expect(touched).toBe(false);
   }
 });
@@ -696,6 +776,7 @@ test("without opted-in fallback, a public audit stops instead of using a lower-r
       calls.push(model);
       return "report";
     },
+    verifiedAccount(),
   );
   expect(calls).toEqual(["gpt-6.3-astra", "gemini-4-neon-high", "gpt-6.3-astra"]);
 
@@ -706,7 +787,14 @@ test("without opted-in fallback, a public audit stops instead of using a lower-r
     return "fixture";
   };
   await expect(
-    runPublicAudit("demo", "r7", async () => ({ ...strict, capacity: exhausted }), touch, touch),
+    runPublicAudit(
+      "demo",
+      "r7",
+      async () => ({ ...strict, capacity: exhausted }),
+      touch,
+      touch,
+      verifiedAccount(),
+    ),
   ).rejects.toThrow("Unavailable route");
   expect(touched).toBe(false);
 });
@@ -720,6 +808,7 @@ test("reject a different public packet before any provider call", async () => {
       async () => ({ ...approved, evidenceSha256: Bun.SHA256.hash(large, "hex") }),
       async () => large,
       async () => "unexpected",
+      verifiedAccount(),
     ),
   ).rejects.toThrow("Invalid evidence");
   let calls = 0;
@@ -733,6 +822,7 @@ test("reject a different public packet before any provider call", async () => {
         calls++;
         return "brief";
       },
+      verifiedAccount(),
     ),
   ).rejects.toThrow("Invalid evidence");
   expect(calls).toBe(0);
@@ -758,8 +848,286 @@ test("a change after direction stops handoff without fallback", async () => {
           calls++;
           return "brief";
         },
+        verifiedAccount(),
       ),
     ).rejects.toThrow();
     expect(calls).toBe(1);
+  }
+});
+
+test("a change between performance and synthesis aborts before stage 3", async () => {
+  for (const changed of [
+    { ...approved, evidenceSha256: "0".repeat(64) },
+    { ...approved, policy: { ...approved.policy, revision: "r8" } },
+    {
+      ...approved,
+      capacity: [{ account: "current", pool: "codex", remaining: 0, observedAt: Date.now() }],
+    },
+  ]) {
+    let calls = 0;
+    await expect(
+      runPublicAudit(
+        "demo",
+        "r7",
+        async () => (calls >= 2 ? changed : approved),
+        async () => "fixture",
+        async () => {
+          calls++;
+          return "stage-output";
+        },
+        verifiedAccount(),
+      ),
+    ).rejects.toThrow();
+    expect(calls).toBe(2);
+  }
+});
+
+test("two healthy accounts produce distinct fingerprints and mid-run switch blocks stage 3", async () => {
+  const key = randomBytes(32);
+  const first = await verifiedAccount({ codex: "acct-alpha@example.invalid" })("codex", key);
+  const second = await verifiedAccount({ codex: "acct-beta@example.invalid" })("codex", key);
+  expect(first.status).toBe("verified");
+  expect(second.status).toBe("verified");
+  if (first.status === "verified" && second.status === "verified") {
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  }
+
+  let calls = 0;
+  let activeCodex = "acct-alpha@example.invalid";
+  let caught: unknown;
+  try {
+    await runPublicAudit(
+      "demo",
+      "r7",
+      async () => approved,
+      async () => "fixture",
+      async () => {
+        calls++;
+        if (calls === 2) activeCodex = "acct-beta@example.invalid";
+        return "stage-output";
+      },
+      async (provider, runKey) => ({
+        status: "verified",
+        provider,
+        fingerprint: syntheticFingerprint(
+          provider,
+          provider === "codex" ? activeCodex : "gemini-stable@example.invalid",
+          runKey,
+        ),
+        observedAt: Date.now(),
+      }),
+    );
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(AuditAccountError);
+  expect((caught as AuditAccountError).code).toBe("account-changed");
+  expect((caught as AuditAccountError).provider).toBe("codex");
+  expect(calls).toBe(2);
+});
+
+test("unverifiable, unauthenticated, and missing probes block before evidence read while previews stay offline", async () => {
+  const failureStates: readonly [ProviderAccountEvidence, AuditAccountError["code"]][] = [
+    [
+      {
+        status: "unverifiable",
+        provider: "gemini",
+        limitation: "The installed agy CLI cannot prove which account is signed in.",
+      },
+      "unverifiable",
+    ],
+    [{ status: "unauthenticated", provider: "gemini" }, "unauthenticated"],
+    [{ status: "not-installed", provider: "gemini" }, "not-installed"],
+  ];
+
+  for (const [geminiState, expectedCode] of failureStates) {
+    let touched = false;
+    const touch = async () => {
+      touched = true;
+      return "fixture";
+    };
+    let caught: unknown;
+    try {
+      await runPublicAudit(
+        "demo",
+        "r7",
+        async () => approved,
+        touch,
+        touch,
+        async (provider, key) =>
+          provider === "gemini" ? geminiState : verifiedAccount()(provider, key),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AuditAccountError);
+    expect((caught as AuditAccountError).code).toBe(expectedCode);
+    expect((caught as AuditAccountError).provider).toBe("gemini");
+    expect(touched).toBe(false);
+  }
+
+  const home = await mkdtemp(join(tmpdir(), "engine-offline-preview-"));
+  try {
+    await Bun.write(join(home, ".engine", "public-audit.json"), JSON.stringify(approved));
+    const [previewCode, previewOut] = await preview("", ["--preview-public", "demo", "r7"], home);
+    const [explainCode, explainOut] = await preview("", ["--explain", "demo", "r7"], home);
+    expect(previewCode).toBe(0);
+    expect(JSON.parse(previewOut).director.model).toBe("gpt-6.3-astra");
+    expect(explainCode).toBe(0);
+    expect(JSON.parse(explainOut).outcome).toBe("review");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("stale and future-skewed account evidence block launch before reading evidence", async () => {
+  const fixedNow = 1_800_000_000_000;
+  for (const observedAt of [
+    fixedNow - ACCOUNT_EVIDENCE_FRESHNESS_MS - 1,
+    fixedNow + ACCOUNT_EVIDENCE_MAX_FUTURE_SKEW_MS + 1,
+    Number.NaN,
+  ]) {
+    let touched = false;
+    const touch = async () => {
+      touched = true;
+      return "fixture";
+    };
+    let caught: unknown;
+    try {
+      await runPublicAudit(
+        "demo",
+        "r7",
+        async () => approved,
+        touch,
+        touch,
+        async (provider, key) => ({
+          status: "verified",
+          provider,
+          fingerprint: syntheticFingerprint(provider, "acct-1", key),
+          observedAt,
+        }),
+        () => fixedNow,
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AuditAccountError);
+    expect((caught as AuditAccountError).code).toBe("stale-evidence");
+    expect(touched).toBe(false);
+  }
+
+  for (const boundaryObservedAt of [
+    fixedNow - ACCOUNT_EVIDENCE_FRESHNESS_MS,
+    fixedNow + ACCOUNT_EVIDENCE_MAX_FUTURE_SKEW_MS,
+  ]) {
+    const result = await runPublicAudit(
+      "demo",
+      "r7",
+      async () => ({ ...approved, performance: false }),
+      async () => "fixture",
+      async () => "ok",
+      async (provider, key) => ({
+        status: "verified",
+        provider,
+        fingerprint: syntheticFingerprint(provider, "acct-1", key),
+        observedAt: boundaryObservedAt,
+      }),
+      () => fixedNow,
+    );
+    expect(result.report).toBe("ok");
+  }
+});
+
+test("named seats remain preview-only even when account probe returns verified", async () => {
+  const named = {
+    ...approved,
+    available,
+    policy: { ...approved.policy, allowed: available },
+  };
+  const { evidenceSha256: _, ...namedInput } = named;
+  expect(explainProjectAuditRoute({ ...namedInput, now }).outcome).toBe("preview-only");
+  let probed = false;
+  let touched = false;
+  await expect(
+    runPublicAudit(
+      "demo",
+      "r7",
+      async () => named,
+      async () => {
+        touched = true;
+        return "fixture";
+      },
+      async () => {
+        touched = true;
+        return "unexpected";
+      },
+      async (provider, key) => {
+        probed = true;
+        return verifiedAccount()(provider, key);
+      },
+    ),
+  ).rejects.toThrow("Unavailable route");
+  expect(probed).toBe(false);
+  expect(touched).toBe(false);
+});
+
+test("return JSON and account errors never leak account identifiers or fingerprints", async () => {
+  const emailCanary = "canary-owner@private-tenant.invalid";
+  const orgCanary = "org_canary_secret_42";
+  const fingerprints: string[] = [];
+  const result = await runPublicAudit(
+    "demo",
+    "r7",
+    async () => approved,
+    async () => "fixture",
+    async () => "clean-report",
+    async (provider, key) => {
+      const fp = syntheticFingerprint(provider, `${emailCanary}:${orgCanary}`, key);
+      fingerprints.push(fp);
+      return { status: "verified", provider, fingerprint: fp, observedAt: Date.now() };
+    },
+  );
+  const serialized = JSON.stringify(result);
+  expect(serialized).not.toContain(emailCanary);
+  expect(serialized).not.toContain(orgCanary);
+  for (const fp of fingerprints) expect(serialized).not.toContain(fp);
+
+  for (const code of [
+    "not-installed",
+    "unauthenticated",
+    "unverifiable",
+    "account-changed",
+    "stale-evidence",
+  ] as const) {
+    for (const provider of ["claude", "codex", "gemini"] as const) {
+      const err = new AuditAccountError(code, provider);
+      expect(err.message).not.toContain(emailCanary);
+      expect(err.message).not.toContain(orgCanary);
+      for (const fp of fingerprints) expect(err.message).not.toContain(fp);
+    }
+  }
+});
+
+test.each([
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GOOGLE_CLOUD_PROJECT",
+] as const)("blocks %s provider override before reading evidence", async (envName) => {
+  const previous = process.env[envName];
+  process.env[envName] = "synthetic-override-value";
+  let touched = false;
+  const touch = async () => {
+    touched = true;
+    return "fixture";
+  };
+  try {
+    await expect(
+      runPublicAudit("demo", "r7", async () => approved, touch, touch, verifiedAccount()),
+    ).rejects.toThrow("Unexpected provider override");
+    expect(touched).toBe(false);
+  } finally {
+    if (previous === undefined) delete process.env[envName];
+    else process.env[envName] = previous;
   }
 });
