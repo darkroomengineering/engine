@@ -45,6 +45,9 @@ console.log(name === "agy" ? process.env.GEMINI_REPLY : \`Opinion from \${name}\
   const build = Bun.spawn(
     [process.execPath, "build", "--compile", source, "--outfile", executable],
     {
+      // `bun build --compile` writes a temporary file into its cwd. Outside the
+      // repo, concurrent tests that copy the checkout never see it vanish.
+      cwd: bin,
       stderr: "inherit",
     },
   );
