@@ -30,16 +30,22 @@ session already receiving that content cannot retroactively isolate it.
    pinned invocation or report the gap. Never silently switch accounts.
 3. For Performance only, the director supplies the journey, budget and constraints.
    Have the local reader collect reproducible measurements. Send the minimum
-   approved evidence to the selected specialist for bottlenecks, alternatives
-   and falsification checks. For Neon under a different model family, use the
-   independent-review script's tool-free `ask --author <director-family> --provider gemini`
-   with command-scoped `AGY_REVIEW_MODEL=gemini-4-neon-high` and a short synthetic
-   question after `--`. For same-family work use an authorized native reader
-   with the selected model or report an unavailable stage. Arguments can be
-   visible to local processes. Keep
-   sensitive evidence out of argv. This consultation contributes to the audit.
-   Verify each hypothesis with the Performance evidence rules. Keep creative
-   judgments with the director.
+   approved evidence to the specialist only through the public audit runner,
+   which rechecks `~/.engine/public-audit.json` before every provider launch:
+
+   ```sh
+   bun --no-env-file --config="$runtime/src/bunfig.toml" "$runtime/src/scripts/audit-route.ts" \
+     --run-public <project> <revision> < approved-packet.txt
+   ```
+
+   The packet must match the approval's `evidenceSha256`. The runner sends the
+   director brief, the specialist diagnosis and the director synthesis, and
+   prints them as JSON. Without a current approval, or when the runner exits 1,
+   report the Performance specialist stage as unavailable. Never reach Neon or
+   another specialist through `independent-review.ts ask`, `AGY_REVIEW_MODEL`
+   or any other path that skips the approval. This consultation contributes to
+   the audit. Verify each hypothesis with the Performance evidence rules. Keep
+   creative judgments with the director.
 4. Have the authorized director synthesize once. The main session delivers
    the permitted result. Report actual participants, failed
    stages and missing evidence. Exclude all material contributors from independent
