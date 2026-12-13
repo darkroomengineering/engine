@@ -115,6 +115,8 @@ const policy = {
   effectiveAt: now,
   expiresAt: now + 1_000,
   allowed: available,
+  // Most cases below rank alternatives, which needs an approval that opts in to fallback.
+  fallback: true,
 };
 const project = { project: policy.project, now, policy, available, performance: true };
 
@@ -171,6 +173,60 @@ test.each([
   expect(result.synthesis).toBeNull();
   expect(result.blocked.length).toBeGreaterThan(0);
   expect(result.blocked.every((entry) => entry.reason === reason)).toBe(true);
+});
+
+test("without opted-in fallback, a stage uses only its highest-ranked approved model", () => {
+  const strict = { ...project, policy: { ...policy, fallback: undefined } };
+  const exhausted = [{ account: "studio", observedAt: now, pool: "codex", remaining: 0 }];
+
+  const preferred = resolveProjectAuditRoute(strict);
+  expect(preferred.director?.model).toBe("gpt-6.3-astra");
+  expect(preferred.performance?.model).toBe("gemini-4-neon-high");
+  expect(preferred.blocked).toContainEqual({
+    stage: "director",
+    model: "claude-opus-5-5",
+    reason: "denied",
+  });
+
+  const stopped = resolveProjectAuditRoute({ ...strict, capacity: exhausted });
+  expect(stopped.director).toBeNull();
+  expect(stopped.blocked.filter((entry) => entry.stage === "director")).toEqual([
+    { stage: "director", model: "gpt-6.3-astra", reason: "exhausted" },
+    { stage: "director", model: "claude-opus-5-5", reason: "denied" },
+    { stage: "director", model: "gemini-4-hydrogen-medium", reason: "denied" },
+    { stage: "director", model: "claude-opus-5-5-medium", reason: "denied" },
+  ]);
+  expect(explainProjectAuditRoute({ ...strict, capacity: exhausted }).outcome).toBe("manual");
+
+  const missing = resolveProjectAuditRoute({
+    ...strict,
+    available: available.filter(({ harness }) => harness !== "codex"),
+  });
+  expect(missing.director).toBeNull();
+
+  const optedIn = resolveProjectAuditRoute({
+    ...strict,
+    capacity: exhausted,
+    policy: { ...strict.policy, fallback: true },
+  });
+  expect(optedIn.director?.model).toBe("claude-opus-5-5");
+});
+
+test("without opted-in fallback, single-harness approvals and explicit models still route", () => {
+  const claude = available.filter(({ harness }) => harness === "claude");
+  const single = resolveProjectAuditRoute({
+    ...project,
+    policy: { ...policy, allowed: claude, fallback: undefined },
+  });
+  expect(single.director?.model).toBe("claude-opus-5-5");
+  expect(single.performance?.model).toBe("claude-sonnet-5-5");
+
+  const explicit = resolveProjectAuditRoute({
+    ...project,
+    policy: { ...policy, fallback: undefined },
+    requested: { director: "claude-opus-5-5" },
+  });
+  expect(explicit.director?.model).toBe("claude-opus-5-5");
 });
 
 test("explicit model selection cannot widen account or model permissions", () => {
@@ -274,6 +330,7 @@ test("the project-only resolver rejects legacy previews and malformed metadata",
     { ...project, now: "today" },
     { ...project, policy: { ...policy, allowed: ["codex"] } },
     { ...project, policy: { ...policy, bypass: true } },
+    ...["true", 1, null].map((fallback) => ({ ...project, policy: { ...policy, fallback } })),
     { ...project, capacity: [{ ...reading, remaining: 101 }] },
     { ...project, available: [{ harness: "agy", account: "", models: ["x"] }] },
     { ...project, text: "client prompt" },
@@ -625,6 +682,33 @@ test("no evidence read or provider call on an ineligible public route", async ()
     await expect(runPublicAudit("demo", "r7", async () => input, touch, touch)).rejects.toThrow();
     expect(touched).toBe(false);
   }
+});
+
+test("without opted-in fallback, a public audit stops instead of using a lower-ranked model", async () => {
+  const strict = { ...approved, policy: { ...approved.policy, fallback: undefined } };
+  const calls: string[] = [];
+  await runPublicAudit(
+    "demo",
+    "r7",
+    async () => strict,
+    async () => "fixture",
+    async (_, model) => {
+      calls.push(model);
+      return "report";
+    },
+  );
+  expect(calls).toEqual(["gpt-6.3-astra", "gemini-4-neon-high", "gpt-6.3-astra"]);
+
+  const exhausted = [{ account: "current", observedAt: Date.now(), pool: "codex", remaining: 0 }];
+  let touched = false;
+  const touch = async () => {
+    touched = true;
+    return "fixture";
+  };
+  await expect(
+    runPublicAudit("demo", "r7", async () => ({ ...strict, capacity: exhausted }), touch, touch),
+  ).rejects.toThrow("Unavailable route");
+  expect(touched).toBe(false);
 });
 
 test("reject a different public packet before any provider call", async () => {

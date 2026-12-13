@@ -62,6 +62,7 @@ bun --no-env-file src/scripts/audit-route.ts --preview-public public-demo demo-1
 Check `project`, `revision`, both selections and `blocked`. The example returns the same pair with `unknown` capacity. Denied alternatives are normal. Exit 2 indicates a missing required selection. Invalid input exits 1.
 
 - Project policy and availability must match on tool, account and model. An explicit `requested.director` or `requested.performance` model disables fallback for that role.
+- Each role uses only its highest-ranked approved model unless the policy sets `"fallback": true`. Without it, lower-ranked approved models are reported as `denied`, and the role has no selection when its approved model is unavailable or exhausted. An approval with one model per role works the same either way.
 - Optional `capacity` entries contain `account`, `pool`, `observedAt` in Unix milliseconds and `remaining` as a percentage. Pools are `codex`, `claude`, `agy-gemini` and `agy-claude`. Fresh positive readings take priority. Fresh zero excludes that account and pool. Readings older than ten minutes are stale. Unknown and stale capacity remain eligible.
 - Missing, mismatched, inactive, expired, disabled and local-only policies block selection. Restricted policies, named accounts and Claude hosted through Antigravity can appear in preview. The public runner excludes them.
 
@@ -73,11 +74,11 @@ Use `--explain` with the same project and expected revision for a local report. 
 bun --no-env-file src/scripts/audit-route.ts --explain public-demo demo-1
 ```
 
-Version 1 records the project, policy profile, revision, expiry and snapshot time (`asOf`). Times are Unix milliseconds. Each approved option lists its stage, tool, model, account, quota pool, last reading and selection status. The director also synthesizes the report. The two stages can share a quota pool. Count its remaining percentage once. Missing readings have null values. The `blocked` list explains model-level decisions.
+Version 1 records the project, policy profile, revision, expiry and snapshot time (`asOf`). Times are Unix milliseconds. Each option lists its stage, tool, model, account, quota pool, last reading and selection status. The director also synthesizes the report. The two stages can share a quota pool. Count its remaining percentage once. Missing readings have null values. Options cover the approved models a stage may use. Without `fallback`, approved models ranked below the first one appear in `blocked` as `denied`, the same reason an unapproved model gets. The `blocked` list explains model-level decisions.
 
 | Outcome | What to do |
 | --- | --- |
-| `review` | Confirm the current signed-in accounts, policy and exact public evidence before running the CLI. |
+| `review` | Confirm which accounts each provider CLI has signed in, the policy and the exact public evidence before running the CLI. `current` is an unverified label: Engine cannot check who owns the account. |
 | `preview-only` | The policy, named seat or delegated model requires an executor that can verify it. |
 | `manual` | At least one required role lacks a selection. Keep working manually. The CLI exits 2. |
 
@@ -89,7 +90,7 @@ To use an exported snapshot, set `"capacitySource": "programa"` in the approval 
 
 ## Run only after approval
 
-**This command sends the packet to providers and consumes usage.** Check the active accounts separately. Run it only for the approved example. The runner rejects recognized API key, endpoint and authentication overrides in the environment. Bun's `--no-env-file` skips dotenv files but still inherits exported variables.
+**This command sends the packet to providers and consumes usage.** Check the active accounts separately. The packet goes to whichever account each CLI has signed in, and Engine cannot verify that account's identity. Run it only for the approved example. The runner rejects recognized API key, endpoint and authentication overrides in the environment. Bun's `--no-env-file` skips dotenv files but still inherits exported variables.
 
 ```sh
 packet | bun --no-env-file src/scripts/audit-route.ts --run-public public-demo demo-1

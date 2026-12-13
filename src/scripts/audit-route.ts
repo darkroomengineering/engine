@@ -202,7 +202,7 @@ if (import.meta.main) {
     } else throw new Error("Invalid arguments");
   } catch {
     console.error(
-      "Audit stopped. Check metadata, policy revision, approved accounts and provider availability.",
+      "Audit stopped. Check metadata, policy revision, approved models and fallback, the signed-in accounts (Engine cannot verify them) and provider availability.",
     );
     process.exitCode = 1;
   }
