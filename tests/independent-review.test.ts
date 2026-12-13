@@ -193,6 +193,47 @@ test.each(AUDIT_PROVIDERS)(
 );
 
 test.each(AUDIT_PROVIDERS)(
+  "public audit never delivers the prompt to %s when the approval file is deleted at launch",
+  async (harness, model) => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-public-"));
+    try {
+      // A missing file raises ENOENT, which Codex's failure handling would record as
+      // "not installed". The denial must leave the seeded verdict untouched.
+      const verdict = join(dir, "tmp", "codex-verdict.json");
+      const seeded = `${JSON.stringify({ state: "available", checkedAt: new Date().toISOString() })}\n`;
+      await mkdir(join(dir, "tmp"));
+      await writeFile(verdict, seeded);
+      await mkdir(join(dir, ".engine"));
+      const code = `
+        import { rm } from "node:fs/promises";
+        import { join } from "node:path";
+        import { readSettings } from "./src/scripts/audit-route.ts";
+        ${AUDIT_FIXTURE(harness, model)}
+        const engine = join(process.env.CC_SETTINGS_HOME, ".engine");
+        const policyFile = join(engine, "public-audit.json");
+        await Bun.write(policyFile, JSON.stringify(route("approved-cloud")));
+        let reads = 0;
+        try {
+          await runPublicAudit("demo", "r7", async () => {
+            if (++reads === 3) await rm(policyFile);
+            return readSettings(engine);
+          }, async () => "fixture");
+        } catch (error) {
+          console.log(JSON.stringify({ code: error.code, reads }));
+        }
+      `;
+      const { stdout, launched } = await auditChild(dir, code);
+      expect(JSON.parse(stdout)).toEqual({ code: "ENOENT", reads: 3 });
+      expect(launched).toBe(false);
+      expect(await readFile(verdict, "utf8")).toBe(seeded);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.each(AUDIT_PROVIDERS)(
   "public audit never delivers the prompt to %s when approval is withdrawn during the capacity read",
   async (harness, model) => {
     const dir = await mkdtemp(join(tmpdir(), "cc-public-"));

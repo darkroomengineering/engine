@@ -393,6 +393,8 @@ export async function runCodexExec(opts: CodexRunOptions): Promise<CodexRunResul
   // applies and a hung call can never run unbounded.
   const requested = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_EXEC_TIMEOUT_MS;
   const timeout = Math.min(requested, MAX_EXEC_TIMEOUT_MS);
+  // Keep this outside the try below: its failure handling records errors such as
+  // ENOENT as a provider verdict, and a withdrawn approval must not change it.
   if (opts.beforeSend) await opts.beforeSend();
   // The prompt goes over stdin (`-`), never argv: a prompt beginning with `-`
   // can't be re-read as a flag (e.g. a sandbox override; Security: H1), and on
