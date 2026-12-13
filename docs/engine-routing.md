@@ -95,7 +95,7 @@ To use an exported snapshot, set `"capacitySource": "programa"` in the approval 
 packet | bun --no-env-file src/scripts/audit-route.ts --run-public public-demo demo-1
 ```
 
-The runner requires `approved-cloud`, `current` accounts, matching project and revision, and nonblank evidence up to 64,000 bytes. It rechecks settings before each call. The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. Each call includes the packet. With performance off the director receives one call. A later failure cannot retract earlier sends. A successful report still needs verification against real measurements.
+The runner requires `approved-cloud`, `current` accounts, matching project and revision, and nonblank evidence up to 64,000 bytes. It rechecks settings immediately before each provider launch, reading the approval after any Programa capacity snapshot. The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. Each call includes the packet. With performance off the director receives one call. A later failure cannot retract earlier sends. A successful report still needs verification against real measurements.
 
 ## Studio handoffs
 
