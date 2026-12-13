@@ -327,6 +327,27 @@ function codexTokens(u: Record<string, unknown> | undefined): CodexTokens {
   };
 }
 
+// An invalid response must neither outrank a complete one nor suppress legacy counts.
+function codexResponseTokens(usage: Record<string, unknown> | undefined): CodexTokens | undefined {
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (!usage || !count(usage.input_tokens) || !count(usage.output_tokens)) return;
+  for (const key of [
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "reasoning_output_tokens",
+  ]) {
+    if (key in usage && !count(usage[key])) return;
+  }
+  const tokens = codexTokens(usage);
+  if (
+    tokens.cached > tokens.input ||
+    tokens.reasoning > tokens.output ||
+    !Number.isSafeInteger(tokens.input + tokens.output + tokens.cacheWrite)
+  )
+    return;
+  return tokens;
+}
+
 /** The thread id, cwd, and kind from a rollout's first line; undefined when the
  *  line is not a session_meta. */
 export function parseCodexMeta(
@@ -372,16 +393,13 @@ export function parseCodexSession(text: string): CodexSession | undefined {
     if (!payload) continue;
     if (entry?.type === "turn_context" && typeof payload.model === "string") {
       model = payload.model;
-      if (typeof payload.turn_id === "string") turnModel.set(payload.turn_id, model);
+      if (typeof payload.turn_id === "string" && payload.turn_id)
+        turnModel.set(payload.turn_id, model);
     } else if (entry?.type === "token_usage_record") {
       const id = typeof payload.response_id === "string" ? payload.response_id : "";
-      if (id) {
-        records.push({
-          id,
-          turnId: String(payload.turn_id ?? ""),
-          tokens: codexTokens(obj(payload.usage)),
-        });
-      }
+      const tokens = codexResponseTokens(obj(payload.usage));
+      const turnId = typeof payload.turn_id === "string" ? payload.turn_id : "";
+      if (id && tokens) records.push({ id, turnId, tokens });
     } else if (entry?.type === "event_msg" && payload.type === "token_count") {
       const info = obj(payload.info);
       if (!info) continue;
