@@ -790,6 +790,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/antigravity-package.ts",
             "src/lib/antigravity-settings.ts",
             "src/lib/antigravity-state.ts",
+            "src/lib/audit-account.ts",
             "src/lib/audit-routing.ts",
             "src/lib/autoresearch.ts",
             "src/lib/cache-cold.ts",

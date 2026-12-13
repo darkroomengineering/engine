@@ -293,13 +293,13 @@ async function consult(
     if (!/^(?:claude-[a-z0-9.-]+|(?:opus|sonnet|haiku|fable)(?:\[1m\])?)$/i.test(model.model)) {
       return { error: "CLAUDE_BRIDGE_MODEL must select a Claude model." };
     }
-    if (pin) await pin.revalidate();
     const result = await runClaudePrint({
       prompt,
       cwd,
       model: model.model,
       timeoutMs: TIMEOUT_MS,
       independentRoute: true,
+      beforeSend: pin ? () => pin.revalidate() : undefined,
     });
     return result.kind === "succeeded"
       ? { output: result.output, model: model.model }
@@ -316,7 +316,7 @@ async function consult(
     prompt,
     cwd,
     independentRoute: true,
-    beforeSend: pin?.revalidate,
+    beforeSend: pin ? () => pin.revalidate() : undefined,
     model,
     timeoutMs: TIMEOUT_MS,
   });

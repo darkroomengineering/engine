@@ -20,7 +20,7 @@ Expect `gpt-6.3-astra` as director and synthesizer and `gemini-4-neon-high` for 
 
 ## Prepare a public example
 
-The following shell examples use synthetic data. Review the literal packet first. Only create this approval if the example can go to both signed-in accounts and those models are available. The CLI trusts this file. It cannot attest account identity or check that the contents are public.
+The following shell examples use synthetic data. Review the literal packet first. Only create this approval if the example can go to both signed-in accounts and those models are available. The CLI trusts this file for policy approval and cannot check that the contents are public. Named seats stay `preview-only`. The operator still confirms which account is signed in: before `--run-public` launches a provider for a `current` seat, Engine verifies that the installed CLI proves an active user identity and binds the run to an ephemeral per-run fingerprint (never exported or compared across runs) so any mid-run account change stops handoff.
 
 ```sh
 packet() {
@@ -78,8 +78,8 @@ Version 1 records the project, policy profile, revision, expiry and snapshot tim
 
 | Outcome | What to do |
 | --- | --- |
-| `review` | Confirm which accounts each provider CLI has signed in, the policy and the exact public evidence before running the CLI. `current` is an unverified label: Engine cannot check who owns the account. |
-| `preview-only` | The policy, named seat or delegated model requires an executor that can verify it. |
+| `review` | Confirm which accounts each provider CLI has signed in, the policy and the exact public evidence before running the CLI. `--run-public` checks that each installed CLI proves an active user identity, binds an ephemeral per-run fingerprint (never exported or compared across runs), and blocks handoff if identity cannot be proved or changes between pre-launch checks. |
+| `preview-only` | The policy, named seat or delegated model requires an executor that can verify it. Named accounts (`account` other than `current`) remain `preview-only`. |
 | `manual` | At least one required role lacks a selection. Keep working manually. The CLI exits 2. |
 
 Reports are untrusted snapshots. Never use a saved report as approval or pass it to a provider. They include approved account labels and quota details, so keep them local. The input and report are each limited to 64 KiB. Invalid input or oversized output exits 1 without a report.
@@ -90,13 +90,13 @@ To use an exported snapshot, set `"capacitySource": "programa"` in the approval 
 
 ## Run only after approval
 
-**This command sends the packet to providers and consumes usage.** Check the active accounts separately. The packet goes to whichever account each CLI has signed in, and Engine cannot verify that account's identity. Run it only for the approved example. The runner rejects recognized API key, endpoint and authentication overrides in the environment. Bun's `--no-env-file` skips dotenv files but still inherits exported variables.
+**This command sends the packet to providers and consumes usage.** The operator still confirms which account each provider CLI has signed in, and runs this command only for the approved example. Executable availability alone does not prove account identity: before reading evidence and again immediately before each provider launch, `--run-public` probes each required provider CLI (`claude auth status --json`, `codex app-server` `account/read`, and `agy login --status`), binds the run to an ephemeral per-run HMAC fingerprint (never exported, logged, or compared across runs) derived from a per-user identity, and blocks launch when a CLI is missing, signed out, cannot prove an active user identity, returns stale evidence, or switches accounts between pre-launch checks. An unprovable CLI blocks `--run-public`, while `--preview-public` and `--explain` stay offline and remain usable. An unavoidable race window remains between the final pre-spawn check and the provider CLI reading its own credentials. The runner rejects recognized API key, endpoint, OAuth token, Vertex/GenAI and credential overrides in the environment. Bun's `--no-env-file` skips dotenv files but still inherits exported variables.
 
 ```sh
 packet | bun --no-env-file src/scripts/audit-route.ts --run-public public-demo demo-1
 ```
 
-The runner requires `approved-cloud`, `current` accounts, matching project and revision, and nonblank evidence up to 64,000 bytes. It rechecks settings immediately before each provider launch, reading the approval after any Programa capacity snapshot. The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. Each call includes the packet. With performance off the director receives one call. A later failure cannot retract earlier sends. A successful report still needs verification against real measurements.
+The runner requires `approved-cloud`, `current` accounts, matching project and revision, verified provider account identity, and nonblank evidence up to 64,000 bytes. It rechecks settings and re-probes the target provider's account identity immediately before each provider launch, reading the approval after any Programa capacity snapshot. The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. Each call includes the packet. With performance off the director receives one call. A later failure cannot retract earlier sends. A successful report still needs verification against real measurements.
 
 ## Studio handoffs
 

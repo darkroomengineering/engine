@@ -127,6 +127,8 @@ export interface ClaudeRunOptions {
   timeoutMs?: number;
   // The router has checked authorship and marked model children before spawning.
   independentRoute?: boolean;
+  /** Recheck caller approval and bound account immediately before spawning. */
+  beforeSend?: () => Promise<void>;
 }
 
 export type ClaudeRunResult =
@@ -156,6 +158,7 @@ export async function runClaudePrint(opts: ClaudeRunOptions): Promise<ClaudeRunR
   }
   const requested = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
   const timeout = Math.min(requested, MAX_TIMEOUT_MS);
+  if (opts.beforeSend) await opts.beforeSend();
   try {
     const startedAt = Date.now();
     const proc = Bun.spawn(buildClaudeArgs(opts.model, opts.independentRoute), {
