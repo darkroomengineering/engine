@@ -74,7 +74,7 @@ Use `--explain` with the same project and expected revision for a local report. 
 bun --no-env-file src/scripts/audit-route.ts --explain public-demo demo-1
 ```
 
-Version 1 records the project, policy profile, revision, expiry and snapshot time (`asOf`). Times are Unix milliseconds. Each approved option lists its stage, tool, model, account, quota pool, last reading and selection status. The director also synthesizes the report. The two stages can share a quota pool. Count its remaining percentage once. Missing readings have null values. The `blocked` list explains model-level decisions.
+Version 1 records the project, policy profile, revision, expiry and snapshot time (`asOf`). Times are Unix milliseconds. Each option lists its stage, tool, model, account, quota pool, last reading and selection status. The director also synthesizes the report. The two stages can share a quota pool. Count its remaining percentage once. Missing readings have null values. Options cover the approved models a stage may use. Without `fallback`, approved models ranked below the first one appear in `blocked` as `denied`, the same reason an unapproved model gets. The `blocked` list explains model-level decisions.
 
 | Outcome | What to do |
 | --- | --- |
