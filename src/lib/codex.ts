@@ -108,6 +108,8 @@ export interface CodexRunOptions {
   sandbox?: CodexSandbox;
   cwd?: string;
   independentRoute?: boolean;
+  /** Recheck caller approval after login. Denial must not change the provider verdict. */
+  beforeSend?: () => Promise<void>;
   timeoutMs?: number;
   /** When true, bypass a sticky rate-limited or no-access verdict and re-probe
    *  with a real call. Useful when the quota message was a false positive (auth
@@ -391,6 +393,7 @@ export async function runCodexExec(opts: CodexRunOptions): Promise<CodexRunResul
   // applies and a hung call can never run unbounded.
   const requested = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_EXEC_TIMEOUT_MS;
   const timeout = Math.min(requested, MAX_EXEC_TIMEOUT_MS);
+  if (opts.beforeSend) await opts.beforeSend();
   // The prompt goes over stdin (`-`), never argv: a prompt beginning with `-`
   // can't be re-read as a flag (e.g. a sandbox override; Security: H1), and on
   // Windows Bun refuses to pass newlines or cmd.exe metacharacters to the

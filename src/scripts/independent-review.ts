@@ -24,6 +24,10 @@ import {
 import { PRIVATE_KEY_HEADER, redactSecrets } from "../lib/redact.ts";
 
 type Family = "claude" | "codex" | "gemini";
+interface AuditPin {
+  model: string;
+  revalidate: () => Promise<void>;
+}
 type Request = { kind: "ask"; question: string } | { kind: "review"; scope: ReviewScope };
 type Result = { output: string; model?: string } | { error: string };
 
@@ -193,10 +197,10 @@ function agyResult(stdout: string, model: string): Result {
   return { error: "agy did not return a valid headless result." };
 }
 
-async function runGemini(prompt: string, dir: string, pin?: string): Promise<Result> {
+async function runGemini(prompt: string, dir: string, pin?: AuditPin): Promise<Result> {
   const agy = whichCommand("agy");
   if (!agy) return { error: "agy is not installed on PATH." };
-  const model = pin ?? (process.env.AGY_REVIEW_MODEL?.trim() || AGY_MODEL);
+  const model = pin?.model ?? (process.env.AGY_REVIEW_MODEL?.trim() || AGY_MODEL);
   if (!/^gemini-[0-9][a-z0-9.-]*$/.test(model)) {
     return { error: "AGY_REVIEW_MODEL must be a Gemini model slug." };
   }
@@ -237,6 +241,7 @@ async function runGemini(prompt: string, dir: string, pin?: string): Promise<Res
       ],
     },
   };
+  if (pin) await pin.revalidate();
   const startedAt = Date.now();
   const proc = Bun.spawn(
     [
@@ -279,15 +284,16 @@ async function consult(
   kind: Request["kind"],
   prompt: string,
   cwd: string,
-  pin?: string,
+  pin?: AuditPin,
 ): Promise<Result> {
   if (provider === "gemini") return runGemini(prompt, cwd, pin);
   if (provider === "claude") {
-    const model = resolveClaudeModel(pin);
+    const model = resolveClaudeModel(pin?.model);
     if (!model.ok) return { error: model.error };
     if (!/^(?:claude-[a-z0-9.-]+|(?:opus|sonnet|haiku|fable)(?:\[1m\])?)$/i.test(model.model)) {
       return { error: "CLAUDE_BRIDGE_MODEL must select a Claude model." };
     }
+    if (pin) await pin.revalidate();
     const result = await runClaudePrint({
       prompt,
       cwd,
@@ -300,7 +306,7 @@ async function consult(
       : { error: result.detail };
   }
 
-  const choice = resolveCodexModel(kind, pin);
+  const choice = resolveCodexModel(kind, pin?.model);
   if (!choice.ok) return { error: choice.error };
   const model = choice.model ?? CODEX_MODEL;
   if (!/^(?:gpt-[a-z0-9.-]+|o[0-9][a-z0-9.-]*)$/i.test(model)) {
@@ -310,13 +316,19 @@ async function consult(
     prompt,
     cwd,
     independentRoute: true,
+    beforeSend: pin?.revalidate,
     model,
     timeoutMs: TIMEOUT_MS,
   });
   return result.kind === "succeeded" ? { output: result.output, model } : { error: result.detail };
 }
 
-export async function consultPinned(provider: Family, model: string, prompt: string) {
+export async function consultPinned(
+  provider: Family,
+  model: string,
+  prompt: string,
+  revalidate: () => Promise<void>,
+) {
   if (
     process.env.CC_SETTINGS_INDEPENDENT_REVIEW ||
     PRIVATE_KEY_HEADER.test(prompt) ||
@@ -326,7 +338,7 @@ export async function consultPinned(provider: Family, model: string, prompt: str
   }
   const dir = await mkdtemp(join(tmpdir(), "engine-audit-"));
   try {
-    const result = await consult(provider, "ask", prompt, dir, model);
+    const result = await consult(provider, "ask", prompt, dir, { model, revalidate });
     const output = "output" in result ? sanitizeOutput(result.output).trim() : "";
     if ("error" in result || result.model !== model || !output) {
       throw new Error("Pinned consultation failed");
