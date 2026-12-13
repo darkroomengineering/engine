@@ -330,6 +330,7 @@ test("the project-only resolver rejects legacy previews and malformed metadata",
     { ...project, now: "today" },
     { ...project, policy: { ...policy, allowed: ["codex"] } },
     { ...project, policy: { ...policy, bypass: true } },
+    ...["true", 1, null].map((fallback) => ({ ...project, policy: { ...policy, fallback } })),
     { ...project, capacity: [{ ...reading, remaining: 101 }] },
     { ...project, available: [{ harness: "agy", account: "", models: ["x"] }] },
     { ...project, text: "client prompt" },
@@ -681,6 +682,33 @@ test("no evidence read or provider call on an ineligible public route", async ()
     await expect(runPublicAudit("demo", "r7", async () => input, touch, touch)).rejects.toThrow();
     expect(touched).toBe(false);
   }
+});
+
+test("without opted-in fallback, a public audit stops instead of using a lower-ranked model", async () => {
+  const strict = { ...approved, policy: { ...approved.policy, fallback: undefined } };
+  const calls: string[] = [];
+  await runPublicAudit(
+    "demo",
+    "r7",
+    async () => strict,
+    async () => "fixture",
+    async (_, model) => {
+      calls.push(model);
+      return "report";
+    },
+  );
+  expect(calls).toEqual(["gpt-6.3-astra", "gemini-4-neon-high", "gpt-6.3-astra"]);
+
+  const exhausted = [{ account: "current", observedAt: Date.now(), pool: "codex", remaining: 0 }];
+  let touched = false;
+  const touch = async () => {
+    touched = true;
+    return "fixture";
+  };
+  await expect(
+    runPublicAudit("demo", "r7", async () => ({ ...strict, capacity: exhausted }), touch, touch),
+  ).rejects.toThrow("Unavailable route");
+  expect(touched).toBe(false);
 });
 
 test("reject a different public packet before any provider call", async () => {
