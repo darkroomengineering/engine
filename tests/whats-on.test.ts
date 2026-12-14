@@ -396,6 +396,7 @@ describe("gatherWhatsOn — scope (Finding 4)", () => {
 
       const report = formatWhatsOn(data);
       expect(report).toContain("USER-SCOPE INSTALLED state");
+      expect(report.split("\n").map((line) => line.trim())).toContain("CLAUDE.md: absent");
       expect(report).toContain("project .claude/settings.json");
       expect(report).toContain(
         'bun ~/.claude/src/scripts/permissions-check.ts --installed "<cmd>"',
