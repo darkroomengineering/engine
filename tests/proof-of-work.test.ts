@@ -11,11 +11,13 @@ import {
   detectDeslop,
   detectGates,
   detectReactDoctor,
+  extractFailurePackets,
   formatReport,
   runGate,
   sumDeslopFindings,
   tailOutput,
 } from "../src/lib/proof-of-work.ts";
+import { parseProofArgs } from "../src/scripts/proof.ts";
 
 describe("proof-of-work lib", () => {
   test("detectGates: picks runnable gates, cheapest-first", () => {
@@ -152,6 +154,82 @@ describe("runGate (subprocess)", () => {
       const result = await runGate("typecheck", dir);
       expect(result.status).toBe("pass");
       expect(result.detail).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("collectFailurePacket attaches a redacted FailurePacket on red gate", async () => {
+    const dir = await makeFixture(
+      `console.error("fatal: Bearer supersecret_token_999");\nprocess.exit(2);\n`,
+    );
+    try {
+      const result = await runGate("typecheck", dir, {
+        collectFailurePacket: true,
+        attempt: 1,
+        maxAttempts: 2,
+      });
+      expect(result.status).toBe("fail");
+      expect(result.exitCode).toBe(2);
+      expect(result.failurePacket).toBeDefined();
+      expect(result.failurePacket?.source).toBe("proof-of-work");
+      expect(result.failurePacket?.checkName).toBe("typecheck");
+      expect(result.failurePacket?.output).toContain("Bearer [redacted]");
+      expect(result.failurePacket?.output).not.toContain("supersecret_token_999");
+      expect(extractFailurePackets([result])).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("proof.ts CLI preserves default output and supports --json + --state bounded retries", async () => {
+    const dir = await makeFixture(`console.error("type error TS2322");\nprocess.exit(1);\n`);
+    const proofScript = join(import.meta.dir, "..", "src", "scripts", "proof.ts");
+    const statePath = join(dir, "proof-state.json");
+    try {
+      expect(parseProofArgs([])).toEqual({
+        json: false,
+        failurePacket: false,
+        maxAttempts: 2,
+      });
+      expect(parseProofArgs(["--json", "--max-attempts", "3"])).toEqual({
+        json: true,
+        failurePacket: true,
+        maxAttempts: 3,
+      });
+
+      const defaultRun = Bun.spawnSync([process.execPath, proofScript], {
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(defaultRun.exitCode).toBe(1);
+      expect(defaultRun.stdout.toString()).toContain("NOT review-ready ✗");
+
+      const jsonRun1 = Bun.spawnSync(
+        [process.execPath, proofScript, "--json", "--state", statePath],
+        { cwd: dir, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(jsonRun1.exitCode).toBe(1);
+      const body1 = JSON.parse(jsonRun1.stdout.toString()) as {
+        reviewReady: boolean;
+        failurePackets: Array<{ signature: string; attempt: number }>;
+        loopState: { status: string };
+      };
+      expect(body1.reviewReady).toBe(false);
+      expect(body1.failurePackets).toHaveLength(1);
+      expect(body1.loopState.status).toBe("continue");
+
+      const jsonRun2 = Bun.spawnSync(
+        [process.execPath, proofScript, "--json", "--state", statePath],
+        { cwd: dir, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(jsonRun2.exitCode).toBe(1);
+      const body2 = JSON.parse(jsonRun2.stdout.toString()) as {
+        loopState: { status: string; escalation: { reason: string } };
+      };
+      expect(body2.loopState.status).toBe("escalate");
+      expect(body2.loopState.escalation.reason).toBe("max_attempts_and_repeated_premise");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

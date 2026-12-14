@@ -13,6 +13,7 @@ import { z } from "zod";
 import { AgentFrontmatter } from "./agent.ts";
 import { BlueprintSchema } from "./blueprint.ts";
 import { ClaudeJson } from "./claude-json.ts";
+import { FailurePacketSchema } from "./failure-packet.ts";
 import { KnowledgeFrontmatter } from "./knowledge.ts";
 import { PersonalOverridesSchema } from "./personal-overrides.ts";
 import { ProfileFrontmatter } from "./profile.ts";
@@ -84,6 +85,12 @@ export const targets: Target[] = [
     schema: BlueprintSchema,
     id: `${SCHEMA_BASE}/blueprint.schema.json`,
     title: "Engine workflow blueprint",
+  },
+  {
+    file: "failure-packet.schema.json",
+    schema: FailurePacketSchema,
+    id: `${SCHEMA_BASE}/failure-packet.schema.json`,
+    title: "Darkroom verification failure packet",
   },
 ];
 
