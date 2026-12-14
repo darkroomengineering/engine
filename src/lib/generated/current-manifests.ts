@@ -239,6 +239,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/audit-account.ts"], removed: [] },
     light: { added: ["src/lib/audit-account.ts"], removed: [] },
   },
+  {
+    version: 79,
+    full: { added: ["src/lib/processing-approval.ts"], removed: [] },
+    light: { added: ["src/lib/processing-approval.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -343,4 +348,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 60, added: ["skills/fleet/SKILL.md"], removed: [] },
   { version: 61, added: ["src/lib/audit-routing.ts", "src/scripts/audit-route.ts"], removed: [] },
   { version: 62, added: ["src/lib/audit-account.ts"], removed: [] },
+  { version: 63, added: ["src/lib/processing-approval.ts"], removed: [] },
 ];

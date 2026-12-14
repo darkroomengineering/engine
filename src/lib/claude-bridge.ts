@@ -13,6 +13,7 @@ import {
   independentReviewEnv,
   settlesWithin,
   stopTimedOutProvider,
+  stripSensitiveEnv,
 } from "./process-tree.ts";
 
 export const CLAUDE_BRIDGE_DEFAULT_MODEL = "claude-opus-5-5";
@@ -163,7 +164,7 @@ export async function runClaudePrint(opts: ClaudeRunOptions): Promise<ClaudeRunR
     const startedAt = Date.now();
     const proc = Bun.spawn(buildClaudeArgs(opts.model, opts.independentRoute), {
       cwd: opts.cwd,
-      env: opts.independentRoute ? independentReviewEnv() : undefined,
+      env: opts.independentRoute ? independentReviewEnv() : stripSensitiveEnv(),
       stdin: new Blob([opts.prompt]),
       stdout: "pipe",
       stderr: "pipe",

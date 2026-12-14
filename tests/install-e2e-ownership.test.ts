@@ -823,6 +823,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/needs-me.ts",
             "src/lib/personal-overrides.ts",
             "src/lib/process-tree.ts",
+            "src/lib/processing-approval.ts",
             "src/lib/prose-question.ts",
             "src/lib/rsrc.ts",
             "src/lib/swiftlint-default.yml",
