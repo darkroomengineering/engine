@@ -46,6 +46,8 @@ Keep cohesive work in one context. Delegate bounded work when it can proceed ind
 
 If `.claude/sync-targets.json` exists at the repo root, check the implementation diff against it. When the diff touches a source but misses its target, use `when` and `how` to update the target in the same PR or explain in the PR body why the update does not apply. If the repo has no mapping and has an obvious settings screen or index, propose a mapping.
 
+**Workflow blueprints.** If the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill build` before editing. An invalid blueprint blocks the run. Track outer stage transitions through `bun run blueprints init|start|run-checks|complete|fail|status`, honor declared retry caps, and stop whenever `status` exits `2` (`awaiting_approval`) — human approval gates cannot be skipped or auto-approved. See [workflow blueprints](../../docs/blueprints.md).
+
 For satus and novus, use the right primitives for the stack (Nulla repos follow Nulla's `README.md` and native platform primitives):
 
 | Concern | satus (Next.js) | novus (React Router) |

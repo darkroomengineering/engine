@@ -44,6 +44,8 @@ Write the task file like a ticket:
 - Checkable "done" conditions with concrete expected values.
 - For UI work, which states to screenshot.
 
+**Workflow blueprints.** If the target repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill fleet` before dispatching. An invalid blueprint blocks dispatch. Forward the blueprint's verification commands through `--check`/`--suite`, honor its retry caps, and pause at any `approve` gate (`exit 2`) for explicit human approval — never skip or auto-approve a blueprint gate. See [workflow blueprints](../../docs/blueprints.md).
+
 ## Phase 3 — Run `fleet-run`
 
 Start the run in the background (runs take 15 to 60 minutes) and read the result when it finishes:

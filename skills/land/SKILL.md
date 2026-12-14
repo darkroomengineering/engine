@@ -37,6 +37,13 @@ in Steps 1–4 (typecheck/build/test/lint) are green; record an absent build scr
 as N/A with its reason. Skipping ahead is where amend churn comes from — `--amend`
 to fix a lint error you would have caught in 30 seconds invalidates signatures and CI runs.
 
+If the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run
+`bun run blueprints discover --skill land` and verify the run state with
+`bun run blueprints status --state <path>`. Do not commit, push, open a PR, or merge while
+a blueprint is invalid, a required verification stage is incomplete, a retry cap is exhausted,
+or a human approval gate (`exit 2`) lacks an explicit recorded decision; never bypass or skip
+approval gates. See [workflow blueprints](../../docs/blueprints.md).
+
 ### Step 1: Type Check
 ```bash
 bunx tsc --noEmit

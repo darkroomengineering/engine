@@ -1,0 +1,980 @@
+import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  assertNoBypassFlags,
+  createBlueprintRun,
+  discoverBlueprints,
+  evaluateBlueprintRun,
+  executeStageChecks,
+  loadBlueprintFile,
+  loadRunState,
+  parseBlueprintText,
+  saveRunState,
+  selectBlueprint,
+  transitionBlueprintRun,
+} from "../src/lib/blueprints.ts";
+import { type Blueprint, BlueprintSchema } from "../src/schemas/blueprint.ts";
+
+const ROOT = resolve(import.meta.dir, "..");
+const CLI_SCRIPT = resolve(ROOT, "src", "scripts", "blueprints.ts");
+
+async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "engine-blueprints-test-"));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function runCli(
+  args: readonly string[],
+  cwd: string = ROOT,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(["bun", CLI_SCRIPT, ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+const VALID_BLUEPRINT_YAML = `
+version: 1
+name: sample-feature
+description: Sample YAML feature blueprint.
+skills:
+  - build
+  - land
+defaults:
+  maxRetries: 2
+  timeoutSeconds: 60
+stages:
+  - id: plan
+    kind: plan
+    title: Plan work
+  - id: implement
+    kind: implement
+    needs:
+      - plan
+    maxRetries: 1
+  - id: verify
+    kind: verify
+    needs:
+      - implement
+    maxRetries: 1
+    checks:
+      - id: pass-check
+        command: "true"
+  - id: approve-pr
+    kind: approve
+    needs:
+      - verify
+    prompt: Approve PR before landing
+    approvers:
+      - alice
+      - bob
+    requireReason: true
+  - id: land
+    kind: land
+    needs:
+      - approve-pr
+`;
+
+const VALID_BLUEPRINT_JSON = JSON.stringify(
+  {
+    version: 1,
+    name: "sample-bugfix",
+    description: "Sample JSON bugfix blueprint.",
+    skills: ["build"],
+    stages: [
+      { id: "reproduce", kind: "plan", maxRetries: 0 },
+      { id: "fix", kind: "implement", maxRetries: 2 },
+      {
+        id: "verify",
+        kind: "verify",
+        checks: [{ id: "check", command: "true" }],
+      },
+      {
+        id: "approve-fix",
+        kind: "approve",
+        prompt: "Approve bugfix",
+      },
+      { id: "land", kind: "land" },
+    ],
+  },
+  null,
+  2,
+);
+
+function mustParseBlueprint(text: string, format: "json" | "yaml"): Blueprint {
+  const result = parseBlueprintText(text, format);
+  if (!result.ok) {
+    throw new Error(`expected valid blueprint, got:\n${result.errors.join("\n")}`);
+  }
+  return result.blueprint;
+}
+
+describe("Blueprint parsing (JSON and YAML)", () => {
+  test("parses valid YAML blueprint using Bun.YAML", () => {
+    const result = parseBlueprintText(VALID_BLUEPRINT_YAML, "yaml");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.blueprint.name).toBe("sample-feature");
+    expect(result.blueprint.stages.map((s) => s.id)).toEqual([
+      "plan",
+      "implement",
+      "verify",
+      "approve-pr",
+      "land",
+    ]);
+    expect(result.hash).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  test("parses valid JSON blueprint", () => {
+    const result = parseBlueprintText(VALID_BLUEPRINT_JSON, "json");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.blueprint.name).toBe("sample-bugfix");
+    expect(result.blueprint.stages.length).toBe(5);
+  });
+
+  test("fails loudly on malformed JSON and YAML syntax", () => {
+    const badJson = parseBlueprintText("{ broken json", "json");
+    expect(badJson.ok).toBe(false);
+    if (!badJson.ok) expect(badJson.errors[0]).toContain("JSON parse error");
+
+    const badYaml = parseBlueprintText("version: 1\nstages: [unclosed", "yaml");
+    expect(badYaml.ok).toBe(false);
+    if (!badYaml.ok) expect(badYaml.errors[0]).toContain("YAML parse error");
+
+    const empty = parseBlueprintText("   ", "yaml");
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) expect(empty.errors[0]).toContain("empty");
+  });
+
+  test("fails loudly on unsupported file extension", async () => {
+    const res = await loadBlueprintFile("/tmp/workflow.toml");
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.errors[0]).toContain("unsupported blueprint file extension");
+  });
+});
+
+describe("Blueprint schema validation & graph invariants", () => {
+  test("rejects wrong schema version", () => {
+    const res = BlueprintSchema.safeParse({
+      version: 2,
+      name: "bad-version",
+      description: "Wrong version",
+      stages: [{ id: "plan", kind: "plan" }],
+    });
+    expect(res.success).toBe(false);
+  });
+
+  test("rejects verify stage with empty or missing checks", () => {
+    const missing = BlueprintSchema.safeParse({
+      version: 1,
+      name: "no-checks",
+      description: "Verify without checks",
+      stages: [{ id: "verify", kind: "verify" }],
+    });
+    expect(missing.success).toBe(false);
+
+    const empty = BlueprintSchema.safeParse({
+      version: 1,
+      name: "empty-checks",
+      description: "Verify with empty checks",
+      stages: [{ id: "verify", kind: "verify", checks: [] }],
+    });
+    expect(empty.success).toBe(false);
+  });
+
+  test("structurally rejects bypass or auto-approve fields on approve stages", () => {
+    for (const extra of [
+      { skip: true },
+      { allowSkip: true },
+      { autoApprove: true },
+      { bypass: true },
+      { maxRetries: 1 },
+    ]) {
+      const res = BlueprintSchema.safeParse({
+        version: 1,
+        name: "bad-approve",
+        description: "Attempted bypass field",
+        stages: [
+          {
+            id: "approve-pr",
+            kind: "approve",
+            prompt: "Approve?",
+            ...extra,
+          },
+        ],
+      });
+      expect(res.success).toBe(false);
+    }
+  });
+
+  test("rejects duplicate stage IDs and duplicate check IDs", () => {
+    const dupStages = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "dup-stages",
+        description: "Duplicate stage IDs",
+        stages: [
+          { id: "plan", kind: "plan" },
+          { id: "plan", kind: "implement" },
+        ],
+      }),
+      "json",
+    );
+    expect(dupStages.ok).toBe(false);
+    if (!dupStages.ok) {
+      expect(dupStages.errors.some((e) => e.includes('duplicate stage id "plan"'))).toBe(true);
+    }
+
+    const dupChecks = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "dup-checks",
+        description: "Duplicate check IDs",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            checks: [
+              { id: "lint", command: "bun run lint" },
+              { id: "lint", command: "bun run lint" },
+            ],
+          },
+        ],
+      }),
+      "json",
+    );
+    expect(dupChecks.ok).toBe(false);
+    if (!dupChecks.ok) {
+      expect(dupChecks.errors.some((e) => e.includes('duplicate check id "lint"'))).toBe(true);
+    }
+  });
+
+  test("rejects unknown stage references, self-dependencies, and duplicate needs", () => {
+    const unknownRef = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "unknown-ref",
+        description: "Unknown needs ref",
+        stages: [
+          { id: "plan", kind: "plan" },
+          { id: "implement", kind: "implement", needs: ["ghost-stage"] },
+        ],
+      }),
+      "json",
+    );
+    expect(unknownRef.ok).toBe(false);
+    if (!unknownRef.ok) {
+      expect(
+        unknownRef.errors.some((e) => e.includes('unknown stage reference "ghost-stage"')),
+      ).toBe(true);
+    }
+
+    const selfDep = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "self-dep",
+        description: "Self dependency",
+        stages: [{ id: "plan", kind: "plan", needs: ["plan"] }],
+      }),
+      "json",
+    );
+    expect(selfDep.ok).toBe(false);
+    if (!selfDep.ok) {
+      expect(selfDep.errors.some((e) => e.includes("cannot depend on itself"))).toBe(true);
+    }
+
+    const dupNeed = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "dup-need",
+        description: "Duplicate needs ref",
+        stages: [
+          { id: "plan", kind: "plan" },
+          { id: "implement", kind: "implement", needs: ["plan", "plan"] },
+        ],
+      }),
+      "json",
+    );
+    expect(dupNeed.ok).toBe(false);
+    if (!dupNeed.ok) {
+      expect(dupNeed.errors.some((e) => e.includes('duplicate stage dependency "plan"'))).toBe(
+        true,
+      );
+    }
+  });
+
+  test("rejects multi-stage dependency cycles with actionable cycle path", () => {
+    const cyclic = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "cyclic-dag",
+        description: "Has a cycle",
+        stages: [
+          { id: "plan", kind: "plan", needs: ["review"] },
+          { id: "implement", kind: "implement", needs: ["plan"] },
+          { id: "review", kind: "review", needs: ["implement"] },
+        ],
+      }),
+      "json",
+    );
+    expect(cyclic.ok).toBe(false);
+    if (!cyclic.ok) {
+      expect(cyclic.errors.some((e) => e.includes("stage dependency cycle detected:"))).toBe(true);
+    }
+  });
+});
+
+describe("Repository discovery and selection", () => {
+  test("discovers .engine/blueprints/*.{yaml,json} and root engine.blueprints.json", async () => {
+    await withTempDir(async (dir) => {
+      await mkdir(join(dir, ".engine", "blueprints"), { recursive: true });
+      await writeFile(join(dir, ".engine", "blueprints", "feature.yaml"), VALID_BLUEPRINT_YAML);
+      await writeFile(
+        join(dir, "engine.blueprints.json"),
+        JSON.stringify({
+          version: 1,
+          default: "sample-bugfix",
+          blueprints: [JSON.parse(VALID_BLUEPRINT_JSON)],
+        }),
+      );
+
+      const discovered = await discoverBlueprints(dir);
+      expect(discovered.errors).toEqual([]);
+      expect(discovered.blueprints.map((b) => b.blueprint.name).sort()).toEqual([
+        "sample-bugfix",
+        "sample-feature",
+      ]);
+      expect(discovered.defaultBlueprintName).toBe("sample-bugfix");
+
+      const bySkill = await selectBlueprint(dir, { skill: "land" });
+      expect(bySkill.ok).toBe(true);
+      if (bySkill.ok) expect(bySkill.blueprint.name).toBe("sample-feature");
+
+      const byDefault = await selectBlueprint(dir, { skill: "build" });
+      expect(byDefault.ok).toBe(true);
+      if (byDefault.ok) expect(byDefault.blueprint.name).toBe("sample-bugfix");
+    });
+  });
+
+  test("fails loudly when any discovered blueprint is invalid or duplicated", async () => {
+    await withTempDir(async (dir) => {
+      await mkdir(join(dir, ".engine", "blueprints"), { recursive: true });
+      await writeFile(join(dir, ".engine", "blueprints", "a.yaml"), VALID_BLUEPRINT_YAML);
+      await writeFile(join(dir, ".engine", "blueprints", "b.yaml"), VALID_BLUEPRINT_YAML);
+      await writeFile(join(dir, ".engine", "blueprints", "broken.json"), "{ invalid");
+
+      const discovered = await discoverBlueprints(dir);
+      expect(discovered.errors.length).toBe(2);
+      expect(
+        discovered.errors.some((e) =>
+          e.errors.some((msg) => msg.includes('duplicate blueprint name "sample-feature"')),
+        ),
+      ).toBe(true);
+      expect(
+        discovered.errors.some((e) => e.errors.some((msg) => msg.includes("JSON parse error"))),
+      ).toBe(true);
+
+      const selected = await selectBlueprint(dir, { name: "sample-feature" });
+      expect(selected.ok).toBe(false);
+    });
+  });
+});
+
+describe("State machine preconditions, parallel DAGs, and drift protection", () => {
+  test("enforces stage preconditions and prevents out-of-order starts", () => {
+    const bp = mustParseBlueprint(VALID_BLUEPRINT_YAML, "yaml");
+    const run = createBlueprintRun(bp, { runId: "run-1", now: "2026-12-14T18:00:00Z" });
+
+    const initialEval = evaluateBlueprintRun(bp, run);
+    expect(initialEval.ok).toBe(true);
+    if (initialEval.ok) {
+      expect(initialEval.next).toEqual({ kind: "run_stage", stageIds: ["plan"] });
+    }
+
+    const tooEarly = transitionBlueprintRun(bp, run, {
+      type: "start_stage",
+      stageId: "implement",
+    });
+    expect(tooEarly.ok).toBe(false);
+    if (!tooEarly.ok) {
+      expect(tooEarly.code).toBe("PRECONDITION_UNMET");
+      expect(tooEarly.message).toContain("plan (pending)");
+    }
+  });
+
+  test("reports parallel ready stages in fan-out DAG blueprints", () => {
+    const bp = mustParseBlueprint(
+      JSON.stringify({
+        version: 1,
+        name: "fanout-dag",
+        description: "Parallel implementation streams.",
+        stages: [
+          { id: "plan", kind: "plan", needs: [] },
+          { id: "frontend", kind: "implement", needs: ["plan"] },
+          { id: "backend", kind: "implement", needs: ["plan"] },
+          {
+            id: "verify",
+            kind: "verify",
+            needs: ["frontend", "backend"],
+            checks: [{ id: "ok", command: "true" }],
+          },
+        ],
+      }),
+      "json",
+    );
+
+    let state = createBlueprintRun(bp, { runId: "dag-1", now: "2026-12-14T18:00:00Z" });
+    const s1 = transitionBlueprintRun(bp, state, { type: "start_stage", stageId: "plan" });
+    expect(s1.ok).toBe(true);
+    if (!s1.ok) return;
+    const s2 = transitionBlueprintRun(bp, s1.state, { type: "complete_stage", stageId: "plan" });
+    expect(s2.ok).toBe(true);
+    if (!s2.ok) return;
+    state = s2.state;
+
+    const evaluated = evaluateBlueprintRun(bp, state);
+    expect(evaluated.ok).toBe(true);
+    if (evaluated.ok) {
+      expect(evaluated.next).toEqual({ kind: "run_stage", stageIds: ["frontend", "backend"] });
+    }
+  });
+
+  test("detects blueprint drift mid-run and refuses further transitions", () => {
+    const bp1 = mustParseBlueprint(VALID_BLUEPRINT_JSON, "json");
+    const run = createBlueprintRun(bp1, { runId: "drift-1" });
+
+    const modified = { ...bp1, description: "Tampered description" };
+    const evalDrift = evaluateBlueprintRun(modified, run);
+    expect(evalDrift.ok).toBe(false);
+    if (!evalDrift.ok) expect(evalDrift.code).toBe("BLUEPRINT_DRIFT");
+
+    const transDrift = transitionBlueprintRun(modified, run, {
+      type: "start_stage",
+      stageId: "reproduce",
+    });
+    expect(transDrift.ok).toBe(false);
+    if (!transDrift.ok) expect(transDrift.code).toBe("BLUEPRINT_DRIFT");
+  });
+});
+
+describe("Retry cap enforcement and hard verification gates", () => {
+  test("enforces maxRetries cap and transitions to exhausted when cap is hit", () => {
+    const bp = mustParseBlueprint(VALID_BLUEPRINT_YAML, "yaml");
+    let state = createBlueprintRun(bp, { runId: "retry-1", now: "2026-12-14T18:00:00Z" });
+
+    // Complete plan first
+    const pStart = transitionBlueprintRun(bp, state, { type: "start_stage", stageId: "plan" });
+    expect(pStart.ok).toBe(true);
+    if (!pStart.ok) return;
+    const pDone = transitionBlueprintRun(bp, pStart.state, {
+      type: "complete_stage",
+      stageId: "plan",
+    });
+    expect(pDone.ok).toBe(true);
+    if (!pDone.ok) return;
+    state = pDone.state;
+
+    // `implement` has maxRetries: 1 => maxAttempts = 2
+    const imp1 = transitionBlueprintRun(bp, state, { type: "start_stage", stageId: "implement" });
+    expect(imp1.ok).toBe(true);
+    if (!imp1.ok) return;
+    const fail1 = transitionBlueprintRun(bp, imp1.state, {
+      type: "fail_stage",
+      stageId: "implement",
+      error: "compile failed",
+    });
+    expect(fail1.ok).toBe(true);
+    if (!fail1.ok) return;
+    expect(fail1.state.stages.implement?.status).toBe("retry_waiting");
+
+    const evalRetry = evaluateBlueprintRun(bp, fail1.state);
+    expect(evalRetry.ok).toBe(true);
+    if (evalRetry.ok) {
+      expect(evalRetry.next).toEqual({
+        kind: "retry_stage",
+        stageId: "implement",
+        attempt: 2,
+        maxAttempts: 2,
+      });
+    }
+
+    // Attempt 2 fails -> exhausted (blocked)
+    const imp2 = transitionBlueprintRun(bp, fail1.state, {
+      type: "start_stage",
+      stageId: "implement",
+    });
+    expect(imp2.ok).toBe(true);
+    if (!imp2.ok) return;
+    const fail2 = transitionBlueprintRun(bp, imp2.state, {
+      type: "fail_stage",
+      stageId: "implement",
+      error: "still broken",
+    });
+    expect(fail2.ok).toBe(true);
+    if (!fail2.ok) return;
+    expect(fail2.state.stages.implement?.status).toBe("exhausted");
+    expect(fail2.state.lifecycle.phase).toBe("blocked");
+
+    // Attempt 3 is structurally refused
+    const imp3 = transitionBlueprintRun(bp, fail2.state, {
+      type: "start_stage",
+      stageId: "implement",
+    });
+    expect(imp3.ok).toBe(false);
+    if (!imp3.ok) expect(imp3.code).toBe("RUN_BLOCKED");
+  });
+
+  test("refuses completing a verify stage without passing results for every declared check", async () => {
+    const bp = mustParseBlueprint(
+      JSON.stringify({
+        version: 1,
+        name: "verify-hard-gate",
+        description: "Hard check gate.",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            maxRetries: 0,
+            checks: [
+              { id: "pass-one", command: "true" },
+              { id: "fail-one", command: "exit 1" },
+            ],
+          },
+        ],
+      }),
+      "json",
+    );
+
+    const run = createBlueprintRun(bp, { runId: "verify-1" });
+    const started = transitionBlueprintRun(bp, run, { type: "start_stage", stageId: "verify" });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    // Missing check results -> refused
+    const incomplete = transitionBlueprintRun(bp, started.state, {
+      type: "complete_stage",
+      stageId: "verify",
+    });
+    expect(incomplete.ok).toBe(false);
+    if (!incomplete.ok) expect(incomplete.code).toBe("CHECKS_INCOMPLETE");
+
+    // Failing check result -> refused
+    const failingResult = transitionBlueprintRun(bp, started.state, {
+      type: "complete_stage",
+      stageId: "verify",
+      checkResults: [
+        {
+          id: "pass-one",
+          command: "true",
+          exitCode: 0,
+          durationMs: 1,
+          timedOut: false,
+          stdout: "",
+          stderr: "",
+        },
+        {
+          id: "fail-one",
+          command: "exit 1",
+          exitCode: 1,
+          durationMs: 1,
+          timedOut: false,
+          stdout: "",
+          stderr: "boom",
+        },
+      ],
+    });
+    expect(failingResult.ok).toBe(false);
+    if (!failingResult.ok) expect(failingResult.code).toBe("CHECK_FAILED");
+
+    // Real check execution fails and hits maxRetries: 0 cap -> exhausted
+    const executed = await executeStageChecks(bp, run, "verify", { cwd: ROOT });
+    expect(executed.ok).toBe(true);
+    if (!executed.ok) return;
+    expect(executed.state.stages.verify?.status).toBe("exhausted");
+    expect(executed.state.lifecycle.phase).toBe("blocked");
+  });
+});
+
+describe("Mandatory human approval gate non-bypassability", () => {
+  async function reachApprovalGate(): Promise<{
+    blueprint: Blueprint;
+    state: ReturnType<typeof createBlueprintRun>;
+    token: string;
+  }> {
+    const blueprint = mustParseBlueprint(VALID_BLUEPRINT_YAML, "yaml");
+    let state = createBlueprintRun(blueprint, {
+      runId: "approve-run-1",
+      now: "2026-12-14T18:00:00Z",
+    });
+
+    for (const stageId of ["plan", "implement"]) {
+      const s = transitionBlueprintRun(blueprint, state, { type: "start_stage", stageId });
+      if (!s.ok) throw new Error(s.message);
+      const c = transitionBlueprintRun(blueprint, s.state, { type: "complete_stage", stageId });
+      if (!c.ok) throw new Error(c.message);
+      state = c.state;
+    }
+
+    const v = await executeStageChecks(blueprint, state, "verify", { cwd: ROOT });
+    if (!v.ok) throw new Error(v.message);
+    state = v.state;
+
+    const entered = transitionBlueprintRun(
+      blueprint,
+      state,
+      { type: "start_stage", stageId: "approve-pr" },
+      "2026-12-14T18:05:00Z",
+    );
+    if (!entered.ok) throw new Error(entered.message);
+    const gate = entered.state.stages["approve-pr"];
+    if (gate?.status !== "awaiting_approval") {
+      throw new Error(`expected awaiting_approval, got ${gate?.status}`);
+    }
+    return { blueprint, state: entered.state, token: gate.approvalToken };
+  }
+
+  test("refuses skip_stage, complete_stage, fail_stage, and downstream start while awaiting approval", async () => {
+    const { blueprint, state } = await reachApprovalGate();
+
+    const skipApprove = transitionBlueprintRun(blueprint, state, {
+      type: "skip_stage",
+      stageId: "approve-pr",
+    });
+    expect(skipApprove.ok).toBe(false);
+    if (!skipApprove.ok) expect(skipApprove.code).toBe("APPROVAL_GATE_NON_BYPASSABLE");
+
+    const completeApprove = transitionBlueprintRun(blueprint, state, {
+      type: "complete_stage",
+      stageId: "approve-pr",
+    });
+    expect(completeApprove.ok).toBe(false);
+    if (!completeApprove.ok) expect(completeApprove.code).toBe("APPROVAL_GATE_NON_BYPASSABLE");
+
+    const failApprove = transitionBlueprintRun(blueprint, state, {
+      type: "fail_stage",
+      stageId: "approve-pr",
+      error: "nope",
+    });
+    expect(failApprove.ok).toBe(false);
+    if (!failApprove.ok) expect(failApprove.code).toBe("APPROVAL_GATE_NON_BYPASSABLE");
+
+    const startLandEarly = transitionBlueprintRun(blueprint, state, {
+      type: "start_stage",
+      stageId: "land",
+    });
+    expect(startLandEarly.ok).toBe(false);
+    if (!startLandEarly.ok) expect(startLandEarly.code).toBe("APPROVAL_GATE_NON_BYPASSABLE");
+  });
+
+  test("enforces token match, human source, approver allow-list, and required reason", async () => {
+    const { blueprint, state, token } = await reachApprovalGate();
+
+    // Wrong token
+    const badToken = transitionBlueprintRun(blueprint, state, {
+      type: "record_approval",
+      stageId: "approve-pr",
+      decision: "approved",
+      approver: "alice",
+      token: "0000000000000000",
+      reason: "LGTM",
+    });
+    expect(badToken.ok).toBe(false);
+    if (!badToken.ok) expect(badToken.code).toBe("APPROVAL_TOKEN_MISMATCH");
+
+    // Non-human source
+    const botSource = transitionBlueprintRun(blueprint, state, {
+      type: "record_approval",
+      stageId: "approve-pr",
+      decision: "approved",
+      approver: "alice",
+      token,
+      reason: "LGTM",
+      source: "agent",
+    });
+    expect(botSource.ok).toBe(false);
+    if (!botSource.ok) expect(botSource.code).toBe("APPROVAL_SOURCE_INVALID");
+
+    // Reserved automated approver
+    for (const badApprover of ["", "   ", "auto", "bot", "agent", "ci", "claude", "system"]) {
+      const autoApprover = transitionBlueprintRun(blueprint, state, {
+        type: "record_approval",
+        stageId: "approve-pr",
+        decision: "approved",
+        approver: badApprover,
+        token,
+        reason: "LGTM",
+      });
+      expect(autoApprover.ok).toBe(false);
+      if (!autoApprover.ok) expect(autoApprover.code).toBe("APPROVAL_APPROVER_INVALID");
+    }
+
+    // Unauthorized human approver
+    const unauthorized = transitionBlueprintRun(blueprint, state, {
+      type: "record_approval",
+      stageId: "approve-pr",
+      decision: "approved",
+      approver: "mallory",
+      token,
+      reason: "LGTM",
+    });
+    expect(unauthorized.ok).toBe(false);
+    if (!unauthorized.ok) expect(unauthorized.code).toBe("APPROVAL_APPROVER_UNAUTHORIZED");
+
+    // Missing required reason
+    const noReason = transitionBlueprintRun(blueprint, state, {
+      type: "record_approval",
+      stageId: "approve-pr",
+      decision: "approved",
+      approver: "alice",
+      token,
+    });
+    expect(noReason.ok).toBe(false);
+    if (!noReason.ok) expect(noReason.code).toBe("APPROVAL_REASON_REQUIRED");
+
+    // Rejection blocks run permanently
+    const rejected = transitionBlueprintRun(blueprint, state, {
+      type: "record_approval",
+      stageId: "approve-pr",
+      decision: "rejected",
+      approver: "bob",
+      token,
+      reason: "Missing migration guard",
+    });
+    expect(rejected.ok).toBe(true);
+    if (rejected.ok) {
+      expect(rejected.state.stages["approve-pr"]?.status).toBe("rejected");
+      expect(rejected.state.lifecycle.phase).toBe("blocked");
+      const landBlocked = transitionBlueprintRun(blueprint, rejected.state, {
+        type: "start_stage",
+        stageId: "land",
+      });
+      expect(landBlocked.ok).toBe(false);
+      if (!landBlocked.ok) expect(landBlocked.code).toBe("RUN_BLOCKED");
+    }
+
+    // Valid approval unlocks `land` and completes run
+    const approved = transitionBlueprintRun(blueprint, state, {
+      type: "record_approval",
+      stageId: "approve-pr",
+      decision: "approved",
+      approver: "alice",
+      token,
+      reason: "Checked diff and green tests",
+    });
+    expect(approved.ok).toBe(true);
+    if (!approved.ok) return;
+    expect(approved.state.stages["approve-pr"]?.status).toBe("approved");
+
+    const landStart = transitionBlueprintRun(blueprint, approved.state, {
+      type: "start_stage",
+      stageId: "land",
+    });
+    expect(landStart.ok).toBe(true);
+    if (!landStart.ok) return;
+    const landDone = transitionBlueprintRun(blueprint, landStart.state, {
+      type: "complete_stage",
+      stageId: "land",
+    });
+    expect(landDone.ok).toBe(true);
+    if (!landDone.ok) return;
+    expect(landDone.state.lifecycle.phase).toBe("completed");
+  });
+
+  test("rejects bypass flags in CLI argument guard", () => {
+    for (const flag of [
+      "--skip-approval",
+      "--skip-gate",
+      "--auto-approve",
+      "--bypass",
+      "--force",
+      "--yes",
+      "-y",
+    ]) {
+      expect(assertNoBypassFlags(["start", "--stage", "approve-pr", flag])).not.toBeNull();
+    }
+    expect(assertNoBypassFlags(["start", "--stage", "plan", "--json"])).toBeNull();
+  });
+});
+
+describe("CLI end-to-end workflow and run-state persistence", () => {
+  test("drives full blueprint lifecycle via CLI including exit code 2 at approval gate", async () => {
+    await withTempDir(async (dir) => {
+      await mkdir(join(dir, ".engine", "blueprints"), { recursive: true });
+      const bpPath = join(dir, ".engine", "blueprints", "sample.yaml");
+      await writeFile(bpPath, VALID_BLUEPRINT_YAML);
+      const statePath = join(dir, ".engine", "runs", "test-run.json");
+
+      const disc = await runCli(["discover", "--repo", dir, "--json"], dir);
+      expect(disc.exitCode).toBe(0);
+      expect(JSON.parse(disc.stdout).blueprints.length).toBe(1);
+
+      const val = await runCli(["validate", bpPath, "--json"], dir);
+      expect(val.exitCode).toBe(0);
+
+      const init = await runCli(
+        ["init", "--repo", dir, "--blueprint", "sample-feature", "--state", statePath, "--json"],
+        dir,
+      );
+      expect(init.exitCode).toBe(0);
+
+      // Refuses forbidden bypass flags
+      const bypass = await runCli(
+        ["start", "--repo", dir, "--state", statePath, "--stage", "approve-pr", "--skip-approval"],
+        dir,
+      );
+      expect(bypass.exitCode).toBe(1);
+      expect(bypass.stderr).toContain("refused forbidden bypass flag");
+
+      // Advance plan -> implement -> verify
+      for (const stage of ["plan", "implement"]) {
+        expect(
+          (await runCli(["start", "--repo", dir, "--state", statePath, "--stage", stage], dir))
+            .exitCode,
+        ).toBe(0);
+        expect(
+          (await runCli(["complete", "--repo", dir, "--state", statePath, "--stage", stage], dir))
+            .exitCode,
+        ).toBe(0);
+      }
+
+      const verifyRes = await runCli(
+        ["run-checks", "--repo", dir, "--state", statePath, "--stage", "verify", "--json"],
+        dir,
+      );
+      expect(verifyRes.exitCode).toBe(0);
+
+      // Enter approval gate -> exit code 2
+      const gateRes = await runCli(
+        ["start", "--repo", dir, "--state", statePath, "--stage", "approve-pr", "--json"],
+        dir,
+      );
+      expect(gateRes.exitCode).toBe(2);
+      const gateJson = JSON.parse(gateRes.stdout) as {
+        next: { kind: string; approvalToken: string };
+      };
+      expect(gateJson.next.kind).toBe("await_approval");
+      const token = gateJson.next.approvalToken;
+      expect(token).toMatch(/^[a-f0-9]{16}$/);
+
+      // Status also exits 2 while awaiting approval
+      const statusPaused = await runCli(["status", "--repo", dir, "--state", statePath], dir);
+      expect(statusPaused.exitCode).toBe(2);
+
+      // Approve with token, then land
+      const approved = await runCli(
+        [
+          "approve",
+          "--repo",
+          dir,
+          "--state",
+          statePath,
+          "--stage",
+          "approve-pr",
+          "--decision",
+          "approved",
+          "--approver",
+          "alice",
+          "--token",
+          token,
+          "--reason",
+          "All checks verified",
+        ],
+        dir,
+      );
+      expect(approved.exitCode).toBe(0);
+
+      expect(
+        (await runCli(["start", "--repo", dir, "--state", statePath, "--stage", "land"], dir))
+          .exitCode,
+      ).toBe(0);
+      expect(
+        (await runCli(["complete", "--repo", dir, "--state", statePath, "--stage", "land"], dir))
+          .exitCode,
+      ).toBe(0);
+
+      const finalState = await loadRunState(statePath);
+      expect(finalState.ok).toBe(true);
+      if (finalState.ok) {
+        expect(finalState.state.lifecycle.phase).toBe("completed");
+      }
+
+      // Corrupt state file fails loudly on reload
+      await writeFile(statePath, JSON.stringify({ broken: true }));
+      const corrupt = await loadRunState(statePath);
+      expect(corrupt.ok).toBe(false);
+
+      // Atomic save roundtrip
+      if (finalState.ok) {
+        await saveRunState(statePath, finalState.state);
+        const reloaded = await loadRunState(statePath);
+        expect(reloaded.ok).toBe(true);
+      }
+    });
+  });
+});
+
+describe("Documented reference templates in docs/blueprints.md", () => {
+  async function extractTemplates(): Promise<
+    Map<string, { format: "json" | "yaml"; body: string }>
+  > {
+    const markdown = await readFile(resolve(ROOT, "docs", "blueprints.md"), "utf8");
+    const found = new Map<string, { format: "json" | "yaml"; body: string }>();
+    const pattern =
+      /<!--\s*blueprint-template:\s*([a-z0-9-]+)\s*-->\s*```(yaml|json)\r?\n([\s\S]*?)```/g;
+    for (const match of markdown.matchAll(pattern)) {
+      const name = match[1];
+      const format = match[2];
+      const body = match[3];
+      if (name && (format === "yaml" || format === "json") && body) {
+        found.set(name, { format, body });
+      }
+    }
+    return found;
+  }
+
+  test("all 3 reference templates (feature-pr, bugfix, release) validate cleanly against BlueprintSchema", async () => {
+    const templates = await extractTemplates();
+    expect([...templates.keys()].sort()).toEqual(["bugfix", "feature-pr", "release"]);
+
+    for (const [templateName, { format, body }] of templates) {
+      const parsed = parseBlueprintText(body, format, `docs/blueprints.md#${templateName}`);
+      if (!parsed.ok) {
+        throw new Error(
+          `reference template "${templateName}" failed validation:\n${parsed.errors.join("\n")}`,
+        );
+      }
+      expect(parsed.blueprint.name).toBe(templateName);
+      expect(parsed.blueprint.stages.some((s) => s.kind === "verify")).toBe(true);
+      expect(parsed.blueprint.stages.some((s) => s.kind === "approve")).toBe(true);
+      expect(parsed.blueprint.stages.some((s) => s.kind === "land")).toBe(true);
+    }
+  });
+
+  test("release reference template enforces named approver and required reason", async () => {
+    const templates = await extractTemplates();
+    const releaseTpl = templates.get("release");
+    expect(releaseTpl).toBeDefined();
+    if (!releaseTpl) return;
+
+    const bp = mustParseBlueprint(releaseTpl.body, releaseTpl.format);
+    const approveStage = bp.stages.find((s) => s.kind === "approve");
+    expect(approveStage?.kind).toBe("approve");
+    if (approveStage?.kind !== "approve") return;
+    expect(approveStage.requireReason).toBe(true);
+    expect(approveStage.approvers).toEqual(["release-owner", "tech-lead"]);
+  });
+});

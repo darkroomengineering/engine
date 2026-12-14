@@ -37,6 +37,8 @@ This skill runs as the maestro agent: select agents, run them in parallel, and c
 
 **Rule, don't stall.** When a review finding conflicts with the plan, two briefs disagree, or a detail is ambiguous, decide it and record one line in the plan or status log: `Ruling: <what you decided> / <why> / <cost if wrong>`. Then keep going. Stop to ask only when the ruling would change the user's stated direction.
 
+**Workflow blueprints.** When the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill orchestrate` before fanning out. Drive outer stage progression through `bun run blueprints init|start|run-checks|complete|fail|status` so preconditions, required checks, and retry caps are enforced mechanically. Stop and surface the active approval token whenever `status` exits `2` (`awaiting_approval`); human approval gates cannot be skipped or bypassed. See [workflow blueprints](../../docs/blueprints.md).
+
 ## Verify Subagent Claims Independently
 
 A subagent's "done" is a claim, not a result. Before building on it, committing,

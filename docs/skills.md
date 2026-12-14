@@ -62,6 +62,11 @@ review, `land` checks them again. Update each applicable target in the PR and
 explain any exceptions in the PR body.
 [Sync targets reference](./settings-reference.md#sync-targets)
 
+When a repository defines declarative workflow blueprints under `.engine/blueprints/`
+or `engine.blueprints.{json,yaml,yml}`, `build`, `land`, `fleet`, and `orchestrate`
+discover and enforce their stage preconditions, required checks, retry caps, and
+non-bypassable human approval gates. [Workflow blueprints](./blueprints.md)
+
 ## Understand, plan, and decide
 
 | Skill and what to say | Value and output | Effects and approval | Run style and host notes |

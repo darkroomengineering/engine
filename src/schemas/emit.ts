@@ -11,6 +11,7 @@ import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { AgentFrontmatter } from "./agent.ts";
+import { BlueprintSchema } from "./blueprint.ts";
 import { ClaudeJson } from "./claude-json.ts";
 import { KnowledgeFrontmatter } from "./knowledge.ts";
 import { PersonalOverridesSchema } from "./personal-overrides.ts";
@@ -77,6 +78,12 @@ export const targets: Target[] = [
     schema: SyncTargetsSchema,
     id: `${SCHEMA_BASE}/sync-targets.schema.json`,
     title: "Engine sync targets",
+  },
+  {
+    file: "blueprint.schema.json",
+    schema: BlueprintSchema,
+    id: `${SCHEMA_BASE}/blueprint.schema.json`,
+    title: "Engine workflow blueprint",
   },
 ];
 
