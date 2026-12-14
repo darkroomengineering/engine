@@ -76,7 +76,7 @@ export interface LedgerPolicySnapshot {
   revokedAt: string | null;
   createdAt: string | null;
   deniedReason: LedgerDeniedReason | null;
-  dispatchEnabled: false;
+  dispatchEnabled: boolean;
 }
 
 export type LedgerRowQuery = (projectId: string) => Promise<LedgerPolicyRow | null>;
@@ -690,7 +690,7 @@ export function evaluateLedgerPolicyRow(
     revokedAt: null,
     createdAt: createdAt?.iso ?? null,
     deniedReason: null,
-    dispatchEnabled: false,
+    dispatchEnabled: validProfile === "approved-cloud" || validProfile === "restricted",
   });
 }
 

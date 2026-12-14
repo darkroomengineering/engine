@@ -1,6 +1,6 @@
 # Engine audit routing
 
-Use the [audit CLI](../src/scripts/audit-route.ts) from an Engine checkout with Bun and the repository dependencies installed. **Preview stays local.** Only `--run-public` makes provider calls. This pilot accepts approved public evidence only. Keep client data, private code, credentials and internal references out of both examples.
+Use the [audit CLI](../src/scripts/audit-route.ts) from an Engine checkout with Bun and the repository dependencies installed. **Preview stays local.** Only `--run-public` and `--run-private` make provider calls. `--run-public` accepts approved public evidence (`approved-cloud`); `--run-private` requires an active `restricted` PostgreSQL ledger approval in `DARKROOM_PG_CONN_STRING` before reading `~/.engine/private-audit.json` or evidence. Keep credentials out of both examples.
 
 ## Preview available tools
 
@@ -97,6 +97,14 @@ packet | bun --no-env-file src/scripts/audit-route.ts --run-public public-demo d
 ```
 
 The runner requires `approved-cloud`, `current` accounts, matching project and revision, verified provider account identity, and nonblank evidence up to 64,000 bytes. It rechecks settings and re-probes the target provider's account identity immediately before each provider launch, reading the approval after any Programa capacity snapshot. The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. Each call includes the packet. With performance off the director receives one call. A later failure cannot retract earlier sends. A successful report still needs verification against real measurements.
+
+## Run a private client audit with the PostgreSQL ledger
+
+`--run-private` requires `DARKROOM_PG_CONN_STRING` pointing at the primary Darkroom OS PostgreSQL ledger (`project_processing_approvals`), a canonical lowercase Linear project UUID, a matching positive integer revision, and local route metadata in `~/.engine/private-audit.json` with profile `restricted`. It fails closed before reading local settings or evidence when the ledger is missing, unavailable, a replica, expired, revoked, `approved-cloud`, `local-only`, or `ai-disabled`. Both `allowed_destinations` and `allowed_seats` must be non-empty and match every selected stage. Engine re-queries PostgreSQL uncached and re-probes provider account identity before every provider launch, and strips `DARKROOM_PG_CONN_STRING` from all child spawns. A later revocation stops subsequent stages and cannot retract an already-launched provider call.
+
+```sh
+packet | bun --no-env-file src/scripts/audit-route.ts --run-private <project-uuid> <revision>
+```
 
 ## Studio handoffs
 

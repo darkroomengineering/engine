@@ -255,6 +255,22 @@ export function publicAuditOutcome(
   return "review";
 }
 
+export function privateAuditOutcome(
+  input: Pick<ProjectInput, "policy" | "performance">,
+  { director, performance }: ReturnType<typeof resolveProjectAuditRoute>,
+) {
+  if (!director || (input.performance && !performance)) return "manual";
+  // Native bridges can neither attest a named account nor pin delegated Claude.
+  if (
+    input.policy?.profile !== "restricted" ||
+    [director, performance].some(
+      (seat) => seat && (seat.account !== "current" || seat.pool === "agy-claude"),
+    )
+  )
+    return "preview-only";
+  return "review";
+}
+
 export function explainProjectAuditRoute(raw: unknown) {
   const input = ProjectAuditInput.parse(raw);
   const { route, options } = projectPlan(input);

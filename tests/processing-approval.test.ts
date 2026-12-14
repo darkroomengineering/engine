@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -24,6 +24,7 @@ import {
   validatePostgresDsnForLedger,
   verifyLedgerApprovalForAudit,
 } from "../src/lib/processing-approval.ts";
+import { runPrivateAudit } from "../src/scripts/audit-route.ts";
 
 const PROJECT_ID = "11111111-2222-4333-8444-5555555555ab";
 const OTHER_PROJECT_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -352,10 +353,10 @@ describe("processing-approval ledger evaluator", () => {
     expect(dbAuthoritative.effectiveStatus).toBe("approved");
     expect(dbAuthoritative.recordStatus).toBe("approved");
     expect(dbAuthoritative.evaluatedAt).toBe(EFFECTIVE_AT.toISOString());
-    expect(dbAuthoritative.dispatchEnabled).toBe(false);
+    expect(dbAuthoritative.dispatchEnabled).toBe(true);
   });
 
-  test("branch 10: valid approved row normalizes grants and keeps dispatchEnabled=false", () => {
+  test("branch 10: valid approved row normalizes grants and enables dispatch", () => {
     const snapshot = evaluateLedgerPolicyRow(
       PROJECT_ID,
       approvedRow({
@@ -374,7 +375,12 @@ describe("processing-approval ledger evaluator", () => {
     expect(snapshot.permittedScope).toEqual({ a: "ok", z: 1 });
     expect(snapshot.evaluatedAt).toBe(DB_NOW.toISOString());
     expect(snapshot.deniedReason).toBeNull();
-    expect(snapshot.dispatchEnabled).toBe(false);
+    expect(snapshot.dispatchEnabled).toBe(true);
+
+    const localOnly = evaluateLedgerPolicyRow(PROJECT_ID, approvedRow({ profile: "local-only" }));
+    expect(localOnly.effectiveStatus).toBe("approved");
+    expect(localOnly.profile).toBe("local-only");
+    expect(localOnly.dispatchEnabled).toBe(false);
   });
 
   test("verifyLedgerApprovalForAudit enforces projectId, revision, profile, private gate, and grants", () => {
@@ -988,7 +994,7 @@ describe("live PostgreSQL 16 integration", () => {
         expect(rev1.allowedDestinations).toEqual(["claude", "codex"]);
         expect(rev1.allowedSeats).toEqual(["current"]);
         expect(rev1.permittedScope).toEqual({ material: "public" });
-        expect(rev1.dispatchEnabled).toBe(false);
+        expect(rev1.dispatchEnabled).toBe(true);
 
         // 3. Immediate revocation at revision 2 overrides revision 1 on the next read.
         await admin`
@@ -1012,6 +1018,88 @@ describe("live PostgreSQL 16 integration", () => {
         expect(rev2.engineProfile).toBe("disabled");
         expect(rev2.allowedDestinations).toEqual([]);
         expect(rev2.allowedSeats).toEqual([]);
+        expect(rev2.dispatchEnabled).toBe(false);
+
+        // 4. Restricted approval at revision 3 enables runPrivateAudit end-to-end,
+        // and revision 4 revocation immediately blocks the next run.
+        await admin`
+          INSERT INTO project_processing_approvals (
+            project_id, revision, status, profile,
+            allowed_destinations, allowed_seats, permitted_scope,
+            consent_reference, approved_by_actor_id, approved_by_linear_user_id,
+            effective_at, expires_at
+          )
+          VALUES (
+            ${liveProjectId}, 3, 'approved', 'restricted',
+            '["claude"]'::jsonb, '["current"]'::jsonb, '{"material":"private-client"}'::jsonb,
+            'gdrive://live-pg-private-consent', 'tm_lead_01', 'lin_user_01',
+            NOW() - INTERVAL '5 minutes', NOW() + INTERVAL '1 hour'
+          )
+        `;
+        const privatePacket = "Synthetic private client trace fixture.";
+        const privateSettings = {
+          project: liveProjectId,
+          performance: false,
+          available: [{ harness: "claude", account: "current", models: ["claude-opus-5-5"] }],
+          policy: {
+            project: liveProjectId,
+            revision: "3",
+            profile: "restricted",
+            expiresAt: Date.now() + 900_000,
+            allowed: [{ harness: "claude", account: "current", models: ["claude-opus-5-5"] }],
+          },
+          evidenceSha256: Bun.SHA256.hash(privatePacket, "hex"),
+        };
+        const probeAccount = async (provider: "claude" | "codex" | "gemini", key: Buffer) => ({
+          status: "verified" as const,
+          provider,
+          observedAt: Date.now(),
+          fingerprint: createHmac("sha256", key).update(`${provider}:live-test`).digest("hex"),
+        });
+        const liveResult = await runPrivateAudit(
+          liveProjectId,
+          "3",
+          async () => privateSettings,
+          async () => privatePacket,
+          async (_provider, _model, _prompt, beforeSend) => {
+            await beforeSend();
+            return "live-private-report";
+          },
+          probeAccount,
+          Date.now,
+          { env },
+        );
+        expect(liveResult.report).toBe("live-private-report");
+
+        await admin`
+          INSERT INTO project_processing_approvals (
+            project_id, revision, status, profile,
+            allowed_destinations, allowed_seats, permitted_scope,
+            revoked_by_actor_id, revoked_by_linear_user_id, revocation_reason, revoked_at
+          )
+          VALUES (
+            ${liveProjectId}, 4, 'revoked', 'ai-disabled',
+            '[]'::jsonb, '[]'::jsonb, '{}'::jsonb,
+            'tm_lead_01', 'lin_user_01', 'revoked after live run', NOW()
+          )
+        `;
+        let revokedCaught: unknown;
+        try {
+          await runPrivateAudit(
+            liveProjectId,
+            "3",
+            async () => privateSettings,
+            async () => privatePacket,
+            async () => "should-not-run",
+            probeAccount,
+            Date.now,
+            { env },
+          );
+        } catch (error) {
+          revokedCaught = error;
+        }
+        expect(revokedCaught).toBeInstanceOf(ProcessingApprovalError);
+        expect((revokedCaught as ProcessingApprovalError).code).toBe("revoked");
       } finally {
         await admin.close().catch(() => {});
         await harness.cleanup();
