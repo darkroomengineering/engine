@@ -386,7 +386,9 @@ if (import.meta.main) {
       const route = resolveAuditRoute(input);
       console.log(JSON.stringify(route));
       if (!route.director || (input.performance && !route.performance)) {
-        console.error("No eligible audit route.");
+        console.error(
+          "No eligible audit route.\nContinue manually. Check approved tools,\navailability and remaining quota.",
+        );
         process.exitCode = 2;
       }
     } else if (args[0] === "--run-public") {
@@ -437,9 +439,17 @@ if (import.meta.main) {
   } catch (error) {
     if (error instanceof AuditAccountError || error instanceof ProcessingApprovalError) {
       console.error(`Audit stopped. ${error.message}`);
+    } else if (args[0] === "--run-public" || args[0] === "--run-private") {
+      console.error(
+        "Audit stopped. Check approval, revision,\nevidence and provider accounts.\nReview earlier sends before retrying.",
+      );
+    } else if (args[0] === "--preview-public" || (args[0] === "--explain" && args.length > 1)) {
+      console.error(
+        "Preview stopped. No provider was called.\nCheck the project and revision against\n~/.engine/public-audit.json",
+      );
     } else {
       console.error(
-        "Audit stopped. Check metadata, policy revision, approved models and fallback, signed-in provider accounts, and provider availability.",
+        "Preview stopped. No provider was called.\nCheck the arguments and JSON input.\nSee docs/engine-routing.md",
       );
     }
     process.exitCode = 1;
