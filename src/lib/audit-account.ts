@@ -1,7 +1,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { isPlainObject } from "./merge-keyed.ts";
 import { isWindows, whichCommand } from "./platform.ts";
-import { independentReviewEnv, settlesWithin, stopTimedOutProvider } from "./process-tree.ts";
+import {
+  independentReviewEnv,
+  settlesWithin,
+  stopTimedOutProvider,
+  stripSensitiveEnv,
+} from "./process-tree.ts";
 
 export type Family = "claude" | "codex" | "gemini";
 
@@ -213,7 +218,7 @@ async function runBoundedProbe(
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     proc = Bun.spawn(argv, {
-      env,
+      env: stripSensitiveEnv(env),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

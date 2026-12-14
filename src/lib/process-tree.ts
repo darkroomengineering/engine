@@ -1,17 +1,32 @@
 // Bounding a spawned CLI by its timeout: kill the process tree, then stop reading
 // its pipes. Shared by the two model bridges (src/lib/codex.ts, src/lib/claude-bridge.ts).
 
+const STRIPPED_SUBPROCESS_ENV_KEYS = new Set(["DARKROOM_PG_CONN_STRING"]);
+
+export function stripSensitiveEnv(
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const sanitized: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (STRIPPED_SUBPROCESS_ENV_KEYS.has(key.toUpperCase())) continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 /** The environment for a measurement `claude` run (samples, judges, evals).
  *  Programa's `claude` wrapper injects its hooks, MCP server and system prompt into
  *  nested runs; with this var set it execs the real binary unchanged. */
 export function measurementEnv(
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-  return { ...base, PROGRAMA_CLAUDE_HOOKS_DISABLED: "1" };
+  return { ...stripSensitiveEnv(base), PROGRAMA_CLAUDE_HOOKS_DISABLED: "1" };
 }
 
-export function independentReviewEnv(): Record<string, string | undefined> {
-  return { ...measurementEnv(), CC_SETTINGS_INDEPENDENT_REVIEW: "1" };
+export function independentReviewEnv(
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  return { ...measurementEnv(base), CC_SETTINGS_INDEPENDENT_REVIEW: "1" };
 }
 
 // After the timeout kill, how long a caller waits for the process to exit and its

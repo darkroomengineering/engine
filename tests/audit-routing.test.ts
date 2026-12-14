@@ -18,6 +18,11 @@ import {
   resolveAuditRoute,
   resolveProjectAuditRoute,
 } from "../src/lib/audit-routing.ts";
+import {
+  DARKROOM_PG_CONN_STRING_ENV,
+  type LedgerPolicyRow,
+  ProcessingApprovalError,
+} from "../src/lib/processing-approval.ts";
 import { readSettings, runPublicAudit } from "../src/scripts/audit-route.ts";
 
 const full = AuditRouteInput.parse({
@@ -1130,4 +1135,396 @@ test.each([
     if (previous === undefined) delete process.env[envName];
     else process.env[envName] = previous;
   }
+});
+
+const LEDGER_PROJECT_ID = "11111111-2222-4333-8444-5555555555ab";
+const LEDGER_DB_NOW = new Date("2026-12-14T12:00:00.000Z");
+const ledgerApprovedSettings = {
+  ...approved,
+  project: LEDGER_PROJECT_ID,
+  policy: {
+    ...approved.policy,
+    project: LEDGER_PROJECT_ID,
+    revision: "7",
+  },
+};
+
+function ledgerApprovedRow(overrides: Partial<LedgerPolicyRow> = {}): LedgerPolicyRow {
+  return {
+    in_recovery: false,
+    db_now: LEDGER_DB_NOW,
+    project_id: LEDGER_PROJECT_ID,
+    revision: 7,
+    status: "approved",
+    profile: "approved-cloud",
+    allowed_destinations: ["codex", "gemini"],
+    allowed_seats: ["current"],
+    permitted_scope: { material: "public" },
+    consent_reference: "gdrive://consent-public-audit",
+    approved_by_actor_id: "tm_lead_01",
+    approved_by_linear_user_id: "lin_user_01",
+    revoked_by_actor_id: null,
+    revoked_by_linear_user_id: null,
+    revocation_reason: null,
+    effective_at: new Date("2026-12-14T11:00:00.000Z"),
+    expires_at: new Date("2026-12-14T14:00:00.000Z"),
+    revoked_at: null,
+    created_at: new Date("2026-12-14T10:55:00.000Z"),
+    ...overrides,
+  };
+}
+
+test("ledger-backed runPublicAudit re-reads authoritative ledger at plan, pre-stage, and beforeSend", async () => {
+  let ledgerReads = 0;
+  const models: string[] = [];
+  const result = await runPublicAudit(
+    LEDGER_PROJECT_ID,
+    "7",
+    async () => ledgerApprovedSettings,
+    async () => "fixture",
+    async (_provider, model, _prompt, beforeSend) => {
+      await beforeSend();
+      models.push(model);
+      return "ledger-report";
+    },
+    verifiedAccount(),
+    Date.now,
+    {
+      requireLedger: true,
+      ledgerQuery: async (projectId) => {
+        expect(projectId).toBe(LEDGER_PROJECT_ID);
+        ledgerReads++;
+        return ledgerApprovedRow();
+      },
+    },
+  );
+  // 1 initial plan + 3 stages * (1 send revalidate + 1 beforeSend revalidate) = 7 reads.
+  expect(ledgerReads).toBe(7);
+  expect(models).toEqual(["gpt-6.3-astra", "gemini-4-neon-high", "gpt-6.3-astra"]);
+  expect(result.report).toBe("ledger-report");
+});
+
+test("ledger-backed runPublicAudit fails closed on non-UUID project, missing DSN, replica, and non-cloud profile", async () => {
+  const expectApprovalFailure = async (
+    projectId: string,
+    expectedRevision: string,
+    ledgerOptions: Parameters<typeof runPublicAudit>[7],
+    expectedCode: ProcessingApprovalError["code"],
+  ) => {
+    let touched = false;
+    const touch = async () => {
+      touched = true;
+      return "fixture";
+    };
+    let caught: unknown;
+    try {
+      await runPublicAudit(
+        projectId,
+        expectedRevision,
+        async () => ({
+          ...ledgerApprovedSettings,
+          project: projectId,
+          policy: {
+            ...ledgerApprovedSettings.policy,
+            project: projectId,
+            revision: expectedRevision,
+          },
+        }),
+        touch,
+        touch,
+        async (provider, key) => {
+          touched = true;
+          return verifiedAccount()(provider, key);
+        },
+        Date.now,
+        ledgerOptions,
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProcessingApprovalError);
+    expect((caught as ProcessingApprovalError).code).toBe(expectedCode);
+    expect(touched).toBe(false);
+  };
+
+  await expectApprovalFailure(
+    "demo",
+    "7",
+    { requireLedger: true, ledgerQuery: async () => ledgerApprovedRow() },
+    "invalid_project_id",
+  );
+  await expectApprovalFailure(
+    LEDGER_PROJECT_ID,
+    "7",
+    { requireLedger: true, env: {} },
+    "database_unavailable",
+  );
+  await expectApprovalFailure(
+    "demo",
+    "7",
+    { env: { [DARKROOM_PG_CONN_STRING_ENV]: "postgres://u:secret@127.0.0.1:1/db" } },
+    "invalid_project_id",
+  );
+  await expectApprovalFailure(
+    LEDGER_PROJECT_ID,
+    "7",
+    { ledgerQuery: async () => ledgerApprovedRow({ in_recovery: true }) },
+    "replica_read_rejected",
+  );
+  await expectApprovalFailure(
+    LEDGER_PROJECT_ID,
+    "7",
+    { ledgerQuery: async () => ledgerApprovedRow({ profile: "restricted" }) },
+    "profile_mismatch",
+  );
+});
+
+test("ledger mid-run revocation, revision drift, expiry, replica, or outage halts subsequent provider spawns", async () => {
+  const transitions: readonly [LedgerPolicyRow | null, ProcessingApprovalError["code"]][] = [
+    [
+      ledgerApprovedRow({
+        revision: 8,
+        status: "revoked",
+        profile: "ai-disabled",
+        allowed_destinations: [],
+        allowed_seats: [],
+        permitted_scope: {},
+        consent_reference: null,
+        approved_by_actor_id: null,
+        approved_by_linear_user_id: null,
+        revoked_by_actor_id: "tm_lead_01",
+        revocation_reason: "revoked mid-run",
+        effective_at: null,
+        expires_at: null,
+        revoked_at: LEDGER_DB_NOW,
+      }),
+      "revoked",
+    ],
+    [ledgerApprovedRow({ revision: 8 }), "revision_mismatch"],
+    [ledgerApprovedRow({ db_now: new Date("2026-12-14T14:00:00.000Z") }), "expired"],
+    [ledgerApprovedRow({ in_recovery: true }), "replica_read_rejected"],
+    [null, "database_unavailable"],
+  ];
+
+  for (const [midRunRow, expectedCode] of transitions) {
+    let spawns = 0;
+    let caught: unknown;
+    try {
+      await runPublicAudit(
+        LEDGER_PROJECT_ID,
+        "7",
+        async () => ledgerApprovedSettings,
+        async () => "fixture",
+        async (_provider, _model, _prompt, beforeSend) => {
+          await beforeSend();
+          spawns++;
+          return "stage-output";
+        },
+        verifiedAccount(),
+        Date.now,
+        {
+          requireLedger: true,
+          ledgerQuery: async () => (spawns >= 1 ? midRunRow : ledgerApprovedRow()),
+        },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProcessingApprovalError);
+    expect((caught as ProcessingApprovalError).code).toBe(expectedCode);
+    expect(spawns).toBe(1);
+  }
+});
+
+test("ledger revocation right before beforeSend aborts before the provider spawns", async () => {
+  let reads = 0;
+  let spawns = 0;
+  let caught: unknown;
+  try {
+    await runPublicAudit(
+      LEDGER_PROJECT_ID,
+      "7",
+      async () => ledgerApprovedSettings,
+      async () => "fixture",
+      async (_provider, _model, _prompt, beforeSend) => {
+        await beforeSend();
+        spawns++;
+        return "unreachable";
+      },
+      verifiedAccount(),
+      Date.now,
+      {
+        requireLedger: true,
+        ledgerQuery: async () => {
+          reads++;
+          // Read 1: initial plan(); Read 2: send() revalidate; Read 3: beforeSend() right before spawn.
+          if (reads >= 3) {
+            return ledgerApprovedRow({
+              revision: 8,
+              status: "revoked",
+              profile: "ai-disabled",
+              allowed_destinations: [],
+              allowed_seats: [],
+              permitted_scope: {},
+              consent_reference: null,
+              approved_by_actor_id: null,
+              approved_by_linear_user_id: null,
+              revoked_by_actor_id: "tm_lead_01",
+              revocation_reason: "revoked before spawn",
+              effective_at: null,
+              expires_at: null,
+              revoked_at: LEDGER_DB_NOW,
+            });
+          }
+          return ledgerApprovedRow();
+        },
+      },
+    );
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ProcessingApprovalError);
+  expect((caught as ProcessingApprovalError).code).toBe("revoked");
+  expect(spawns).toBe(0);
+});
+
+test("ledger-backed runPublicAudit rejects approvals whose allowed_destinations or allowed_seats omit the target provider", async () => {
+  for (const [override, expectedCode] of [
+    [{ allowed_destinations: ["codex"] }, "destination_not_allowed"],
+    [{ allowed_destinations: ["codex:gpt-6.2-sol", "gemini"] }, "destination_not_allowed"],
+    [{ allowed_seats: ["other-seat"] }, "seat_not_allowed"],
+  ] as const) {
+    let touched = false;
+    const touch = async () => {
+      touched = true;
+      return "fixture";
+    };
+    let caught: unknown;
+    try {
+      await runPublicAudit(
+        LEDGER_PROJECT_ID,
+        "7",
+        async () => ledgerApprovedSettings,
+        touch,
+        touch,
+        async (provider, key) => {
+          touched = true;
+          return verifiedAccount()(provider, key);
+        },
+        Date.now,
+        {
+          requireLedger: true,
+          ledgerQuery: async () => ledgerApprovedRow(override),
+        },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProcessingApprovalError);
+    expect((caught as ProcessingApprovalError).code).toBe(expectedCode);
+    expect(touched).toBe(false);
+  }
+
+  // Per-stage check also blocks stage 2 when destination grants narrow mid-run.
+  let spawns = 0;
+  let caught: unknown;
+  try {
+    await runPublicAudit(
+      LEDGER_PROJECT_ID,
+      "7",
+      async () => ledgerApprovedSettings,
+      async () => "fixture",
+      async (_provider, _model, _prompt, beforeSend) => {
+        await beforeSend();
+        spawns++;
+        return "stage-output";
+      },
+      verifiedAccount(),
+      Date.now,
+      {
+        requireLedger: true,
+        ledgerQuery: async () =>
+          spawns >= 1
+            ? ledgerApprovedRow({ allowed_destinations: ["codex"] })
+            : ledgerApprovedRow(),
+      },
+    );
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ProcessingApprovalError);
+  expect((caught as ProcessingApprovalError).code).toBe("destination_not_allowed");
+  expect(spawns).toBe(1);
+});
+
+test("empty or case-variant DARKROOM_PG_CONN_STRING fails closed instead of falling back to offline mode", async () => {
+  for (const env of [
+    { [DARKROOM_PG_CONN_STRING_ENV]: "" },
+    { [DARKROOM_PG_CONN_STRING_ENV]: "   " },
+    { darkroom_pg_conn_string: "" },
+    { darkroom_pg_conn_string: "   " },
+  ]) {
+    let touched = false;
+    const touch = async () => {
+      touched = true;
+      return "fixture";
+    };
+    let caught: unknown;
+    try {
+      await runPublicAudit(
+        LEDGER_PROJECT_ID,
+        "7",
+        async () => ledgerApprovedSettings,
+        touch,
+        touch,
+        verifiedAccount(),
+        Date.now,
+        { env },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProcessingApprovalError);
+    expect((caught as ProcessingApprovalError).code).toBe("database_unavailable");
+    expect(touched).toBe(false);
+  }
+});
+
+test("CLI --run-public --require-ledger enforces ledger check and rejects bad flags", async () => {
+  const [missingDsnCode, missingDsnOut, missingDsnErr] = await preview("", [
+    "--run-public",
+    "--require-ledger",
+    LEDGER_PROJECT_ID,
+    "7",
+  ]);
+  expect(missingDsnCode).toBe(1);
+  expect(missingDsnOut).toBe("");
+  expect(missingDsnErr).toContain("Authoritative approval ledger is unavailable");
+
+  const [badProjectCode, badProjectOut, badProjectErr] = await preview("", [
+    "--run-public",
+    "demo",
+    "7",
+    "--require-ledger",
+  ]);
+  expect(badProjectCode).toBe(1);
+  expect(badProjectOut).toBe("");
+  expect(badProjectErr).toContain("canonical lowercase Linear project UUID");
+
+  const [dupFlagCode] = await preview("", [
+    "--run-public",
+    "--require-ledger",
+    "--require-ledger",
+    LEDGER_PROJECT_ID,
+    "7",
+  ]);
+  expect(dupFlagCode).toBe(1);
+
+  const [unknownFlagCode] = await preview("", [
+    "--run-public",
+    "--unknown-flag",
+    LEDGER_PROJECT_ID,
+    "7",
+  ]);
+  expect(unknownFlagCode).toBe(1);
 });

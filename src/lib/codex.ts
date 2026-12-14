@@ -19,6 +19,7 @@ import {
   independentReviewEnv,
   settlesWithin,
   stopTimedOutProvider,
+  stripSensitiveEnv,
 } from "./process-tree.ts";
 import { redactSecrets } from "./redact.ts";
 
@@ -155,6 +156,7 @@ export async function checkCodexAvailability(): Promise<LiveAvailability> {
   if (!hasCommand("codex")) return "not-installed";
   try {
     const proc = Bun.spawn(["codex", "login", "status"], {
+      env: stripSensitiveEnv(),
       stdout: "ignore",
       stderr: "pipe",
       timeout: LOGIN_STATUS_TIMEOUT_MS,
@@ -446,7 +448,7 @@ export async function runCodexExec(opts: CodexRunOptions): Promise<CodexRunResul
       ],
       {
         cwd: opts.cwd,
-        env: opts.independentRoute ? independentReviewEnv() : undefined,
+        env: opts.independentRoute ? independentReviewEnv() : stripSensitiveEnv(),
         stdin: new Blob([opts.prompt]),
         stdout: "pipe",
         stderr: "pipe",
