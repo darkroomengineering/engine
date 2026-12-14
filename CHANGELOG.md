@@ -4,6 +4,11 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.1.3] — 2026-12-14
+
+- Audit routing reads Darkroom OS's authoritative PostgreSQL approval ledger (`project_processing_approvals` via `DARKROOM_PG_CONN_STRING`) with uncached primary-only `REPEATABLE READ, READ ONLY` queries (`NOT pg_is_in_recovery()`), evaluating effective and expiry windows against PostgreSQL `clock_timestamp()`, enforcing mandatory TLS on non-loopback hosts, and stripping `DARKROOM_PG_CONN_STRING` across all provider and account-probe child spawns.
+- Private client audits (`audit-route.ts --run-private <project-uuid> <revision>`) require an active `restricted` approval in PostgreSQL with non-empty `allowed_destinations` and `allowed_seats` matching every selected stage, matching `~/.engine/private-audit.json`, verified provider account identity, and uncached revalidation before every provider launch. Public audits accept `--require-ledger` and enforce the ledger automatically whenever `DARKROOM_PG_CONN_STRING` is present.
+
 ## [17.1.2] — 2026-12-13
 
 - Public audits (`--run-public`) verify per-user provider account identity before reading evidence and before every launch across Claude (`claude auth status --json`), Codex (`codex app-server` `account/read`, bypassing `codex-verdict.json`), and Antigravity (`agy login --status`), using ephemeral per-run HMAC fingerprints that never export account identifiers. Unprovable CLIs stop `--run-public` with a clear limitation message while keeping `--preview-public` and `--explain` offline and named seats `preview-only`.
