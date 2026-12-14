@@ -5,12 +5,7 @@
 // cached-file read and nothing else. Fail-open: any error → silent success.
 
 import { emitHookSpecificOutput, readHookInput, runHook } from "../lib/hook-runtime.ts";
-import {
-  computeBand,
-  EXHAUSTED_THRESHOLD,
-  readRateLimitsCache,
-  resolveRateLimits,
-} from "../lib/quota.ts";
+import { computeBand, readRateLimitsCache, resolveRateLimits } from "../lib/quota.ts";
 
 function formatPct(pct: number): string {
   return `${Math.round(pct)}%`;
@@ -39,11 +34,7 @@ async function main(): Promise<void> {
   if (sevenDayPct !== undefined) parts.push(`${formatPct(sevenDayPct)} (weekly)`);
   const usage = parts.join(" / ");
 
-  const exhausted =
-    (sevenDayPct !== undefined && sevenDayPct >= EXHAUSTED_THRESHOLD) ||
-    (fiveHourPct !== undefined && fiveHourPct >= EXHAUSTED_THRESHOLD);
-
-  if (exhausted) {
+  if (band === "exhausted") {
     emitHookSpecificOutput("PreModelSwitch", {
       decision: "ask",
       reason: `Usage at ${usage}. Fable draws the pool at ~2x the Opus rate and is capped at 50% of the weekly limit; past that it bills extra-usage credits. Switch anyway?`,
