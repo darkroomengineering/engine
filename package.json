@@ -42,6 +42,7 @@
 		"new-note": "bun src/scripts/new-note.ts",
 		"proof": "bun src/scripts/proof.ts",
 		"blueprints": "bun src/scripts/blueprints.ts",
+		"failure-packet": "bun src/scripts/failure-packet.ts",
 		"drive": "bun src/scripts/drive.ts",
 		"process-lease": "bun --no-env-file src/scripts/process-lease.ts",
 		"review-batch": "bun src/scripts/review-batch.ts",

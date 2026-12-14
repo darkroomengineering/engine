@@ -9,6 +9,12 @@
 //
 // Pure detection/formatting (unit-tested) + the subprocess runner.
 
+import {
+  buildFailurePacket,
+  collectGitFailureContext,
+  type FailurePacket,
+  type GitFailureContext,
+} from "./failure-packet.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
 export type GateName = "typecheck" | "test" | "lint";
@@ -20,6 +26,17 @@ export interface GateResult {
   gate: ProbeName;
   status: "pass" | "fail" | "skip";
   detail?: string;
+  exitCode?: number;
+  failurePacket?: FailurePacket;
+}
+
+export interface RunGateOptions {
+  collectFailurePacket?: boolean;
+  attempt?: number;
+  maxAttempts?: number;
+  outputByteCap?: number;
+  diffByteCap?: number;
+  gitContext?: GitFailureContext;
 }
 
 // Each gate maps to the package.json script it runs.
@@ -90,12 +107,26 @@ export function tailOutput(text: string, maxLines = 12): string {
   return lines.slice(-maxLines).join("\n");
 }
 
+/** Extract packaged FailurePackets from non-advisory failing gates. */
+export function extractFailurePackets(results: readonly GateResult[]): FailurePacket[] {
+  return results
+    .filter(
+      (r): r is GateResult & { failurePacket: FailurePacket } =>
+        !isAdvisory(r.gate) && r.status === "fail" && r.failurePacket !== undefined,
+    )
+    .map((r) => r.failurePacket);
+}
+
 /** Run one gate via `bun run <script>`; pass iff exit 0. Captures stdout+stderr
  *  (same as runReactDoctor/runDeslop) so a failing gate carries a `detail` tail
  *  of its output instead of a bare pass/fail — formatReport only prints
  *  `detail` when set, so a red verdict was otherwise undiagnosable without a
  *  separate manual re-run of the failing script. */
-export async function runGate(gate: GateName, cwd: string): Promise<GateResult> {
+export async function runGate(
+  gate: GateName,
+  cwd: string,
+  options: RunGateOptions = {},
+): Promise<GateResult> {
   const proc = Bun.spawn(["bun", "run", GATE_SCRIPTS[gate]], {
     cwd,
     env: scrubProjectSubprocessEnv(),
@@ -108,15 +139,60 @@ export async function runGate(gate: GateName, cwd: string): Promise<GateResult> 
     proc.exited,
   ]);
   if (exit === 0) return { gate, status: "pass" };
-  return { gate, status: "fail", detail: tailOutput(`${stdout}\n${stderr}`) };
+
+  let failurePacket: FailurePacket | undefined;
+  if (options.collectFailurePacket) {
+    const gitContext =
+      options.gitContext ??
+      (await collectGitFailureContext(cwd, { diffByteCap: options.diffByteCap }));
+    failurePacket = buildFailurePacket({
+      command: `bun run ${GATE_SCRIPTS[gate]}`,
+      checkName: gate,
+      source: "proof-of-work",
+      exitCode: exit,
+      stdout,
+      stderr,
+      affectedFiles: gitContext.affectedFiles,
+      diff: gitContext.diffHunk,
+      attempt: options.attempt,
+      maxAttempts: options.maxAttempts,
+      outputByteCap: options.outputByteCap,
+      diffByteCap: options.diffByteCap,
+    });
+  }
+
+  return {
+    gate,
+    status: "fail",
+    detail: tailOutput(`${stdout}\n${stderr}`),
+    exitCode: exit,
+    ...(failurePacket ? { failurePacket } : {}),
+  };
 }
 
 /** Run gates sequentially — tsc / the test runner are CPU-heavy, so parallel
  *  execution would just thrash. Cheapest-failure-first ordering surfaces the
  *  fastest signal first. */
-export async function runGates(gates: GateName[], cwd: string): Promise<GateResult[]> {
+export async function runGates(
+  gates: GateName[],
+  cwd: string,
+  options: RunGateOptions = {},
+): Promise<GateResult[]> {
   const results: GateResult[] = [];
-  for (const g of gates) results.push(await runGate(g, cwd));
+  let cachedGitContext = options.gitContext;
+  for (const g of gates) {
+    const result = await runGate(g, cwd, {
+      ...options,
+      ...(cachedGitContext ? { gitContext: cachedGitContext } : {}),
+    });
+    if (options.collectFailurePacket && !cachedGitContext && result.failurePacket) {
+      cachedGitContext = {
+        affectedFiles: result.failurePacket.affectedFiles,
+        diffHunk: result.failurePacket.diffHunk,
+      };
+    }
+    results.push(result);
+  }
   return results;
 }
 

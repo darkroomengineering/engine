@@ -26,6 +26,14 @@ This is the portable installed runner — it works in any repo. (`bun run proof`
 - exit 0 → `review-ready ✓`
 - exit 1 → `NOT review-ready ✗` — fix the failing gate before a human looks
 
+### Bounded self-correction loop
+
+When iterating on a red gate, pass `--failure-packet --state /tmp/proof-loop.json` (plus optional `--max-attempts N`, default `2`, or `--json`) to package each failed gate into a secret-redacted, byte-capped failure packet with a deterministic signature:
+
+- `continue` → apply one targeted fix from the packet and re-run the gate.
+- `change_approach` → the same failure signature repeated; stop retrying that premise, test the premise directly, and switch approach before spending the next attempt.
+- `escalate` → the retry cap was reached or the same premise persisted; stop autonomous retries and hand back the emitted escalation summary to the human gate.
+
 Projects can opt into **advisory** probes by depending on the tool — the gate then runs the project's pinned binary: **react-doctor** (React render/quality score, telemetry off) and/or **deslop** (framework-agnostic cross-file dead-code count). Advisory results are reported but never flip the verdict — deterministic signals alongside the hard gates, not blockers. Silent for projects that don't depend on them.
 
 In a Nulla repo (`AGENTS.md` names Nulla), follow Nulla's `README.md` and run the repo's own zero-framework build, typecheck, lint, and test commands; skip `react-doctor` and framework-specific checks.

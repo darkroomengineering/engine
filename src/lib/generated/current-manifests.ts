@@ -260,6 +260,25 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
       removed: [],
     },
   },
+  {
+    version: 81,
+    full: {
+      added: [
+        "src/lib/failure-packet.ts",
+        "src/schemas/failure-packet.ts",
+        "src/scripts/failure-packet.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: [
+        "src/lib/failure-packet.ts",
+        "src/schemas/failure-packet.ts",
+        "src/scripts/failure-packet.ts",
+      ],
+      removed: [],
+    },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -368,6 +387,15 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   {
     version: 64,
     added: ["src/lib/blueprints.ts", "src/schemas/blueprint.ts", "src/scripts/blueprints.ts"],
+    removed: [],
+  },
+  {
+    version: 65,
+    added: [
+      "src/lib/failure-packet.ts",
+      "src/schemas/failure-packet.ts",
+      "src/scripts/failure-packet.ts",
+    ],
     removed: [],
   },
 ];

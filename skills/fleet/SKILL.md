@@ -81,7 +81,7 @@ bun --no-env-file "$HOME/.local/share/fleet/bin/fleet-box.ts" down <id>
 
 - Lead with `READY FOR REVIEW` (exit 0) or `NOT READY` (exit 2) from the harness, not the planner's own verdict.
 - Report the branch, final check command and result, any weakened tests, cost, and reported screenshots.
-- On `NOT READY`, state why (failing check, weakened tests, no commits, or `MISSING`/`BLOCKED` items) and offer to finish the gap in-session or rerun with a narrower ticket.
+- On `NOT READY`, package the failing check output with Engine's `failure-packet` helper (`src/scripts/failure-packet.ts`, `--source fleet --state <path> --max-attempts 2`) to produce a redacted, byte-capped failure packet and enforce the bounded self-correction loop (`continue` / `change_approach` / `escalate`). On `escalate` (exit 2), stop autonomous reruns and present the escalation summary alongside the option to finish the gap in-session or rerun with a narrower ticket.
 
 ## What this skill does NOT do
 

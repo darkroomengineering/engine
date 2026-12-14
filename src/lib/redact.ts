@@ -30,9 +30,12 @@
 export const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]{10,}/;
 export const PRIVATE_KEY_HEADER = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/;
 const SLACK_TOKENS = new RegExp(SLACK_TOKEN, "g");
+const PRIVATE_KEY_BLOCK =
+  /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g;
 
 export function redactSecrets(text: string): string {
   return text
+    .replace(PRIVATE_KEY_BLOCK, "[redacted private key]")
     .replace(/sk-[A-Za-z0-9_-]{10,}/g, "sk-[redacted]")
     .replace(/gh[posur]_[A-Za-z0-9]{10,}/g, "[redacted]") // classic GitHub PAT prefixes
     .replace(/github_pat_[A-Za-z0-9_]{20,}/g, "[redacted]") // fine-grained GitHub PAT
