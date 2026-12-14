@@ -3,9 +3,23 @@
 
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
+import { terminalText } from "../src/lib/colors.ts";
 import { printHelp } from "../src/lib/install-cmds.ts";
 import { cmdDryRun } from "../src/lib/install-display.ts";
 import { parseArgs } from "../src/setup.ts";
+
+describe("installer presentation", () => {
+  test("narrow guidance keeps its indent and leaves long paths intact", () => {
+    const text = "Review the files before continuing with this installation.";
+    const lines = terminalText(text, 4, 28).split("\n");
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines.every((line) => line.startsWith("    ") && line.length <= 28)).toBe(true);
+    expect(lines.map((line) => line.trim()).join(" ")).toBe(text);
+    const path = "~/.claude/personal-overrides.json";
+    expect(terminalText(path, 2, 28)).toBe(`  ${path}`);
+    expect(terminalText(text, 2, 0)).toBe(`  ${text}`);
+  });
+});
 
 describe("parseArgs", () => {
   test("defaults — empty argv", () => {
@@ -114,6 +128,10 @@ describe("parseArgs", () => {
     expect(output).toContain("bun src/setup.ts [flags]  (advanced/direct invocation)");
     expect(output).toContain("bash setup.sh --rollback");
     expect(output).toContain("pwsh -File setup.ps1 --rollback");
+    expect(output.indexOf("--dry-run")).toBeLessThan(output.indexOf("--fresh"));
+    expect(output.replace(/\s+/g, " ")).toContain(
+      "Rollback and uninstall cannot run with --dry-run.",
+    );
     for (const flag of [
       "--target",
       "--source",

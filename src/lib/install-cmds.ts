@@ -18,7 +18,7 @@ import {
   type StagedClaudeOwnership,
   validateStagedRestore,
 } from "./claude-rollback-validation.ts";
-import { error, info, success } from "./colors.ts";
+import { error, heading, info, success, terminalText } from "./colors.ts";
 import {
   type ClaudeBackupSnapshot,
   claudeBackupScheduleSidecar,
@@ -35,52 +35,74 @@ import {
 
 export { isUnsafeTarEntry, restoreUnitsFromArchive } from "./claude-rollback-validation.ts";
 export function printHelp(version: string): void {
-  console.log(`Engine installer v${version}
+  heading(`Engine installer v${version}`);
+  console.log("");
+  console.log("Usage: bash setup.sh [flags]");
+  console.log("       pwsh -File setup.ps1 [flags]");
+  console.log("       bun src/setup.ts [flags]  (advanced/direct invocation)");
 
-Usage: bash setup.sh [flags]
-       pwsh -File setup.ps1 [flags]
-       bun src/setup.ts [flags]  (advanced/direct invocation)
+  function option(flag: string, description: string) {
+    console.log(`  ${flag}`);
+    console.log(terminalText(description, 4));
+  }
 
-Flags:
-  --target=auto|claude|codex|antigravity|both|claude-antigravity|all
-                     Auto detects Codex and Antigravity. Both selects Claude
-                     and Codex. Claude-antigravity selects Claude and
-                     Antigravity. All selects all three.
-  --source=<dir>     Source repo path (default: parent of setup.ts).
-  --rollback[=TS]    Restore newest backup, or one matching timestamp TS.
-  --uninstall        Remove Engine-managed files for the selected target.
-  --dry-run          Print planned actions; do not touch disk.
-  --light            Install the minimal profile for each selected product:
-                       • Claude: statusLine + share-learning only
-                       • Codex: managed AGENTS instructions + runtime source
-                       • no Codex plugin, native role agents, or command rule
-                     Antigravity always installs its full package.
-                     Re-run without --light to upgrade Claude or Codex to full.
-  --fresh            Reinstall as if from scratch: removes settings.json,
-                     prior-install state, and the repo's local approvals
-                     (.claude/settings.local.json), then installs the full
-                     baseline. Login, history, and memory untouched. Recover
-                     via --rollback.
-  --accept-overrides Apply ~/.claude/personal-overrides.json when its safety-net
-                     allow list or dropped rules differ from the last install,
-                     without asking. Without it a terminal asks first and a
-                     non-interactive run stops.
-  --status           Report install health for the selected target(s).
-  --auto-update=on|off  Enable/disable the daily 10am auto-update job
-                     (macOS only). Asked once on first interactive install
-                     and remembered; this flag overrides the decision
-                     anytime, interactively or not.
-  --interactive      Prompt on settings.json conflicts (scalar overrides, team
-                     additions to allow/ask rules, new hook groups). Also opt in
-                     via CC_INTERACTIVE=1.
-  --migrate-only     Claude-only settings.json merger + version sentinel.
-                     Combined targets apply the migration to Claude Code.
-  --help, -h         Show this message.
+  console.log("");
+  heading("Inspect first");
+  option("--dry-run", "Preview the install without writing files.");
+  option("--status", "Check installed versions and settings.");
+  option("--help, -h", "Show this guide.");
 
-Rollback examples:
-  bash setup.sh --rollback
-  bash setup.sh --rollback=2026-04-20T10-00-00Z
-  pwsh -File setup.ps1 --rollback`);
+  console.log("");
+  heading("Choose products and profile");
+  option(
+    "--target=<name>",
+    "Choose claude, codex or antigravity. Use both for Claude and Codex, claude-antigravity for Claude and Antigravity, or all for all three.",
+  );
+  console.log(
+    terminalText("The default, auto, selects Claude and checks for Codex and Antigravity.", 4),
+  );
+  option(
+    "--light",
+    "Claude gets the status line and share-learning. Codex gets managed instructions and runtime source without the plugin, agents or command rule. Antigravity always gets the full package.",
+  );
+  console.log(terminalText("Run setup again without --light to upgrade to full.", 4));
+  option("--source=<dir>", "Use a local checkout. Defaults to the parent of src/.");
+
+  console.log("");
+  heading("Configure Claude Code");
+  option(
+    "--interactive",
+    "Review settings conflicts, permission additions and new hook groups. CC_INTERACTIVE=1 also enables prompts.",
+  );
+  option(
+    "--accept-overrides",
+    "Apply changed safety rules in ~/.claude/personal-overrides.json without asking. Otherwise setup asks in a terminal or stops in a script.",
+  );
+  option(
+    "--auto-update=on|off",
+    "Change the saved choice for daily updates at 10 am local time on macOS. Setup asks once in a terminal.",
+  );
+  option(
+    "--migrate-only",
+    "Merge settings.json and update the version record for Claude only, even with a combined target.",
+  );
+
+  console.log("");
+  heading("Reset, restore or remove");
+  option(
+    "--fresh",
+    "Remove Claude settings.json, prior install state and local approvals (.claude/settings.local.json) before reinstalling. Keeps login, history and memory. Recover with --rollback.",
+  );
+  option("--rollback[=ID]", "Restore the latest eligible backup or specify its ID.");
+  option("--uninstall", "Remove managed files and keep backups.");
+  console.log("");
+  console.log(
+    terminalText("Choose the target carefully. Rollback and uninstall cannot run with --dry-run."),
+  );
+  console.log(`
+bash setup.sh --rollback
+bash setup.sh --rollback=20260819120000
+pwsh -File setup.ps1 --rollback`);
 }
 
 export interface PreparedClaudeRollback {

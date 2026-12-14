@@ -77,6 +77,7 @@ import {
 } from "./lib/codex-install.ts";
 import {
   error,
+  heading,
   info,
   palette,
   phase,
@@ -84,6 +85,7 @@ import {
   showBanner,
   startPhases,
   success,
+  terminalText,
   warn,
 } from "./lib/colors.ts";
 import { composeSettings } from "./lib/compose-settings.ts";
@@ -336,10 +338,10 @@ async function normalInstallVersionGuard(target: ResolvedInstallTarget): Promise
 
 async function printCodexStatus(sourceDir: string): Promise<void> {
   const data = await gatherCodexStatus({ sourceDir });
-  console.log("Codex:");
+  heading("Codex:");
   console.log(`  version: ${data.installedVersion ?? "not installed"}`);
   console.log(`  packaged version: ${data.packagedVersion ?? "unknown"}`);
-  if (data.versionWarning) console.log(`  warning: ${data.versionWarning}`);
+  if (data.versionWarning) console.log(terminalText(`warning: ${data.versionWarning}`, 2));
   console.log(`  profile: ${data.installedProfile ?? "unknown"}`);
   console.log(`  managed instructions: ${data.instructionBlockPresent ? "present" : "missing"}`);
   console.log(
@@ -352,7 +354,7 @@ async function printCodexStatus(sourceDir: string): Promise<void> {
 
 async function printAntigravityStatus(): Promise<void> {
   const release = await readAntigravityRelease();
-  console.log("Antigravity:");
+  heading("Antigravity:");
   console.log(`  version: ${release?.version ?? "not installed"}`);
   if (release)
     console.log(`  mode: ${release.files[PLUGIN_PATH] ? "plugin" : "global configuration"}`);
@@ -367,6 +369,7 @@ async function main(): Promise<number> {
   }
   if (args.errors.length > 0) {
     for (const message of args.errors) error(message);
+    console.error("Use --help to review setup options.");
     return 1;
   }
   let target = await resolveInstallTarget(args.target);
@@ -380,14 +383,17 @@ async function main(): Promise<number> {
   }
   if (args.status) {
     if (includesTarget(target, "claude")) {
-      if (isCombinedTarget(target)) console.log("Claude:");
+      if (isCombinedTarget(target)) heading("Claude:");
       await cmdStatus(args.sourceDir);
     }
     if (includesTarget(target, "codex")) {
       if (isCombinedTarget(target)) console.log("");
       await printCodexStatus(args.sourceDir);
     }
-    if (includesTarget(target, "antigravity")) await printAntigravityStatus();
+    if (includesTarget(target, "antigravity")) {
+      if (isCombinedTarget(target)) console.log("");
+      await printAntigravityStatus();
+    }
     return 0;
   }
   if (args.rollback !== null) {
@@ -438,17 +444,40 @@ async function main(): Promise<number> {
   }
 
   if (args.dryRun) {
-    if (includesTarget(target, "claude")) await cmdDryRun(args.sourceDir, args.profile, VERSION);
+    if (includesTarget(target, "claude")) {
+      if (args.fresh) {
+        heading("Reset Claude Code (--fresh)");
+        console.log(
+          terminalText(
+            "This would remove settings.json, prior install state and managed MCP entries, and move local approvals to a backup. Omit --fresh to keep your settings.",
+          ),
+        );
+        console.log("");
+      }
+      if (args.migrateOnly) {
+        heading("Claude Code settings migration");
+        console.log(
+          terminalText(
+            "Back up the current installation, merge settings.json and update the version record. Skip the file copy.",
+          ),
+        );
+      } else {
+        await cmdDryRun(args.sourceDir, args.profile, VERSION);
+      }
+    }
     if (includesTarget(target, "codex")) {
       const actions = await dryRunCodex({ sourceDir: args.sourceDir, profile: args.profile });
       if (isCombinedTarget(target)) console.log("");
-      console.log("Codex dry run:");
-      for (const action of actions) console.log(`  - ${action}`);
+      heading("Codex dry run:");
+      for (const action of actions) console.log(terminalText(`- ${action}`, 2));
     }
     if (includesTarget(target, "antigravity")) {
-      console.log("Antigravity dry run:");
+      if (isCombinedTarget(target)) console.log("");
+      heading("Antigravity dry run:");
       for (const action of dryRunAntigravity()) console.log(`  - ${action}`);
     }
+    console.log("");
+    console.log(terminalText("No files written. Review the plan before removing --dry-run."));
     return 0;
   }
 
@@ -904,7 +933,10 @@ async function main(): Promise<number> {
     console.log("");
     await printCodexStatus(args.sourceDir);
   }
-  if (includesTarget(target, "antigravity")) await printAntigravityStatus();
+  if (includesTarget(target, "antigravity")) {
+    console.log("");
+    await printAntigravityStatus();
+  }
 
   // Version delta: surface what just landed (prev → current + per-version
   // titles from CHANGELOG.md). Uses prevInstalledVersion captured BEFORE
