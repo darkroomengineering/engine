@@ -7,7 +7,7 @@ import { $ } from "bun";
 const VERCEL = "vercel@65.15.0";
 const TEAM = "darkroom-engineering";
 const PROJECT = "cc-settings-site";
-const DOMAIN = "cc-settings.darkroom.engineering";
+const DOMAIN = "engine.darkroom.engineering";
 
 const env = {
   ...process.env,

@@ -1,4 +1,4 @@
-# cc-settings bootstrap for Windows - PowerShell mirror of setup.sh.
+# Engine bootstrap for Windows - PowerShell mirror of setup.sh.
 # All install logic lives in src\setup.ts. This file exists to:
 #   1. Handle `irm ... | iex` by cloning the repo if not already on disk.
 #   2. Ensure Bun is installed.
@@ -16,7 +16,7 @@
 #   --fresh           reinstall as if from scratch; see docs\install.md
 #   --accept-overrides  apply changed personal-overrides.json without asking
 #   --rollback[=TS]   restore newest backup (or a timestamp match)
-#   --uninstall       remove cc-settings-managed files from selected target
+#   --uninstall       remove Engine-managed files from selected target
 #   --dry-run         print planned actions only
 #   --status          print installed vs packaged version info
 #   --migrate-only    Claude only; combined targets migrate only Claude

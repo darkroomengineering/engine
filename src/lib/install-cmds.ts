@@ -35,7 +35,7 @@ import {
 
 export { isUnsafeTarEntry, restoreUnitsFromArchive } from "./claude-rollback-validation.ts";
 export function printHelp(version: string): void {
-  console.log(`cc-settings installer v${version}
+  console.log(`Engine installer v${version}
 
 Usage: bash setup.sh [flags]
        pwsh -File setup.ps1 [flags]
@@ -48,7 +48,7 @@ Flags:
                      Antigravity. All selects all three.
   --source=<dir>     Source repo path (default: parent of setup.ts).
   --rollback[=TS]    Restore newest backup, or one matching timestamp TS.
-  --uninstall        Remove cc-settings-managed files for the selected target.
+  --uninstall        Remove Engine-managed files for the selected target.
   --dry-run          Print planned actions; do not touch disk.
   --light            Install the minimal profile for each selected product:
                        • Claude: statusLine + share-learning only
@@ -488,14 +488,14 @@ export async function prepareClaudeRollback(
   if (!scheduleMetadata?.isFile() || scheduleMetadata.isSymbolicLink()) {
     throw new Error(
       "Claude rollback backup has no safe auto-update scheduler metadata. " +
-        "Reinstall cc-settings once before rolling back this legacy backup.",
+        "Reinstall Engine once before rolling back this legacy backup.",
     );
   }
   const stateMetadata = await lstat(stateSidecar).catch(() => null);
   if (!stateMetadata?.isFile() || stateMetadata.isSymbolicLink()) {
     throw new Error(
       "Claude rollback backup has no safe exact ownership-state metadata. " +
-        "Reinstall cc-settings once before rolling back this legacy backup.",
+        "Reinstall Engine once before rolling back this legacy backup.",
     );
   }
   const autoUpdateSnapshot = parseAutoUpdateState(await readFile(scheduleSidecar, "utf8"));

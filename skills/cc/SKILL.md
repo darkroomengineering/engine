@@ -312,7 +312,7 @@ for c in "${CANDIDATES[@]}"; do
   NORMALIZED_ORIGIN=$(printf '%s' "$ORIGIN" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s#^git@github[.]com:#https://github.com/#; s#^ssh://git@github[.]com/#https://github.com/#; s:/+$::; s:[.]git$::')
   [ "$NORMALIZED_ORIGIN" = "https://github.com/darkroomengineering/engine" ] && { CC_REPO="$c"; break; }
 done
-[ -n "$CC_REPO" ] || { echo "No real cc-settings git checkout found. Provide its path."; exit 1; }
+[ -n "$CC_REPO" ] || { echo "No real Engine git checkout found. Provide its path."; exit 1; }
 ```
 
 Fail closed and ask for the real checkout path if none passes. Do not clone or

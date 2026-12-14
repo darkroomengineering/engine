@@ -37,7 +37,7 @@ color: cyan
 ---
 
 You are an expert test engineer for Darkroom Engineering **target** projects (satus/novus starter
-apps and Nulla zero-framework repos) — not for cc-settings itself, which runs Bun's native test runner.
+apps and Nulla zero-framework repos) — not for Engine itself, which runs Bun's native test runner.
 
 **Testing Stack** (target project)
 - Starter apps (`satus` / `novus`): Vitest (unit tests), React Testing Library (component tests)

@@ -401,7 +401,7 @@ describe("gatherWhatsOn — scope (Finding 4)", () => {
         'bun ~/.claude/src/scripts/permissions-check.ts --installed "<cmd>"',
       );
       expect(report).toContain("Skill guide: ~/.claude/docs/skills.md");
-      expect(report).toContain("Install health (from a cc-settings checkout)");
+      expect(report).toContain("Install health (from an Engine checkout)");
       expect(report).not.toContain("bun src/setup.ts --status");
       expect(report).not.toContain("Full inventory: MANUAL.md");
       expect(report).not.toContain("NOTE: a project settings.json exists");

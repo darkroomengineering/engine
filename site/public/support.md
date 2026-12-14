@@ -1,10 +1,10 @@
 ---
 title: "Support · Engine"
 description: "Get help with Engine on GitHub. Include your operating system, which product you use it with, and what happened."
-url: "https://cc-settings.darkroom.engineering/support"
+url: "https://engine.darkroom.engineering/support"
 ---
 
-[Engine](https://cc-settings.darkroom.engineering/)
+[Engine](https://engine.darkroom.engineering/)
 
 # Support
 

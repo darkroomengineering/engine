@@ -152,7 +152,7 @@ async function verifyRuntimeIntegrityBootstrap(): Promise<BootstrapResult> {
 function printRuntimeMismatch(result: BootstrapResult): void {
   say("");
   say(RULE);
-  say("⚠  cc-settings: installed runtime differs from install manifest");
+  say("⚠  Engine: installed runtime differs from install manifest");
   say(RULE);
   say("   Managed scripts or production dependencies changed since setup.sh.");
   if (result.status === "unavailable") {
@@ -169,7 +169,7 @@ function printRuntimeMismatch(result: BootstrapResult): void {
   say("");
   say("   Inspect with:  bun ~/.claude/src/scripts/audit-hooks.ts");
   say("   If legitimate: re-run setup.sh to reinstall and refresh the manifest.");
-  say("   If unknown:    see SECURITY.md in cc-settings repo.");
+  say("   If unknown:    see SECURITY.md in Engine repo.");
   say(RULE);
   say("");
 }
@@ -181,7 +181,7 @@ async function liftedChecksNotice(modules: TrustedModules): Promise<string | nul
   const settings: unknown = JSON.parse(await readFile(join(claudeDir, "settings.json"), "utf8"));
   const lifted = modules.hooksBlock.liftedSafetyNetChecks(settings);
   if (lifted.length === 0) return null;
-  return `ℹ cc-settings: safety-net checks lifted by personal overrides: ${lifted.join(", ")}`;
+  return `ℹ Engine: safety-net checks lifted by personal overrides: ${lifted.join(", ")}`;
 }
 
 // A dropped rule leaves no trace in settings.json, so it is read from the
@@ -202,7 +202,7 @@ async function droppedRulesNotice(): Promise<string | null> {
     ...rules("dropDeny").map((r) => `deny ${JSON.stringify(r)}`),
   ];
   if (dropped.length === 0) return null;
-  return `ℹ cc-settings: permission rules dropped by personal overrides: ${dropped.join(", ")}`;
+  return `ℹ Engine: permission rules dropped by personal overrides: ${dropped.join(", ")}`;
 }
 
 async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
@@ -212,7 +212,7 @@ async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
     // Record written before plugin keys were fingerprinted: hooks are checked,
     // plugins are not until setup rewrites the record.
     if (verify.coverage === "legacy") {
-      say("ℹ cc-settings: plugin keys are not fingerprinted yet — run setup.sh to cover them.");
+      say("ℹ Engine: plugin keys are not fingerprinted yet — run setup.sh to cover them.");
     }
     return;
   }
@@ -221,7 +221,7 @@ async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
   // Print a one-line nudge, no alarm.
   if (verify.status === "missing-fingerprint") {
     say(
-      "ℹ cc-settings: no hooks fingerprint yet — run setup.sh to enable supply-chain integrity check.",
+      "ℹ Engine: no hooks fingerprint yet — run setup.sh to enable supply-chain integrity check.",
     );
     return;
   }
@@ -233,7 +233,7 @@ async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
   say("");
   say(RULE);
   say(
-    `⚠  cc-settings: settings fingerprint mismatch${suspicious ? " — SUSPICIOUS HOOKS DETECTED" : ""}`,
+    `⚠  Engine: settings fingerprint mismatch${suspicious ? " — SUSPICIOUS HOOKS DETECTED" : ""}`,
   );
   say(RULE);
   if (verify.status === "unreadable") {
@@ -263,7 +263,7 @@ async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
   } else {
     say("   If legitimate: re-run setup.sh to refresh the fingerprint.");
   }
-  say("   If unknown:    see SECURITY.md in cc-settings repo.");
+  say("   If unknown:    see SECURITY.md in Engine repo.");
   say(RULE);
   say("");
 }
@@ -286,7 +286,7 @@ async function checkSrcManifest(modules: TrustedModules): Promise<void> {
 
   say("");
   say(RULE);
-  say("⚠  cc-settings: installed src/ content differs from install manifest");
+  say("⚠  Engine: installed src/ content differs from install manifest");
   say(RULE);
   say("   Scripts under ~/.claude/src have changed since the last setup.sh run.");
   if (result.changed.length > 0) {
@@ -302,7 +302,7 @@ async function checkSrcManifest(modules: TrustedModules): Promise<void> {
   say("   Inspect with:  bun ~/.claude/src/scripts/audit-hooks.ts");
   say("   If legitimate (you edited the installed copies): re-run setup.sh");
   say("   to reinstall sources and refresh the manifest.");
-  say("   If unknown:    see SECURITY.md in cc-settings repo.");
+  say("   If unknown:    see SECURITY.md in Engine repo.");
   say(RULE);
   say("");
 }

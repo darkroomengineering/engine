@@ -1,7 +1,7 @@
 # verify-app template
 
 The template for a project's own app verification skill. It lives in the
-project at `.claude/skills/verify-app/SKILL.md`, not in the cc-settings skill
+project at `.claude/skills/verify-app/SKILL.md`, not in the Engine skill
 library. Proof of work uses it for the UI and feature step, and `/dr-init`
 writes one after scaffolding.
 

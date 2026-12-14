@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cc-settings bootstrap — the only bash that remains after Phase 5.
+# Engine bootstrap — the only bash that remains after Phase 5.
 # All install logic lives in src/setup.ts. This file exists to:
 #   1. Handle remote runs (`curl | bash`, `bash <(curl ...)`, or a lone
 #      downloaded setup.sh) by cloning the repo first.
@@ -19,7 +19,7 @@
 #   --fresh           reinstall as if from scratch; see docs/install.md
 #   --accept-overrides  apply changed personal-overrides.json without asking
 #   --rollback[=TS]   restore newest backup (or a timestamp match)
-#   --uninstall       remove cc-settings-managed files from selected target
+#   --uninstall       remove Engine-managed files from selected target
 #   --dry-run         print planned actions only
 #   --status          print installed vs packaged version info
 #   --auto-update=on|off  enable/disable the daily 10am auto-update job
