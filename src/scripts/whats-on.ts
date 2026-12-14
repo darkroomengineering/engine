@@ -464,7 +464,7 @@ export function formatWhatsOn(data: WhatsOnData): string {
     `  ${data.hooks.groupCount} group(s) across ${data.hooks.eventCount} event(s) registered.`,
   );
   if (data.hooks.scripts.length === 0) {
-    lines.push("  no cc-settings-managed hook scripts referenced.");
+    lines.push("  no Engine-managed hook scripts referenced.");
   } else {
     for (const s of data.hooks.scripts) {
       const eventsLabel = s.events.join(", ");
@@ -493,7 +493,7 @@ export function formatWhatsOn(data: WhatsOnData): string {
 
   // 6. FOOTER
   lines.push("Skill guide: ~/.claude/docs/skills.md");
-  lines.push("Install health (from a cc-settings checkout): `bash setup.sh --status`");
+  lines.push("Install health (from an Engine checkout): `bash setup.sh --status`");
 
   return lines.join("\n");
 }

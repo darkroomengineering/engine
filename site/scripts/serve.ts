@@ -25,4 +25,4 @@ const server = Bun.serve({
   routes,
   fetch: () => new Response(Bun.file(join(root, "404.html")), { status: 404 }),
 });
-console.log(`Engine preview at http://cc-settings.localhost:${server.port}/`);
+console.log(`Engine preview at http://engine.localhost:${server.port}/`);

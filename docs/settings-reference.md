@@ -617,7 +617,7 @@ Control Claude-drafted feedback via the `SendFeedback` tool (v2.1.247). `"notify
 
 ### `promptCacheTtl` / `subagentPromptCacheTtl`
 
-Prompt-cache lifetime per scope (v2.1.242): `"5m"` or `"1h"`. `promptCacheTtl` covers the main conversation and its inline helpers; `subagentPromptCacheTtl` covers subagents, workflows, compaction, and other background requests. Engine sets `1h` / `5m`: the main conversation stays warm across breaks while fan-outs skip the higher 1h cache-write rate. This replaced the blanket `ENABLE_PROMPT_CACHING_1H` env var in cc-settings v15.2.0.
+Prompt-cache lifetime per scope (v2.1.242): `"5m"` or `"1h"`. `promptCacheTtl` covers the main conversation and its inline helpers; `subagentPromptCacheTtl` covers subagents, workflows, compaction, and other background requests. Engine sets `1h` / `5m`: the main conversation stays warm across breaks while fan-outs skip the higher 1h cache-write rate. This replaced the blanket `ENABLE_PROMPT_CACHING_1H` env var in Engine v15.2.0.
 
 ```json
 { "promptCacheTtl": "1h", "subagentPromptCacheTtl": "5m" }
@@ -1481,7 +1481,7 @@ contribution, or define per-array `STRATEGIES` with explicit reconciliation
 semantics. Until then, **after any release that changes an array default nested
 in an existing block, compare `bun run compose` (fresh install) with the actual
 reinstalled `~/.claude/settings.json` rather than assuming parity.** The team-knowledge note
-`cc-settings-installer-skips-nested-config-defaults` carries the same rule for
+`engine-installer-skips-nested-config-defaults` carries the same rule for
 teammates who hit it.
 
 ---

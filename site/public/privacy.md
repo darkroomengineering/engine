@@ -1,10 +1,10 @@
 ---
 title: "Privacy policy · Engine"
 description: "Engine has no analytics and no server of its own. It installs configuration on your machine; the services it connects to are the ones you choose."
-url: "https://cc-settings.darkroom.engineering/privacy"
+url: "https://engine.darkroom.engineering/privacy"
 ---
 
-[Engine](https://cc-settings.darkroom.engineering/)
+[Engine](https://engine.darkroom.engineering/)
 
 # Engine privacy policy
 

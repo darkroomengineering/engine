@@ -9,7 +9,7 @@ start in an approved environment before opening any client content. A cloud
 session already receiving that content cannot retroactively isolate it.
 
 1. Use the operator's approved destinations and current account capabilities.
-   Preview locally from a trusted cc-settings checkout or installed runtime
+   Preview locally from a trusted Engine checkout or installed runtime
    (`$runtime` as defined in AGENTS.md). Pass only metadata on stdin. This
    example assumes an authorized synthetic performance audit.
 

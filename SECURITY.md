@@ -226,7 +226,7 @@ Two things make it visible instead:
   could not show the new set. A declined or refused run leaves settings.json,
   the sentinel, the baseline and the fingerprint as they were.
 - At every session start, `verify-hooks.ts` names the lifted checks
-  (`ℹ cc-settings: safety-net checks lifted by personal overrides: <ids>`) and
+  (`ℹ Engine: safety-net checks lifted by personal overrides: <ids>`) and
   the dropped permission rules (`permission rules dropped by personal
   overrides: ask "<rule>", deny "<rule>"`) in a top-level `systemMessage`, the
   hook output field Claude Code's schema describes as "Warning message shown to
@@ -382,7 +382,7 @@ what gets installed or fingerprinted.
 ## What to do if `verify-hooks` warns at session start
 
 ```
-⚠  cc-settings: hooks-block fingerprint mismatch — SUSPICIOUS HOOKS DETECTED
+⚠  Engine: hooks-block fingerprint mismatch — SUSPICIOUS HOOKS DETECTED
 ```
 
 **Step 1 — Audit.** Run the installed scanner from anywhere:

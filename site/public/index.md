@@ -1,7 +1,7 @@
 ---
 title: "Engine: Darkroom's setup for Claude Code, Codex, and Antigravity"
 description: "Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings."
-url: "https://cc-settings.darkroom.engineering/"
+url: "https://engine.darkroom.engineering/"
 ---
 
 # Engine

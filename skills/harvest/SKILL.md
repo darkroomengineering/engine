@@ -8,7 +8,7 @@ argument-hint: "[what to harvest | transcript file | NoteTaker session | Granola
 # harvest
 
 Extract the repeatable procedure behind an unusually good result and land it as a
-reviewed cc-settings artifact — with the *evidence measured*, not asserted. The
+reviewed Engine artifact — with the *evidence measured*, not asserted. The
 output is a concrete file (skill, rule, profile section, AGENTS.md diff, or
 team-knowledge note) plus a filled [harvest contract](./CONTRACT.md) whose verdict
 (PASS / FAIL / INCONCLUSIVE) decides whether it may be promoted, and to what scope.
@@ -22,7 +22,7 @@ held back, not written up as fact.
 Keep evidence inspection read-only. For a fresh reader, follow the
 [native agent workflow](../README.md#native-agent-workflow). Audit native rules
 under `${CODEX_HOME:-$HOME/.codex}/rules`, the
-installed `AGENTS.md`, and managed artifacts in the real cc-settings git
+installed `AGENTS.md`, and managed artifacts in the real Engine git
 checkout named by the Codex sentinel's `repo_path`. Installed plugin/cache files
 and `darkroom/source` may be inspected for drift, but never edited as the source
 repo.

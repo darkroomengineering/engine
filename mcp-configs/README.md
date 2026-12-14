@@ -42,7 +42,7 @@ Add MCP servers to `~/.claude.json`:
 }
 ```
 
-> **Why `bunx` over `npx`?** `npx` resolves from the current working directory's `package.json` and fails (`EOVERRIDE`) inside monorepos that use Bun's `catalog:` protocol alongside `overrides`. `bunx` understands `catalog:` natively and is guaranteed available on Darkroom machines (cc-settings requires `bun >=1.2.21`).
+> **Why `bunx` over `npx`?** `npx` resolves from the current working directory's `package.json` and fails (`EOVERRIDE`) inside monorepos that use Bun's `catalog:` protocol alongside `overrides`. `bunx` understands `catalog:` natively and is guaranteed available on Darkroom machines (Engine requires `bun >=1.2.21`).
 
 ### Server Types
 
@@ -159,7 +159,7 @@ Additional servers you can add manually to `~/.claude.json`:
 - **chrome-devtools** - DevTools in every session, not only in `tester` runs (one Node process per session, about 100 MB)
 - **github** - GitHub integration for issues, PRs, projects (alternative: use `gh` CLI)
 - **vercel** - Deployment management
-- **memory** - Persistent knowledge across sessions (cc-settings ships its own auto-memory system at `~/.claude/projects/<hash>/memory/` — this server is redundant unless you prefer a different memory UX)
+- **memory** - Persistent knowledge across sessions (Engine ships its own auto-memory system at `~/.claude/projects/<hash>/memory/` — this server is redundant unless you prefer a different memory UX)
 - **Sanity** - CMS content and schema operations (OAuth on first use; project-specific)
 
 ### Adding Project-Specific Servers

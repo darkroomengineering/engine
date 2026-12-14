@@ -234,7 +234,7 @@ export async function acquireInstallLock(
     // Lock present — reclaim only if stale, else refuse.
     if (!(await lockIsStale(lockPath))) {
       throw new InstallLockError(
-        `Another cc-settings install is in progress (lock: ${lockPath}). ` +
+        `Another Engine install is in progress (lock: ${lockPath}). ` +
           "Wait for it to finish, or if you're sure none is running, delete the lock file and re-run.",
       );
     }

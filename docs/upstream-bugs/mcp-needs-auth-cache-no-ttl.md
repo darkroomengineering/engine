@@ -2,7 +2,7 @@
 
 **Target**: [anthropics/claude-code](https://github.com/anthropics/claude-code/issues)
 **Version seen**: Claude Code 2.1.117 (sdk-cli), macOS 25.5.0, Node 24.3.0
-**Reproducer project**: `/Users/frz/Developer/@darkroom/cc-settings`
+**Reproducer project**: `/Users/frz/Developer/@darkroom/engine`
 **Status**: workaround shipped locally (TTL prune hook, see below)
 
 ## Summary
@@ -91,7 +91,7 @@ everything).
 
 ## Local workaround in this repo
 
-`cc-settings` ships a SessionStart hook that prunes entries older than
+`Engine` ships a SessionStart hook that prunes entries older than
 `MCP_NEEDS_AUTH_TTL_MS` (default 1 hour):
 
 - Script: `src/scripts/prune-mcp-auth-cache.ts`

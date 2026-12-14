@@ -97,7 +97,7 @@ Use full parallel team fan-out instead of sequential subagent delegation when:
 
 Two different mechanisms get confused here, so be explicit about which one you want:
 
-- **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what cc-settings actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
+- **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what Engine actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
 - **Agent teams** (teammates that message each other and share a task list) are available but not automatic. Pick a team over plain fan-out only when workers must challenge each other mid-flight; to collect N results, fan-out is cheaper. Rules and feasibility gates: `CLAUDE-FULL.md` → "Agent teams". For split panes, `config/10-core.json` pins `teammateMode: "auto"` (tmux, or iTerm2 with the `it2` CLI).
 
 ### Alternative: dynamic workflows (research preview)
@@ -118,7 +118,7 @@ Two entry points:
 - One-shot: say _"use a workflow to …"_ or the keyword `ultracode` in your prompt. Pair with `/loop` for repeatable triage/verification/research.
 - Session-wide: `/effort ultracode` — auto-orchestrates a workflow for every substantive task.
 
-The maestro `Agent()` fan-out above is the **default** in cc-settings; workflows are for replayability or scale beyond subagent fan-out. Don't rewire skills to *depend* on the Workflow tool — its API is still preview-stage — but a skill may ship an *opt-in* example (see `audit`'s `references/nuclear-review.workflow.js`): a template you adapt, never a runtime dependency.
+The maestro `Agent()` fan-out above is the **default** in Engine; workflows are for replayability or scale beyond subagent fan-out. Don't rewire skills to *depend* on the Workflow tool — its API is still preview-stage — but a skill may ship an *opt-in* example (see `audit`'s `references/nuclear-review.workflow.js`): a template you adapt, never a runtime dependency.
 
 ## Output
 
