@@ -3,8 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#0b0b0b" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f7f8f5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)" />
     <title>Support · Engine</title>
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
@@ -61,19 +62,19 @@
             Support
           </h1>
           <p>
-            For help with Engine, or to report a bug, open an issue on
-            GitHub.
+            Restart the affected tool, then check your installation in a terminal.
           </p>
+          <code class="diagnostic">npx darkroom-settings --status</code>
+          <p>For a specific tool, add <code>--target=claude</code>,
+            <code>--target=codex</code> or <code>--target=antigravity</code>.</p>
+          <p class="c-dim">If you still need help, describe what happened and include
+            your operating system and tool. Remove personal paths, account details and
+            project information before sharing any output.</p>
           <a
             class="ff-sans fs-max-calc-20-dp-0-75rem lh-1_35 ls-n0_01em fw-400 desktop-fs-max-calc-24-dp-0-75rem d-inline-flex ai-center min-block-size-44px c-accent text-decoration-line-underline text-underline-offset-0_2em overflow-wrap-anywhere hover-c-ink active-c-ink justify-self-start"
             href="https://github.com/darkroomengineering/engine/issues"
-            >github.com/darkroomengineering/engine/issues</a
+            >Open an issue on GitHub</a
           >
-          <p class="c-dim">
-            It helps to include your operating system, whether you use Claude
-            Code, Codex, or Antigravity, the output of
-            <code>npx darkroom-settings --status</code>, and what happened.
-          </p>
         </article>
       </div>
     </main>
