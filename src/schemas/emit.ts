@@ -17,6 +17,7 @@ import { FailurePacketSchema } from "./failure-packet.ts";
 import { KnowledgeFrontmatter } from "./knowledge.ts";
 import { PersonalOverridesSchema } from "./personal-overrides.ts";
 import { ProfileFrontmatter } from "./profile.ts";
+import { RunLedgerEntrySchema } from "./run-ledger.ts";
 import { Settings } from "./settings.ts";
 import { SkillFrontmatter } from "./skill.ts";
 import { SyncTargetsSchema } from "./sync-targets.ts";
@@ -91,6 +92,12 @@ export const targets: Target[] = [
     schema: FailurePacketSchema,
     id: `${SCHEMA_BASE}/failure-packet.schema.json`,
     title: "Darkroom verification failure packet",
+  },
+  {
+    file: "run-ledger.schema.json",
+    schema: RunLedgerEntrySchema,
+    id: `${SCHEMA_BASE}/run-ledger.schema.json`,
+    title: "Engine per-run telemetry ledger entry",
   },
 ];
 

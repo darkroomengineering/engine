@@ -279,6 +279,22 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
       removed: [],
     },
   },
+  {
+    version: 82,
+    full: {
+      added: [
+        "docs/run-ledger.md",
+        "src/lib/run-ledger.ts",
+        "src/schemas/run-ledger.ts",
+        "src/scripts/run-ledger.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: ["src/lib/run-ledger.ts", "src/schemas/run-ledger.ts", "src/scripts/run-ledger.ts"],
+      removed: [],
+    },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -396,6 +412,11 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
       "src/schemas/failure-packet.ts",
       "src/scripts/failure-packet.ts",
     ],
+    removed: [],
+  },
+  {
+    version: 66,
+    added: ["src/lib/run-ledger.ts", "src/schemas/run-ledger.ts", "src/scripts/run-ledger.ts"],
     removed: [],
   },
 ];

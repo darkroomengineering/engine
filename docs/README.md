@@ -41,6 +41,7 @@ Start with [the repository README](../README.md) to install and learn the daily 
 | [Parallel batch detection](./parallel-batch-detection.md) | Orchestrators | Reference | How dependency levels determine parallel batches |
 | [Functional DAG](./functional-dag.md) | Planners and reviewers | Canonical | The diagram for plans with material dependencies or parallel work |
 | [Workflow blueprints](./blueprints.md) | Engineers and orchestrators | Canonical | Declarative Git blueprints for deterministic stage gates, retry caps, and human approvals |
+| [Run Ledger](./run-ledger.md) | Engine users and orchestrators | Canonical | Unified per-run telemetry schema, CLI, proof receipts, and redaction |
 | [Enhanced TODOs](./enhanced-todos.md) | Maintainers | Reference | Durable task annotation conventions |
 
 ## Maintain Engine

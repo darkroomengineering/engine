@@ -3,14 +3,20 @@
 // battery (typecheck/test/lint detected from package.json) and prints a single
 // review-ready verdict. Exit 0 = review-ready, exit 1 = a gate failed.
 //
-// Optional flags enable structured failure-packet emission and bounded retry
-// loop tracking without altering the default human output contract:
+// Optional flags enable structured failure-packet emission, bounded retry loop
+// tracking, and opt-in Run Ledger recording without altering the default human
+// output contract:
 //   --failure-packet          attach redacted, byte-capped failure packets on red gates
 //   --json                    emit machine-readable JSON (implies --failure-packet)
 //   --attempt <n>             current attempt number (default 1, or next from --state)
 //   --max-attempts <n>        bounded self-correction cap (default 2)
 //   --state <path>            persist VerificationLoopState across runs (implies --failure-packet)
 //   --out <path>              write JSON report/packets to disk
+//   --ledger                  append proof receipts and timing to the Run Ledger
+//   --run-id <id>             Run Ledger runId (implies --ledger; also ENGINE_RUN_LEDGER_RUN_ID)
+//   --ledger-dir <dir>        override Run Ledger storage directory
+//   --trigger <kind>          trigger kind (issue|pr|manual|schedule)
+//   --trigger-ref <ref>       trigger reference (e.g. OSS-397 or PR URL)
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -24,6 +30,8 @@ import {
   transitionVerificationLoop,
   type VerificationLoopState,
 } from "../lib/failure-packet.ts";
+import { getProjectName, runGit } from "../lib/git.ts";
+import { isoNow } from "../lib/platform.ts";
 import {
   allGreen,
   detectDeslop,
@@ -36,6 +44,16 @@ import {
   runGates,
   runReactDoctor,
 } from "../lib/proof-of-work.ts";
+import { appendRun, createRunId, getRun, proofReceiptsFromGateResults } from "../lib/run-ledger.ts";
+import { type TriggerKind, TriggerKindSchema } from "../schemas/run-ledger.ts";
+
+export interface ProofLedgerConfig {
+  enabled: boolean;
+  runId?: string;
+  ledgerDir?: string;
+  trigger?: TriggerKind;
+  triggerRef?: string;
+}
 
 export interface ProofCliOptions {
   json: boolean;
@@ -44,10 +62,11 @@ export interface ProofCliOptions {
   maxAttempts: number;
   statePath?: string;
   outPath?: string;
+  ledger?: ProofLedgerConfig;
 }
 
 const USAGE =
-  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>]";
+  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>] [--ledger] [--run-id <id>] [--ledger-dir <dir>] [--trigger <kind>] [--trigger-ref <ref>]";
 
 function parsePositiveInt(raw: string | undefined, flag: string): number {
   if (!raw || !/^\d+$/.test(raw)) {
@@ -60,8 +79,21 @@ function parsePositiveInt(raw: string | undefined, flag: string): number {
   return value;
 }
 
+function parseFlagValue(raw: string | undefined, flag: string): string {
+  if (!raw || raw.startsWith("--")) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return raw;
+}
+
 export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
-  const options: ProofCliOptions = {
+  let ledgerFlag = false;
+  let runIdFlag: string | undefined;
+  let ledgerDir: string | undefined;
+  let triggerFlag: string | undefined;
+  let triggerRefFlag: string | undefined;
+
+  const options: Omit<ProofCliOptions, "ledger"> = {
     json: false,
     failurePacket: false,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
@@ -88,12 +120,103 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
       if (!value || value.startsWith("--")) throw new Error("--out requires a file path");
       options.outPath = value;
       options.failurePacket = true;
+    } else if (arg === "--ledger") {
+      ledgerFlag = true;
+    } else if (arg === "--run-id") {
+      runIdFlag = parseFlagValue(argv[++i], "--run-id");
+    } else if (arg === "--ledger-dir") {
+      ledgerDir = parseFlagValue(argv[++i], "--ledger-dir");
+    } else if (arg === "--trigger") {
+      triggerFlag = parseFlagValue(argv[++i], "--trigger");
+    } else if (arg === "--trigger-ref") {
+      triggerRefFlag = parseFlagValue(argv[++i], "--trigger-ref");
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
 
-  return options;
+  const envRunId = process.env.ENGINE_RUN_LEDGER_RUN_ID?.trim() || undefined;
+  const envEnabled =
+    process.env.ENGINE_RUN_LEDGER === "1" || process.env.ENGINE_RUN_LEDGER === "true";
+  const runId = runIdFlag ?? envRunId;
+  const enabled = Boolean(ledgerFlag || runId || envEnabled);
+  const triggerRaw = triggerFlag ?? process.env.ENGINE_RUN_LEDGER_TRIGGER?.trim();
+  const trigger = triggerRaw ? TriggerKindSchema.parse(triggerRaw) : undefined;
+  const triggerRef =
+    triggerRefFlag ?? (process.env.ENGINE_RUN_LEDGER_TRIGGER_REF?.trim() || undefined);
+
+  return {
+    ...options,
+    ...(enabled
+      ? {
+          ledger: {
+            enabled,
+            runId,
+            ledgerDir,
+            trigger,
+            triggerRef,
+          },
+        }
+      : {}),
+  };
+}
+
+async function emitProofToLedger(
+  config: ProofLedgerConfig,
+  cwd: string,
+  results: GateResult[],
+  startedAt: string,
+  endedAt: string,
+  durationMs: number,
+  green: boolean,
+): Promise<void> {
+  try {
+    const runId = config.runId ?? createRunId("proof");
+    const existing = await getRun(runId, config.ledgerDir);
+    const [rawBranch, repo] = await Promise.all([
+      runGit(["rev-parse", "--abbrev-ref", "HEAD"], { cwd }),
+      getProjectName(),
+    ]);
+    const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : undefined;
+
+    await appendRun(
+      runId,
+      {
+        ...(!existing || config.trigger || config.triggerRef
+          ? {
+              trigger: {
+                kind: config.trigger ?? existing?.trigger.kind ?? "manual",
+                ...(config.triggerRef ? { ref: config.triggerRef } : {}),
+              },
+            }
+          : {}),
+        repo,
+        ...(branch ? { branch } : {}),
+        worktree: cwd,
+        steps: [
+          {
+            name: "proof-of-work",
+            status: green ? "succeeded" : "failed",
+            startedAt,
+            endedAt,
+            durationMs,
+          },
+        ],
+        proofReceipts: proofReceiptsFromGateResults(results, endedAt),
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          wallClockMs: durationMs,
+          models: [],
+        },
+        ...(!existing ? { outcome: green ? "succeeded" : "failed" } : {}),
+      },
+      config.ledgerDir,
+    );
+  } catch (err) {
+    console.error(`Warning: failed to write run ledger: ${(err as Error).message}`);
+  }
 }
 
 async function runMain(): Promise<number> {
@@ -150,6 +273,10 @@ async function runMain(): Promise<number> {
         "Proof of work: no verify scripts (typecheck/test/lint) in package.json — skipping.",
       );
     }
+    if (options.ledger?.enabled) {
+      const now = isoNow();
+      await emitProofToLedger(options.ledger, process.cwd(), [], now, now, 0, true);
+    }
     return 0;
   }
 
@@ -158,6 +285,8 @@ async function runMain(): Promise<number> {
   }
 
   const cwd = process.cwd();
+  const startedAt = isoNow();
+  const startedMs = performance.now();
   const results = await runGates(gates, cwd, {
     collectFailurePacket: options.failurePacket,
     attempt: effectiveAttempt,
@@ -165,6 +294,8 @@ async function runMain(): Promise<number> {
   });
   if (hasReactDoctor) results.push(await runReactDoctor(cwd));
   if (hasDeslop) results.push(await runDeslop(cwd));
+  const endedAt = isoNow();
+  const durationMs = Math.max(0, Math.round(performance.now() - startedMs));
 
   const reviewReady = allGreen(results);
   const failurePackets = options.failurePacket ? extractFailurePackets(results) : [];
@@ -214,6 +345,18 @@ async function runMain(): Promise<number> {
         }
       }
     }
+  }
+
+  if (options.ledger?.enabled) {
+    await emitProofToLedger(
+      options.ledger,
+      cwd,
+      results,
+      startedAt,
+      endedAt,
+      durationMs,
+      reviewReady,
+    );
   }
 
   return reviewReady ? 0 : 1;

@@ -46,6 +46,7 @@
 		"drive": "bun src/scripts/drive.ts",
 		"process-lease": "bun --no-env-file src/scripts/process-lease.ts",
 		"review-batch": "bun src/scripts/review-batch.ts",
+		"run-ledger": "bun src/scripts/run-ledger.ts",
 		"escalate:stats": "bun src/scripts/escalate-stats.ts",
 		"whats-on": "bun src/scripts/whats-on.ts",
 		"tokens": "bun src/scripts/token-report.ts",
