@@ -187,7 +187,7 @@ export function missionBenchmark(input: unknown) {
 if (import.meta.main) {
   const [cmd, ...extra] = process.argv.slice(2);
   if (extra.length || (cmd !== "--plan" && cmd !== "--summary")) {
-    console.error("Usage: mission-benchmark.ts --plan | --summary < batch.json");
+    console.error("Usage: eval-mission-benchmark.ts --plan | --summary < batch.json");
     process.exit(2);
   }
   if (cmd === "--plan") console.log(JSON.stringify(missionPlan));

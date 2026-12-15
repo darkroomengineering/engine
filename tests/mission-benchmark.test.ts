@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
-import { missionBenchmark, missionPlan } from "../src/scripts/mission-benchmark.ts";
+import { missionBenchmark, missionPlan } from "../src/scripts/eval-mission-benchmark.ts";
 
 // Illustrative arithmetic for the parser only. No benchmark claims.
 function batch() {
@@ -85,7 +85,12 @@ test("missing metrics remain unknown and incomplete rounds never support compari
 test("CLI distinguishes complete, inconclusive and invalid batches without echoing receipt details", () => {
   const run = (input: unknown) =>
     Bun.spawnSync({
-      cmd: [process.execPath, "--no-env-file", "src/scripts/mission-benchmark.ts", "--summary"],
+      cmd: [
+        process.execPath,
+        "--no-env-file",
+        "src/scripts/eval-mission-benchmark.ts",
+        "--summary",
+      ],
       cwd: `${import.meta.dir}/..`,
       stdin: Buffer.from(JSON.stringify(input)),
     });

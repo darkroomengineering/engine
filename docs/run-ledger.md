@@ -51,7 +51,7 @@ bun run run-ledger summary --days 7 --json
 
 ## Compare mission sizes offline
 
-Run `bun --no-env-file src/scripts/mission-benchmark.ts --plan` to print the order of worker budgets. This prints five rounds of 1, 3, 5 and 10. It starts no work. Keep the same fixture, tool versions, providers and acceptance checks throughout a batch. Use only synthetic or approved public open-source fixtures.
+From an Engine checkout, run `bun --no-env-file src/scripts/eval-mission-benchmark.ts --plan` to print the order of worker budgets. This prints five rounds of 1, 3, 5 and 10. It starts no work. Keep the same fixture, tool versions, providers and acceptance checks throughout a batch. Use only synthetic or approved public open-source fixtures.
 
 Run each trial separately. Record one final Run Ledger snapshot per trial, including failures. In a local JSON object, put the required gate names in `gates` and the snapshots in chronological order in `runs`. Use distinct run IDs, nonoverlapping creation and update times, and one passing proof receipt per gate for a verified result. Pin the exact gate commands and fixtures before collecting results. The analyzer checks supplied records offline and cannot establish provenance or rerun the gates.
 
@@ -65,7 +65,7 @@ Run each trial separately. Record one final Run Ledger snapshot per trial, inclu
 
 Record elapsed time through verification in `usage.wallClockMs`. For phase durations, supply one successful step each named `setup`, `execution` and `review` with `durationMs`. Include measured `usage.costUsd` and `usage.models` where available, using providers `openai`, `anthropic`, `google`, `fleet` or `local`.
 
-Run `bun --no-env-file src/scripts/mission-benchmark.ts --summary < batch.json`. Exit 2 means invalid input. Exit 1 means insufficient rounds, failed verification or missing elapsed time. Exit 0 means the timing comparison has complete evidence. Each metric reports minimum, median and maximum, or `null` if any trial in the group lacks that measurement. Elapsed ranges strictly below or above the single-worker range show `below` or `above`. Touching and overlapping ranges are inconclusive. Identify the limiting resource and review actual artifacts before interpreting any difference. The report never changes worker defaults.
+Run `bun --no-env-file src/scripts/eval-mission-benchmark.ts --summary < batch.json`. Exit 2 means invalid input. Exit 1 means insufficient rounds, failed verification or missing elapsed time. Exit 0 means the timing comparison has complete evidence. Each metric reports minimum, median and maximum, or `null` if any trial in the group lacks that measurement. Elapsed ranges strictly below or above the single-worker range show `below` or `above`. Touching and overlapping ranges are inconclusive. Identify the limiting resource and review actual artifacts before interpreting any difference. The report never changes worker defaults.
 
 ## Proof-of-work integration
 
