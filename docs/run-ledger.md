@@ -49,6 +49,24 @@ bun run run-ledger summary --days 7 --json
 
 `record` and `append` also accept `--input <file|->` to read a structured JSON payload from a file or stdin; explicit CLI flags override matching payload fields.
 
+## Compare mission sizes offline
+
+From an Engine checkout, run `bun --no-env-file src/scripts/eval-mission-benchmark.ts --plan` to print the order of worker budgets. This prints five rounds of 1, 3, 5 and 10. It starts no work. Keep the same fixture, tool versions, providers and acceptance checks throughout a batch. Use only synthetic or approved public open-source fixtures.
+
+Run each trial separately. Record one final Run Ledger snapshot per trial, including failures. In a local JSON object, put the required gate names in `gates` and the snapshots in chronological order in `runs`. Use distinct run IDs, nonoverlapping creation and update times, and one passing proof receipt per gate for a verified result. Pin the exact gate commands and fixtures before collecting results. The analyzer checks supplied records offline and cannot establish provenance or rerun the gates.
+
+| Trial metadata | Meaning |
+| --- | --- |
+| `source`, `revision` | `synthetic` or `public-oss` and a lowercase 40- or 64-digit Git or fixture hash |
+| `protocol` | Lowercase SHA-256 of the fixed experiment instructions, environment, gate definitions and acceptance criteria |
+| `workload`, `coupling` | One of `supplied-design`, `retainer`, `review` or `optimization` and either `independent` or `coupled`. Use a separate batch for each combination. |
+| `workers`, `fanout` | Total worker budget in the printed order and exactly one attempt per task. Keep best-of-N races in a separate experiment under the same total budget and include cancelled work in usage. |
+| Optional measurements | `waitMs`, `reworkTasks`, `duplicateTasks`, `humanMinutes`. Set `measuredUsage` to true only for observed token counts. Ledger defaults cannot establish measured zeros. |
+
+Record elapsed time through verification in `usage.wallClockMs`. For phase durations, supply one successful step each named `setup`, `execution` and `review` with `durationMs`. Include measured `usage.costUsd` and `usage.models` where available, using providers `openai`, `anthropic`, `google`, `fleet` or `local`.
+
+Run `bun --no-env-file src/scripts/eval-mission-benchmark.ts --summary < batch.json`. Exit 2 means invalid input. Exit 1 means insufficient rounds, failed verification or missing elapsed time. Exit 0 means the timing comparison has complete evidence. Each metric reports minimum, median and maximum, or `null` if any trial in the group lacks that measurement. Elapsed ranges strictly below or above the single-worker range show `below` or `above`. Touching and overlapping ranges are inconclusive. Identify the limiting resource and review actual artifacts before interpreting any difference. The report never changes worker defaults.
+
 ## Proof-of-work integration
 
 `bun run proof` supports opt-in Run Ledger emission without changing default behavior or exit codes:
