@@ -1,6 +1,6 @@
 import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { McpServers } from "../schemas/mcp.ts";
 import {
   ANTIGRAVITY_HOOK_ADAPTER,
@@ -150,10 +150,12 @@ export async function buildAntigravityPackage(
   await Promise.all(artifacts.map((path) => assertRuntimeSourceFile(sourceDir, path)));
   await copyRuntimeManifest(sourceDir, destination, artifacts);
   // Antigravity packages have no dependency tree. Resolve Zod from the installer
-  // so a cold preview never needs Bun's package auto-install or a registry.
-  const audit = join(destination, "src/scripts/audit-route.ts");
+  // so offline routing, workflow decisions and receipts never need a registry.
+  const scripts = ["audit-route.ts", "blueprints.ts", "run-ledger.ts"];
+  const entrypoints = scripts.map((script) => join(destination, "src/scripts", script));
   const bundle = await Bun.build({
-    entrypoints: [audit],
+    entrypoints,
+    naming: "[name].ts",
     target: "bun",
     minify: { whitespace: true },
     plugins: [
@@ -167,9 +169,12 @@ export async function buildAntigravityPackage(
       },
     ],
   });
-  const [output] = bundle.outputs;
-  if (!output || bundle.outputs.length !== 1) throw new Error("Expected one audit bundle");
-  await writeFile(audit, await output.text());
+  const bundles = new Map(bundle.outputs.map((file) => [basename(file.path), file]));
+  for (const entry of entrypoints) {
+    const output = bundles.get(basename(entry));
+    if (!output) throw new Error(`Missing Antigravity bundle for ${entry}`);
+    await writeFile(entry, await output.text());
+  }
   const files = {
     "plugin.json": json({
       $schema: "https://antigravity.google/schemas/v1/plugin.json",
