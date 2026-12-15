@@ -130,6 +130,30 @@ CLI exit codes:
 - `2` — paused at a mandatory human approval gate (`awaiting_approval`).
 - `1` — invalid blueprint, failed check, blocked run (`exhausted`/`rejected`), or refused transition/bypass.
 
+## Preview a mission
+
+Use the free slots remaining after active work, reservations and current project limits.
+Supply an integer from 0 through 100. If capacity is unknown, obtain a fresh reading first.
+
+```bash
+bun run blueprints mission --state .engine/runs/feat-123.json --slots 3 --json
+```
+
+The version 1 result contains only `version`, `phase`, `total`, `completed`, `running`,
+`ready`, `slots` and `recommended`. Completed stages include approved gates. The preview
+reads the same evaluator as `status`. It never starts workers, changes run state, calls a
+provider or grants permission to share project data.
+
+* `ready` recommends at most one worker per eligible stage, bounded by free slots.
+  Planning or landing limits the whole group to one. Check for conflicting writes before delegating.
+* `capacity` means work is ready but no slots are free.
+* `running` waits for the current group. `retry` requires a decision about a failed attempt.
+* `approval` exits 2 when a gate is next or already open. Use `status` locally to distinguish
+  these cases. Only an open gate has an approval token.
+* `blocked` exits 1. `completed` exits 0. Neither recommends new work.
+
+Invalid inputs exit 1 without a snapshot. When piping the result, preserve the producer's exit code.
+
 ## Reference templates
 
 Copy any template into `.engine/blueprints/<name>.yaml` (or `.json`) and adjust check commands and approvers for your repository.

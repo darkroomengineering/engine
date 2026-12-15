@@ -647,6 +647,53 @@ describe("Mandatory human approval gate non-bypassability", () => {
     return { blueprint, state: entered.state, token: gate.approvalToken };
   }
 
+  test("mission omits approval details and counts approved stages on completion", async () => {
+    await withTempDir(async (dir) => {
+      const { state, token } = await reachApprovalGate();
+      const path = join(dir, "state.json");
+      await writeFile(join(dir, "engine.blueprints.yaml"), VALID_BLUEPRINT_YAML);
+      await saveRunState(path, state);
+      const mission = ["mission", "--state", path, "--slots", "5", "--json"];
+      const paused = await runCli(mission, dir);
+      expect(paused.exitCode).toBe(2);
+      expect(JSON.parse(paused.stdout)).toEqual({
+        version: 1,
+        phase: "approval",
+        total: 5,
+        completed: 3,
+        running: 0,
+        ready: 0,
+        slots: 5,
+        recommended: 0,
+      });
+      for (const args of [
+        [
+          "approve",
+          "--stage",
+          "approve-pr",
+          "--decision",
+          "approved",
+          "--approver",
+          "alice",
+          "--token",
+          token,
+          "--reason",
+          "Checked",
+        ],
+        ["start", "--stage", "land"],
+        ["complete", "--stage", "land"],
+      ]) {
+        const result = await runCli([...args, "--state", path], dir);
+        expect(result.exitCode, result.stderr).toBe(0);
+      }
+      expect(JSON.parse((await runCli(mission, dir)).stdout)).toMatchObject({
+        phase: "completed",
+        completed: 5,
+        recommended: 0,
+      });
+    });
+  });
+
   test("refuses skip_stage, complete_stage, fail_stage, and downstream start while awaiting approval", async () => {
     const { blueprint, state } = await reachApprovalGate();
 
@@ -889,6 +936,98 @@ describe("CLI end-to-end workflow and run-state persistence", () => {
       });
     });
   }
+
+  test("mission prioritizes gates and serializes shared decisions", async () => {
+    await withTempDir(async (dir) => {
+      for (const kind of ["approve", "land", "plan"]) {
+        const state = join(dir, `${kind}.json`);
+        const first =
+          kind === "approve"
+            ? { id: "gate", kind, prompt: "Human decision" }
+            : { id: "owner", kind };
+        await writeFile(
+          join(dir, "engine.blueprints.json"),
+          JSON.stringify({
+            version: 1,
+            name: "pilot",
+            description: "Two roots",
+            stages: [first, { id: "review", kind: "review", needs: [] }],
+          }),
+        );
+        const init = await runCli(["init", "--blueprint", "pilot", "--state", state], dir);
+        expect(init.exitCode, init.stderr).toBe(0);
+        const result = await runCli(["mission", "--state", state, "--slots", "5", "--json"], dir);
+        expect(result.exitCode).toBe(kind === "approve" ? 2 : 0);
+        expect(JSON.parse(result.stdout)).toMatchObject(
+          kind === "approve"
+            ? { phase: "approval", ready: 0, recommended: 0 }
+            : { phase: "ready", ready: 2, recommended: 1 },
+        );
+      }
+    });
+  });
+
+  test("mission caps parallel work by free slots without changing the run", async () => {
+    await withTempDir(async (dir) => {
+      const state = join(dir, "run.json");
+      const shared = ["--state", state, "--json"];
+      await writeFile(
+        join(dir, "engine.blueprints.json"),
+        JSON.stringify({
+          version: 1,
+          name: "pilot",
+          description: "Review the same revision on two platforms.",
+          stages: [
+            { id: "setup", kind: "plan" },
+            { id: "mac", kind: "review", needs: ["setup"], maxRetries: 1 },
+            { id: "windows", kind: "review", needs: ["setup"] },
+            { id: "release", kind: "land", needs: ["mac", "windows"] },
+          ],
+        }),
+      );
+      const invoke = async (...args: string[]) => {
+        const result = await runCli([...args, ...shared], dir);
+        expect(result.exitCode, result.stderr).toBe(0);
+        return JSON.parse(result.stdout);
+      };
+      await invoke("init", "--blueprint", "pilot");
+      expect(await invoke("mission", "--slots", "10")).toMatchObject({ ready: 1, recommended: 1 });
+      await invoke("start", "--stage", "setup");
+      expect(await invoke("mission", "--slots", "10")).toMatchObject({
+        phase: "running",
+        running: 1,
+        recommended: 0,
+      });
+      await invoke("complete", "--stage", "setup");
+      const before = await readFile(state, "utf8");
+      for (const slots of [0, 1, 3, 5, 10, 100]) {
+        expect(await invoke("mission", "--slots", String(slots))).toEqual({
+          version: 1,
+          phase: slots ? "ready" : "capacity",
+          total: 4,
+          completed: 1,
+          running: 0,
+          ready: 2,
+          slots,
+          recommended: Math.min(slots, 2),
+        });
+      }
+      for (const args of [[], ["--slots", "101"], ["--slots", "1.5"], ["--slots", "-1"]]) {
+        const result = await runCli(["mission", ...args, ...shared], dir);
+        expect(result.exitCode).toBe(1);
+        expect(result.stdout).toBe("");
+      }
+      expect(await readFile(state, "utf8")).toBe(before);
+      for (const phase of ["retry", "blocked"]) {
+        await invoke("start", "--stage", "mac");
+        await runCli(["fail", "--stage", "mac", "--error", "details", ...shared], dir);
+        const result = await runCli(["mission", "--slots", "5", ...shared], dir);
+        expect(result.exitCode).toBe(phase === "blocked" ? 1 : 0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ phase, recommended: 0 });
+        expect(result.stdout).not.toContain("details");
+      }
+    });
+  }, 30000);
 
   test("drives full blueprint lifecycle via CLI including exit code 2 at approval gate", async () => {
     await withTempDir(async (dir) => {
