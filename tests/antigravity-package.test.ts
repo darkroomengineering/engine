@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -56,24 +56,51 @@ test("the package carries the shared skills and agents, rules, hooks and MCP ser
     expect(existsSync(join(destination, "node_modules"))).toBe(false);
     expect(existsSync(join(destination, "package.json"))).toBe(false);
     expect(existsSync(join(destination, "bun.lock"))).toBe(false);
-    const preview = Bun.spawnSync(
-      [
-        process.execPath,
-        "--no-env-file",
-        "--no-install",
-        `--config=${join(destination, "src/bunfig.toml")}`,
-        join(destination, "src/scripts/audit-route.ts"),
-      ],
-      {
-        cwd: home,
-        env: { HOME: home, USERPROFILE: home, PATH: "" },
-        stdin: Buffer.from(
-          JSON.stringify({ performance: true, allowed: ["agy"], available: ["agy"] }),
-        ),
-      },
+    function offline(script: string, args: string[], input = ""): unknown {
+      const result = Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          "--no-install",
+          `--config=${join(destination, "src/bunfig.toml")}`,
+          join(destination, "src/scripts", script),
+          ...args,
+        ],
+        {
+          cwd: home,
+          env: { HOME: home, USERPROFILE: home, PATH: "" },
+          stdin: Buffer.from(input),
+        },
+      );
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return JSON.parse(result.stdout.toString());
+    }
+    const preview = offline(
+      "audit-route.ts",
+      [],
+      JSON.stringify({
+        performance: true,
+        allowed: ["agy"],
+        available: ["agy"],
+      }),
     );
-    expect(preview.exitCode, preview.stderr.toString()).toBe(0);
-    expect(JSON.parse(preview.stdout.toString()).performance.model).toBe("gemini-4-neon-high");
+    expect(preview).toMatchObject({ performance: { model: "gemini-4-neon-high" } });
+    await writeFile(
+      join(home, "engine.blueprints.json"),
+      JSON.stringify({
+        version: 1,
+        name: "pilot",
+        description: "Offline handoff",
+        stages: [{ id: "plan", kind: "plan" }],
+      }),
+    );
+    const state = ["--state", "pilot.json", "--json"];
+    offline("blueprints.ts", ["init", "--blueprint", "pilot", ...state]);
+    expect(offline("blueprints.ts", ["mission", "--slots", "2", ...state])).toMatchObject({
+      phase: "ready",
+      recommended: 1,
+    });
+    expect(offline("run-ledger.ts", ["list", "--dir", join(home, "ledger"), "--json"])).toEqual([]);
     expect(JSON.parse(await read("mcp_config.json"))).toEqual({
       mcpServers: {
         figma: { serverUrl: "https://mcp.figma.com/mcp" },
