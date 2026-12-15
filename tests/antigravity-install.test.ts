@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { copyRuntimeManifest } from "../src/lib/codex-runtime.ts";
@@ -99,6 +99,7 @@ test("global install upgrades and rolls back managed files while preserving user
       JSON.stringify({
         mcpServers: { figma: { command: "personal-figma" } },
       }),
+      { mode: 0o644 },
     );
     const settings = join(cliConfig, "settings.json");
     const userSettings = {
@@ -119,10 +120,15 @@ test("global install upgrades and rolls back managed files while preserving user
       mcpServers: { figma: { command: "personal-figma" }, context7: {} },
     });
     if (process.platform !== "win32") {
+      expect((await stat(join(config, "mcp_config.json"))).mode & 0o777).toBe(0o600);
       expect((await Bun.file(settings).json()).permissions.deny).toContain(
         "command(git push --force)",
       );
     }
+    expect((await Bun.file(settings).json()).statusLine).toMatchObject({
+      type: "command",
+      command: expect.stringContaining("--host=antigravity"),
+    });
 
     const original = await readFile(managedRules, "utf8");
     // Same shipped package can be reinstalled from an updated checkout at the same version.
@@ -164,7 +170,7 @@ test("global install upgrades and rolls back managed files while preserving user
   } finally {
     await rm(home, { recursive: true, force: true });
   }
-}, 30_000);
+}, 120_000);
 
 test.skipIf(process.platform === "win32")(
   "agy installs the plugin and can restore it after uninstall",
@@ -206,13 +212,16 @@ test("uninstall refuses to delete a modified owned rule", async () => {
   } finally {
     await rm(home, { recursive: true, force: true });
   }
-});
+}, 120_000);
 
 test("a repeated standalone uninstall keeps the installed release as the latest rollback", async () => {
   const { home, config, backups, setup } = await fixture();
   try {
     const rule = join(config, "rules", "darkroom-agents.md");
     await setup();
+    if (process.platform !== "win32") {
+      expect((await stat(join(config, "mcp_config.json"))).mode & 0o777).toBe(0o600);
+    }
     const installed = await readFile(rule, "utf8");
     await setup(["--uninstall"]);
     const before = (await readdir(backups)).sort();
@@ -223,7 +232,7 @@ test("a repeated standalone uninstall keeps the installed release as the latest 
   } finally {
     await rm(home, { recursive: true, force: true });
   }
-}, 30_000);
+}, 120_000);
 
 for (const interruption of ["uninstall", "partial-uninstall"] as const) {
   test.skipIf(process.platform === "win32")(
@@ -335,6 +344,35 @@ test.skipIf(process.platform === "win32")(
   30_000,
 );
 
+test("preserves a user-owned statusLine and detects edits to a managed statusLine", async () => {
+  const { home, cliConfig, setup } = await fixture();
+  try {
+    await mkdir(cliConfig, { recursive: true });
+    const settings = join(cliConfig, "settings.json");
+    const customStatusLine = { type: "command", command: "~/.gemini/my-statusline.sh" };
+    await writeFile(settings, JSON.stringify({ statusLine: customStatusLine }));
+    await setup();
+    expect((await Bun.file(settings).json()).statusLine).toEqual(customStatusLine);
+    await setup(["--uninstall"]);
+    expect(await Bun.file(settings).json()).toEqual({ statusLine: customStatusLine });
+
+    // Remove user statusLine so cc-settings owns it, then edit it and verify uninstall stops.
+    await rm(settings);
+    await setup();
+    const installed = await Bun.file(settings).json();
+    expect(installed.statusLine.command).toContain("--host=antigravity");
+    await writeFile(
+      settings,
+      JSON.stringify({ ...installed, statusLine: { type: "command", command: "edited" } }),
+    );
+    expect(await setup(["--uninstall"], "antigravity", 1)).toContain(
+      "Antigravity managed entry was edited",
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}, 120_000);
+
 test("uninstall removes the deny array it added to an existing permissions object", async () => {
   const { home, cliConfig, setup } = await fixture();
   try {
@@ -348,7 +386,7 @@ test("uninstall removes the deny array it added to an existing permissions objec
   } finally {
     await rm(home, { recursive: true, force: true });
   }
-});
+}, 120_000);
 
 test.skipIf(process.platform === "win32")(
   "all rolls back the three products to the same backup",

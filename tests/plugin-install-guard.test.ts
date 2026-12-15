@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   decidePluginCommands,
+  engineMarketplaceVerified,
   FAST_JEV_PLUGIN_ID,
   marketplaceCloneMatchesSource,
   type ParsedMarketplaceEntry,
@@ -15,6 +16,7 @@ import {
   UPSTREAM_PINNED_SHA,
 } from "../src/lib/claude-install-settings.ts";
 import { killProcessTree } from "../src/lib/process-tree.ts";
+import { GIT_ISOLATION_ENV } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
 
 test("plugin discovery finishes when a helper retains stdout after the CLI exits", async () => {
@@ -209,7 +211,7 @@ describe("decidePluginCommands", () => {
     "plugin",
     "marketplace",
     "add",
-    "darkroomengineering/cc-settings",
+    "darkroomengineering/engine",
   ] as const;
   const marketplaceAddFastJev = [
     "plugin",
@@ -230,7 +232,7 @@ describe("decidePluginCommands", () => {
   const registeredMarketplaces: ParsedMarketplaceEntry[] = [
     {
       name: "cc-settings",
-      repo: "darkroomengineering/cc-settings",
+      repo: "darkroomengineering/engine",
       installLocation: "/home/.claude/plugins/marketplaces/cc-settings",
     },
     {
@@ -405,13 +407,41 @@ describe("marketplaceCloneMatchesSource", () => {
     return dir;
   }
 
-  const git = (dir: string, ...args: string[]) =>
-    Bun.spawnSync(["git", "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ...args]);
+  function git(dir: string, ...args: string[]) {
+    const result = Bun.spawnSync(["git", "-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+      cwd: dir,
+      env: { ...process.env, ...GIT_ISOLATION_ENV },
+      stderr: "pipe",
+    });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+  }
   const offeredAll = {
     "compaction-trigger": "0.3.0",
     "context-report": "0.1.0",
     "drift-fuse": "0.1.1",
   };
+
+  test("require one canonical Engine marketplace and its actual origin", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "engine-marketplace-"));
+    const entry = { name: "cc-settings", repo: "darkroomengineering/engine", installLocation: dir };
+    try {
+      git(dir, "init", "-q");
+      git(dir, "remote", "add", "origin", "https://github.com/darkroomengineering/cc-settings.git");
+      expect(await engineMarketplaceVerified([entry])).toBe(false);
+      git(dir, "remote", "set-url", "origin", "https://github.com/darkroomengineering/engine.git");
+      expect(await engineMarketplaceVerified([entry])).toBe(true);
+      const nested = join(dir, "plugins");
+      await mkdir(nested);
+      expect(await engineMarketplaceVerified([{ ...entry, installLocation: nested }])).toBe(false);
+      expect(await engineMarketplaceVerified([entry, entry])).toBe(false);
+      expect(await engineMarketplaceVerified(null)).toBe(false);
+      expect(await engineMarketplaceVerified([{ ...entry, repo: "other/engine" }])).toBe(false);
+      git(dir, "remote", "set-url", "--add", "origin", "https://example.org/other");
+      expect(await engineMarketplaceVerified([entry])).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   test("skips the refresh only when the clone holds the checkout's commit", async () => {
     const dir = await sourceWith(offeredAll);

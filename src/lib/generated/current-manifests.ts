@@ -221,20 +221,92 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 75,
+    full: { added: ["skills/fleet/SKILL.md"], removed: [] },
+    light: { added: [], removed: [] },
+  },
+  {
+    version: 76,
+    full: { added: ["src/lib/audit-routing.ts", "src/scripts/audit-route.ts"], removed: [] },
+    light: { added: ["src/lib/audit-routing.ts", "src/scripts/audit-route.ts"], removed: [] },
+  },
+  {
+    version: 77,
+    full: { added: ["docs/engine-routing.md"], removed: [] },
+    light: { added: [], removed: [] },
+  },
+  {
+    version: 78,
+    full: { added: ["src/lib/audit-account.ts"], removed: [] },
+    light: { added: ["src/lib/audit-account.ts"], removed: [] },
+  },
+  {
+    version: 79,
+    full: { added: ["src/lib/processing-approval.ts"], removed: [] },
+    light: { added: ["src/lib/processing-approval.ts"], removed: [] },
+  },
+  {
+    version: 80,
+    full: {
+      added: [
+        "docs/blueprints.md",
+        "src/lib/blueprints.ts",
+        "src/schemas/blueprint.ts",
+        "src/scripts/blueprints.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: ["src/lib/blueprints.ts", "src/schemas/blueprint.ts", "src/scripts/blueprints.ts"],
+      removed: [],
+    },
+  },
+  {
+    version: 81,
+    full: {
+      added: [
+        "src/lib/failure-packet.ts",
+        "src/schemas/failure-packet.ts",
+        "src/scripts/failure-packet.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: [
+        "src/lib/failure-packet.ts",
+        "src/schemas/failure-packet.ts",
+        "src/scripts/failure-packet.ts",
+      ],
+      removed: [],
+    },
+  },
+  {
+    version: 82,
+    full: {
+      added: [
+        "docs/run-ledger.md",
+        "src/lib/run-ledger.ts",
+        "src/schemas/run-ledger.ts",
+        "src/scripts/run-ledger.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: ["src/lib/run-ledger.ts", "src/schemas/run-ledger.ts", "src/scripts/run-ledger.ts"],
+      removed: [],
+    },
+  },
+  {
+    version: 83,
     full: {
       added: [
         "skills/1password/SKILL.md",
+        "skills/1password/scripts/migrate-envs.ts",
         "skills/1password/scripts/vercel-sync.ts",
         "src/lib/onepassword.ts",
       ],
       removed: [],
     },
     light: { added: ["src/lib/onepassword.ts"], removed: [] },
-  },
-  {
-    version: 76,
-    full: { added: ["skills/1password/scripts/migrate-envs.ts"], removed: [] },
-    light: { added: [], removed: [] },
   },
 ];
 
@@ -337,14 +409,37 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 57, added: ["src/lib/sync-targets.ts", "src/schemas/sync-targets.ts"], removed: [] },
   { version: 58, added: ["src/hooks/session-worktrees.ts"], removed: [] },
   { version: 59, added: ["src/scripts/independent-review.ts"], removed: [] },
+  { version: 60, added: ["skills/fleet/SKILL.md"], removed: [] },
+  { version: 61, added: ["src/lib/audit-routing.ts", "src/scripts/audit-route.ts"], removed: [] },
+  { version: 62, added: ["src/lib/audit-account.ts"], removed: [] },
+  { version: 63, added: ["src/lib/processing-approval.ts"], removed: [] },
   {
-    version: 60,
+    version: 64,
+    added: ["src/lib/blueprints.ts", "src/schemas/blueprint.ts", "src/scripts/blueprints.ts"],
+    removed: [],
+  },
+  {
+    version: 65,
+    added: [
+      "src/lib/failure-packet.ts",
+      "src/schemas/failure-packet.ts",
+      "src/scripts/failure-packet.ts",
+    ],
+    removed: [],
+  },
+  {
+    version: 66,
+    added: ["src/lib/run-ledger.ts", "src/schemas/run-ledger.ts", "src/scripts/run-ledger.ts"],
+    removed: [],
+  },
+  {
+    version: 67,
     added: [
       "skills/1password/SKILL.md",
+      "skills/1password/scripts/migrate-envs.ts",
       "skills/1password/scripts/vercel-sync.ts",
       "src/lib/onepassword.ts",
     ],
     removed: [],
   },
-  { version: 61, added: ["skills/1password/scripts/migrate-envs.ts"], removed: [] },
 ];

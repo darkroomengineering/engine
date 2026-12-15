@@ -451,7 +451,7 @@ function dropPermissionRules(
     requested.filter((rule) => {
       if (!droppable(rule, protectedRules)) {
         console.error(
-          `⚠ cc-settings: ignoring a personal override for non-droppable permission rule ${JSON.stringify(rule)}.`,
+          `⚠ Engine: ignoring a personal override for non-droppable permission rule ${JSON.stringify(rule)}.`,
         );
         return false;
       }

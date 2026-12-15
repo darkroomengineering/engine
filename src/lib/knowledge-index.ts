@@ -3,27 +3,13 @@
 // lives in ~/.claude/tmp/knowledge-index.json and is warmed by
 // refresh-knowledge-index.ts (spawned detached at SessionStart).
 //
-// Fail-open contract (same as codex.ts):
-//   - Never throw into a hot path.
-//   - A network/gh failure returns the existing cache (or null). Never clobbers
-//     a good cache entry with empty/failed data.
-//   - `gh` not on PATH → return existing cache silently.
-//
-// The corpus repo defaults to darkroomengineering/team-knowledge, overridable
-// via $KNOWLEDGE_REPO env var.
-//
-// The same repo's linear-map.json (repo -> Linear team and project) is cached
-// the same way in ~/.claude/tmp/linear-map.json. Anyone without read access to
-// the repo gets a failed fetch, no cache and no feature.
+// Hooks consume only fresh entries from the configured GitHub host and repo.
+// A failed refresh leaves the file untouched and returns no expired data.
 
-import type {
-  KnowledgeIndex,
-  KnowledgeNote,
-  LinearMap,
-  LinearMapCache,
-} from "../schemas/knowledge-index.ts";
+import type { KnowledgeIndex, KnowledgeNote, LinearMap } from "../schemas/knowledge-index.ts";
 import { readState, writeState } from "./hook-runtime.ts";
 import { hasCommand } from "./platform.ts";
+import { collectText, settlesWithin } from "./process-tree.ts";
 
 export type { KnowledgeIndex, KnowledgeNote, LinearMap } from "../schemas/knowledge-index.ts";
 
@@ -34,7 +20,23 @@ export const NON_NOTE_FILES = new Set(["README.md", "INDEX.md", "CONTRIBUTING.md
 
 const KNOWLEDGE_INDEX_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const CACHE_FILE = "knowledge-index.json";
-const KNOWLEDGE_REPO = process.env.KNOWLEDGE_REPO ?? "darkroomengineering/team-knowledge";
+const repo = process.env.KNOWLEDGE_REPO;
+export const KNOWLEDGE_REPO =
+  repo &&
+  /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) &&
+  !repo.split("/").some((part) => part === "." || part === "..")
+    ? repo
+    : undefined;
+
+export const KNOWLEDGE_HOST = process.env.GH_HOST || "github.com";
+const SOURCE = KNOWLEDGE_REPO && `${KNOWLEDGE_HOST}/${KNOWLEDGE_REPO}`.toLowerCase();
+
+async function readCorpusCache(file: string): Promise<unknown> {
+  if (!SOURCE) return null;
+  const raw = await readState<unknown>(file, null);
+  if (!raw || typeof raw !== "object" || !("source" in raw) || raw.source !== SOURCE) return null;
+  return raw;
+}
 
 // ── Pure helpers ───────────────────────────────────────────────────────────────
 
@@ -102,8 +104,8 @@ export function parseIndexMarkdown(md: string): KnowledgeNote[] {
 export function isStale(checkedAt: string | undefined): boolean {
   if (checkedAt === undefined) return true;
   const t = Date.parse(checkedAt);
-  if (Number.isNaN(t)) return true;
-  return Date.now() - t > KNOWLEDGE_INDEX_TTL_MS;
+  const age = Date.now() - t;
+  return !(age >= 0 && age < KNOWLEDGE_INDEX_TTL_MS);
 }
 
 // ── Cache I/O ──────────────────────────────────────────────────────────────────
@@ -112,11 +114,11 @@ export function isStale(checkedAt: string | undefined): boolean {
  *  older cache shaped `{ notes: string[] }` fails safeParse and is treated as
  *  absent, so the next refresh re-fetches from INDEX.md. */
 export async function readKnowledgeIndex(): Promise<KnowledgeIndex | null> {
-  const raw = await readState<unknown>(CACHE_FILE, null);
+  const raw = await readCorpusCache(CACHE_FILE);
   if (raw === null) return null;
   const { KnowledgeIndexSchema } = await import("../schemas/knowledge-index.ts");
   const parsed = KnowledgeIndexSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
+  return parsed.success && !isStale(parsed.data.checkedAt) ? parsed.data : null;
 }
 
 // ── Refresh (TTL-gated, fail-open) ─────────────────────────────────────────────
@@ -124,97 +126,76 @@ export async function readKnowledgeIndex(): Promise<KnowledgeIndex | null> {
 /** Fetch one file from the corpus repo via `gh api` and return its decoded text.
  *  Null on a non-zero exit (404, no access, network). Throws on spawn errors and
  *  timeouts; callers wrap it in try/catch. */
-async function fetchCorpusFile(path: string): Promise<string | null> {
+async function fetchCorpusFile(path: string, timeout = 10_000): Promise<string | null> {
+  if (!KNOWLEDGE_REPO || !hasCommand("gh")) return null;
   const proc = Bun.spawn(
-    ["gh", "api", `repos/${KNOWLEDGE_REPO}/contents/${path}`, "--jq", ".content"],
-    { stdout: "pipe", stderr: "ignore", timeout: 10_000 },
+    [
+      "gh",
+      "api",
+      "--hostname",
+      KNOWLEDGE_HOST,
+      `repos/${KNOWLEDGE_REPO}/contents/${path}`,
+      "--jq",
+      ".content",
+    ],
+    {
+      env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout,
+      killSignal: "SIGKILL",
+    },
   );
-  const [text, exit] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  // A wrapper can exit successfully while its descendants still hold stdout.
+  const output = collectText(proc.stdout);
+  const finished = Promise.all([proc.exited, output.done]);
+  if (!(await settlesWithin(finished, timeout))) {
+    output.cancel();
+    return null;
+  }
+  const [exit] = await finished;
   if (exit !== 0) return null;
-  // The API's base64 payload has embedded newlines — strip whitespace first.
-  return Buffer.from(text.replace(/\s/g, ""), "base64").toString("utf8");
+  return Buffer.from(output.text().replace(/\s/g, ""), "base64").toString("utf8");
 }
 
-/** Refresh the knowledge index if stale, otherwise return the cached value.
- *  Network/gh failures return the existing cache (or null) without overwriting it. */
 export async function refreshKnowledgeIndex(): Promise<KnowledgeIndex | null> {
-  // 1. Read current cache; return early if still fresh.
   const existing = await readKnowledgeIndex();
-  if (existing && !isStale(existing.checkedAt)) {
-    return existing;
-  }
+  if (existing) return existing;
 
-  // 2. `gh` required for network fetch — bail without clobbering existing cache.
-  if (!hasCommand("gh")) {
-    return existing ?? null;
-  }
-
-  // 3. Fetch INDEX.md via `gh api`; a failed fetch must not clobber a good cache.
   try {
     const md = await fetchCorpusFile("INDEX.md");
-    if (md === null) return existing ?? null;
+    if (md === null) return null;
 
     const notes = parseIndexMarkdown(md);
     if (notes.length === 0) {
       // Empty/unparseable result — never clobber a good cache with nothing.
-      return existing ?? null;
+      return null;
     }
 
     const index: KnowledgeIndex = {
       notes,
       checkedAt: new Date().toISOString(),
     };
-    await writeState(CACHE_FILE, index);
+    await writeState(CACHE_FILE, { ...index, source: SOURCE });
     return index;
   } catch {
-    // timeout, spawn error, write error — return existing cache (or null).
-    return existing ?? null;
+    return null;
   }
 }
 
 // ── Linear map ─────────────────────────────────────────────────────────────────
 
-const LINEAR_CACHE_FILE = "linear-map.json";
-// A failed fetch keeps the old cache, so a person who lost access to the repo
-// would otherwise keep the map forever. Past this age the reader ignores it.
-const LINEAR_MAP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-async function readLinearCache(): Promise<LinearMapCache | null> {
-  const raw = await readState<unknown>(LINEAR_CACHE_FILE, null);
-  if (raw === null) return null;
-  const { LinearMapCacheSchema } = await import("../schemas/knowledge-index.ts");
-  const parsed = LinearMapCacheSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
-}
-
-/** The cached Linear map, or null when it is missing, malformed or older than
- *  a week. Never touches the network. */
+/** Shared project names are private. The contents request checks the current
+ *  account and returns its data in one step, even on a shared workstation. */
 export async function readLinearMap(): Promise<LinearMap | null> {
-  const cache = await readLinearCache();
-  if (!cache) return null;
-  const t = Date.parse(cache.checkedAt);
-  if (Number.isNaN(t) || Date.now() - t > LINEAR_MAP_MAX_AGE_MS) return null;
-  return cache.map;
-}
-
-/** Refresh the Linear map cache if stale. A failed fetch (no gh, no access,
- *  404, bad JSON, wrong shape, empty map) never overwrites a good cache. */
-export async function refreshLinearMap(): Promise<LinearMapCache | null> {
-  const existing = await readLinearCache();
-  if (existing && !isStale(existing.checkedAt)) return existing;
-  if (!hasCommand("gh")) return existing;
-
   try {
-    const text = await fetchCorpusFile("linear-map.json");
-    if (text === null) return existing;
+    const text = await fetchCorpusFile("linear-map.json", 1_500);
+    if (text === null) return null;
     const { LinearMapSchema } = await import("../schemas/knowledge-index.ts");
     const parsed = LinearMapSchema.safeParse(JSON.parse(text));
-    if (!parsed.success || Object.keys(parsed.data).length === 0) return existing;
-
-    const cache: LinearMapCache = { map: parsed.data, checkedAt: new Date().toISOString() };
-    await writeState(LINEAR_CACHE_FILE, cache);
-    return cache;
+    return parsed.success && Object.keys(parsed.data).length > 0 ? parsed.data : null;
   } catch {
-    return existing;
+    return null;
   }
 }

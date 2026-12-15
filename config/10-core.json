@@ -19,10 +19,6 @@
 		"failIfUnavailable": false
 	},
 	"autoMode": {
-		"environment": [
-			"$defaults",
-			"Source control: github.com/darkroomengineering and every repo under it"
-		],
 		"allow": [
 			"$defaults",
 			"Repo Setup Scripts: Running a setup or install script committed in the session's repo (`bash setup.sh`, `bun src/setup.ts`, `./setup.ps1`) is routine local setup, not untrusted code execution",
@@ -40,7 +36,7 @@
 		"cc-settings": {
 			"source": {
 				"source": "github",
-				"repo": "darkroomengineering/cc-settings"
+				"repo": "darkroomengineering/engine"
 			}
 		}
 	},

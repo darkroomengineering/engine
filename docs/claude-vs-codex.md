@@ -4,7 +4,7 @@
 > **Purpose:** define the shared outcome contract and the host-specific ergonomics
 > **Status:** canonical host-parity guide
 
-cc-settings shares standards and skill sources across both products. It does not make their
+Engine shares standards and skill sources across both products. It does not make their
 interfaces or capabilities identical. "Shared" means the requested outcome and safety boundary
 travel across hosts. The host decides how tools, agents, hooks, and background work execute.
 
@@ -15,7 +15,7 @@ travel across hosts. The host decides how tools, agents, hooks, and background w
 | Let routing choose | Describe the outcome | Describe the outcome |
 | Pin a shared skill | `/skill-name` | `$skill-name` |
 | Inspect session state | Claude status surfaces | `/status` |
-| Inspect installed cc-settings user scope | `bun ~/.claude/src/scripts/whats-on.ts` | No exact equivalent |
+| Inspect installed Engine user scope | `bun ~/.claude/src/scripts/whats-on.ts` | No exact equivalent |
 | Review hooks | Inspect Claude settings and hook reference | `/hooks` |
 | Continue agent work | Resume or message the existing agent/task | Resume or message the existing agent/task through native agent controls |
 
@@ -30,7 +30,7 @@ you need that exact workflow.
 | Surface | Claude full profile | Codex full profile |
 |---|---|---|
 | Shared standards | `CLAUDE.md`, `AGENTS.md`, rules, and profiles | Managed block in native `AGENTS.md` plus command policy |
-| Shared skills | All 24 under `~/.claude/skills` | All 24 through `darkroom@cc-settings` |
+| Shared skills | All 26 under `~/.claude/skills` | All 26 through `darkroom@cc-settings` |
 | Role agents | All roles, including the Claude-to-Codex `codex-verifier` | Native role agents except `codex-verifier`, plus the Codex-to-Claude `claude-verifier` |
 | Delegation tiers | Opus 5.5 session, Fable 5.2 advisor and planner; Opus 5.5 for `maestro` and `security-reviewer`, Sonnet 5.5 for read-only fan-out and `implementer`, the session model for `tester` and `deslopper` | One session model; native agents inherit it |
 | Hooks | Full Claude hook set from composed settings | Compatible plugin subset; user reviews trust through `/hooks` |
@@ -41,7 +41,7 @@ you need that exact workflow.
 
 An MCP server is an external tool provider that gives the host capabilities such as documentation
 lookup, browser inspection, or Figma access. A sentinel is a small ownership and version record that
-lets the installer distinguish cc-settings files from user files.
+lets the installer distinguish Engine files from user files.
 
 The light profiles are intentionally different. Claude light keeps the custom statusline and
 `share-learning`. Codex light keeps the managed Darkroom instruction block and runtime source. Both

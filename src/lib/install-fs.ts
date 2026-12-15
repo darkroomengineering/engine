@@ -99,7 +99,7 @@ export function preflightInstallSource(sourceDir: string, profile: Profile): voi
   }
   if (problems.length > 0) {
     throw new Error(
-      `--source is not a complete cc-settings checkout (${sourceDir}). ` +
+      `--source is not a complete Engine checkout (${sourceDir}). ` +
         `Missing, unsafe, or wrong type: ${problems.sort().join(", ")}. Refusing to install — the ` +
         "destructive clean phase would wipe your working install and then have nothing to copy.",
     );

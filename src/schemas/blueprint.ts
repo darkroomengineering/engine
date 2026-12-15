@@ -1,0 +1,412 @@
+import { z } from "zod";
+import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+
+// Declarative workflow blueprint schema.
+//
+// Blueprints live in Git (`.engine/blueprints/<name>.{json,yaml,yml}` or
+// `engine.blueprints.{json,yaml,yml}`) and enforce deterministic outer
+// orchestration: ordered/DAG stages, hard verification checks, bounded retry
+// caps, and non-bypassable human approval gates.
+
+export const BLUEPRINT_SCHEMA_VERSION = 1 as const;
+
+export const BlueprintSkill = z.enum(["build", "land", "fleet", "orchestrate"]);
+export type BlueprintSkill = z.infer<typeof BlueprintSkill>;
+
+export const BlueprintStageKind = z.enum([
+  "plan",
+  "implement",
+  "verify",
+  "review",
+  "approve",
+  "land",
+]);
+export type BlueprintStageKind = z.infer<typeof BlueprintStageKind>;
+
+export const StageIdSchema = z
+  .string()
+  .min(1)
+  .regex(KEBAB_CASE_RE, "id must be kebab-case (a-z, 0-9, single hyphens)");
+
+const NonEmptyLine = z
+  .string()
+  .trim()
+  .min(1)
+  .regex(/^[^\r\n]+$/, "must be a single non-empty line");
+
+const NonEmptyText = z.string().trim().min(1);
+
+export const BlueprintCheckSchema = z.strictObject({
+  id: StageIdSchema,
+  command: NonEmptyText,
+  timeoutSeconds: z.number().int().min(1).max(7200).optional(),
+  cwd: NonEmptyLine.optional(),
+});
+export type BlueprintCheck = z.infer<typeof BlueprintCheckSchema>;
+
+const BaseStageFields = {
+  id: StageIdSchema,
+  title: NonEmptyLine.optional(),
+  description: NonEmptyText.optional(),
+  needs: z.array(StageIdSchema).optional(),
+};
+
+const WorkStageBaseFields = {
+  ...BaseStageFields,
+  maxRetries: z.number().int().min(0).max(20).optional(),
+  skill: NonEmptyLine.optional(),
+  requiredOutputs: z.array(NonEmptyLine).min(1).optional(),
+};
+
+// `verify` stages are hard verification gates and MUST declare at least one
+// check command so a verify gate cannot pass vacuously.
+export const VerifyStageSchema = z.strictObject({
+  ...WorkStageBaseFields,
+  kind: z.literal("verify"),
+  checks: z.array(BlueprintCheckSchema).min(1),
+});
+export type VerifyStage = z.infer<typeof VerifyStageSchema>;
+
+// `approve` stages are mandatory human-in-the-loop gate nodes. Strict object
+// shape structurally forbids bypass/auto-approve/skip flags.
+export const ApproveStageSchema = z.strictObject({
+  ...BaseStageFields,
+  kind: z.literal("approve"),
+  prompt: NonEmptyText,
+  approvers: z.array(NonEmptyLine).min(1).optional(),
+  requireReason: z.boolean().optional(),
+});
+export type ApproveStage = z.infer<typeof ApproveStageSchema>;
+
+export const WorkStageSchema = z.strictObject({
+  ...WorkStageBaseFields,
+  kind: z.enum(["plan", "implement", "review", "land"]),
+  checks: z.array(BlueprintCheckSchema).min(1).optional(),
+});
+export type WorkStage = z.infer<typeof WorkStageSchema>;
+
+export const BlueprintStageSchema = z.union([
+  WorkStageSchema,
+  VerifyStageSchema,
+  ApproveStageSchema,
+]);
+export type BlueprintStage = z.infer<typeof BlueprintStageSchema>;
+
+export const BlueprintDefaultsSchema = z.strictObject({
+  maxRetries: z.number().int().min(0).max(20).optional(),
+  timeoutSeconds: z.number().int().min(1).max(7200).optional(),
+});
+export type BlueprintDefaults = z.infer<typeof BlueprintDefaultsSchema>;
+
+/**
+ * Resolve each stage's effective prerequisites.
+ * - If a stage declares `needs` (even `[]`), those exact stage IDs are used.
+ * - If a stage omits `needs`, it defaults to the preceding stage in array order
+ *   (and `[]` for the first stage), so linear pipelines do not need boilerplate.
+ */
+export function resolveStageDependencies(
+  stages: readonly Pick<BlueprintStage, "id" | "needs">[],
+): Map<string, readonly string[]> {
+  const deps = new Map<string, readonly string[]>();
+  for (let i = 0; i < stages.length; i++) {
+    const stage = stages[i];
+    if (!stage) continue;
+    if (stage.needs !== undefined) {
+      deps.set(stage.id, [...stage.needs]);
+    } else if (i === 0) {
+      deps.set(stage.id, []);
+    } else {
+      const prev = stages[i - 1];
+      deps.set(stage.id, prev ? [prev.id] : []);
+    }
+  }
+  return deps;
+}
+
+/** Detect the first cycle in a stage dependency graph, returning the cycle path or null. */
+export function findDependencyCycle(
+  stages: readonly Pick<BlueprintStage, "id" | "needs">[],
+): string[] | null {
+  const deps = resolveStageDependencies(stages);
+  const state = new Map<string, "visiting" | "visited">();
+  const stack: string[] = [];
+
+  function dfs(id: string): string[] | null {
+    state.set(id, "visiting");
+    stack.push(id);
+    for (const dep of deps.get(id) ?? []) {
+      if (!deps.has(dep)) continue;
+      const depState = state.get(dep);
+      if (depState === "visiting") {
+        const start = stack.indexOf(dep);
+        return [...stack.slice(start), dep];
+      }
+      if (depState === undefined) {
+        const cycle = dfs(dep);
+        if (cycle) return cycle;
+      }
+    }
+    stack.pop();
+    state.set(id, "visited");
+    return null;
+  }
+
+  for (const stage of stages) {
+    if (state.get(stage.id) === undefined) {
+      const cycle = dfs(stage.id);
+      if (cycle) return cycle;
+    }
+  }
+  return null;
+}
+
+const BlueprintBaseSchema = z.strictObject({
+  $schema: z.string().min(1).optional(),
+  version: z.literal(BLUEPRINT_SCHEMA_VERSION),
+  name: StageIdSchema,
+  description: NonEmptyText,
+  skills: z.array(BlueprintSkill).min(1).optional(),
+  defaults: BlueprintDefaultsSchema.optional(),
+  stages: z.array(BlueprintStageSchema).min(1),
+});
+
+export const BlueprintSchema = BlueprintBaseSchema.superRefine((bp, ctx) => {
+  const seenStageIds = new Map<string, number>();
+
+  for (let i = 0; i < bp.stages.length; i++) {
+    const stage = bp.stages[i];
+    if (!stage) continue;
+
+    const firstIndex = seenStageIds.get(stage.id);
+    if (firstIndex !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["stages", i, "id"],
+        message: `duplicate stage id "${stage.id}" (first declared at stages[${firstIndex}])`,
+      });
+    } else {
+      seenStageIds.set(stage.id, i);
+    }
+
+    if ("checks" in stage && stage.checks) {
+      const seenChecks = new Set<string>();
+      for (let c = 0; c < stage.checks.length; c++) {
+        const check = stage.checks[c];
+        if (!check) continue;
+        if (seenChecks.has(check.id)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["stages", i, "checks", c, "id"],
+            message: `duplicate check id "${check.id}" in stage "${stage.id}"`,
+          });
+        } else {
+          seenChecks.add(check.id);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < bp.stages.length; i++) {
+    const stage = bp.stages[i];
+    if (!stage?.needs) continue;
+    const seenNeeds = new Set<string>();
+    for (let n = 0; n < stage.needs.length; n++) {
+      const ref = stage.needs[n];
+      if (!ref) continue;
+      if (ref === stage.id) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["stages", i, "needs", n],
+          message: `stage "${stage.id}" cannot depend on itself`,
+        });
+        continue;
+      }
+      if (!seenStageIds.has(ref)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["stages", i, "needs", n],
+          message: `unknown stage reference "${ref}" in stage "${stage.id}"`,
+        });
+        continue;
+      }
+      if (seenNeeds.has(ref)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["stages", i, "needs", n],
+          message: `duplicate stage dependency "${ref}" in stage "${stage.id}"`,
+        });
+        continue;
+      }
+      seenNeeds.add(ref);
+    }
+  }
+
+  const cycle = findDependencyCycle(bp.stages);
+  if (cycle) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["stages"],
+      message: `stage dependency cycle detected: ${cycle.join(" -> ")}`,
+    });
+  }
+});
+
+export type Blueprint = z.infer<typeof BlueprintSchema>;
+
+// Multi-blueprint bundle format supported in `engine.blueprints.{json,yaml,yml}`.
+export const BlueprintCollectionSchema = z
+  .strictObject({
+    $schema: z.string().min(1).optional(),
+    version: z.literal(BLUEPRINT_SCHEMA_VERSION),
+    default: StageIdSchema.optional(),
+    blueprints: z.array(BlueprintSchema).min(1),
+  })
+  .superRefine((bundle, ctx) => {
+    const names = new Map<string, number>();
+    for (let i = 0; i < bundle.blueprints.length; i++) {
+      const bp = bundle.blueprints[i];
+      if (!bp) continue;
+      const prior = names.get(bp.name);
+      if (prior !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blueprints", i, "name"],
+          message: `duplicate blueprint name "${bp.name}" (first declared at blueprints[${prior}])`,
+        });
+      } else {
+        names.set(bp.name, i);
+      }
+    }
+    if (bundle.default !== undefined && !names.has(bundle.default)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["default"],
+        message: `default blueprint "${bundle.default}" is not defined in blueprints`,
+      });
+    }
+  });
+export type BlueprintCollection = z.infer<typeof BlueprintCollectionSchema>;
+
+// --- Persisted run-state schemas (tagged unions; zero implicit flag bags) ---
+
+export const CheckRunResultSchema = z.strictObject({
+  id: StageIdSchema,
+  command: NonEmptyText,
+  exitCode: z.number().int(),
+  durationMs: z.number().int().min(0),
+  timedOut: z.boolean(),
+  stdout: z.string(),
+  stderr: z.string(),
+});
+export type CheckRunResult = z.infer<typeof CheckRunResultSchema>;
+
+export const RecordedHumanApprovalSchema = z.strictObject({
+  decision: z.enum(["approved", "rejected"]),
+  approver: NonEmptyLine,
+  token: NonEmptyLine,
+  decidedAt: NonEmptyLine,
+  source: z.literal("human"),
+  reason: NonEmptyText.optional(),
+});
+export type RecordedHumanApproval = z.infer<typeof RecordedHumanApprovalSchema>;
+
+export const StageStateSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("pending"),
+  }),
+  z.strictObject({
+    status: z.literal("running"),
+    attempt: z.number().int().min(1),
+    startedAt: NonEmptyLine,
+  }),
+  z.strictObject({
+    status: z.literal("retry_waiting"),
+    attempts: z.number().int().min(1),
+    maxAttempts: z.number().int().min(1),
+    failedAt: NonEmptyLine,
+    error: NonEmptyText,
+    checkResults: z.array(CheckRunResultSchema),
+  }),
+  z.strictObject({
+    status: z.literal("exhausted"),
+    attempts: z.number().int().min(1),
+    maxAttempts: z.number().int().min(1),
+    failedAt: NonEmptyLine,
+    error: NonEmptyText,
+    checkResults: z.array(CheckRunResultSchema),
+  }),
+  z.strictObject({
+    status: z.literal("awaiting_approval"),
+    requestedAt: NonEmptyLine,
+    prompt: NonEmptyText,
+    approvers: z.array(NonEmptyLine),
+    requireReason: z.boolean(),
+    approvalToken: NonEmptyLine,
+  }),
+  z.strictObject({
+    status: z.literal("approved"),
+    approvedAt: NonEmptyLine,
+    approval: RecordedHumanApprovalSchema,
+  }),
+  z.strictObject({
+    status: z.literal("rejected"),
+    rejectedAt: NonEmptyLine,
+    approval: RecordedHumanApprovalSchema,
+  }),
+  z.strictObject({
+    status: z.literal("completed"),
+    attempts: z.number().int().min(1),
+    completedAt: NonEmptyLine,
+    checkResults: z.array(CheckRunResultSchema),
+    note: NonEmptyText.optional(),
+  }),
+]);
+export type StageState = z.infer<typeof StageStateSchema>;
+
+export const RunLifecycleSchema = z.discriminatedUnion("phase", [
+  z.strictObject({ phase: z.literal("idle") }),
+  z.strictObject({
+    phase: z.literal("in_progress"),
+    activeStageIds: z.array(StageIdSchema).min(1),
+  }),
+  z.strictObject({
+    phase: z.literal("awaiting_approval"),
+    gateStageId: StageIdSchema,
+    prompt: NonEmptyText,
+    approvalToken: NonEmptyLine,
+  }),
+  z.strictObject({
+    phase: z.literal("blocked"),
+    stageId: StageIdSchema,
+    reason: NonEmptyText,
+  }),
+  z.strictObject({
+    phase: z.literal("completed"),
+    completedAt: NonEmptyLine,
+  }),
+]);
+export type RunLifecycle = z.infer<typeof RunLifecycleSchema>;
+
+export const TransitionRecordSchema = z.strictObject({
+  at: NonEmptyLine,
+  stageId: StageIdSchema,
+  from: z.string().min(1),
+  to: z.string().min(1),
+  event: NonEmptyLine,
+  detail: z.string().optional(),
+});
+export type TransitionRecord = z.infer<typeof TransitionRecordSchema>;
+
+export const BlueprintRunStateSchema = z.strictObject({
+  version: z.literal(BLUEPRINT_SCHEMA_VERSION),
+  runId: NonEmptyLine,
+  blueprintName: StageIdSchema,
+  blueprintPath: NonEmptyLine.optional(),
+  blueprintHash: NonEmptyLine,
+  createdAt: NonEmptyLine,
+  updatedAt: NonEmptyLine,
+  lifecycle: RunLifecycleSchema,
+  stages: z.record(StageIdSchema, StageStateSchema),
+  history: z.array(TransitionRecordSchema),
+});
+export type BlueprintRunState = z.infer<typeof BlueprintRunStateSchema>;

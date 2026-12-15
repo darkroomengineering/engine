@@ -29,13 +29,20 @@ bun "$HOME/.claude/src/scripts/git-transport.ts"
 ```
 Follow its `Git push:` line for every push in this run, so a dropped SSH agent never costs a failed push. Never retry SSH after "Permission denied (publickey)". The 1Password instruction applies only when that line mentions 1Password; a `Commits are signed through 1Password` line means ask the user to unlock it now, before the first commit, because signing fails once the agent is locked. `not logged in` means stop and ask the user to log in. No output means no GitHub origin: use a plain `git push`.
 
-When the repo maps to a Linear team (the startup `Linear:` line, or `~/.claude/tmp/linear-map.json`), confirm the Linear MCP server is connected (a Linear tool such as `list_teams` is available and answers). If it is not, stop before any commit and hand back: "Sign in to Linear: run /mcp and select the Linear server, then rerun /land. If you signed in from another session, restart this one; an open session keeps the Linear tools it started with", unless the user says this PR goes without a ticket.
+When the repo maps to a Linear team under step 2 of "Linear issue", confirm the Linear MCP server is connected (a Linear tool such as `list_teams` is available and answers). If it is not, stop before any commit and hand back: "Sign in to Linear: run /mcp and select the Linear server, then rerun /land. If you signed in from another session, restart this one; an open session keeps the Linear tools it started with", unless the user says this PR goes without a ticket.
 
 Read and validate `package.json` before choosing commands. Invalid JSON or invalid
 script declarations block the pipeline. Do not commit until all applicable gates
 in Steps 1–4 (typecheck/build/test/lint) are green; record an absent build script
 as N/A with its reason. Skipping ahead is where amend churn comes from — `--amend`
 to fix a lint error you would have caught in 30 seconds invalidates signatures and CI runs.
+
+If the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run
+`bun run blueprints discover --skill land` and verify the run state with
+`bun run blueprints status --state <path>`. Do not commit, push, open a PR, or merge while
+a blueprint is invalid, a required verification stage is incomplete, a retry cap is exhausted,
+or a human approval gate (`exit 2`) lacks an explicit recorded decision; never bypass or skip
+approval gates. See [workflow blueprints](../../docs/blueprints.md).
 
 ### Step 1: Type Check
 ```bash
@@ -174,10 +181,9 @@ Every PR carries a Linear issue. Work often starts before anyone files one, so t
 1. **Find an existing ID** (`ABC-123`) in the branch name, the PR title and body, and `git log <base>..HEAD`. Confirm each candidate with the Linear MCP `get_issue`: `UTF-8` and `SHA-256` have the same shape and are not issues.
 2. **Resolve the repo's team** for `gh repo view --json nameWithOwner --jq .nameWithOwner`, matching `owner/repo` ignoring case. The first hit wins:
    - `~/.claude/linear-teams.json`, a per-person override. Each value is `{"server": "<Linear MCP server name>", "team": "<team key>", "project": "<project ID>"}`, or `null`. `project` is optional. When the file is missing or cannot be read, go on to the next source.
-   - The startup `Linear: team <KEY>, project "<name or ID>"` line in this session's context, which SessionStart builds from the shared map below. Use it as is; `save_issue` takes the project name or ID.
-   - `~/.claude/tmp/linear-map.json`, the shared map that SessionStart caches from team-knowledge: `{"map": {"owner/repo": {"team": "<team key>", "project": "<project ID>", "projectName": "<optional>"}}, "checkedAt": "..."}`. It names no MCP server, so use the connected Linear server whose `list_teams` has that team.
+   - A current lookup in team-knowledge. The startup `Linear:` line is a hint. Recheck before using a shared mapping, even if that line names the repo. Use the active installed runtime (`runtime="$HOME/.claude"` for Claude Code, `runtime="${CODEX_HOME:-$HOME/.codex}/darkroom/source"` for Codex). With `slug` set to the verified owner/repo, run `bun --no-env-file --config="$runtime/src/bunfig.toml" -e 'const {readLinearMap}=await import(process.argv[1]); const map=await readLinearMap(); const entry=Object.entries(map ?? {}).find(([key])=>key.toLowerCase()===process.argv[2].toLowerCase()); if(entry) console.log(JSON.stringify(entry[1]))' "$runtime/src/lib/knowledge-index.ts" "$slug"`. A printed `null` is an explicit opt-out. Empty output or an unavailable runtime means no mapping. Ignore local copies. For a shared entry, use the connected Linear server whose `list_teams` has that team.
 
-   A `null` value means the repo has no Linear, which ends this step. Never make up a placeholder ID such as `DR-000`. Missing from all three means ask once with AskUserQuestion (the teams from each connected Linear server's `list_teams`, plus "No Linear for this repo"), then the project (that team's `list_projects`, plus "No project"), then write the answers into `linear-teams.json`. For a `darkroomengineering` repo, also tell the user to add it to `linear-map.json` in team-knowledge by PR. Where the question tool is unavailable, skip the step and report that the repo needs a mapping.
+   A `null` value means the repo has no Linear, which ends this step. Never make up a placeholder ID such as `DR-000`. If neither source supplies a mapping, ask once with AskUserQuestion (the teams from each connected Linear server's `list_teams`, plus "No Linear for this repo"), then the project (that team's `list_projects`, plus "No project"), then write the answers into `linear-teams.json`. For a `darkroomengineering` repo, also tell the user to add it to `linear-map.json` in team-knowledge by PR. Where the question tool is unavailable, skip the step and report that the repo needs a mapping.
 3. **Synced GitHub issue.** When the PR closes a GitHub issue (`Fixes #N`, `Closes #N` in the body or commits), Linear's GitHub issue sync may already hold a copy. Search that team with `list_issues` (`team`, `query` set to the GitHub issue's title) and confirm a hit with `get_issue`, asking for `attachments` in `fields` when that server's schema has a `fields` parameter: it counts only when an attachment URL is that GitHub issue's URL. Use the confirmed ID as an existing ID and create nothing; keep `Fixes #N` in the body.
 4. **No confirmed ID:** create the issue with `save_issue` in that team and, when the mapping names one, that project, assigned to the user. Write its title and description from the same plain-English summary as the PR body, effect first, per `rules/git.md` "Issue descriptions".
 5. **Link it.** Put the ID at the end of the PR title (`<type>: <title> (DR-123)`) and `Fixes <ID>` on its own line in the PR body, for an issue this step created or found, or one named only in commits; Linear's GitHub integration links the PR, moves the issue through the team's workflow, and closes it on merge. An ID already in the branch name, title, or body is linked; leave it as the author wrote it. The branch is already pushed, so never rename it to add the ID. For an existing PR, add the title suffix with `gh pr edit --title` and the body line with `gh pr edit --body-file`.
@@ -225,11 +231,11 @@ After `gh pr create`, watch the PR-attached checks until all pass. This step is 
 
 If a check fails:
 
-1. Identify the failing job and fetch logs (`gh run view RUN_ID --log-failed` for GHA; follow the `link` for external services). On a red or missing check, also fetch the team-knowledge index and read any note whose title matches the workflow/CI symptom before assuming a runner problem; the fetch command is in docs/knowledge-system.md (fail-open — skip if `gh` is unavailable).
+1. Identify the failing job and fetch logs (`gh run view RUN_ID --log-failed` for GHA; follow the `link` for external services). Package the redacted, byte-capped failure packet and evaluate the bounded retry loop (default max 2 attempts) via `src/scripts/failure-packet.ts` (`package --source land-ci --name "<check>" --command "<check>" --state /tmp/land-ci-loop.json`). On a red or missing check, also fetch the team-knowledge index and read any note whose title matches the workflow/CI symptom before assuming a runner problem; the fetch command is in docs/knowledge-system.md (fail-open — skip if `gh` is unavailable).
 2. **Reproduce the exact failing guard locally against the real built artifact** before pushing a fix — run the same test script / check command CI ran, against the binary or output CI would see. A fix verified only by reasoning is a push-and-pray loop.
-3. Apply the smallest fix. Use the `fix` skill's "Variant: Failing PR CI" if the failure is non-trivial. For version/metadata guards, use the repo's canonical script (`bump-version.sh`-style) — never hand-edit versioned fields; hand-bumps desync the sibling fields the script maintains.
+3. Follow the loop decision: on `continue`, apply the smallest fix (use the `fix` skill's "Variant: Failing PR CI" if non-trivial); on `change_approach`, test the repeated premise directly and switch approach; on `escalate` (exit 2), stop pushing retries and hand the escalation summary to the user. For version/metadata guards, use the repo's canonical script (`bump-version.sh`-style) — never hand-edit versioned fields; hand-bumps desync the sibling fields the script maintains.
 4. Push, then re-read `gh pr checks` — the check set can change between runs.
-5. Repeat until green.
+5. Repeat until green or escalated.
 
 Guardrails:
 

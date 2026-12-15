@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PLUGIN_INSTALL_COMMANDS, UPSTREAM_PINNED_SHA } from "./claude-install-settings.ts";
-import { boxEnd, boxLine, boxStart, palette, success, warn } from "./colors.ts";
+import { heading, palette, progressOk, success, terminalText, warn } from "./colors.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { LIGHT_SKILLS, PROFILE_MANIFEST } from "./light-profile.ts";
 import { ACTIVE_SKILLS } from "./managed-skills.ts";
@@ -90,12 +90,12 @@ export async function showSummary(
 ): Promise<void> {
   const profileLabel = profile === "light" ? " [light]" : "";
   console.log("");
-  boxStart(`Installed${profileLabel}`);
+  heading(`Installed${profileLabel}`);
   if (profile === "light") {
-    boxLine("ok", "settings.json ($schema + statusLine only)");
-    for (const skill of LIGHT_SKILLS) boxLine("ok", `skills/${skill}`);
-    boxLine("ok", "src/      (TS; statusLine + libs)");
-    boxLine("ok", "memory/");
+    progressOk("settings.json ($schema + statusLine only)");
+    for (const skill of LIGHT_SKILLS) progressOk(`skills/${skill}`);
+    progressOk("src/ (status line and libraries)");
+    progressOk("memory/");
   } else {
     // Rendered from PROFILE_MANIFEST so the summary can't drift from what
     // installConfigFiles actually copies. Dirs with installed .md files show
@@ -107,10 +107,10 @@ export async function showSummary(
     const manifest = PROFILE_MANIFEST.full;
     for (const [, dest] of manifest.rootFiles) {
       const label = ROOT_FILE_LABELS[dest];
-      boxLine("ok", label ? `${dest} ${label}` : dest);
+      progressOk(label ? `${dest} ${label}` : dest);
     }
-    boxLine("ok", "settings.json (TS hooks)");
-    boxLine("ok", "~/.claude.json (MCP servers)");
+    progressOk("settings.json (TS hooks)");
+    progressOk("~/.claude.json (MCP servers)");
     const counts = await Promise.all(
       manifest.dirs.map((d) => {
         const full = join(CLAUDE_DIR, d);
@@ -121,12 +121,11 @@ export async function showSummary(
     );
     manifest.dirs.forEach((d, i) => {
       const n = counts[i] ?? 0;
-      boxLine("ok", n > 0 ? `${d}/ (${n})` : `${d}/`);
+      progressOk(n > 0 ? `${d}/ (${n})` : `${d}/`);
     });
-    boxLine("ok", "src/      (TS; hooks + scripts + libs + schemas)");
-    boxLine("ok", "memory/");
+    progressOk("src/ (hooks, scripts, libraries and schemas)");
+    progressOk("memory/");
   }
-  boxEnd();
 
   if (profile === "light") {
     console.log("");
@@ -156,14 +155,14 @@ export async function showSummary(
     const { managed, userAdded } = classifyMcpServers(installed, shipped);
     const overridden = new Set(mcpOverridden);
     if (managed.length > 0) {
-      console.log(`  ${palette.dim}cc-settings:${palette.reset}`);
+      console.log(`  ${palette.dim}Engine:${palette.reset}`);
       // Shipping a server and running our definition of it are different facts.
       // Marking the gap is what makes a stale local copy visible instead of
       // silently outliving install after install.
       for (const s of managed) {
         console.log(
           overridden.has(s)
-            ? `    - ${s} ${palette.dim}(your copy is in use — cc-settings' version not applied)${palette.reset}`
+            ? `    - ${s} ${palette.dim}(your copy is in use — Engine version not applied)${palette.reset}`
             : `    - ${s}`,
         );
       }
@@ -248,76 +247,87 @@ export async function cmdDryRun(
   profile: "full" | "light",
   version: string,
 ): Promise<void> {
-  const profileLabel = profile === "light" ? " [light profile]" : "";
-  console.log(`cc-settings installer v${version} — dry-run${profileLabel}`);
+  heading(`Engine installer v${version} — dry-run`);
+  console.log(`Claude Code • ${profile} profile`);
   console.log(`source: ${source}`);
   console.log(`target: ${CLAUDE_DIR}`);
   console.log("");
 
-  if (profile === "light") {
-    console.log("Would install (light = raw Claude Code + statusLine + share-learning):");
-    const items: Array<[string, string]> = [
-      ...LIGHT_SKILLS.map((s): [string, string] => [`skills/${s}/`, `→ ~/.claude/skills/${s}/`]),
-      [
-        "src/",
-        "→ ~/.claude/src/ (all TS + self-contained production dependencies; no source symlink)",
-      ],
-      ["config/", "→ ~/.claude/settings.json ($schema + statusLine only)"],
-    ];
+  function previewFiles(items: Array<[string, string]>) {
     for (const [rel, effect] of items) {
-      const mark = existsSync(join(source, rel)) ? "✓" : " ";
-      console.log(`  ${mark} ${rel.padEnd(28)} ${effect}`);
+      const mark = existsSync(join(source, rel)) ? "✓" : "-";
+      const row = `  ${mark} ${rel.padEnd(22)} ${effect}`;
+      if (process.stdout.columns && Bun.stringWidth(row) > process.stdout.columns) {
+        console.log(`  ${mark} ${rel}`);
+        console.log(terminalText(effect, 4));
+      } else {
+        console.log(row);
+      }
     }
     console.log("");
-    console.log("Light profile: no CLAUDE.md · no AGENTS.md · no MCP servers · no hooks");
-    console.log("               no agents · no rules · no profiles · no docs");
-    console.log("               default Claude Code permissions · default effort");
+    heading("Runtime");
+    console.log("  self-contained production dependencies");
+    console.log("  no source symlink");
+  }
+
+  if (profile === "light") {
+    heading("Would install (light profile):");
+    previewFiles([
+      ...LIGHT_SKILLS.map((s): [string, string] => [`skills/${s}/`, `→ ~/.claude/skills/${s}/`]),
+      ["src/", "→ ~/.claude/src/ (TypeScript)"],
+      ["config/", "→ ~/.claude/settings.json ($schema + statusLine only)"],
+    ]);
+    console.log("");
+    console.log(
+      terminalText(
+        "Claude Code keeps default permissions and effort. Only the status line and share-learning are enabled.",
+      ),
+    );
+    console.log(
+      terminalText("No CLAUDE.md, AGENTS.md, MCP servers, hooks, agents, rules, profiles or docs."),
+    );
   } else {
-    console.log("Would install:");
+    heading("Would install:");
     // Rendered from PROFILE_MANIFEST so the dry-run table can't drift from
     // what installConfigFiles actually copies.
-    const items: Array<[string, string]> = [
+    previewFiles([
       ...PROFILE_MANIFEST.full.rootFiles.map(([src, dest]): [string, string] => [
         src,
         `→ ~/.claude/${dest}`,
       ]),
       ["config/", "→ ~/.claude/settings.json (composed); MCP block → ~/.claude.json"],
-      [
-        "src/",
-        "→ ~/.claude/src/ (all TS + self-contained production dependencies; no source symlink)",
-      ],
+      ["src/", "→ ~/.claude/src/ (TypeScript)"],
       ...PROFILE_MANIFEST.full.dirs.map((d): [string, string] => [`${d}/`, `→ ~/.claude/${d}/`]),
-    ];
-    for (const [rel, effect] of items) {
-      const mark = existsSync(join(source, rel)) ? "✓" : " ";
-      console.log(`  ${mark} ${rel.padEnd(22)} ${effect}`);
-    }
+    ]);
 
     // Plugins (installPlugins in claude-install-settings.ts) — same command
     // list, so this can't drift from what a real install actually runs.
     // Skipped only for the light profile, so print it here alongside the
     // full-profile file table.
     console.log("");
+    heading("Plugin commands");
     console.log(
-      `Would run (skipped if claude is not on PATH, or CC_SETTINGS_SKIP_PLUGIN_INSTALL=1):`,
+      terminalText("Skipped if claude is unavailable or CC_SETTINGS_SKIP_PLUGIN_INSTALL=1."),
     );
     for (const args of PLUGIN_INSTALL_COMMANDS) {
       console.log(`  claude ${args.join(" ")}`);
     }
+    console.log("");
     console.log(
-      "  with --typesafe-key=<key> (or the interactive prompt): --config apiKey=<redacted>, and TYPESAFE_API_KEY written to settings.json env",
+      terminalText(
+        "A key supplied at the prompt or with --typesafe-key=<key> also goes to --config apiKey=<redacted> and TYPESAFE_API_KEY in settings.json env.",
+      ),
     );
     console.log(
-      `  Plugins: fast-jev-compaction (declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)}), compaction-trigger, context-report, drift-fuse`,
+      terminalText(
+        `Plugins: fast-jev-compaction (declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)}), compaction-trigger, context-report, drift-fuse`,
+      ),
     );
   }
-
-  console.log("");
-  console.log("No files written. Re-run without --dry-run to install.");
 }
 
 export function printStatus(data: StatusData): void {
-  console.log("cc-settings --status");
+  heading("Engine --status");
   console.log("");
 
   // Installed version
@@ -327,9 +337,8 @@ export function printStatus(data: StatusData): void {
       `  installed: v${data.sentinel.version}${profileLabel}  (${data.sentinel.installedAt ?? "unknown"})`,
     );
   } else {
-    console.log(
-      `  installed: ${palette.yellow}none${palette.reset}  (no sentinel at ~/.claude/.cc-settings-version)`,
-    );
+    console.log(`  installed: ${palette.yellow}none${palette.reset}`);
+    console.log(terminalText("No version record at ~/.claude/.cc-settings-version.", 2));
   }
   console.log(`  packaged:  v${data.packagedVersion}`);
 
@@ -338,7 +347,7 @@ export function printStatus(data: StatusData): void {
     const g = data.git;
     const driftNote =
       g.behind === null
-        ? "(sentinel absent — can't compute drift)"
+        ? "(no comparison)"
         : g.behind === 0
           ? `${palette.green}up to date${palette.reset}`
           : `${palette.yellow}${g.behind} commit(s) since install${palette.reset}`;
@@ -349,16 +358,14 @@ export function printStatus(data: StatusData): void {
   console.log("Managed skills:");
   console.log(`  present: ${data.skills.presentCount}/${data.skills.shippedCount}`);
   if (data.skills.missing.length > 0) {
-    console.log(`  missing: ${data.skills.missing.join(", ")}`);
+    console.log(terminalText(`missing: ${data.skills.missing.join(", ")}`, 2));
   }
 
   console.log("");
   console.log("Hooks:");
-  console.log(
-    `  events registered: ${data.hooks.events.length}  (${data.hooks.groupCount} group(s) total)`,
-  );
+  console.log(`  events: ${data.hooks.events.length}  groups: ${data.hooks.groupCount}`);
   if (data.hooks.events.length > 0) {
-    console.log(`  ${data.hooks.events.sort().join(", ")}`);
+    console.log(terminalText(data.hooks.events.sort().join(", "), 2));
   }
 
   console.log("");
@@ -369,7 +376,12 @@ export function printStatus(data: StatusData): void {
         ? `${palette.yellow}✗${palette.reset}`
         : `${palette.green}✓${palette.reset}`;
     const val = value === undefined ? "(unset)" : value;
-    console.log(`  ${mark} ${key}=${val}`);
+    const row = `  ${mark} ${key}=${val}`;
+    if (process.stdout.columns && Bun.stringWidth(row) > process.stdout.columns) {
+      console.log(`  ${mark} ${key}\n    ${val}`);
+    } else {
+      console.log(row);
+    }
   }
 
   console.log("");
@@ -380,7 +392,10 @@ export function printStatus(data: StatusData): void {
   console.log("MCP servers:");
   const { servers } = data.mcp;
   console.log(
-    `  configured: ${servers.length}${servers.length > 0 ? `  (${servers.join(", ")})` : ""}`,
+    terminalText(
+      `configured: ${servers.length}${servers.length > 0 ? `  (${servers.join(", ")})` : ""}`,
+      2,
+    ),
   );
 
   if (data.autoUpdate) {
@@ -396,9 +411,8 @@ export function printStatus(data: StatusData): void {
 
   console.log("");
 
-  if (data.warnings.length === 0) {
-    success("all checks passed");
-  } else {
-    for (const { message } of data.warnings) warn(message);
-  }
+  for (const { message } of data.warnings) warn(message);
+  if (!data.sentinel.version) {
+    console.log("Preview with --target=claude --dry-run.");
+  } else if (data.warnings.length === 0) success("all checks passed");
 }

@@ -1,8 +1,62 @@
 # Changelog
 
-All notable changes to cc-settings are documented here.
+All notable changes to Engine are documented here.
 
-> **Versioning** — cc-settings uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
+> **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
+
+## [17.1.3] — 2026-12-14
+
+- Audit routing reads Darkroom OS's authoritative PostgreSQL approval ledger (`project_processing_approvals` via `DARKROOM_PG_CONN_STRING`) with uncached primary-only `REPEATABLE READ, READ ONLY` queries (`NOT pg_is_in_recovery()`), evaluating effective and expiry windows against PostgreSQL `clock_timestamp()`, enforcing mandatory TLS on non-loopback hosts, and stripping `DARKROOM_PG_CONN_STRING` across all provider and account-probe child spawns.
+- Private client audits (`audit-route.ts --run-private <project-uuid> <revision>`) require an active `restricted` approval in PostgreSQL with non-empty `allowed_destinations` and `allowed_seats` matching every selected stage, matching `~/.engine/private-audit.json`, verified provider account identity, and uncached revalidation before every provider launch. Public audits accept `--require-ledger` and enforce the ledger automatically whenever `DARKROOM_PG_CONN_STRING` is present.
+
+## [17.1.2] — 2026-12-13
+
+- Public audits (`--run-public`) verify per-user provider account identity before reading evidence and before every launch across Claude (`claude auth status --json`), Codex (`codex app-server` `account/read`, bypassing `codex-verdict.json`), and Antigravity (`agy login --status`), using ephemeral per-run HMAC fingerprints that never export account identifiers. Unprovable CLIs stop `--run-public` with a clear limitation message while keeping `--preview-public` and `--explain` offline and named seats `preview-only`.
+- Routed `/audit` performance specialist consultations run exclusively through `audit-route.ts --run-public`, removing the ungated `independent-review.ts ask` path from `skills/audit/references/audit-contract.md`.
+- Review test stubs build outside the repository checkout so test runs leave no untracked build artifacts.
+
+## [17.1.1] — 2026-12-13
+
+- Public audits approved for several models stop when the top-ranked model for a stage is missing or out of quota, instead of moving to the next one. Set `policy.fallback: true` in the approval to allow [fallback](docs/engine-routing.md). Single-model approvals and explicitly requested models work as before.
+- Engine checks audit approval again right before each provider starts, after any Programa capacity read. Withdrawing approval stops the prompt from reaching Claude, Codex or Antigravity and leaves the saved Codex status unchanged.
+- The `current` account label is documented as unverified: Engine cannot check who owns a signed-in account.
+- Usage totals skip Codex rows with missing, negative or inconsistent token counts, and malformed turn IDs no longer stop a report.
+
+## [17.1.0] — 2026-12-12
+
+- Run [`--explain`](docs/engine-routing.md#explain-a-recommendation) to see the approved audit options, selected models, quota snapshots and reasons a route is blocked. This local report sends no work to a provider. Antigravity includes the offline preview.
+- Usage totals count each repeated Claude request or Codex response once, using its most complete record.
+- Engine checks GitHub access to the shared project map on each lookup and keeps the map in memory. If access fails, Engine leaves the shared project unset. Personal mappings still take precedence.
+- Windows provider timeouts bound how long callers wait and clean up surviving helpers when a launcher exits.
+
+## [17.0.0] — 2026-12-11
+
+- Engine is the public name for cc-settings. The canonical repository is `darkroomengineering/engine`. Existing marketplace IDs, on-disk ownership records, `/cc` commands and the “update cc-settings” trigger remain compatible.
+- Installers and scheduled updates pin Engine downloads. Review [installation guidance](docs/install.md#updating-existing-installations) for manual checkouts and marketplace re-enrollment.
+- [Audit routing](docs/engine-routing.md) previews eligible seats and supports opt-in consultation on an approved public packet. It checks the project revision, packet digest and model route before handoffs. Programa capacity exports are optional.
+- The [audit replay](bench/audit/README.md) compares optimization investigators across synthetic web, animation, typing and build cases with a negative control.
+
+## [16.11.0] — 2026-12-11
+
+Syncs with Claude Code v2.1.341, Codex v0.177.1 (app changelog through 2026-12-11), Antigravity CLI v1.5.29, and five outside sources.
+
+**Adopted:**
+- The settings schema accepts `customHeadersHelper` (Claude Code v2.1.341), `lockedEffortLevel` (v2.1.340), and `sandbox.credentials.preset` (v2.1.341) in `src/schemas/settings.ts` and `schemas/settings.schema.json`, keeping strict validation and autocomplete current for gateway auth helpers, managed effort locks, and sandbox credential presets.
+- `upstream/claude-code-manifest.json` tracks `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` (v2.1.339/v2.1.341) and `CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS` (v2.1.341) in `knownEnvVars` while leaving both unset in `config/10-core.json`.
+- Reference docs cover sandbox default login hiding and `preset: "none"`, Remote Control startup prompts and `disableRemoteControl`, HTTP hook hosts in `sandbox.network.allowedDomains` behind a proxy, auto-loading newly installed plugins, the 64 KB frontmatter ceiling, auto mode blocking flagged browser/simulator MCP actions, Codex 0.175.0 `extensions.com.openai.hooks` vs. user-level `$CODEX_HOME/hooks.json`, and Antigravity CLI `agy login`/`agy logout`, `usageIndicators`, and `PreToolUse` enforcement (`docs/settings-reference.md`, `docs/hooks-reference.md`, `docs/frontmatter-reference.md`, `docs/codex.md`, `docs/antigravity.md`).
+- Reviewed checkpoints advanced for `emilkowalski/skills`, `ayghri/i-have-adhd`, `DietrichGebert/ponytail`, `cursor/plugins`, and `SamuelZ12/research-sources` in `upstream/sources.json` (`RSRC_COMMIT` stays pinned pending a dedicated security review).
+- The Antigravity fallback installer writes shared MCP configuration with owner-only permissions (`0600`), matching Antigravity CLI v1.5.29.
+- The Codex bridge guide covers direct-to-user approvals in Codex v0.176.0 and the app's blocked-action details after repeated automatic denials. The Claude settings reference covers Bash `mv` approvals in accept-edits mode.
+
+**Deletions / Native-now-redundant:**
+- User-level Codex hooks provide compatibility with v0.174.0 and earlier and resolve Bun by absolute path for Dock-launched apps.
+
+**Files changed:**
+- `src/schemas/settings.ts`, `schemas/settings.schema.json`
+- `src/lib/antigravity-settings.ts`, `tests/antigravity-install.test.ts`
+- `docs/settings-reference.md`, `docs/hooks-reference.md`, `docs/frontmatter-reference.md`, `docs/codex.md`, `docs/codex-bridge.md`, `docs/antigravity.md`
+- `upstream/claude-code-manifest.json`, `upstream/codex-manifest.json`, `upstream/antigravity-manifest.json`, `upstream/sources.json`
+- `package.json`, `.claude-plugin/plugin.json`, `plugin.json`, `src/setup.ts`, `CHANGELOG.md`
 
 ## [16.10.0] — 2026-12-07
 

@@ -177,7 +177,7 @@ audits, migrations, and hard debugging, `ultrathink` for one xhigh turn. Agent
 frontmatter pins effort where depth is non-negotiable (`security-reviewer`,
 `planner`); the Agent tool's `effort` parameter raises or lowers one spawn.
 `CLAUDE_CODE_SUBAGENT_EFFORT` would set a default for every unpinned spawn;
-cc-settings leaves it unset so implementers keep the session's depth.
+Engine leaves it unset so implementers keep the session's depth.
 
 Around 150K tokens, compact when context is crowded. Around 200K, account for
 the cost of carrying a large context and keep working within the model and usage

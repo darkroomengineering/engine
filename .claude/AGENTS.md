@@ -1,4 +1,4 @@
-# cc-settings
+# Engine
 
 Darkroom Engineering Claude Code configuration repository.
 
@@ -27,7 +27,7 @@ so the standards load every turn.
 **TypeScript on Bun.** Runtime: `bun >=1.2.21`.
 Deps: `zod` and `typescript` (the native-ts codemap engine loads the compiler at runtime; YAML parsing uses `Bun.YAML`, prompts use `node:readline`). Dev: `@biomejs/biome`, `@types/bun`.
 
-**Skill library ratchets.** The managed library contains exactly 25 skills.
+**Skill library ratchets.** The managed library contains exactly 26 skills.
 `SKILL_COUNT_BASELINE` in `src/lib/lint-skills.ts` fails when the count moves
 either way. The description-byte ceiling is one-way: tighten the longest
 descriptions when it fails; never raise the ceiling. `bun run lint:skills`
@@ -73,4 +73,4 @@ generated from the zod sources in `src/schemas/` — don't hand-edit it.
 - `bun run upstream:scan` checks Claude Code, Codex CLI, and the projects listed in `upstream/sources.json` for drift.
 - Commits: conventional — `feat:`, `fix:`, `refactor:`, `docs:`, `chore:`, `test:`. A repo-local hook (`.claude/hooks/pre-commit-invariants.ts`) runs the fast invariant tests before every `git commit` and blocks on failure; the full suite still runs before a PR.
 - Landing: main is protected. Every change, version bumps included, lands through a PR. The org ruleset "Default branch gate" requires two things: the `ci-gate` check, which it runs from `darkroomengineering/.github` on every repo, and one approving review. The `darky/review` check is not required. PRs run Windows only for the install tests and `setup.ps1`; the full Windows suite runs after the merge, on main. Auto-merge is off, so merge by hand once `ci-gate` passes and the PR is approved. Without an approval GitHub blocks the merge; only an admin can bypass it with `gh pr merge --admin`, and that is the user's call.
-- When a change closes the bug a team-knowledge note documents, rewrite or delete that note in a team-knowledge PR opened alongside it (its `main` takes changes only through a PR; see `docs/knowledge-system.md`). A stale cc-settings note is worse than none: it prescribes a manual fix for a bug that no longer exists.
+- When a change closes the bug a team-knowledge note documents, rewrite or delete that note in a team-knowledge PR opened alongside it (its `main` takes changes only through a PR; see `docs/knowledge-system.md`). A stale Engine note is worse than none: it prescribes a manual fix for a bug that no longer exists.

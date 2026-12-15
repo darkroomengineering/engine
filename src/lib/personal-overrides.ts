@@ -19,7 +19,7 @@ export function readPersonalOverrides(claudeDir?: string): PersonalOverrides {
   } catch (error) {
     if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
       console.error(
-        "⚠ cc-settings: personal-overrides.json is unreadable or invalid; ignoring all personal overrides.",
+        "⚠ Engine: personal-overrides.json is unreadable or invalid; ignoring all personal overrides.",
       );
     }
     return {};

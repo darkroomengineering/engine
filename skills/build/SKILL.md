@@ -40,11 +40,13 @@ Screen the approach against this table before listing files. The next contributo
 
 ## Implement and verify
 
-**Linear.** When the session has a Linear project (a `Linear: team ..., project ...` line at startup, or a mapping found by the `land` skill's "Linear issue" step 2), the work needs an issue before the first commit: use the one the user named, or create it per that step. Start the branch from it (`feat/DR-123-newsletter-form`) so Linear links the PR; `/land` then adds the ID to the PR title and `Fixes DR-123` to the body. No Linear project for the repo: skip this.
+**Linear.** Resolve the current team and project using the `land` skill's "Linear issue" step 2. When the repo has a project, use the issue the user named or create one there before the first commit. Start the branch from it (`feat/DR-123-newsletter-form`) so Linear links the PR; `/land` then adds the ID to the PR title and `Fixes DR-123` to the body. No Linear project for the repo: skip this.
 
 Keep cohesive work in one context. Delegate bounded work when it can proceed independently, needs substantial separate context, or benefits from a fresh perspective. Use focused checks during development. Run the repository's applicable checks on the finished change and apply the shared review policy when independent review is warranted.
 
 If `.claude/sync-targets.json` exists at the repo root, check the implementation diff against it. When the diff touches a source but misses its target, use `when` and `how` to update the target in the same PR or explain in the PR body why the update does not apply. If the repo has no mapping and has an obvious settings screen or index, propose a mapping.
+
+**Workflow blueprints.** If the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill build` before editing. An invalid blueprint blocks the run. Track outer stage transitions through `bun run blueprints init|start|run-checks|complete|fail|status`, honor declared retry caps, and stop whenever `status` exits `2` (`awaiting_approval`) — human approval gates cannot be skipped or auto-approved. See [workflow blueprints](../../docs/blueprints.md).
 
 For satus and novus, use the right primitives for the stack (Nulla repos follow Nulla's `README.md` and native platform primitives):
 

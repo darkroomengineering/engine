@@ -85,7 +85,7 @@ Never mark a task complete without proving it works:
       verification command yourself and report the actual output.
 - [ ] Proof of work attached — run `bun "$HOME/.claude/src/scripts/proof.ts"`
       (typecheck/test/lint; the portable installed runner — `bun run proof` only
-      exists in the cc-settings repo) and paste the `review-ready ✓` verdict (plus
+      exists in the Engine repo) and paste the `review-ready ✓` verdict (plus
       a screenshot for UI). A diff without green proof isn't "done"; it just shifts
       the verification onto the reviewer's lock.
 - [ ] A test failed after your change? Classify it per AGENTS.md "Failing Tests:

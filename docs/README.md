@@ -7,11 +7,12 @@
 Start with [the repository README](../README.md) to install and learn the daily workflow. Start with
 [your first session](./first-session.md) if installation already finished.
 
-## Use cc-settings
+## Use Engine
 
 | Document | Audience | Status | Use it for |
 |---|---|---|---|
 | [Installation](./install.md) | New users and administrators | Canonical | Requirements, targets, tiers, flags, side effects, ownership, rollback, and uninstall |
+| [Audit routing](./engine-routing.md) | Developers and reviewers | Pilot | Preview model choices locally and run approved public packets |
 | [Your first session](./first-session.md) | New users | Canonical | A harmless first task, expected behavior, setup inspection, and recovery |
 | [Claude Code and Codex](./claude-vs-codex.md) | All users | Canonical | Invocation syntax, feature parity, host limits, and prerequisites |
 | [Skill guide](./skills.md) | All users | Canonical | What every skill is worth, what it changes, what it returns, and when it asks |
@@ -26,7 +27,7 @@ Start with [the repository README](../README.md) to install and learn the daily 
 | [SEO reference](./seo-reference.md) | Web engineers | Reference | Search and answer-engine implementation guidance |
 | [TLDR cheatsheet](./tldr-cheatsheet.md) | Claude Code users and maintainers | Reference | Code-map operations and engine limits |
 
-## Understand cc-settings
+## Understand Engine
 
 | Document | Audience | Status | Use it for |
 |---|---|---|---|
@@ -39,9 +40,11 @@ Start with [the repository README](../README.md) to install and learn the daily 
 | [Thread types](./thread-types.md) | Maintainers and orchestrators | Reference | Base, parallel, chained, fusion, and long-running task shapes |
 | [Parallel batch detection](./parallel-batch-detection.md) | Orchestrators | Reference | How dependency levels determine parallel batches |
 | [Functional DAG](./functional-dag.md) | Planners and reviewers | Canonical | The diagram for plans with material dependencies or parallel work |
+| [Workflow blueprints](./blueprints.md) | Engineers and orchestrators | Canonical | Declarative Git blueprints for deterministic stage gates, retry caps, and human approvals |
+| [Run Ledger](./run-ledger.md) | Engine users and orchestrators | Canonical | Unified per-run telemetry schema, CLI, proof receipts, and redaction |
 | [Enhanced TODOs](./enhanced-todos.md) | Maintainers | Reference | Durable task annotation conventions |
 
-## Maintain cc-settings
+## Maintain Engine
 
 | Document | Audience | Status | Use it for |
 |---|---|---|---|

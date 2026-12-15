@@ -17,10 +17,12 @@ allowed-tools:
 ```bash
 # Claude Code
 ESCALATE_STATS_RUNNER="$HOME/.claude/src/scripts/escalate-stats.ts"
+RUN_LEDGER_RUNNER="$HOME/.claude/src/scripts/run-ledger.ts"
 CC_STATE_ROOT="$HOME/.claude"
 
-# Standalone Codex would resolve the helper as:
+# Standalone Codex would resolve the helpers as:
 # ESCALATE_STATS_RUNNER="${CODEX_HOME:-$HOME/.codex}/darkroom/source/src/scripts/escalate-stats.ts"
+# RUN_LEDGER_RUNNER="${CODEX_HOME:-$HOME/.codex}/darkroom/source/src/scripts/run-ledger.ts"
 ```
 
 Codex must skip this Claude escalation telemetry entirely because the plugin
@@ -76,6 +78,18 @@ CC_SETTINGS_HOME="$CC_STATE_ROOT" bun "$ESCALATE_STATS_RUNNER" --days 7
 
 If this prints stats (not "no telemetry yet"), include the act-rate in the
 report — see Step 13. Standalone Codex omits the telemetry and act-rate section.
+
+If the Run Ledger has recorded entries for the window, query its rollup summary:
+
+```bash
+CC_SETTINGS_HOME="$CC_STATE_ROOT" bun "$RUN_LEDGER_RUNNER" summary --days 7
+```
+
+Pass `--json` for structured output (or `--dir <path>` / `ENGINE_RUN_LEDGER_DIR`
+for a project-scoped ledger). When it prints entries (not "No run ledger entries
+found"), include outcomes, proof-gate pass/fail counts, artifacts, and token/cost
+totals in Step 13. Workflows can append proof receipts via `bun run proof -- --ledger`
+or `bun run run-ledger append`.
 
 ---
 
@@ -286,6 +300,7 @@ Structure:
 10. **3 Habits for Next Week** — small behavioral changes
 11. **Week-over-Week Trends** (if applicable, from Step 9)
 12. **Escalate Advisory Act-Rate** (if the escalate-stats helper printed stats in Step 1 — otherwise omit this section)
+13. **Run Ledger Telemetry** (if `run-ledger summary` returned runs in Step 1: outcomes, proof-receipt gate rates, artifact counts, and token/cost rollup — otherwise omit this section)
 
 ---
 

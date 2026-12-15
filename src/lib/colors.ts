@@ -58,7 +58,7 @@ function color(s: string, ansi: string): string {
 // tests) nothing uses "\r": a step prints a start line and, when slow, a
 // duration line.
 
-const LIVE = process.stdout.isTTY === true && process.env.CI !== "true";
+const LIVE = COLORS_FORCED && TERM !== "dumb" && process.env.CI !== "true";
 const FRAMES = ["|", "/", "-", "\\"] as const;
 let live: { label: string; startedAt: number; frame: number } | null = null;
 
@@ -111,7 +111,7 @@ function formatSeconds(ms: number): string {
 export async function withProgress<T>(label: string, work: () => Promise<T>): Promise<T> {
   if (live) return work();
   const startedAt = Date.now();
-  if (!LIVE) {
+  if (!LIVE || Bun.stringWidth(label) + 12 > process.stdout.columns) {
     console.log(`  ${color("→", palette.cyan)} ${label}...`);
     const result = await work();
     const elapsed = Date.now() - startedAt;
@@ -179,43 +179,21 @@ export function progressArrow(msg: string): void {
   out(`  ${color("→", palette.cyan)} ${msg}`);
 }
 
-// --- Box drawing (setup banner + MCP status) ------------------------------
-
-export function boxStart(title = ""): void {
-  const rule = `${palette.bold}+-------------------------------------------+${palette.reset}`;
-  console.log(rule);
-  if (title) {
-    console.log(`${palette.bold}| ${title.padEnd(41)} |${palette.reset}`);
-    console.log(rule);
-  }
+/** Wrap prose only. Keep commands, paths and redirected output intact. */
+export function terminalText(text: string, indent = 0, columns = process.stdout.columns): string {
+  const padding = " ".repeat(indent);
+  if (!columns || !Bun.wrapAnsi) return padding + text;
+  const lines = Bun.wrapAnsi(text, Math.max(1, columns - indent));
+  return padding + lines.replaceAll("\n", `\n${padding}`);
 }
 
-export function boxLine(status: "ok" | "warn" | "fail" | "none", text: string): void {
-  const symbol =
-    status === "ok"
-      ? color("✓", palette.green)
-      : status === "warn"
-        ? color("⚠", palette.yellow)
-        : status === "fail"
-          ? color("✗", palette.red)
-          : " ";
-  console.log(`| ${symbol} ${text.padEnd(38)} |`);
-}
-
-export function boxEnd(): void {
-  console.log(`${palette.bold}+-------------------------------------------+${palette.reset}`);
+export function heading(title: string): void {
+  console.log(color(title, palette.bold));
 }
 
 export function showBanner(version: string, product: string): void {
-  const cyan = palette.cyan;
-  const bold = palette.bold;
-  const reset = palette.reset;
-  const line = (text: string) => `| ${text.padEnd(42)} |`;
   console.log("");
-  console.log(`${bold}${cyan}+============================================+${reset}`);
-  console.log(`${bold}${cyan}${line(`Darkroom ${product} Setup v${version}`)}${reset}`);
-  console.log(`${bold}${cyan}${line("Batteries Included - Auto-Install")}${reset}`);
-  console.log(`${bold}${cyan}${line("(Idempotent - safe to re-run)")}${reset}`);
-  console.log(`${bold}${cyan}+============================================+${reset}`);
+  heading(`Engine installer v${version}`);
+  console.log(terminalText(product));
   console.log("");
 }

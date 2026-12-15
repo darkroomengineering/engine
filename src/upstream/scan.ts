@@ -615,7 +615,7 @@ async function ghApiGet(path: string): Promise<unknown> {
 async function fetchGet(path: string): Promise<unknown> {
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
-    "user-agent": "cc-settings-upstream-scan",
+    "user-agent": "engine-upstream-scan",
   };
   const token = process.env.GITHUB_TOKEN;
   if (token) headers.authorization = `Bearer ${token}`;
@@ -836,7 +836,7 @@ async function main() {
     c.status === "ok" && hasSourceDrift(c.drift) ? [formatSourceDrift(c.source, c.drift)] : [],
   );
 
-  console.log("cc-settings upstream scan");
+  console.log("Engine upstream scan");
   console.log("  claude-code");
   console.log(`    manifest version: ${manifest.claudeCodeVersion} (scanned ${manifest.lastScan})`);
   console.log(`    live version:     ${liveVersion ?? "<unknown — network offline>"}`);

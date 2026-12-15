@@ -37,6 +37,8 @@ This skill runs as the maestro agent: select agents, run them in parallel, and c
 
 **Rule, don't stall.** When a review finding conflicts with the plan, two briefs disagree, or a detail is ambiguous, decide it and record one line in the plan or status log: `Ruling: <what you decided> / <why> / <cost if wrong>`. Then keep going. Stop to ask only when the ruling would change the user's stated direction.
 
+**Workflow blueprints.** When the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill orchestrate` before fanning out. Drive outer stage progression through `bun run blueprints init|start|run-checks|complete|fail|status` so preconditions, required checks, and retry caps are enforced mechanically. Stop and surface the active approval token whenever `status` exits `2` (`awaiting_approval`); human approval gates cannot be skipped or bypassed. See [workflow blueprints](../../docs/blueprints.md).
+
 ## Verify Subagent Claims Independently
 
 A subagent's "done" is a claim, not a result. Before building on it, committing,
@@ -97,7 +99,7 @@ Use full parallel team fan-out instead of sequential subagent delegation when:
 
 Two different mechanisms get confused here, so be explicit about which one you want:
 
-- **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what cc-settings actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
+- **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what Engine actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
 - **Agent teams** (teammates that message each other and share a task list) are available but not automatic. Pick a team over plain fan-out only when workers must challenge each other mid-flight; to collect N results, fan-out is cheaper. Rules and feasibility gates: `CLAUDE-FULL.md` → "Agent teams". For split panes, `config/10-core.json` pins `teammateMode: "auto"` (tmux, or iTerm2 with the `it2` CLI).
 
 ### Alternative: dynamic workflows (research preview)
@@ -118,7 +120,7 @@ Two entry points:
 - One-shot: say _"use a workflow to …"_ or the keyword `ultracode` in your prompt. Pair with `/loop` for repeatable triage/verification/research.
 - Session-wide: `/effort ultracode` — auto-orchestrates a workflow for every substantive task.
 
-The maestro `Agent()` fan-out above is the **default** in cc-settings; workflows are for replayability or scale beyond subagent fan-out. Don't rewire skills to *depend* on the Workflow tool — its API is still preview-stage — but a skill may ship an *opt-in* example (see `audit`'s `references/nuclear-review.workflow.js`): a template you adapt, never a runtime dependency.
+The maestro `Agent()` fan-out above is the **default** in Engine; workflows are for replayability or scale beyond subagent fan-out. Don't rewire skills to *depend* on the Workflow tool — its API is still preview-stage — but a skill may ship an *opt-in* example (see `audit`'s `references/nuclear-review.workflow.js`): a template you adapt, never a runtime dependency.
 
 ## Output
 

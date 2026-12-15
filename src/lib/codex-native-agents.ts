@@ -311,7 +311,7 @@ export async function assertNoNativeCollisions(
   ];
   if (conflicts.length > 0) {
     throw new Error(
-      `Codex install would overwrite files not owned by cc-settings: ${conflicts.join(", ")}. ` +
+      `Codex install would overwrite files not owned by Engine: ${conflicts.join(", ")}. ` +
         "Back up and remove these files to let the native install claim their names, " +
         "or install Claude only with --target=claude.",
     );

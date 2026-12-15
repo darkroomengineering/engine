@@ -19,6 +19,7 @@
 		]
 	},
 	"claudeMdExcludes": [
+		"**/engine/AGENTS.md",
 		"**/cc-settings/AGENTS.md"
 	]
 }

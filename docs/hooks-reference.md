@@ -1,6 +1,6 @@
 # Hooks Reference
 
-cc-settings installs command hooks from [`config/40-hooks.json`](../config/40-hooks.json). Claude Code runs these TypeScript scripts through Bun. See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks) for the event catalog, input fields, and supported action types.
+Engine installs command hooks from [`config/40-hooks.json`](../config/40-hooks.json). Claude Code runs these TypeScript scripts through Bun. See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks) for the event catalog, input fields, and supported action types.
 
 Claude Code can also load hooks from an Enterprise Admin Console organization after sign-in. Managed hooks run without the `ANTHROPIC_BASE_URL` value supplied by the console. See [managed settings behavior](./settings-reference.md#statusline).
 
@@ -8,7 +8,7 @@ On tool-hook inputs for MCP tools, `mcp_server.built_in` is an optional literal 
 
 ## Function hooks (early access)
 
-Function hooks run in process and require `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`. cc-settings sets it in `config/10-core.json`.
+Function hooks run in process and require `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`. Engine sets it in `config/10-core.json`.
 
 - [`fast-jev-compaction`](https://github.com/tamaratran/fast-jev-compaction) prunes tool history on `session.compact`. Claude Code cannot pin the marketplace to a commit, so setup checks the marketplace checkout against the version it expects. See [Verbatim compaction with Jev](#verbatim-compaction-with-jev).
 - [`compaction-trigger`](../plugins/compaction-trigger/) requests compaction at a fixed token count. Setting the upstream plugin's `compactAtPercent` to 100 disables its own percentage trigger, which requests compaction more often than intended on large context windows. The trigger copies the TypeSafe key from settings to the process environment before requesting compaction so key rotation works in a running session. It redirects the upstream per-item decisions to the debug log through `ui.log`, leaving the summary in the transcript.
@@ -63,6 +63,8 @@ With `onFailure: "block"`, Claude Code blocks when a hook cannot start, times ou
 A `PreModelSwitch` timeout blocks the switch, even if the guard itself would allow it. `PostModelSwitch` is display-only and ignores decisions.
 
 Use `PreSkillShellCommand` only on Claude Code 2.1.332 or later. Older versions open a dialog for settings that name the event. Prompt and agent actions block every command on this event. Use a supported command, HTTP, or MCP tool action. `deny`, `ask`, and `defer` prevent the inline shell command from running, and input rewrites have no effect.
+
+When HTTP hooks run behind a corporate proxy with the Bash sandbox enabled, list each hook's host in `sandbox.network.allowedDomains`.
 
 ## Sync vs Async Behavior
 
@@ -180,7 +182,7 @@ Setup bakes approved personal safety-net overrides into the Bash dispatcher comm
 
 - `config-guard` and `test-protect` ask for approval because legitimate setup and code removal can trigger them. Computed paths and indirect writes limit command inspection, and removing individual assertions may evade the test guard.
 - `visual-proof` uses the local branch diff. Editing a PR by explicit number, URL, or branch gives it no reliable diff. It checks readable inline or file-based bodies. A screenshot hosted on the PR branch at `raw.githubusercontent.com` may return 404 until merge.
-- `linear-gate` accepts an ID from another known team for cross-team work. If Linear is unreachable, use `CC_SKIP_LINEAR=1` on the affected command.
+- `linear-gate` checks the local override first. It fetches the shared map at most once per command with the current GitHub account and accepts issue IDs from other known teams. If GitHub cannot provide the map within 1.5 seconds, only local entries apply. If Linear is unreachable, use `CC_SKIP_LINEAR=1` on the affected command.
 - `sync-reminder` checks staged paths before a Bash `git commit`. It also checks paths named after `--` and tracked working-tree changes with `--all`. [Sync targets reference](./settings-reference.md#sync-targets)
 - `spawn-cap` counts Agent tool calls individually, including parallel calls. Workflow script spawns bypass the tool. The hook asks because large workflows legitimately spawn many agents.
 

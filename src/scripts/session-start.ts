@@ -18,6 +18,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { sweepStaleWorktreeTmp } from "../hooks/session-worktrees.ts";
 import { pruneArtifacts, pruneStaleFiles } from "../lib/artifact-store.ts";
@@ -27,6 +28,7 @@ import { gitTransportAwareness } from "../lib/git-transport.ts";
 import { getClaudeMdMonitor } from "../lib/hook-config.ts";
 import { readHookInput, readState, writeState } from "../lib/hook-runtime.ts";
 import { readJsonOrNull } from "../lib/json-io.ts";
+import { KNOWLEDGE_REPO } from "../lib/knowledge-index.ts";
 import { onePasswordAwareness } from "../lib/onepassword.ts";
 import { CLAUDE_DIR, hasCommand, hookBunArgv, localDatetime } from "../lib/platform.ts";
 import { projectAwareness } from "../lib/project-awareness.ts";
@@ -355,6 +357,8 @@ async function compactRecoveryLines(): Promise<string[]> {
 
 // --- Phase 1: background tasks --------------------------------------------
 
+const projectLines = linearMapAwareness();
+
 // Remove retired per-session counters and markers left by older installs.
 // Keep the seven-day sweep so upgrades do not strand existing files.
 const tmpDir = join(CLAUDE_DIR, "tmp");
@@ -366,6 +370,8 @@ const staleSessionFiles = (
 await Promise.all([
   // Older skills also wrote this marker without a session suffix.
   unlink(join(tmpDir, "heavy-skill-active")).catch(() => {}),
+  // Keep private project mappings out of shared runtime storage.
+  unlink(join(tmpDir, "linear-map.json")).catch(() => {}),
   ...staleSessionFiles.map((f) => unlink(f).catch(() => {})),
   sweepStaleWorktreeTmp(tmpDir, 7).catch(() => {}),
 ]);
@@ -381,17 +387,16 @@ const mcpPrune = Bun.spawn(
 );
 mcpPrune.unref?.();
 
-// Warm the team-knowledge TTL cache in the background. The TTL gate inside
-// refreshKnowledgeIndex means this only calls `gh api` when the cache is stale
-// (>6h), so spawning it every session is cheap.
-const knowledgeRefresh = Bun.spawn(
-  [...hookBunArgv(), join(CLAUDE_DIR, "src", "scripts", "refresh-knowledge-index.ts")],
-  {
-    stdout: "ignore",
-    stderr: "ignore",
-  },
-);
-knowledgeRefresh.unref?.();
+if (KNOWLEDGE_REPO) {
+  const knowledgeRefresh = Bun.spawn(
+    [...hookBunArgv(), join(CLAUDE_DIR, "src", "scripts", "refresh-knowledge-index.ts")],
+    {
+      stdout: "ignore",
+      stderr: "ignore",
+    },
+  );
+  knowledgeRefresh.unref?.();
+}
 
 const logRotations = [
   rotateLog(join(CLAUDE_DIR, "sessions.log")),
@@ -445,13 +450,19 @@ if (startSource === "resume") {
   for (const l of await consumeUpdateResume(tmpDir, PROJECT_DIR).catch(() => [])) console.log(l);
 }
 
-// Shared team-knowledge corpus awareness (read counterpart to /share-learning).
-// Silent unless $KNOWLEDGE_REPO_PATH points at a non-empty local clone.
+// The project lookup runs alongside startup work. Note hints stay local.
 for (const l of await teamKnowledgeAwareness()) console.log(l);
+for (const l of await projectLines) console.log(l);
 
-// Linear team and project for this repo, from the cached team-knowledge map.
-// Reads the cache only; silent without a cache or outside a mapped repo.
-for (const l of await linearMapAwareness()) console.log(l);
+// Fleet worker tier awareness — silent unless fleet is installed locally.
+if (
+  existsSync(join(homedir(), ".config", "fleet", "fleet.env")) &&
+  existsSync(join(homedir(), ".local", "share", "fleet", "bin", "fleet-run.ts"))
+) {
+  console.log(
+    "Fleet: installed (~/.local/share/fleet) — offer /fleet for well-scoped multi-file tasks",
+  );
+}
 
 // Whether agents can load secrets from 1Password: CLI, app, Darkroom account.
 // Reads the account list only, never an item; silent off macOS and Windows.

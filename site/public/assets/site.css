@@ -4,7 +4,7 @@
     --dp: calc(1rem / 16);
     --dph: calc(1rem / 16);
     --gap: calc(12 * var(--dp));
-    --safe: calc(24 * var(--dp));
+    --safe: min(6vw, 1.5rem);
     --col: calc((var(--frame) - 2 * var(--safe) - 3 * var(--gap)) / 4);
     --columns: 4;
     --sizes-measure: calc(640 * var(--dp));
@@ -17,6 +17,16 @@
     --fonts-sans:
       -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
     --fonts-mono: ui-monospace, Menlo, Consolas, "Courier New", monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --colors-page: #f7f8f5;
+      --colors-ink: #141915;
+      --colors-dim: #505850;
+      --colors-accent: #006339;
+      --colors-rule: #c9d0c8;
+      --colors-well: #fff;
+    }
   }
   @media (width >= 800px) {
     :root {
@@ -44,7 +54,7 @@
     text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
     hanging-punctuation: first last;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
     --lightningcss-light: initial;
     --lightningcss-dark: ;
     color-scheme: light dark;
@@ -136,7 +146,7 @@
   }
   :focus-visible {
     outline-offset: 2px;
-    outline: 2px solid;
+    outline: 2px solid var(--colors-accent);
   }
   ::selection {
     background: color-mix(in oklab, currentColor 20%, transparent);
@@ -544,6 +554,141 @@
     }
     .hover-c-ink:where(:hover) {
       color: var(--colors-ink);
+    }
+  }
+}
+@layer components {
+  .intro h1,
+  main > div > a[href="/"] {
+    display: flex;
+    align-items: center;
+    gap: 0.25em;
+    width: fit-content;
+  }
+  .intro h1::before,
+  main > div > a[href="/"]::before {
+    content: "";
+    flex: none;
+    width: 0.9em;
+    aspect-ratio: 1;
+    background: url("/icon.svg") center / contain no-repeat;
+  }
+  main > div > a[href="/"]::before {
+    width: 1.5em;
+  }
+  .intro h1 {
+    font-size: clamp(2.5rem, 6vw, 4.5rem);
+    max-width: 100%;
+  }
+  .intro a, article a, li a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
+    max-width: 100%;
+    text-decoration: underline;
+    text-underline-offset: 0.22em;
+    text-decoration-color: var(--colors-dim);
+  }
+  a:hover, [aria-current="page"], li::marker {
+    color: var(--colors-accent);
+  }
+  .intro a, .installation .c-dim, .diagnostic {
+    font-size: 0.975rem;
+  }
+  .installation h2 {
+    font-weight: 600;
+    color: var(--colors-ink);
+  }
+  .installation nav, article p:has(strong) {
+    border-top: 1px solid var(--colors-rule);
+    padding-top: 0.75rem;
+  }
+  .installation code, .diagnostic {
+    font-family: var(--fonts-mono);
+    user-select: all;
+  }
+  .installation code:has([data-install-command]) {
+    flex-basis: 0;
+    user-select: auto;
+  }
+  [data-install-command] {
+    user-select: all;
+  }
+  [data-copy-command] {
+    color: var(--colors-accent);
+    font-weight: 600;
+    min-width: max(44px, 5.5rem);
+  }
+  [data-copy-command]:enabled:is(:hover, :focus-visible) {
+    background: var(--colors-accent);
+    color: var(--colors-page);
+    outline-color: var(--colors-page);
+  }
+  [data-copy-command]:disabled {
+    display: none;
+  }
+  .installation div:has(> [data-copy-command]) {
+    flex-wrap: wrap;
+  }
+  [role="status"][data-error] {
+    position: static;
+    flex-basis: 100%;
+    height: auto;
+    white-space: normal;
+    clip-path: none;
+    padding: 0.5rem 1rem;
+    border-top: 1px solid var(--colors-rule);
+    font-size: 0.9375rem;
+  }
+  .diagnostic {
+    padding: 1rem;
+    background: var(--colors-well);
+    border: 1px solid var(--colors-rule);
+    border-radius: 8px;
+  }
+  article strong {
+    display: block;
+    margin-bottom: 0.25rem;
+  }
+  section ul {
+    row-gap: 1rem;
+  }
+  @media (min-width: 60em) {
+    .intro, main article {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      column-gap: var(--gap);
+      align-content: start;
+      max-inline-size: none;
+    }
+    .intro {
+      grid-template-rows: auto auto 1fr;
+      align-items: start;
+    }
+    .intro > *, article h1 {
+      grid-column: 1 / span 5;
+    }
+    .installation, article > :not(h1) {
+      grid-column: 6 / -1;
+    }
+    .installation {
+      grid-row: 1 / 4;
+    }
+  }
+  @media (max-width: 32em) {
+    .installation code:has([data-install-command]) {
+      flex-basis: auto;
+    }
+    .installation div:has(> [data-copy-command]) {
+      flex-direction: column;
+    }
+    [data-copy-command] {
+      border: 0;
+      border-top: 1px solid var(--colors-rule);
+    }
+    [role="status"][data-error] {
+      flex-basis: auto;
+      width: 100%;
     }
   }
 }

@@ -1,15 +1,19 @@
 ---
-title: "Support · cc-settings"
-description: "Get help with cc-settings on GitHub. Include your operating system, which product you use it with, and what happened."
-url: "https://cc-settings.darkroom.engineering/support"
+title: "Support · Engine"
+description: "Get help with Engine on GitHub. Include your operating system, which product you use it with, and what happened."
+url: "https://engine.darkroom.engineering/support"
 ---
 
-[cc-settings](https://cc-settings.darkroom.engineering/)
+[Engine](https://engine.darkroom.engineering/)
 
 # Support
 
-For help with cc-settings, or to report a bug, open an issue on GitHub.
+Restart the affected tool, then check your installation in a terminal.
 
-[github.com/darkroomengineering/cc-settings/issues](https://github.com/darkroomengineering/cc-settings/issues)
+`npx darkroom-settings --status`
 
-It helps to include your operating system, whether you use Claude Code, Codex or both, the output of `npx darkroom-settings --status`, and what happened.
+For a specific tool, add `--target=claude`, `--target=codex` or `--target=antigravity`.
+
+If you still need help, describe what happened and include your operating system and tool. Remove personal paths, account details and project information before sharing any output.
+
+[Open an issue on GitHub](https://github.com/darkroomengineering/engine/issues)

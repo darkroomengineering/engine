@@ -1,17 +1,32 @@
 // Bounding a spawned CLI by its timeout: kill the process tree, then stop reading
 // its pipes. Shared by the two model bridges (src/lib/codex.ts, src/lib/claude-bridge.ts).
 
+const STRIPPED_SUBPROCESS_ENV_KEYS = new Set(["DARKROOM_PG_CONN_STRING"]);
+
+export function stripSensitiveEnv(
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const sanitized: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (STRIPPED_SUBPROCESS_ENV_KEYS.has(key.toUpperCase())) continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 /** The environment for a measurement `claude` run (samples, judges, evals).
  *  Programa's `claude` wrapper injects its hooks, MCP server and system prompt into
  *  nested runs; with this var set it execs the real binary unchanged. */
 export function measurementEnv(
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-  return { ...base, PROGRAMA_CLAUDE_HOOKS_DISABLED: "1" };
+  return { ...stripSensitiveEnv(base), PROGRAMA_CLAUDE_HOOKS_DISABLED: "1" };
 }
 
-export function independentReviewEnv(): Record<string, string | undefined> {
-  return { ...measurementEnv(), CC_SETTINGS_INDEPENDENT_REVIEW: "1" };
+export function independentReviewEnv(
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  return { ...measurementEnv(base), CC_SETTINGS_INDEPENDENT_REVIEW: "1" };
 }
 
 // After the timeout kill, how long a caller waits for the process to exit and its
@@ -96,21 +111,56 @@ export function descendantPids(root: number, snapshot: string): ProcessIdentity[
   return [...visited.values()];
 }
 
-function killWindowsProcessTree(rootId: number): void {
-  if (!Number.isSafeInteger(rootId)) return;
-  let finished = false;
+function taskkill(rootId: number): boolean {
   try {
+    const systemRoot = process.env.SystemRoot || "C:\\Windows";
     const result = Bun.spawnSync(
-      [
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        `[long]$rootId = ${rootId}
+      [`${systemRoot}\\System32\\taskkill.exe`, "/T", "/F", "/PID", String(rootId)],
+      {
+        stdout: "ignore",
+        stderr: "ignore",
+        timeout: TREE_KILL_TIMEOUT_MS,
+      },
+    );
+    return result.exitCode === 0 && !result.signalCode && !result.exitedDueToTimeout;
+  } catch {
+    return false;
+  }
+}
+
+const snapshotOptions = {
+  stdin: "ignore",
+  stdout: "ignore",
+  stderr: "ignore",
+  timeout: WINDOWS_SNAPSHOT_TIMEOUT_MS,
+} as const;
+
+type LauncherState = "running" | "exited" | "unknown";
+
+function launcherState({ exitCode, signalCode }: Launcher): LauncherState {
+  if (exitCode != null || signalCode != null) return "exited";
+  return exitCode === null && signalCode === null ? "running" : "unknown";
+}
+
+function windowsSnapshot(
+  rootId: number,
+  scope: LauncherState | { start: bigint; end: bigint },
+): string[] {
+  const lifetime = typeof scope === "object" ? scope : undefined;
+  // An exited launcher's PID may already identify a different process tree.
+  const stopRoot = scope === "running" || scope === "unknown";
+  return [
+    "powershell",
+    "-NoProfile",
+    "-Command",
+    `[long]$rootId = ${rootId}
       $createdById = @{}
       $childrenOf = @{}
-      foreach ($entry in (Get-CimInstance Win32_Process)) {
+      foreach ($entry in (Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate)) {
         [long]$processId = $entry.ProcessId
+        ${scope === "exited" ? "if ($processId -eq $rootId) { return }" : ""}
         if ($processId -eq 0 -or -not $entry.CreationDate) { continue }
+        ${lifetime ? `if ($entry.CreationDate.ToFileTimeUtc() -lt ${lifetime.start} -or $entry.CreationDate.ToFileTimeUtc() -gt ${lifetime.end}) { continue }` : ""}
         $createdById[$processId] = $entry.CreationDate.ToFileTimeUtc()
         [long]$parentId = $entry.ParentProcessId
         if ($parentId -eq 0) { continue }
@@ -133,45 +183,87 @@ function killWindowsProcessTree(rootId: number): void {
         }
       }
 
-      try { taskkill.exe /T /F /PID $rootId } catch {}
+      ${stopRoot ? "try { taskkill.exe /T /F /PID $rootId } catch {}" : ""}
       for ($i = 1; $i -lt $processIds.Count; $i++) {
         $processId = $processIds[$i]
-        $target = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $processId) -ErrorAction SilentlyContinue
+        $target = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $processId) -Property CreationDate -ErrorAction SilentlyContinue
         if ($target.CreationDate -and $target.CreationDate.ToFileTimeUtc() -eq $createdById[$processId]) {
           Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
         }
       }`,
-      ],
-      {
-        stdout: "ignore",
-        stderr: "ignore",
-        timeout: WINDOWS_SNAPSHOT_TIMEOUT_MS,
-      },
-    );
+  ];
+}
+
+function killWindowsProcessTree(rootId: number, state: LauncherState): void {
+  if (!Number.isSafeInteger(rootId) || rootId <= 0) return;
+  // A live launcher anchors /T. Once it exits, finding detached helpers needs a snapshot.
+  if (state === "running" && taskkill(rootId)) return;
+  let finished = false;
+  try {
+    const result = Bun.spawnSync(windowsSnapshot(rootId, state), snapshotOptions);
     finished = result.exitCode !== null && !result.signalCode;
   } catch {
     // Falls through to the plain tree kill.
   }
   // PowerShell never ran to completion, so the tree kill may not have run.
-  if (!finished) {
-    try {
-      Bun.spawnSync(["taskkill", "/T", "/F", "/PID", String(rootId)], {
-        stdout: "ignore",
-        stderr: "ignore",
-        timeout: TREE_KILL_TIMEOUT_MS,
-      });
-    } catch {
-      // The kill of the root still runs.
-    }
+  if (!finished && state === "unknown") taskkill(rootId);
+}
+
+interface Launcher {
+  pid: number;
+  readonly exitCode?: number | null;
+  readonly signalCode?: NodeJS.Signals | null;
+  kill(signal: NodeJS.Signals): void;
+}
+
+function killRoot(proc: Launcher): void {
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    // The launcher may have already exited.
   }
 }
 
+/** Keep the Windows CIM fallback off the provider's response deadline. */
+export async function stopTimedOutProvider(
+  proc: Launcher,
+  finished: Promise<unknown>,
+  startedAt: number,
+): Promise<void> {
+  let recovery: Promise<number> | undefined;
+  const running = launcherState(proc) === "running";
+  if (process.platform === "win32") {
+    const valid = Number.isSafeInteger(proc.pid) && proc.pid > 0;
+    const stopped = valid && running && taskkill(proc.pid);
+    if (running) killRoot(proc);
+    if (valid && !stopped) {
+      // A delayed snapshot must never kill the root by PID or follow a reused PID.
+      // Windows FILETIME counts 100 ns ticks since 1601-01-01 UTC.
+      const fileTime = (ms: number) => (BigInt(Math.floor(ms)) + 11_644_473_600_000n) * 10_000n;
+      try {
+        const lifetime = { start: fileTime(startedAt), end: fileTime(Date.now() + 1) - 1n };
+        const child = Bun.spawn(windowsSnapshot(proc.pid, lifetime), snapshotOptions);
+        child.unref();
+        recovery = child.exited;
+      } catch {
+        // The launcher was stopped even if PowerShell is unavailable.
+      }
+    }
+  } else {
+    if (!running) return;
+    killProcessTree(proc);
+  }
+  await settlesWithin(Promise.all([finished, recovery]), KILL_DRAIN_GRACE_MS);
+}
+
 /** Kill `proc` and the processes it started. */
-export function killProcessTree(proc: { pid: number; kill(signal: NodeJS.Signals): void }): void {
+export function killProcessTree(proc: Launcher): void {
   let descendants: ProcessIdentity[] = [];
   try {
     if (process.platform === "win32") {
-      killWindowsProcessTree(proc.pid);
+      const state = launcherState(proc);
+      killWindowsProcessTree(proc.pid, state);
+      if (state === "exited") return;
     } else {
       const snapshot = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], {
         stdout: "pipe",
@@ -183,11 +275,7 @@ export function killProcessTree(proc: { pid: number; kill(signal: NodeJS.Signals
   } catch {
     // The kill of the root below still runs.
   }
-  try {
-    proc.kill("SIGKILL");
-  } catch {
-    // The launcher may have already exited.
-  }
+  killRoot(proc);
   for (const { pid } of descendants) {
     try {
       process.kill(pid, "SIGKILL");

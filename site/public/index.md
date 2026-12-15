@@ -1,22 +1,26 @@
 ---
-title: "cc-settings: Darkroom's setup for Claude Code and Codex"
-description: "cc-settings gives Claude Code and Codex the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings."
-url: "https://cc-settings.darkroom.engineering/"
+title: "Engine: Darkroom's setup for Claude Code, Codex, and Antigravity"
+description: "Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings."
+url: "https://engine.darkroom.engineering/"
 ---
 
-# cc-settings
+# Engine
 
-cc-settings gives Claude Code and Codex the Darkroom engineering team's standards, task workflows, safety checks, and proof gates. One installer makes a new machine behave like the rest of the team without replacing personal configuration that cc-settings does not own.
+Use Darkroom’s coding standards, workflows and safety checks in Claude Code, Codex and Antigravity. Engine keeps your personal settings intact.
 
-## Any platform (Node 18+)
+Install and sign in to the tools you use first. Engine configures them. You supply the subscriptions.
+
+## macOS, Linux or Windows · Node 18+
 
 `$ npx darkroom-settings`
 
-## macOS or Linux, without Node
+## macOS or Linux · Without Node
 
-`$ curl -fsSL https://raw.githubusercontent.com/darkroomengineering/cc-settings/main/setup.sh | bash`
+`$ curl -fsSL https://raw.githubusercontent.com/darkroomengineering/engine/main/setup.sh | bash`
 
-Install and sign in to Claude Code, Codex CLI, or both first: cc-settings configures them and does not include a subscription. Restart them after the install. Windows PowerShell, every installer flag and how to undo it are in the [installation reference](https://github.com/darkroomengineering/cc-settings/blob/main/docs/install.md). Free and open source under MIT, [on GitHub](https://github.com/darkroomengineering/cc-settings).
+Add `--dry-run` to the npx command to preview changes. To update, run the installer again. Restart each tool after installation.
+
+[PowerShell, options and rollback](https://github.com/darkroomengineering/engine/blob/main/docs/install.md) · [Get help](https://engine.darkroom.engineering/support) · [GitHub · Free under MIT](https://github.com/darkroomengineering/engine)
 
 ## The same request, done the team's way
 
@@ -26,8 +30,8 @@ Install and sign in to Claude Code, Codex CLI, or both first: cc-settings config
 
 ## What it installs
 
-- Coding standards and guardrails every tool reads, twelve topic rules, and nine stack profiles, including [Swift](https://github.com/darkroomengineering/cc-settings/blob/main/profiles/swift.md) and [Android](https://github.com/darkroomengineering/cc-settings/blob/main/profiles/android.md).
-- 25 skills, named workflows picked from plain language: fix, build, review, land, audit, handoff and the rest.
+- Coding standards and guardrails every tool reads, twelve topic rules, and nine stack profiles, including [Swift](https://github.com/darkroomengineering/engine/blob/main/profiles/swift.md) and [Android](https://github.com/darkroomengineering/engine/blob/main/profiles/android.md).
+- Skills turn plain-language requests into workflows for fixes, builds, reviews, audits and handoffs.
 - 9 role agents, so big work is split between a planner, explorer, implementer, tester, reviewer and others.
 - 22 hooks on 16 lifecycle events. They block destructive commands such as `rm -rf`, and a permission rule denies a force push to main.
 

@@ -6,10 +6,10 @@
 
 ## Install
 
-Install and authenticate the Antigravity product you use. The CLI executable is `agy`.
+Install and authenticate the Antigravity product you use. The CLI executable is `agy`, with top-level `agy login` (`--no-browser`, `--status`) and `agy logout` subcommands for shell authentication.
 [Antigravity CLI setup](https://antigravity.google/docs/cli/using/)
 
-Run these commands from a cc-settings checkout:
+Run these commands from an Engine checkout:
 
 ```bash
 bash setup.sh --target=antigravity --dry-run
@@ -30,19 +30,26 @@ configuration. Restart Antigravity after installation. [Antigravity plugins](htt
 
 Without `agy`, setup installs portable files under `~/.gemini/config`, including shared skills
 under `skills/`, subagents under `agents/`, and global rules under `rules/`. The global
-`hooks.json` and `mcp_config.json` use Antigravity's shared configuration format. The adapter
-and its dependencies live in `~/.gemini/config/cc-settings-runtime`.
+`hooks.json` and `mcp_config.json` use Antigravity's shared configuration format. On POSIX,
+setup writes shared MCP configuration with owner-only permissions (`0600`), matching
+Antigravity CLI 1.5.29. The adapter and its dependencies live in
+`~/.gemini/config/cc-settings-runtime`.
 
 Setup skips a global skill folder, agent, rule, or JSON entry when its destination belongs to
 the user. A user-owned `darkroom` plugin or fallback runtime directory stops installation.
 
-### CLI permissions
+### CLI permissions and status line
 
-Setup merges supported command denies into `permissions.deny` in
-`~/.gemini/antigravity-cli/settings.json` and records the entries it adds. Simple POSIX command
-prefixes have an Antigravity equivalent. The installer skips complex globs, exact command rules,
-file rules, and Windows command rules because their matches can differ. The desktop app and
-IDE manage permission settings independently. [Antigravity permissions](https://antigravity.google/docs/permissions/)
+Setup merges supported command denies into `permissions.deny` and installs the shared status line
+command under `statusLine` in `~/.gemini/antigravity-cli/settings.json`, recording the entries it
+adds. Simple POSIX command prefixes have an Antigravity equivalent. The installer skips complex
+globs, exact command rules, file rules, and Windows command rules because their matches can differ.
+The status line renders model, directory/git status, context window bar, turn cache hit ratio,
+needs-me counts, Engine staleness, and Codex bridge state; toggle it with `/statusline`.
+The CLI also offers opt-in `usageIndicators` (`"context"`, `"quota"`, `"reset"`) in `/config`
+(`settings.json`, off by default); setup leaves it unset. The desktop app and IDE manage settings
+independently.
+[Antigravity permissions](https://antigravity.google/docs/permissions/)
 
 ## Use the harness
 
@@ -66,7 +73,9 @@ Authenticate with Figma when prompted.
 
 Antigravity exposes `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`,
 `PostInvocation`, and `Stop`. The adapter reports a tool denial as a successful command
-with a JSON `decision: "deny"` response. Antigravity fails open when a hook times out,
+with a JSON `decision: "deny"` response. `PreToolUse` `ask` and `deny` decisions also apply to
+tools without static permission resources, prompting for one-time approval in interactive sessions
+and denying in headless (`-p`) or autonomous runs. Antigravity fails open when a hook times out,
 cannot start, exits nonzero, or returns invalid JSON. Plugin hook support is documented for
 the desktop app and CLI. Check your IDE's active hook discovery for your installation.
 [Antigravity hooks](https://antigravity.google/docs/hooks/)
@@ -77,7 +86,7 @@ Claude Code's `UserPromptSubmit`, `PreCompact`, `PostCompact`, `Notification`,
 no direct equivalent event. Prompt-time model routing, automatic compaction handoffs, and
 worktree cleanup remain host-specific. Freeze, Linear Gate, and the agent-scoped Browser
 Guard depend on Claude Code settings or agent tooling. Native multi-edit validation stays
-with Antigravity. [cc-settings hook reference](./hooks-reference.md)
+with Antigravity. [Engine hook reference](./hooks-reference.md)
 
 ## Upgrade, rollback, and uninstall
 
@@ -92,7 +101,7 @@ bash setup.sh --target=antigravity --uninstall
 
 Setup records ownership and backups in `~/.gemini/cc-settings`. Rollback uses the newest backup by
 default. An optional timestamp selects a specific backup. With `--target=all`, rollback uses a
-shared backup across the three products. Uninstall removes the cc-settings-owned installation
+shared backup across the three products. Uninstall removes the Engine-owned installation
 and leaves backups available for rollback. If a managed path has been edited, setup stops on the
 conflict and preserves the edit. Keep `agy` available for lifecycle operations that change a plugin
 installation, including rollback and uninstall.

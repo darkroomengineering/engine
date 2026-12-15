@@ -17,20 +17,28 @@ const inTwoHours = (): number => Math.floor(Date.now() / 1000) + 8100; // +2h15m
  *  reading, shaped exactly as RateLimitsCacheSchema/resolveRateLimits expect
  *  (src/lib/quota.ts): `resets_at` in the future so the window isn't pruned as
  *  rolled-over, and `updated_at` recent so the session isn't pruned as stale. */
-async function seedRateLimitsCache(home: string, sevenDayPct: number): Promise<void> {
+async function seedRateLimitsCache(
+  home: string,
+  sevenDayPct: number,
+  fiveHourPct?: number,
+): Promise<void> {
   const tmpDir = join(home, ".claude", "tmp");
   await mkdir(tmpDir, { recursive: true });
   const now = Date.now();
   const resetsAt = inTwoHours();
+  const session: Record<string, unknown> = {
+    seven_day: { used_percentage: sevenDayPct, resets_at: resetsAt },
+    updated_at: now,
+  };
+  if (fiveHourPct !== undefined) {
+    session.five_hour = { used_percentage: fiveHourPct, resets_at: resetsAt };
+  }
   await writeFile(
     join(tmpDir, "rate-limits.json"),
     JSON.stringify({
       updated_at: now,
       sessions: {
-        "session-a": {
-          seven_day: { used_percentage: sevenDayPct, resets_at: resetsAt },
-          updated_at: now,
-        },
+        "session-a": session,
       },
     }),
   );
@@ -68,6 +76,16 @@ describe("model-switch-guard — PreModelSwitch", () => {
     const parsed = JSON.parse(out);
     expect(parsed.hookSpecificOutput.decision).toBe("ask");
     expect(parsed.hookSpecificOutput.reason).toContain("97%");
+  });
+
+  test("fable target, 96% 5h + 30% weekly (exhausted band via computeBand) → ask, reason contains 96%", async () => {
+    const { code, out } = await runHook("claude-fable-5-1", (home) =>
+      seedRateLimitsCache(home, 30, 96),
+    );
+    expect(code).toBe(0);
+    const parsed = JSON.parse(out);
+    expect(parsed.hookSpecificOutput.decision).toBe("ask");
+    expect(parsed.hookSpecificOutput.reason).toContain("96%");
   });
 
   test("fable target, 88% weekly (critical band) → allow, additionalContext mentions critical", async () => {

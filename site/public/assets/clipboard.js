@@ -10,18 +10,25 @@ for (const button of document.querySelectorAll("[data-copy-command]")) {
   button.addEventListener("click", async () => {
     const current = ++attempt;
     clearTimeout(timeout);
-    let label = "Copied";
-    let message = "Copied to the clipboard.";
+    button.textContent = "Copying";
+    button.setAttribute("aria-label", initialLabel.replace("Copy", "Copying"));
+    status.textContent = "Copying…";
+    status.removeAttribute("data-error");
     try {
       await navigator.clipboard.writeText(command.textContent);
     } catch {
-      label = "Select and copy";
-      message = "Could not copy. Select the command and copy it.";
+      if (current !== attempt) return;
+      button.textContent = "Retry";
+      button.setAttribute("aria-label", initialLabel.replace("Copy", "Retry copying"));
+      status.setAttribute("data-error", "");
+      status.textContent = "Could not copy. Copy the selected command manually or retry.";
+      window.getSelection()?.selectAllChildren(command);
+      return;
     }
     if (current !== attempt) return;
-    button.textContent = label;
-    button.setAttribute("aria-label", initialLabel.replace("Copy", label));
-    status.textContent = message;
+    button.textContent = "Copied";
+    button.setAttribute("aria-label", initialLabel.replace("Copy", "Copied"));
+    status.textContent = "Copied to the clipboard.";
     timeout = setTimeout(() => {
       button.textContent = "Copy";
       button.setAttribute("aria-label", initialLabel);

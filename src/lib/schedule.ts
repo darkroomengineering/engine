@@ -19,11 +19,11 @@ export const AUTO_UPDATE_LABEL = "com.darkroom.cc-settings-autoupdate";
  *  this constant is the manifest-covered anchor that keeps a forged
  *  repo_path from turning into arbitrary nightly code execution. See
  *  isAllowedPullSource() and SECURITY.md. */
-export const EXPECTED_ORIGIN = "github.com/darkroomengineering/cc-settings";
+export const EXPECTED_ORIGIN = "github.com/darkroomengineering/engine";
 
 /**
  * True only when `url` normalizes to exactly `https://<EXPECTED_ORIGIN>` —
- * the darkroomengineering/cc-settings repo over HTTPS. Strips a trailing
+ * the darkroomengineering/engine repo over HTTPS. Strips a trailing
  * `.git` and trailing slashes before comparing. Anything else (a local
  * path, a different host/owner/repo, the bare remote name "origin", an
  * empty string) is rejected. Pure — no disk/network access.
@@ -32,7 +32,7 @@ export function isAllowedPullSource(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return false;
   // Strip trailing slash(es) BEFORE the .git suffix — otherwise a URL like
-  // "…/cc-settings.git/" never matches /\.git$/ because the slash is in the
+  // "…/engine.git/" never matches /\.git$/ because the slash is in the
   // way, leaving a false negative for a perfectly valid origin form.
   const normalized = trimmed.replace(/\/+$/, "").replace(/\.git$/, "");
   return normalized === `https://${EXPECTED_ORIGIN}`;
@@ -342,7 +342,11 @@ async function readScheduledOwnership(
 /** The exact plist texts registerAutoUpdate could have written on this
  *  machine for a given repo path: plain bun, and bun exec'd through the
  *  Darkroom Helpers wrapper. */
-function canonicalPlistCandidates(homeDir: string, claudeDir: string, repoPath: string): string[] {
+export function canonicalPlistCandidates(
+  homeDir: string,
+  claudeDir: string,
+  repoPath: string,
+): string[] {
   const common = {
     bunPath: process.execPath,
     scriptPath: join(claudeDir, "src", "scripts", "auto-update.ts"),

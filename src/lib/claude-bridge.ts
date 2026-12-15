@@ -11,9 +11,9 @@ import { whichCommand } from "./platform.ts";
 import {
   collectText,
   independentReviewEnv,
-  KILL_DRAIN_GRACE_MS,
-  killProcessTree,
   settlesWithin,
+  stopTimedOutProvider,
+  stripSensitiveEnv,
 } from "./process-tree.ts";
 
 export const CLAUDE_BRIDGE_DEFAULT_MODEL = "claude-opus-5-5";
@@ -128,6 +128,8 @@ export interface ClaudeRunOptions {
   timeoutMs?: number;
   // The router has checked authorship and marked model children before spawning.
   independentRoute?: boolean;
+  /** Recheck caller approval and bound account immediately before spawning. */
+  beforeSend?: () => Promise<void>;
 }
 
 export type ClaudeRunResult =
@@ -157,10 +159,12 @@ export async function runClaudePrint(opts: ClaudeRunOptions): Promise<ClaudeRunR
   }
   const requested = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
   const timeout = Math.min(requested, MAX_TIMEOUT_MS);
+  if (opts.beforeSend) await opts.beforeSend();
   try {
+    const startedAt = Date.now();
     const proc = Bun.spawn(buildClaudeArgs(opts.model, opts.independentRoute), {
       cwd: opts.cwd,
-      env: opts.independentRoute ? independentReviewEnv() : undefined,
+      env: opts.independentRoute ? independentReviewEnv() : stripSensitiveEnv(),
       stdin: new Blob([opts.prompt]),
       stdout: "pipe",
       stderr: "pipe",
@@ -172,11 +176,7 @@ export async function runClaudePrint(opts: ClaudeRunOptions): Promise<ClaudeRunR
       await finished; // a pipe read error reaches the catch below
     } else {
       const timedOut = proc.exitCode === null && proc.signalCode === null;
-      if (timedOut) {
-        // SIGKILL, so a process that ignores SIGTERM cannot outrun the limit.
-        killProcessTree(proc);
-        await settlesWithin(finished, KILL_DRAIN_GRACE_MS);
-      }
+      await stopTimedOutProvider(proc, finished, startedAt);
       stdoutPipe.cancel();
       stderrPipe.cancel();
       if (timedOut) {

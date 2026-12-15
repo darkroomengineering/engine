@@ -1,0 +1,338 @@
+# Workflow blueprints
+
+> **Audience:** engineers, orchestrators, and repository maintainers
+> **Purpose:** enforce deterministic outer orchestration (stage preconditions, hard verification gates, bounded retry caps, and non-bypassable human approval boundaries) alongside Engine's prompt-based skills
+> **Status:** canonical
+
+Prompt-based skills (`/build`, `/land`, `/fleet`, `/orchestrate`) guide how an agent plans, edits, and reviews. Declarative workflow blueprints stored in Git enforce the outer execution contract that prompt drift cannot weaken: which stages must run in what order, which shell checks must exit `0`, how many retries a stage gets before halting, and where execution must stop for an explicit human approval decision.
+
+## Discovery and file locations
+
+Engine discovers blueprints from two repository locations:
+
+1. `.engine/blueprints/<name>.{json,yaml,yml}` — one blueprint per file.
+2. `engine.blueprints.{json,yaml,yml}` at the repository root — either a single blueprint or a collection (`{ "version": 1, "default": "<name>", "blueprints": [...] }`).
+
+Run discovery and validation before starting work:
+
+```bash
+bun run blueprints discover
+bun run blueprints validate
+```
+
+Discovery validates every blueprint file it finds. Syntax errors, unknown fields, duplicate blueprint names, unknown `needs` references, duplicate IDs, or dependency cycles fail with exit code `1` and exact diagnostics.
+
+## Pairing blueprints with skills
+
+Blueprints complement skills rather than replacing them:
+
+| Skill | How it uses a blueprint |
+|---|---|
+| [`/build`](../skills/build/SKILL.md) | Discovers matching `build` blueprints before editing, runs required check stages via `run-checks`, honors retry caps, and pauses at human approval gates. |
+| [`/land`](../skills/land/SKILL.md) | Checks blueprint status during preflight and refuses to commit, push, open a PR, or merge while checks are incomplete or an approval gate awaits a human decision. |
+| [`/fleet`](../skills/fleet/SKILL.md) | Discovers matching `fleet` blueprints before dispatching workers, forwards required check commands, enforces retry caps, and pauses at human approval gates. |
+| [`/orchestrate`](../skills/orchestrate/SKILL.md) | Drives multi-stage and parallel DAG execution through the blueprint state machine instead of tracking stage readiness in prose. |
+
+A blueprint declares optional `skills: ["build", "land", "fleet", "orchestrate"]` to bind itself to specific skills. Omitting `skills` makes the blueprint eligible for any of the four skills.
+
+## Schema overview
+
+Published JSON Schema (for editor autocomplete via `$schema`):
+
+```
+https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/blueprint.schema.json
+```
+
+### Top-level fields
+
+| Field | Required | Description |
+|---|---|---|
+| `$schema` | No | JSON Schema URL for IDE validation and autocomplete. |
+| `version` | Yes | Schema version. Must be `1`. |
+| `name` | Yes | Unique kebab-case blueprint identifier (`a-z`, `0-9`, single hyphens). |
+| `description` | Yes | Plain-English summary of when to use the blueprint. |
+| `skills` | No | Non-empty subset of `build`, `land`, `fleet`, `orchestrate`. |
+| `defaults` | No | Default `maxRetries` (`0..20`) and `timeoutSeconds` (`1..7200`) for automated stages. |
+| `stages` | Yes | Non-empty ordered list of stage definitions forming a directed acyclic graph (DAG). |
+
+### Stage kinds
+
+Every stage uses a strict schema (unknown fields fail validation) with a unique kebab-case `id` and optional `needs`:
+
+- Omitting `needs` defaults to the immediately preceding stage (and `[]` for the first stage), keeping linear workflows concise.
+- Declaring `needs: [...]` (including `needs: []` for entry stages) models explicit fan-out and fan-in DAG dependencies.
+
+| `kind` | Purpose | Required fields | Structural guarantees |
+|---|---|---|---|
+| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. |
+| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `approve` | Mandatory human-in-the-loop gate | `id`, `kind`, `prompt` | Accepts optional `approvers` and `requireReason`. Structurally forbids `checks`, `maxRetries`, and any skip or auto-approve fields. |
+| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+
+## Deterministic state machine
+
+Each blueprint run is persisted as a validated JSON state file (default `.engine/runs/<runId>.json`) using explicit tagged unions:
+
+- **Stage states:** `pending`, `running`, `retry_waiting`, `exhausted`, `awaiting_approval`, `approved`, `rejected`, `completed`.
+- **Run lifecycle phases:** `idle`, `in_progress`, `awaiting_approval`, `blocked`, `completed`.
+
+### Structural invariants
+
+1. **Preconditions:** a stage cannot start until every stage in its resolved `needs` is satisfied (`completed` for work/check stages, `approved` for `approve` stages).
+2. **Hard verification gates:** a stage with `checks` cannot be marked `completed` unless every declared check ID has a passing result (`exitCode === 0`, `timedOut === false`).
+3. **Bounded retries:** each work/verify stage has `maxAttempts = (stage.maxRetries ?? defaults.maxRetries ?? 0) + 1`. Failing below the cap transitions to `retry_waiting`; hitting the cap transitions to `exhausted`, blocks the run, and refuses further retries.
+4. **Non-bypassable human approval gates:**
+   - Starting an `approve` stage transitions it to `awaiting_approval`, generates a run-bound `approvalToken`, and exits with code `2`.
+   - `skip`, `complete`, and automated bypass flags (`--skip-approval`, `--skip-gate`, `--auto-approve`, `--bypass`, `--force`, `--yes`, `-y`) are unconditionally refused.
+   - Recording an approval requires `--decision approved|rejected`, a non-empty human `--approver` (automated identifiers such as `auto`, `bot`, `agent`, `ci`, `system` are rejected, and `approvers` allow-lists are enforced when declared), the matching `--token`, and `--reason` when `requireReason: true`.
+5. **Blueprint drift protection:** the run state records a SHA-256 hash of the blueprint. Editing the blueprint mid-run fails subsequent evaluations with `BLUEPRINT_DRIFT`.
+
+## CLI workflow
+
+```bash
+# 1. Discover and validate blueprints
+bun run blueprints discover --skill build
+bun run blueprints validate
+
+# 2. Initialize a run state file
+bun run blueprints init --blueprint feature-pr --state .engine/runs/feat-123.json
+
+# 3. Advance work and verification stages
+bun run blueprints start --state .engine/runs/feat-123.json --stage plan
+bun run blueprints complete --state .engine/runs/feat-123.json --stage plan --note "Plan approved"
+bun run blueprints start --state .engine/runs/feat-123.json --stage implement
+bun run blueprints complete --state .engine/runs/feat-123.json --stage implement
+bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify
+
+# 4. Enter a mandatory human approval gate (exits 2 and prints approval token)
+bun run blueprints start --state .engine/runs/feat-123.json --stage approve-pr
+bun run blueprints status --state .engine/runs/feat-123.json
+
+# 5. Record explicit human approval with the active token, then land
+bun run blueprints approve \
+  --state .engine/runs/feat-123.json \
+  --stage approve-pr \
+  --decision approved \
+  --approver jane \
+  --token <approval-token> \
+  --reason "Verified diff and checks"
+bun run blueprints start --state .engine/runs/feat-123.json --stage land
+bun run blueprints complete --state .engine/runs/feat-123.json --stage land
+```
+
+CLI exit codes:
+
+- `0` — valid blueprint, successful transition, ready to proceed, or run completed.
+- `2` — paused at a mandatory human approval gate (`awaiting_approval`).
+- `1` — invalid blueprint, failed check, blocked run (`exhausted`/`rejected`), or refused transition/bypass.
+
+## Reference templates
+
+Copy any template into `.engine/blueprints/<name>.yaml` (or `.json`) and adjust check commands and approvers for your repository.
+
+### 1. Feature PR (`feature-pr`)
+
+Standard feature workflow with bounded implementation/verification retries, independent review, and mandatory human PR approval before landing.
+
+<!-- blueprint-template: feature-pr -->
+```yaml
+$schema: https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/blueprint.schema.json
+version: 1
+name: feature-pr
+description: End-to-end feature build with hard verification gates, diff review, and human PR approval before landing.
+skills:
+  - build
+  - land
+  - orchestrate
+defaults:
+  maxRetries: 2
+  timeoutSeconds: 300
+stages:
+  - id: plan
+    kind: plan
+    title: Define scope and plan
+    skill: /build
+    maxRetries: 1
+    requiredOutputs:
+      - affected files and completion checks
+  - id: implement
+    kind: implement
+    title: Implement feature and tests
+    needs:
+      - plan
+    skill: /build
+    maxRetries: 2
+  - id: verify
+    kind: verify
+    title: Run typecheck, lint, and test gates
+    needs:
+      - implement
+    maxRetries: 2
+    checks:
+      - id: typecheck
+        command: bun run typecheck
+      - id: lint
+        command: bun run lint
+      - id: test
+        command: bun test
+  - id: review
+    kind: review
+    title: Independent diff review
+    needs:
+      - verify
+    skill: /dr-review
+    maxRetries: 1
+  - id: approve-pr
+    kind: approve
+    title: Human PR approval
+    needs:
+      - review
+    prompt: Review the verified diff, check results, and review findings before opening or merging the PR.
+    requireReason: false
+  - id: land
+    kind: land
+    title: Push branch and open PR
+    needs:
+      - approve-pr
+    skill: /land
+    maxRetries: 1
+```
+
+### 2. Bugfix (`bugfix`)
+
+Focused defect-fix blueprint in JSON format requiring explicit reproduction before editing, targeted verification checks, and human approval prior to landing.
+
+<!-- blueprint-template: bugfix -->
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/blueprint.schema.json",
+  "version": 1,
+  "name": "bugfix",
+  "description": "Scoped bugfix workflow requiring root-cause reproduction, regression checks, and human sign-off before landing.",
+  "skills": ["build", "land", "fleet"],
+  "defaults": {
+    "maxRetries": 2,
+    "timeoutSeconds": 240
+  },
+  "stages": [
+    {
+      "id": "reproduce",
+      "kind": "plan",
+      "title": "Reproduce failure and name root cause",
+      "maxRetries": 0,
+      "requiredOutputs": ["one-sentence root cause", "focused reproducer"]
+    },
+    {
+      "id": "implement-fix",
+      "kind": "implement",
+      "title": "Apply minimal fix and regression test",
+      "needs": ["reproduce"],
+      "maxRetries": 2
+    },
+    {
+      "id": "verify",
+      "kind": "verify",
+      "title": "Verify regression test, types, and lint",
+      "needs": ["implement-fix"],
+      "maxRetries": 2,
+      "checks": [
+        {
+          "id": "typecheck",
+          "command": "bun run typecheck"
+        },
+        {
+          "id": "lint",
+          "command": "bun run lint"
+        },
+        {
+          "id": "tests",
+          "command": "bun test"
+        }
+      ]
+    },
+    {
+      "id": "approve-fix",
+      "kind": "approve",
+      "title": "Human bugfix sign-off",
+      "needs": ["verify"],
+      "prompt": "Confirm the fix stays within bug scope and all regression checks passed.",
+      "requireReason": false
+    },
+    {
+      "id": "land",
+      "kind": "land",
+      "title": "Commit and open PR",
+      "needs": ["approve-fix"],
+      "skill": "/land",
+      "maxRetries": 1
+    }
+  ]
+}
+```
+
+### 3. Release (`release`)
+
+High-trust release blueprint with tight retry caps, full verification suite, changelog review, and a mandatory named-approver human release gate with a required reason.
+
+<!-- blueprint-template: release -->
+```yaml
+$schema: https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/blueprint.schema.json
+version: 1
+name: release
+description: Release preparation and publication with full verification, changelog audit, and mandatory release-owner approval.
+skills:
+  - land
+  - orchestrate
+defaults:
+  maxRetries: 1
+  timeoutSeconds: 600
+stages:
+  - id: prepare-release
+    kind: plan
+    title: Prepare release notes and version bump
+    maxRetries: 0
+    requiredOutputs:
+      - release changelog entry
+      - target version
+  - id: verify-release
+    kind: verify
+    title: Full release verification battery
+    needs:
+      - prepare-release
+    maxRetries: 1
+    checks:
+      - id: typecheck
+        command: bun run typecheck
+      - id: lint
+        command: bun run lint
+      - id: test
+        command: bun run test
+      - id: build
+        command: bun run build
+  - id: review-release
+    kind: review
+    title: Audit release diff and changelog
+    needs:
+      - verify-release
+    skill: /dr-review
+    maxRetries: 1
+  - id: approve-release
+    kind: approve
+    title: Mandatory human release authorization
+    needs:
+      - review-release
+    prompt: Authorize tagging and publishing this verified release build.
+    approvers:
+      - release-owner
+      - tech-lead
+    requireReason: true
+  - id: publish-release
+    kind: land
+    title: Tag and publish release
+    needs:
+      - approve-release
+    skill: /land
+    maxRetries: 0
+```

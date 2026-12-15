@@ -17,22 +17,40 @@
 // with an attacker origin, and turn this nightly job into arbitrary code
 // execution. Two independent gates below defend against that: an origin
 // allowlist (isAllowedPullSource — the pull source must resolve to the real
-// darkroomengineering/cc-settings repo over HTTPS) and, when the enrolling
+// darkroomengineering/engine repo over HTTPS) and, when the enrolling
 // plist embedded it, a CC_EXPECTED_REPO path pin that the sentinel's
 // repo_path must match. Both must pass before any pull or setup.sh spawn.
 
-import { closeSync, existsSync, openSync, realpathSync } from "node:fs";
-import { appendFile, lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { closeSync, constants, existsSync, openSync, realpathSync } from "node:fs";
+import {
+  appendFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readlink,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { writeState } from "../lib/hook-runtime.ts";
-import { CLAUDE_DIR, isoNow } from "../lib/platform.ts";
-import { autoUpdateLogPath, isAllowedPullSource } from "../lib/schedule.ts";
+import { CLAUDE_DIR, isoNow, sha256 } from "../lib/platform.ts";
+import {
+  autoUpdateLogPath,
+  canonicalPlistCandidates,
+  EXPECTED_ORIGIN,
+  isAllowedPullSource,
+  plistPath,
+} from "../lib/schedule.ts";
 import {
   computeDrift,
+  DestructiveSentinelSchema,
   readInstalledVersion,
   readPackagedVersion,
   readSentinelInfo,
+  sentinelOwnership,
 } from "../lib/version-delta.ts";
 import { sendNotification } from "./notify.ts";
 
@@ -112,20 +130,19 @@ async function log(msg: string): Promise<void> {
 }
 
 /**
- * Rewrite a generic SSH GitHub-style origin (`git@host:owner/repo.git`) to
- * HTTPS — launchd runs with no ssh-agent, so an SSH origin would hang/fail
- * the pull. Leaves an already-HTTPS origin as-is. Returns null (not a bare
- * remote name) when the input can't be resolved to a concrete HTTPS URL —
- * a bare remote name like "origin" can't be verified against the origin
- * allowlist, so treating it as a fallback would defeat that gate.
+ * An enrolled origin identifies a checkout only. A legacy name could be
+ * re-registered, so the network destination is always pinned.
  */
+function normalizeOrigin(originUrl: string): string {
+  return originUrl.trim().replace(/^git@github\.com:/, "https://github.com/");
+}
+
 export function resolvePullSource(originUrl: string): string | null {
-  const trimmed = originUrl.trim();
-  if (!trimmed) return null;
-  if (/^https:\/\//.test(trimmed)) return trimmed;
-  const m = /^git@([^:]+):(.+?)(?:\.git)?$/.exec(trimmed);
-  if (m) return `https://${m[1]}/${m[2]}.git`;
-  return null;
+  const source = normalizeOrigin(originUrl);
+  const legacy = /^https:\/\/github\.com\/darkroomengineering\/cc-settings(?:\.git)?\/*$/;
+  return isAllowedPullSource(source) || legacy.test(source)
+    ? `https://${EXPECTED_ORIGIN}.git`
+    : null;
 }
 
 interface GitResult {
@@ -147,6 +164,8 @@ const SAFE_GIT_CONFIG = [
   "http.proxy=",
   "-c",
   "http.sslVerify=true",
+  "-c",
+  "http.followRedirects=false",
 ] as const;
 
 function isAutoUpdateTest(): boolean {
@@ -187,6 +206,7 @@ function setupCommand(): string[] {
 async function runIsolatedGit(
   args: string[],
   extraEnv: Record<string, string> = {},
+  input?: Buffer,
 ): Promise<GitResult> {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -207,7 +227,7 @@ async function runIsolatedGit(
 
   const proc = Bun.spawn([...gitCommand(), ...SAFE_GIT_CONFIG, ...args], {
     env,
-    stdin: "ignore",
+    stdin: input ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
     timeout: 120_000,
@@ -219,6 +239,207 @@ async function runIsolatedGit(
     proc.exited,
   ]);
   return { exit, stdout: stdout.trim(), stderr: stderr.trim() };
+}
+
+// A maintenance command can repin the on-disk pair. The unattended updater
+// and snapshot recovery must never accept a symlink as a new checkout.
+async function physicalDirectory(path: string): Promise<void> {
+  const home = resolve(homedir());
+  let current = "/";
+  for (const segment of path.split("/").filter(Boolean)) {
+    current = join(current, segment);
+    const stat = await lstat(current);
+    const owned = current === path || current === home || current.startsWith(`${home}/`);
+    if (
+      !stat.isDirectory() ||
+      (owned && (stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0))
+    ) {
+      throw new Error(`Unsafe checkout repair directory: ${current}`);
+    }
+  }
+}
+
+async function readOwnedFile(path: string) {
+  await physicalDirectory(dirname(path));
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (
+      !stat.isFile() ||
+      stat.uid !== process.getuid?.() ||
+      stat.nlink !== 1 ||
+      (stat.mode & 0o7022) !== 0
+    ) {
+      throw new Error(`Unsafe checkout repair file: ${path}`);
+    }
+    return { path, stat, bytes: await file.readFile() };
+  } finally {
+    await file.close();
+  }
+}
+
+type OwnedFile = Awaited<ReturnType<typeof readOwnedFile>>;
+
+async function assertUnchanged(before: OwnedFile): Promise<void> {
+  const { stat, bytes } = await readOwnedFile(before.path);
+  if (
+    stat.dev !== before.stat.dev ||
+    stat.ino !== before.stat.ino ||
+    stat.gid !== before.stat.gid ||
+    stat.mode !== before.stat.mode ||
+    !bytes.equals(before.bytes)
+  ) {
+    throw new Error(`File changed during checkout repair: ${before.path}`);
+  }
+}
+
+async function replacePin(
+  before: OwnedFile,
+  bytes: OwnedFile["bytes"],
+  verify?: () => Promise<void>,
+): Promise<OwnedFile> {
+  await physicalDirectory(dirname(before.path));
+  const temp = `${before.path}.${crypto.randomUUID()}.tmp`;
+  const file = await open(temp, "wx", 0o600);
+  try {
+    let staged: OwnedFile;
+    try {
+      await file.writeFile(bytes);
+      if ((await file.stat()).gid !== before.stat.gid)
+        await file.chown(before.stat.uid, before.stat.gid);
+      await file.chmod(before.stat.mode & 0o777);
+      staged = { path: temp, stat: await file.stat(), bytes };
+      if (staged.stat.mode !== before.stat.mode || staged.stat.gid !== before.stat.gid) {
+        throw new Error(`Cannot preserve checkout repair permissions: ${before.path}`);
+      }
+    } finally {
+      await file.close();
+    }
+    await verify?.();
+    await assertUnchanged(staged);
+    await assertUnchanged(before);
+    await rename(temp, before.path);
+    return { ...staged, path: before.path };
+  } catch (err) {
+    await rm(temp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function repairCheckout(): Promise<number> {
+  if (process.platform !== "darwin") throw new Error("Checkout repair requires macOS.");
+  const repo = dirname(dirname(import.meta.dir));
+  const alias = join(dirname(repo), "cc-settings");
+  if (basename(repo) !== "engine")
+    throw new Error("Run checkout repair from the physical engine clone.");
+  const checkAlias = async () => {
+    await physicalDirectory(dirname(repo));
+    await physicalDirectory(repo);
+    const link = await lstat(alias);
+    if (
+      !link.isSymbolicLink() ||
+      link.uid !== process.getuid?.() ||
+      !["engine", repo].includes(await readlink(alias))
+    ) {
+      throw new Error("Expected the user-owned sibling cc-settings link directly to engine.");
+    }
+  };
+  await checkAlias();
+  await physicalDirectory(join(repo, ".git", "objects"));
+  await physicalDirectory(join(repo, ".git", "refs"));
+  const head = await readOwnedFile(join(repo, ".git", "HEAD"));
+  if (!/^(ref: refs\/heads\/\S+|[a-f0-9]{40})$/.test(head.bytes.toString("utf8").trim())) {
+    throw new Error("Expected an Engine checkout with a valid Git HEAD.");
+  }
+  const config = await readOwnedFile(join(repo, ".git", "config"));
+  // Parse only the bytes from the checked descriptor. A literal origin is
+  // sufficient here, and no Git operations may follow checkout-local includes.
+  const origin = await runIsolatedGit(
+    ["config", "--file", "-", "--no-includes", "--null", "--get-all", "remote.origin.url"],
+    {},
+    config.bytes,
+  );
+  const url = origin.stdout.slice(0, -1);
+  if (
+    origin.exit !== 0 ||
+    !origin.stdout.endsWith("\0") ||
+    !isAllowedPullSource(normalizeOrigin(url))
+  ) {
+    throw new Error("Expected a single official darkroomengineering/engine origin.");
+  }
+
+  const sentinel = await readOwnedFile(join(CLAUDE_DIR, ".cc-settings-version"));
+  const plist = await readOwnedFile(plistPath());
+  const { underInstallLock } = await import("../lib/install-lifecycle.ts");
+  return underInstallLock("claude", async () => {
+    const raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(sentinel.bytes));
+    const record = DestructiveSentinelSchema.parse(raw);
+    const ownership = sentinelOwnership(record);
+    if (
+      ownership.kind !== "owned" ||
+      !ownership.manifestVersion ||
+      !record.profile ||
+      record.auto_update !== true ||
+      (record.repo_path !== alias && record.repo_path !== repo) ||
+      (plist.stat.mode & 0o777) !== 0o600
+    ) {
+      throw new Error("Expected a managed and enabled Claude updater at this checkout.");
+    }
+    const { validateClaudeManagedFiles } = await import("../lib/claude-install-ownership.ts");
+    await validateClaudeManagedFiles(ownership, repo, record.profile);
+    const script = "src/scripts/auto-update.ts";
+    const updater = await readOwnedFile(join(CLAUDE_DIR, script));
+    if (sha256(updater.bytes) !== ownership.files[script]?.toLowerCase()) {
+      throw new Error("Installed updater does not match the managed Claude install.");
+    }
+
+    const old = canonicalPlistCandidates(homedir(), CLAUDE_DIR, alias);
+    const next = canonicalPlistCandidates(homedir(), CLAUDE_DIR, repo);
+    const matches = (text: string) => plist.bytes.equals(Buffer.from(text));
+    const replacement = next[old.findIndex(matches)];
+    const verify = async () => {
+      await checkAlias();
+      await assertUnchanged(head);
+      await assertUnchanged(config);
+      await assertUnchanged(updater);
+    };
+    await verify();
+    await assertUnchanged(sentinel);
+    await assertUnchanged(plist);
+    if (!next.some(matches) && (!replacement || record.repo_path !== alias)) {
+      throw new Error("Expected the canonical enrolled LaunchAgent for this checkout.");
+    }
+    if (record.repo_path === repo) return 0;
+
+    // Write the plist first. An interrupted run can only leave the canonical
+    // engine plist beside the old sentinel. The loaded job keeps its old pin.
+    const pinned = replacement
+      ? await replacePin(plist, Buffer.from(replacement), async () => {
+          await verify();
+          await assertUnchanged(sentinel);
+        })
+      : plist;
+    try {
+      const bytes = Buffer.from(`${JSON.stringify({ ...raw, repo_path: repo }, null, 2)}\n`);
+      await replacePin(sentinel, bytes, async () => {
+        await verify();
+        await assertUnchanged(pinned);
+      });
+    } catch (error) {
+      if (replacement) {
+        try {
+          await replacePin(pinned, plist.bytes);
+        } catch (rollback) {
+          throw new AggregateError(
+            [error, rollback],
+            "Repair failed and the plist could not be safely restored.",
+          );
+        }
+      }
+      throw error;
+    }
+    return 0;
+  });
 }
 
 /** Names of the copies setup saves when it replaces a hand-edited CLAUDE.md
@@ -290,8 +511,8 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
 
     // Gate (a): the origin allowlist. A forged repo_path pointing at an
     // attacker-controlled clone is rejected here — only the real
-    // darkroomengineering/cc-settings repo over HTTPS is ever pulled from.
-    if (pullSource === null || !isAllowedPullSource(pullSource)) {
+    // darkroomengineering/engine repo over HTTPS is ever pulled from.
+    if (pullSource === null) {
       run = transitionUpdate(run, { kind: "finish", status: "blocked-origin" });
       await log(`blocked — origin '${originUrl}' is not the expected cc-settings repo`);
       await sendNotification(
@@ -431,10 +652,25 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
 }
 
 if (import.meta.main) {
-  runAutoUpdate()
-    .then(() => process.exit(process.exitCode ?? 0))
-    .catch(async (err) => {
-      await log(`unhandled error: ${(err as Error)?.stack ?? err}`).catch(() => {});
+  const args = process.argv.slice(2);
+  if (args.length > 0) {
+    if (args.length !== 1 || args[0] !== "--repair-checkout") {
+      console.error("Usage: auto-update.ts [--repair-checkout]");
       process.exit(1);
-    });
+    }
+    try {
+      process.exitCode = await repairCheckout();
+      if (!process.exitCode)
+        console.log("Engine checkout verified. Keep the cc-settings link until the next login.");
+    } catch (err) {
+      console.error((err as Error).message);
+      process.exitCode = 1;
+    }
+  } else
+    runAutoUpdate()
+      .then(() => process.exit(process.exitCode ?? 0))
+      .catch(async (err) => {
+        await log(`unhandled error: ${(err as Error)?.stack ?? err}`).catch(() => {});
+        process.exit(1);
+      });
 }

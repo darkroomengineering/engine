@@ -128,6 +128,33 @@ describe("redactSecrets — password=/token=/secret= query-string forms", () => 
   });
 });
 
+describe("redactSecrets — PEM private keys", () => {
+  test("redacts a full PEM private key block while preserving surrounding text", () => {
+    const pem = [
+      "before key",
+      ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" "),
+      "MIIEpAIBAAKCAQEAsecretmaterial1234567890",
+      ["-----END", "RSA PRIVATE KEY-----"].join(" "),
+      "after key",
+    ].join("\n");
+    const result = redactSecrets(pem);
+    expect(result).not.toContain("MIIEpAIBAAKCAQEAsecretmaterial1234567890");
+    expect(result).toContain("before key");
+    expect(result).toContain("[redacted private key]");
+    expect(result).toContain("after key");
+    expect(redactSecrets(result)).toBe(result);
+  });
+
+  test("redacts an unterminated/truncated private key block to end of text", () => {
+    const header = ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" ");
+    const partial = `leaked:\n${header}\nb3BlbnNzaC1rZXktdjE`;
+    const result = redactSecrets(partial);
+    expect(result).not.toContain("b3BlbnNzaC1rZXktdjE");
+    expect(result).toContain("[redacted private key]");
+    expect(redactSecrets(result)).toBe(result);
+  });
+});
+
 describe("redactSecrets — leaves non-secret text alone", () => {
   test("does not touch a plain command with no credential shapes", () => {
     const cmd = "git status && bun test tests/foo.test.ts";

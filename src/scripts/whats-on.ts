@@ -26,6 +26,7 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { terminalText } from "../lib/colors.ts";
 import { parseFrontmatter } from "../lib/frontmatter.ts";
 import { parseHookCommand } from "../lib/hook-command.ts";
 import { iterCommandHooks, parseHooksBlock } from "../lib/hooks-block.ts";
@@ -394,10 +395,10 @@ export async function gatherWhatsOn(
 
 export function formatWhatsOn(data: WhatsOnData): string {
   const lines: string[] = [];
-  lines.push("What's on — USER-SCOPE INSTALLED state at ~/.claude (not full session precedence)");
+  lines.push("What's on in Claude Code");
+  lines.push("USER-SCOPE INSTALLED state at ~/.claude");
   lines.push(
-    "  Overriding scopes NOT reflected below: project .claude/settings.json, " +
-      ".claude/settings.local.json, managed policy, CLI flags.",
+    "  This report excludes project .claude/settings.json, .claude/settings.local.json, managed policy and CLI flags. They can change the session.",
   );
   if (data.scope.projectSettingsPath) {
     lines.push(
@@ -405,7 +406,6 @@ export function formatWhatsOn(data: WhatsOnData): string {
         "override values in this report.",
     );
   }
-  lines.push("(install health / drift requires a checkout: `bash setup.sh --status`)");
   lines.push("");
 
   // 1. OUTPUT STYLE
@@ -421,33 +421,32 @@ export function formatWhatsOn(data: WhatsOnData): string {
   } else {
     lines.push(`  "${data.outputStyle.name}" — shapes how the assistant formats replies.`);
   }
-  lines.push("  Applies to the MAIN conversation only — subagents run their own system prompt.");
-  lines.push("  A change needs /clear or a new session to take effect.");
-  lines.push("  Off-switch: /config -> Output style -> Default.");
+  lines.push("  Style applies to the MAIN conversation only.");
+  lines.push("  Reset with /config → Output style → Default.");
+  lines.push("  Start a new session or use /clear to apply changes.");
   lines.push("");
 
   // 2. ALWAYS-ON INSTRUCTIONS
   lines.push("ALWAYS-ON INSTRUCTIONS (user scope)");
   lines.push(
-    `  CLAUDE.md: ${data.alwaysOn.claudeMd.present ? `present, ${data.alwaysOn.claudeMd.bytes} bytes` : "absent"} — always injected, every turn.`,
+    data.alwaysOn.claudeMd.present
+      ? `  CLAUDE.md: ${data.alwaysOn.claudeMd.bytes} bytes, loaded every turn.`
+      : "  CLAUDE.md: absent",
   );
   lines.push(
     `  AGENTS.md: ${data.alwaysOn.agentsMd.present ? `present, ${data.alwaysOn.agentsMd.bytes} bytes` : "absent"} — ` +
       (data.alwaysOn.agentsMdImported
-        ? "imported by CLAUDE.md (@AGENTS.md), so injected every turn with it."
-        : "NOT auto-loaded: CLAUDE.md has no @AGENTS.md import, and Claude Code never reads a " +
-          "user-level AGENTS.md on its own (its 2.1.277 native read is per project, and only " +
-          "where the project has no CLAUDE.md)."),
+        ? "imported by CLAUDE.md (@AGENTS.md)."
+        : "NOT auto-loaded at user scope."),
   );
   lines.push(
-    `  rules/: ${data.alwaysOn.rules.alwaysOnCount} always-on (no \`paths:\` frontmatter — ` +
-      `injected every turn) + ${data.alwaysOn.rules.pathConditionedCount} PATH-CONDITIONED ` +
-      "(only loaded when a matching file is in play).",
+    `  rules/: ${data.alwaysOn.rules.alwaysOnCount} always-on`,
+    `  PATH-CONDITIONED: ${data.alwaysOn.rules.pathConditionedCount} (matching files only)`,
   );
   if (data.alwaysOn.rules.alwaysOnNames.length > 0) {
     lines.push(`    always-on: ${data.alwaysOn.rules.alwaysOnNames.join(", ")}`);
   }
-  lines.push("  Off-switch: edit or remove the file(s) at ~/.claude.");
+  lines.push("  Edit the files in ~/.claude to change these instructions.");
   lines.push("");
 
   // 3. MODEL & EFFORT
@@ -455,7 +454,7 @@ export function formatWhatsOn(data: WhatsOnData): string {
   lines.push(`  model: ${data.modelEffort.model ?? "(unset — Claude Code default)"}`);
   lines.push(`  CLAUDE_CODE_EFFORT_LEVEL: ${data.modelEffort.effortLevel ?? "(unset)"}`);
   lines.push(`  CLAUDE_CODE_SUBAGENT_MODEL: ${data.modelEffort.subagentModel ?? "(unset)"}`);
-  lines.push("  Off-switch/override: /model, /effort <level>.");
+  lines.push("  Change with /model or /effort <level>.");
   lines.push("");
 
   // 4. HOOKS
@@ -464,7 +463,7 @@ export function formatWhatsOn(data: WhatsOnData): string {
     `  ${data.hooks.groupCount} group(s) across ${data.hooks.eventCount} event(s) registered.`,
   );
   if (data.hooks.scripts.length === 0) {
-    lines.push("  no cc-settings-managed hook scripts referenced.");
+    lines.push("  no Engine-managed hook scripts referenced.");
   } else {
     for (const s of data.hooks.scripts) {
       const eventsLabel = s.events.join(", ");
@@ -472,7 +471,7 @@ export function formatWhatsOn(data: WhatsOnData): string {
       lines.push(`  ${s.basename}  [${eventsLabel}]${desc}`);
     }
   }
-  lines.push("  Off-switch: edit the hooks block in ~/.claude/settings.json.");
+  lines.push("  To turn a hook off, edit the hooks block in ~/.claude/settings.json.");
   lines.push("");
 
   // 5. INVENTORY
@@ -493,7 +492,7 @@ export function formatWhatsOn(data: WhatsOnData): string {
 
   // 6. FOOTER
   lines.push("Skill guide: ~/.claude/docs/skills.md");
-  lines.push("Install health (from a cc-settings checkout): `bash setup.sh --status`");
+  lines.push("Install health (from an Engine checkout): `bash setup.sh --status`");
 
   return lines.join("\n");
 }
@@ -506,7 +505,17 @@ async function main(): Promise<number> {
   if (json) {
     console.log(JSON.stringify(data, null, 2));
   } else {
-    console.log(formatWhatsOn(data));
+    const report = formatWhatsOn(data);
+    console.log(
+      report
+        .split("\n")
+        .map((line) => {
+          if (!line || line.includes("`")) return line;
+          const text = line.trimStart();
+          return terminalText(text, line.length - text.length);
+        })
+        .join("\n"),
+    );
   }
   return 0;
 }

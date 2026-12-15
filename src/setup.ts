@@ -78,6 +78,7 @@ import {
 } from "./lib/codex-install.ts";
 import {
   error,
+  heading,
   info,
   palette,
   phase,
@@ -85,6 +86,7 @@ import {
   showBanner,
   startPhases,
   success,
+  terminalText,
   warn,
 } from "./lib/colors.ts";
 import { composeSettings } from "./lib/compose-settings.ts";
@@ -148,7 +150,7 @@ import type { PersonalOverrides } from "./schemas/personal-overrides.ts";
 
 export type { InstallTarget } from "./lib/install-types.ts";
 
-const VERSION = "16.10.0";
+const VERSION = "17.1.3";
 const STRICT_VERSION = /^\d+\.\d+\.\d+$/;
 
 export function parseArgs(argv: string[]): InstallArgs {
@@ -236,13 +238,13 @@ async function resolveInstallTarget(target: InstallTarget): Promise<ResolvedInst
   const codexLooksInstalled = codexCliAvailable();
   const wantsCodex = await promptYn(
     codexLooksInstalled
-      ? "Codex detected. Install cc-settings for Codex too?"
-      : "Also install cc-settings for the Codex CLI? (only if you use Codex)",
+      ? "Codex detected. Install Engine for Codex too?"
+      : "Also install Engine for the Codex CLI? (only if you use Codex)",
     codexLooksInstalled,
   );
   if (
     antigravityCliAvailable() &&
-    (await promptYn("Antigravity detected. Install cc-settings for Antigravity too?", true))
+    (await promptYn("Antigravity detected. Install Engine for Antigravity too?", true))
   ) {
     return wantsCodex ? "all" : "claude-antigravity";
   }
@@ -284,7 +286,7 @@ async function readClaudeInstalledVersionForGuard(): Promise<ClaudeInstalledVers
 
 async function normalInstallVersionGuard(target: ResolvedInstallTarget): Promise<boolean> {
   if (!STRICT_VERSION.test(VERSION)) {
-    error(`Packaged cc-settings version is invalid: ${VERSION}. Update or replace this checkout.`);
+    error(`Packaged Engine version is invalid: ${VERSION}. Update or replace this checkout.`);
     return false;
   }
 
@@ -321,13 +323,13 @@ async function normalInstallVersionGuard(target: ResolvedInstallTarget): Promise
     if (!STRICT_VERSION.test(installed.version)) {
       if (installed.usesHistoricalOwnership) continue;
       error(
-        `${installed.product} has invalid installed version metadata (${installed.version}). Repair or remove its cc-settings sentinel before reinstalling.`,
+        `${installed.product} has invalid installed version metadata (${installed.version}). Repair or remove its Engine sentinel before reinstalling.`,
       );
       return false;
     }
     if (compareVersion(installed.version, VERSION) > 0) {
       error(
-        `${installed.product} has cc-settings v${installed.version}, which is newer than this source checkout (v${VERSION}). Update or replace the checkout before reinstalling, or use explicit --rollback for an intentional downgrade.`,
+        `${installed.product} has Engine v${installed.version}, which is newer than this source checkout (v${VERSION}). Update or replace the checkout before reinstalling, or use explicit --rollback for an intentional downgrade.`,
       );
       return false;
     }
@@ -337,10 +339,10 @@ async function normalInstallVersionGuard(target: ResolvedInstallTarget): Promise
 
 async function printCodexStatus(sourceDir: string): Promise<void> {
   const data = await gatherCodexStatus({ sourceDir });
-  console.log("Codex:");
+  heading("Codex:");
   console.log(`  version: ${data.installedVersion ?? "not installed"}`);
   console.log(`  packaged version: ${data.packagedVersion ?? "unknown"}`);
-  if (data.versionWarning) console.log(`  warning: ${data.versionWarning}`);
+  if (data.versionWarning) console.log(terminalText(`warning: ${data.versionWarning}`, 2));
   console.log(`  profile: ${data.installedProfile ?? "unknown"}`);
   console.log(`  managed instructions: ${data.instructionBlockPresent ? "present" : "missing"}`);
   console.log(
@@ -353,7 +355,7 @@ async function printCodexStatus(sourceDir: string): Promise<void> {
 
 async function printAntigravityStatus(): Promise<void> {
   const release = await readAntigravityRelease();
-  console.log("Antigravity:");
+  heading("Antigravity:");
   console.log(`  version: ${release?.version ?? "not installed"}`);
   if (release)
     console.log(`  mode: ${release.files[PLUGIN_PATH] ? "plugin" : "global configuration"}`);
@@ -368,6 +370,7 @@ async function main(): Promise<number> {
   }
   if (args.errors.length > 0) {
     for (const message of args.errors) error(message);
+    console.error("Use --help to review setup options.");
     return 1;
   }
   let target = await resolveInstallTarget(args.target);
@@ -381,14 +384,17 @@ async function main(): Promise<number> {
   }
   if (args.status) {
     if (includesTarget(target, "claude")) {
-      if (isCombinedTarget(target)) console.log("Claude:");
+      if (isCombinedTarget(target)) heading("Claude:");
       await cmdStatus(args.sourceDir);
     }
     if (includesTarget(target, "codex")) {
       if (isCombinedTarget(target)) console.log("");
       await printCodexStatus(args.sourceDir);
     }
-    if (includesTarget(target, "antigravity")) await printAntigravityStatus();
+    if (includesTarget(target, "antigravity")) {
+      if (isCombinedTarget(target)) console.log("");
+      await printAntigravityStatus();
+    }
     return 0;
   }
   if (args.rollback !== null) {
@@ -439,17 +445,40 @@ async function main(): Promise<number> {
   }
 
   if (args.dryRun) {
-    if (includesTarget(target, "claude")) await cmdDryRun(args.sourceDir, args.profile, VERSION);
+    if (includesTarget(target, "claude")) {
+      if (args.fresh) {
+        heading("Reset Claude Code (--fresh)");
+        console.log(
+          terminalText(
+            "This would remove settings.json, prior install state and managed MCP entries, and move local approvals to a backup. Omit --fresh to keep your settings.",
+          ),
+        );
+        console.log("");
+      }
+      if (args.migrateOnly) {
+        heading("Claude Code settings migration");
+        console.log(
+          terminalText(
+            "Back up the current installation, merge settings.json and update the version record. Skip the file copy.",
+          ),
+        );
+      } else {
+        await cmdDryRun(args.sourceDir, args.profile, VERSION);
+      }
+    }
     if (includesTarget(target, "codex")) {
       const actions = await dryRunCodex({ sourceDir: args.sourceDir, profile: args.profile });
       if (isCombinedTarget(target)) console.log("");
-      console.log("Codex dry run:");
-      for (const action of actions) console.log(`  - ${action}`);
+      heading("Codex dry run:");
+      for (const action of actions) console.log(terminalText(`- ${action}`, 2));
     }
     if (includesTarget(target, "antigravity")) {
-      console.log("Antigravity dry run:");
+      if (isCombinedTarget(target)) console.log("");
+      heading("Antigravity dry run:");
       for (const action of dryRunAntigravity()) console.log(`  - ${action}`);
     }
+    console.log("");
+    console.log(terminalText("No files written. Review the plan before removing --dry-run."));
     return 0;
   }
 
@@ -639,7 +668,7 @@ async function main(): Promise<number> {
     retiredAtStart.length > 0 &&
     isInteractive() &&
     (await promptYn(
-      `cc-settings no longer ships these skills: ${retiredAtStart.join(", ")}. Remove them?`,
+      `Engine no longer ships these skills: ${retiredAtStart.join(", ")}. Remove them?`,
       false,
     ));
 
@@ -906,7 +935,10 @@ async function main(): Promise<number> {
     console.log("");
     await printCodexStatus(args.sourceDir);
   }
-  if (includesTarget(target, "antigravity")) await printAntigravityStatus();
+  if (includesTarget(target, "antigravity")) {
+    console.log("");
+    await printAntigravityStatus();
+  }
 
   // Version delta: surface what just landed (prev → current + per-version
   // titles from CHANGELOG.md). Uses prevInstalledVersion captured BEFORE
@@ -939,7 +971,7 @@ async function main(): Promise<number> {
       const list = retired.join(", ");
       if (!isInteractive()) {
         warn(
-          `Retired cc-settings skills still installed: ${list}. Re-run setup in a terminal to remove them.`,
+          `Retired Engine skills still installed: ${list}. Re-run setup in a terminal to remove them.`,
         );
       } else if (removeRetired) {
         const moved = await retireSkills(

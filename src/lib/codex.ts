@@ -17,9 +17,9 @@ import { hasCommand } from "./platform.ts";
 import {
   collectText,
   independentReviewEnv,
-  KILL_DRAIN_GRACE_MS,
-  killProcessTree,
   settlesWithin,
+  stopTimedOutProvider,
+  stripSensitiveEnv,
 } from "./process-tree.ts";
 import { redactSecrets } from "./redact.ts";
 
@@ -109,6 +109,8 @@ export interface CodexRunOptions {
   sandbox?: CodexSandbox;
   cwd?: string;
   independentRoute?: boolean;
+  /** Recheck caller approval after login. Denial must not change the provider verdict. */
+  beforeSend?: () => Promise<void>;
   timeoutMs?: number;
   /** When true, bypass a sticky rate-limited or no-access verdict and re-probe
    *  with a real call. Useful when the quota message was a false positive (auth
@@ -154,6 +156,7 @@ export async function checkCodexAvailability(): Promise<LiveAvailability> {
   if (!hasCommand("codex")) return "not-installed";
   try {
     const proc = Bun.spawn(["codex", "login", "status"], {
+      env: stripSensitiveEnv(),
       stdout: "ignore",
       stderr: "pipe",
       timeout: LOGIN_STATUS_TIMEOUT_MS,
@@ -392,6 +395,9 @@ export async function runCodexExec(opts: CodexRunOptions): Promise<CodexRunResul
   // applies and a hung call can never run unbounded.
   const requested = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_EXEC_TIMEOUT_MS;
   const timeout = Math.min(requested, MAX_EXEC_TIMEOUT_MS);
+  // Keep this outside the try below: its failure handling records errors such as
+  // ENOENT as a provider verdict, and a withdrawn approval must not change it.
+  if (opts.beforeSend) await opts.beforeSend();
   // The prompt goes over stdin (`-`), never argv: a prompt beginning with `-`
   // can't be re-read as a flag (e.g. a sandbox override; Security: H1), and on
   // Windows Bun refuses to pass newlines or cmd.exe metacharacters to the
@@ -442,7 +448,7 @@ export async function runCodexExec(opts: CodexRunOptions): Promise<CodexRunResul
       ],
       {
         cwd: opts.cwd,
-        env: opts.independentRoute ? independentReviewEnv() : undefined,
+        env: opts.independentRoute ? independentReviewEnv() : stripSensitiveEnv(),
         stdin: new Blob([opts.prompt]),
         stdout: "pipe",
         stderr: "pipe",
@@ -455,11 +461,7 @@ export async function runCodexExec(opts: CodexRunOptions): Promise<CodexRunResul
       await finished; // a pipe read error reaches the catch below
     } else {
       timedOut = proc.exitCode === null && proc.signalCode === null;
-      if (timedOut) {
-        // SIGKILL, so a process that ignores SIGTERM cannot outrun the ceiling.
-        killProcessTree(proc);
-        await settlesWithin(finished, KILL_DRAIN_GRACE_MS);
-      }
+      await stopTimedOutProvider(proc, finished, startedAt);
       stdoutPipe.cancel();
       stderrPipe.cancel();
     }

@@ -1,6 +1,6 @@
 {
-  "$id": "https://raw.githubusercontent.com/darkroomengineering/cc-settings/main/schemas/settings.schema.json",
-  "title": "Claude Code settings.json (cc-settings)",
+  "$id": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/settings.schema.json",
+  "title": "Claude Code settings.json (Engine)",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
@@ -1283,6 +1283,9 @@
         "credentials": {
           "type": "object",
           "properties": {
+            "preset": {
+              "type": "string"
+            },
             "files": {
               "type": "array",
               "items": {
@@ -1731,6 +1734,16 @@
         "type": "string"
       }
     },
+    "lockedEffortLevel": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
     "minimumVersion": {
       "type": "string"
     },
@@ -1816,6 +1829,9 @@
       "type": "string"
     },
     "awsCredentialExport": {
+      "type": "string"
+    },
+    "customHeadersHelper": {
       "type": "string"
     },
     "forceLoginGatewayUrl": {

@@ -3,52 +3,365 @@
 // battery (typecheck/test/lint detected from package.json) and prints a single
 // review-ready verdict. Exit 0 = review-ready, exit 1 = a gate failed.
 //
-// The point (see src/lib/proof-of-work.ts): an agent's diff shouldn't reach a
-// human reviewer until the machine-verifiable checks are green — that keeps the
-// scarce serial resource (human attention) on judgment, not on confirming what
-// a machine could.
-//
-// Projects can opt into extra ADVISORY probes by depending on the tool:
-// react-doctor (React render/quality) and deslop (framework-agnostic cross-file
-// dead code). They report a signal but never flip the verdict.
+// Optional flags enable structured failure-packet emission, bounded retry loop
+// tracking, and opt-in Run Ledger recording without altering the default human
+// output contract:
+//   --failure-packet          attach redacted, byte-capped failure packets on red gates
+//   --json                    emit machine-readable JSON (implies --failure-packet)
+//   --attempt <n>             current attempt number (default 1, or next from --state)
+//   --max-attempts <n>        bounded self-correction cap (default 2)
+//   --state <path>            persist VerificationLoopState across runs (implies --failure-packet)
+//   --out <path>              write JSON report/packets to disk
+//   --ledger                  append proof receipts and timing to the Run Ledger
+//   --run-id <id>             Run Ledger runId (implies --ledger; also ENGINE_RUN_LEDGER_RUN_ID)
+//   --ledger-dir <dir>        override Run Ledger storage directory
+//   --trigger <kind>          trigger kind (issue|pr|manual|schedule)
+//   --trigger-ref <ref>       trigger reference (e.g. OSS-397 or PR URL)
 
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import {
+  createVerificationLoop,
+  DEFAULT_MAX_ATTEMPTS,
+  formatEscalationSummary,
+  formatFailurePacket,
+  loadLoopState,
+  saveLoopState,
+  transitionVerificationLoop,
+  type VerificationLoopState,
+} from "../lib/failure-packet.ts";
+import { getProjectName, runGit } from "../lib/git.ts";
+import { isoNow } from "../lib/platform.ts";
 import {
   allGreen,
   detectDeslop,
   detectGates,
   detectReactDoctor,
+  extractFailurePackets,
   formatReport,
+  type GateResult,
   runDeslop,
   runGates,
   runReactDoctor,
 } from "../lib/proof-of-work.ts";
+import { appendRun, createRunId, getRun, proofReceiptsFromGateResults } from "../lib/run-ledger.ts";
+import { type TriggerKind, TriggerKindSchema } from "../schemas/run-ledger.ts";
 
-const pkg = (await Bun.file("package.json")
-  .json()
-  .catch(() => ({}))) as {
-  scripts?: Record<string, string>;
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-};
-const gates = detectGates(pkg.scripts ?? {});
-const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-const hasReactDoctor = detectReactDoctor(deps);
-const hasDeslop = detectDeslop(deps);
+export interface ProofLedgerConfig {
+  enabled: boolean;
+  runId?: string;
+  ledgerDir?: string;
+  trigger?: TriggerKind;
+  triggerRef?: string;
+}
 
-const advisoryLabels = [
-  ...(hasReactDoctor ? ["react-doctor (advisory)"] : []),
-  ...(hasDeslop ? ["deslop (advisory)"] : []),
-];
+export interface ProofCliOptions {
+  json: boolean;
+  failurePacket: boolean;
+  attempt?: number;
+  maxAttempts: number;
+  statePath?: string;
+  outPath?: string;
+  ledger?: ProofLedgerConfig;
+}
 
-if (gates.length === 0 && advisoryLabels.length === 0) {
-  console.log("Proof of work: no verify scripts (typecheck/test/lint) in package.json — skipping.");
-  process.exitCode = 0;
-} else {
-  console.log(`Running proof-of-work gates: ${[...gates, ...advisoryLabels].join(", ")} …\n`);
+const USAGE =
+  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>] [--ledger] [--run-id <id>] [--ledger-dir <dir>] [--trigger <kind>] [--trigger-ref <ref>]";
+
+function parsePositiveInt(raw: string | undefined, flag: string): number {
+  if (!raw || !/^\d+$/.test(raw)) {
+    throw new Error(`${flag} requires a positive integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${flag} requires a positive integer`);
+  }
+  return value;
+}
+
+function parseFlagValue(raw: string | undefined, flag: string): string {
+  if (!raw || raw.startsWith("--")) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return raw;
+}
+
+export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
+  let ledgerFlag = false;
+  let runIdFlag: string | undefined;
+  let ledgerDir: string | undefined;
+  let triggerFlag: string | undefined;
+  let triggerRefFlag: string | undefined;
+
+  const options: Omit<ProofCliOptions, "ledger"> = {
+    json: false,
+    failurePacket: false,
+    maxAttempts: DEFAULT_MAX_ATTEMPTS,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--json") {
+      options.json = true;
+      options.failurePacket = true;
+    } else if (arg === "--failure-packet") {
+      options.failurePacket = true;
+    } else if (arg === "--attempt") {
+      options.attempt = parsePositiveInt(argv[++i], "--attempt");
+    } else if (arg === "--max-attempts") {
+      options.maxAttempts = parsePositiveInt(argv[++i], "--max-attempts");
+    } else if (arg === "--state") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) throw new Error("--state requires a file path");
+      options.statePath = value;
+      options.failurePacket = true;
+    } else if (arg === "--out") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) throw new Error("--out requires a file path");
+      options.outPath = value;
+      options.failurePacket = true;
+    } else if (arg === "--ledger") {
+      ledgerFlag = true;
+    } else if (arg === "--run-id") {
+      runIdFlag = parseFlagValue(argv[++i], "--run-id");
+    } else if (arg === "--ledger-dir") {
+      ledgerDir = parseFlagValue(argv[++i], "--ledger-dir");
+    } else if (arg === "--trigger") {
+      triggerFlag = parseFlagValue(argv[++i], "--trigger");
+    } else if (arg === "--trigger-ref") {
+      triggerRefFlag = parseFlagValue(argv[++i], "--trigger-ref");
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+
+  const envRunId = process.env.ENGINE_RUN_LEDGER_RUN_ID?.trim() || undefined;
+  const envEnabled =
+    process.env.ENGINE_RUN_LEDGER === "1" || process.env.ENGINE_RUN_LEDGER === "true";
+  const runId = runIdFlag ?? envRunId;
+  const enabled = Boolean(ledgerFlag || runId || envEnabled);
+  const triggerRaw = triggerFlag ?? process.env.ENGINE_RUN_LEDGER_TRIGGER?.trim();
+  const trigger = triggerRaw ? TriggerKindSchema.parse(triggerRaw) : undefined;
+  const triggerRef =
+    triggerRefFlag ?? (process.env.ENGINE_RUN_LEDGER_TRIGGER_REF?.trim() || undefined);
+
+  return {
+    ...options,
+    ...(enabled
+      ? {
+          ledger: {
+            enabled,
+            runId,
+            ledgerDir,
+            trigger,
+            triggerRef,
+          },
+        }
+      : {}),
+  };
+}
+
+async function emitProofToLedger(
+  config: ProofLedgerConfig,
+  cwd: string,
+  results: GateResult[],
+  startedAt: string,
+  endedAt: string,
+  durationMs: number,
+  green: boolean,
+): Promise<void> {
+  try {
+    const runId = config.runId ?? createRunId("proof");
+    const existing = await getRun(runId, config.ledgerDir);
+    const [rawBranch, repo] = await Promise.all([
+      runGit(["rev-parse", "--abbrev-ref", "HEAD"], { cwd }),
+      getProjectName(),
+    ]);
+    const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : undefined;
+
+    await appendRun(
+      runId,
+      {
+        ...(!existing || config.trigger || config.triggerRef
+          ? {
+              trigger: {
+                kind: config.trigger ?? existing?.trigger.kind ?? "manual",
+                ...(config.triggerRef ? { ref: config.triggerRef } : {}),
+              },
+            }
+          : {}),
+        repo,
+        ...(branch ? { branch } : {}),
+        worktree: cwd,
+        steps: [
+          {
+            name: "proof-of-work",
+            status: green ? "succeeded" : "failed",
+            startedAt,
+            endedAt,
+            durationMs,
+          },
+        ],
+        proofReceipts: proofReceiptsFromGateResults(results, endedAt),
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          wallClockMs: durationMs,
+          models: [],
+        },
+        ...(!existing ? { outcome: green ? "succeeded" : "failed" } : {}),
+      },
+      config.ledgerDir,
+    );
+  } catch (err) {
+    console.error(`Warning: failed to write run ledger: ${(err as Error).message}`);
+  }
+}
+
+async function runMain(): Promise<number> {
+  let options: ProofCliOptions;
+  try {
+    options = parseProofArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
+    return 1;
+  }
+
+  const pkg = (await Bun.file("package.json")
+    .json()
+    .catch(() => ({}))) as {
+    scripts?: Record<string, string>;
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  const gates = detectGates(pkg.scripts ?? {});
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const hasReactDoctor = detectReactDoctor(deps);
+  const hasDeslop = detectDeslop(deps);
+
+  const advisoryLabels = [
+    ...(hasReactDoctor ? ["react-doctor (advisory)"] : []),
+    ...(hasDeslop ? ["deslop (advisory)"] : []),
+  ];
+
+  let loopState: VerificationLoopState | undefined;
+  if (options.statePath) {
+    loopState = await loadLoopState(options.statePath, { maxAttempts: options.maxAttempts });
+  }
+  const effectiveAttempt = options.attempt ?? (loopState ? loopState.packets.length + 1 : 1);
+
+  if (gates.length === 0 && advisoryLabels.length === 0) {
+    if (loopState && options.statePath) {
+      loopState = transitionVerificationLoop(loopState, { type: "pass" });
+      await saveLoopState(options.statePath, loopState);
+    }
+    const payload = {
+      reviewReady: true,
+      gates: [] as GateResult[],
+      failurePackets: [],
+      ...(loopState ? { loopState } : {}),
+    };
+    if (options.outPath) {
+      await mkdir(dirname(options.outPath), { recursive: true });
+      await writeFile(options.outPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    }
+    if (options.json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(
+        "Proof of work: no verify scripts (typecheck/test/lint) in package.json — skipping.",
+      );
+    }
+    if (options.ledger?.enabled) {
+      const now = isoNow();
+      await emitProofToLedger(options.ledger, process.cwd(), [], now, now, 0, true);
+    }
+    return 0;
+  }
+
+  if (!options.json) {
+    console.log(`Running proof-of-work gates: ${[...gates, ...advisoryLabels].join(", ")} …\n`);
+  }
+
   const cwd = process.cwd();
-  const results = await runGates(gates, cwd);
+  const startedAt = isoNow();
+  const startedMs = performance.now();
+  const results = await runGates(gates, cwd, {
+    collectFailurePacket: options.failurePacket,
+    attempt: effectiveAttempt,
+    maxAttempts: options.maxAttempts,
+  });
   if (hasReactDoctor) results.push(await runReactDoctor(cwd));
   if (hasDeslop) results.push(await runDeslop(cwd));
-  console.log(formatReport(results));
-  process.exitCode = allGreen(results) ? 0 : 1;
+  const endedAt = isoNow();
+  const durationMs = Math.max(0, Math.round(performance.now() - startedMs));
+
+  const reviewReady = allGreen(results);
+  const failurePackets = options.failurePacket ? extractFailurePackets(results) : [];
+
+  if (options.failurePacket && (options.statePath || failurePackets.length > 0)) {
+    const baseState = loopState ?? createVerificationLoop({ maxAttempts: options.maxAttempts });
+    if (reviewReady) {
+      loopState = transitionVerificationLoop(baseState, { type: "pass" });
+    } else if (failurePackets[0]) {
+      // Advance the bounded loop with the first (cheapest-failure-first) failing gate packet.
+      loopState = transitionVerificationLoop(baseState, {
+        type: "failure",
+        packet: failurePackets[0],
+      });
+    }
+    if (options.statePath && loopState) {
+      await saveLoopState(options.statePath, loopState);
+    }
+  }
+
+  const payload = {
+    reviewReady,
+    gates: results,
+    failurePackets,
+    ...(loopState ? { loopState } : {}),
+  };
+
+  if (options.outPath) {
+    await mkdir(dirname(options.outPath), { recursive: true });
+    await writeFile(options.outPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    console.log(formatReport(results));
+    if (options.failurePacket && !reviewReady) {
+      console.log("");
+      if (loopState?.status === "escalate") {
+        console.log(formatEscalationSummary(loopState.escalation));
+      } else {
+        for (const packet of failurePackets) {
+          console.log(formatFailurePacket(packet));
+        }
+        if (loopState?.status === "change_approach" || loopState?.status === "continue") {
+          console.log(`\nLoop decision (${loopState.status}): ${loopState.reason}`);
+        }
+      }
+    }
+  }
+
+  if (options.ledger?.enabled) {
+    await emitProofToLedger(
+      options.ledger,
+      cwd,
+      results,
+      startedAt,
+      endedAt,
+      durationMs,
+      reviewReady,
+    );
+  }
+
+  return reviewReady ? 0 : 1;
+}
+
+if (import.meta.main) {
+  process.exitCode = await runMain();
 }

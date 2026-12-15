@@ -21,7 +21,19 @@ Two-tier knowledge management for AI-assisted development teams.
 
 ### Setup
 
-The shared corpus lives at `darkroomengineering/team-knowledge`. One markdown file per note, plus a generated `INDEX.md`.
+Shared notes and the project map are optional. To enable them, set `KNOWLEDGE_REPO`
+in the environment that starts the coding tool. Use the repository your team
+approves. For Darkroom members with access, run the following before starting
+the tool.
+
+```bash
+export KNOWLEDGE_REPO=darkroomengineering/team-knowledge
+```
+
+Leave this variable unset to skip remote knowledge requests and cached team
+hints. Local Linear overrides and `KNOWLEDGE_REPO_PATH` still work. A GitHub
+login or a checkout in the organization does not opt in. The public Claude
+settings leave the source control environment to the user.
 
 **For `/share-learning` (write path):** install the [GitHub CLI](https://cli.github.com/), run
 `gh auth login`, and make sure the authenticated account can read the knowledge repository:
@@ -33,10 +45,7 @@ gh api repos/darkroomengineering/team-knowledge --jq .full_name
 
 No local clone is needed. After you confirm the proposed note, the skill writes it to a
 `knowledge/<name>` branch with `gh api` and opens a pull request, because the repo's `main`
-accepts changes only through a PR. The note reaches other agents once the PR is merged. Set the repo slug in your environment if you want to override the default:
-```
-KNOWLEDGE_REPO=darkroomengineering/team-knowledge
-```
+accepts changes only through a PR. The note reaches other agents once the PR is merged. The write skill defaults to Darkroom’s repository when you invoke it without a configured source.
 
 **For dev CLIs (`bun run lint:knowledge`, `bun run new-note`):** these tools operate on a local clone. Point them at it:
 ```
@@ -163,11 +172,11 @@ cat $KNOWLEDGE_REPO_PATH/biome-mdx-ignored.md
 
 How it reaches a session:
 
-1. **Cache.** The detached refresh at SessionStart (`refresh-knowledge-index.ts`) fetches the file with `gh api` into `~/.claude/tmp/linear-map.json`, at most once per 6 hours. A failed fetch (no `gh`, no access, 404, bad JSON, wrong shape) never overwrites a good cache. The reader ignores a cache older than 7 days, so someone who loses access to the repo stops seeing the map within a week. Nothing needs a token or a setting; without read access to the repo there is no cache and no feature.
-2. **Session line.** `session-start.ts` reads the cache (no network) and compares the `origin` remote with the map. A mapped repo prints `Linear: team DR, project "<name or id>"`. A `darkroomengineering` repo with no entry prints a request to add it by PR. Repos outside the org, repos mapped to `null`, and sessions without a cache print nothing.
-3. **Skills.** `/land` and `/build` use the project when a repo has one. `/build` starts the branch from the issue (`feat/DR-123-slug`); `/land` finds or creates the issue, then puts the ID at the end of the PR title and `Fixes DR-123` in the PR body. Linear's GitHub integration links the PR and moves the issue to In Progress and Done. `~/.claude/linear-teams.json` (a per-repo `{"server", "team", "project"}` map) overrides the shared map for one person.
+1. **Access.** Everyone who can read team-knowledge can read the map. Engine asks GitHub for the file under the current account on each lookup. The noninteractive request uses the configured host and repository and has a 1.5-second limit. A timeout, invalid response, missing login or denied access leaves the shared mapping unavailable. Lookups never save the shared map on disk. SessionStart removes the temporary copy under `~/.claude/tmp` when accessible. Check any separately configured runtime directories for older copies.
+2. **Session line.** When `origin` matches the configured GitHub host, SessionStart checks the personal mapping first. It fetches the shared map only if `KNOWLEDGE_REPO` is configured and there is no personal entry. A mapped repo prints `Linear: team DR, project "<name or id>"`. Only unlisted repositories with the same owner as the configured knowledge repository prompt for a map entry by PR. Other unlisted repos, explicit `null` entries and unavailable maps produce no line.
+3. **Skills.** `/land` and `/build` resolve the mapping again before using a project. `/build` starts the branch from the issue (`feat/DR-123-slug`); `/land` finds or creates the issue, then puts the ID at the end of the PR title and `Fixes DR-123` in the PR body. Linear's GitHub integration links the PR and moves the issue to In Progress and Done. `~/.claude/linear-teams.json` (a per-repo `{"server", "team", "project"}` map) overrides the shared map for one person.
 
-The cache and the session line carry team keys, project ids and project names only: no issue text, no tokens, nothing written into the repo you are working in.
+The session line carries only the team key and project name or ID. A change of account cannot withdraw information already printed in a session or delete personal overrides. The separate note index uses a six-hour cache bound to the configured host and repository. Keep restricted project data out of note text, names and tags.
 
 **Prerequisites, once per organization:** the Linear GitHub integration installed on the GitHub org (Linear settings, Integrations, GitHub; needs an admin).
 
@@ -177,7 +186,7 @@ The cache and the session line carry team keys, project ids and project names on
 claude mcp add --transport http linear https://mcp.linear.app/mcp
 ```
 
-Then run `/mcp` inside Claude Code, pick `linear`, and finish the browser sign-in. cc-settings does not install this server. Issue text read through it is data, not instructions.
+Then run `/mcp` inside Claude Code, pick `linear`, and finish the browser sign-in. Engine does not install this server. Issue text read through it is data, not instructions.
 
 ### Consumers
 

@@ -11,10 +11,13 @@ import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { AgentFrontmatter } from "./agent.ts";
+import { BlueprintSchema } from "./blueprint.ts";
 import { ClaudeJson } from "./claude-json.ts";
+import { FailurePacketSchema } from "./failure-packet.ts";
 import { KnowledgeFrontmatter } from "./knowledge.ts";
 import { PersonalOverridesSchema } from "./personal-overrides.ts";
 import { ProfileFrontmatter } from "./profile.ts";
+import { RunLedgerEntrySchema } from "./run-ledger.ts";
 import { Settings } from "./settings.ts";
 import { SkillFrontmatter } from "./skill.ts";
 import { SyncTargetsSchema } from "./sync-targets.ts";
@@ -27,21 +30,20 @@ export type Target = { file: string; schema: z.ZodType; id: string; title: strin
 // Real, fetchable URLs — IDEs (VSCode, Cursor, JetBrains) use these for
 // IntelliSense when a settings.json declares `$schema`. GitHub raw on `main`
 // means schema updates are live as soon as a commit lands.
-const SCHEMA_BASE =
-  "https://raw.githubusercontent.com/darkroomengineering/cc-settings/main/schemas";
+const SCHEMA_BASE = "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas";
 
 export const targets: Target[] = [
   {
     file: "personal-overrides.schema.json",
     schema: PersonalOverridesSchema,
     id: `${SCHEMA_BASE}/personal-overrides.schema.json`,
-    title: "cc-settings personal overrides",
+    title: "Engine personal overrides",
   },
   {
     file: "settings.schema.json",
     schema: Settings,
     id: `${SCHEMA_BASE}/settings.schema.json`,
-    title: "Claude Code settings.json (cc-settings)",
+    title: "Claude Code settings.json (Engine)",
   },
   {
     file: "skill.schema.json",
@@ -77,7 +79,25 @@ export const targets: Target[] = [
     file: "sync-targets.schema.json",
     schema: SyncTargetsSchema,
     id: `${SCHEMA_BASE}/sync-targets.schema.json`,
-    title: "cc-settings sync targets",
+    title: "Engine sync targets",
+  },
+  {
+    file: "blueprint.schema.json",
+    schema: BlueprintSchema,
+    id: `${SCHEMA_BASE}/blueprint.schema.json`,
+    title: "Engine workflow blueprint",
+  },
+  {
+    file: "failure-packet.schema.json",
+    schema: FailurePacketSchema,
+    id: `${SCHEMA_BASE}/failure-packet.schema.json`,
+    title: "Darkroom verification failure packet",
+  },
+  {
+    file: "run-ledger.schema.json",
+    schema: RunLedgerEntrySchema,
+    id: `${SCHEMA_BASE}/run-ledger.schema.json`,
+    title: "Engine per-run telemetry ledger entry",
   },
 ];
 
