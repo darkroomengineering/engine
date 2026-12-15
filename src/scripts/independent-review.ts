@@ -51,7 +51,7 @@ const ROUTES = {
 const TIMEOUT_MS = 5 * 60_000;
 const AGY_AGENT = "darkroom-independent-review";
 const AGY_MODEL = "gemini-4-hydrogen-medium";
-const CODEX_MODEL = "gpt-6.2-sol";
+const CODEX_MODEL = "gpt-6.3-astra";
 
 function isFamily(value: string | undefined): value is Family {
   return value === "claude" || value === "codex" || value === "gemini";
