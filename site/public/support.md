@@ -8,8 +8,12 @@ url: "https://engine.darkroom.engineering/support"
 
 # Support
 
-For help with Engine, or to report a bug, open an issue on GitHub.
+Restart the affected tool, then check your installation in a terminal.
 
-[github.com/darkroomengineering/engine/issues](https://github.com/darkroomengineering/engine/issues)
+`npx darkroom-settings --status`
 
-It helps to include your operating system, whether you use Claude Code, Codex, or Antigravity, the output of `npx darkroom-settings --status`, and what happened.
+For a specific tool, add `--target=claude`, `--target=codex` or `--target=antigravity`.
+
+If you still need help, describe what happened and include your operating system and tool. Remove personal paths, account details and project information before sharing any output.
+
+[Open an issue on GitHub](https://github.com/darkroomengineering/engine/issues)

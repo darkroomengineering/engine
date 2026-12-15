@@ -1,6 +1,15 @@
 # Engine audit routing
 
-Use the [audit CLI](../src/scripts/audit-route.ts) from an Engine checkout with Bun and the repository dependencies installed. **Preview stays local.** Only `--run-public` and `--run-private` make provider calls. `--run-public` accepts approved public evidence (`approved-cloud`); `--run-private` requires an active `restricted` PostgreSQL ledger approval in `DARKROOM_PG_CONN_STRING` before reading `~/.engine/private-audit.json` or evidence. Keep credentials out of both examples.
+Use the [audit CLI](../src/scripts/audit-route.ts) from an Engine checkout with Bun and the repository dependencies installed. **Preview stays local.** You can check a decision offline without signing in, sending evidence or creating an approval.
+
+| Your goal | Start here |
+| --- | --- |
+| Try a decision with synthetic data | [Preview available tools](#preview-available-tools) |
+| Review a saved public project | [Preview the project decision](#preview-the-project-decision) |
+| Understand a denial or a missing selection | [Explain a recommendation](#explain-a-recommendation) |
+| Check what a run will send | [Run only after approval](#run-only-after-approval) |
+
+Only `--run-public` and `--run-private` call providers. Keep credentials out of the input. A recommendation grants no permission to send.
 
 ## Preview available tools
 
@@ -18,9 +27,24 @@ Expect `gpt-6.3-astra` as director and synthesizer and `gemini-4-neon-high` for 
 | Direction and synthesis | Codex Astra, Claude Opus, Antigravity Hydrogen |
 | Performance investigation | Antigravity Neon High, Codex Sol, Claude Sonnet |
 
+### Try a denial offline
+
+This synthetic project has no approval. You can see the reason without creating a settings file.
+
+```sh
+printf '%s\n' '{"project":"demo","now":1800000000000,"performance":false,"available":[]}' |
+  bun --no-env-file src/scripts/audit-route.ts --explain
+```
+
+Look for `"outcome":"manual"`, an empty `options` list and `"reason":"missing-policy"` in `blocked`. Exit 2 is expected. Continue manually. If you only need to review a decision, stop here.
+
 ## Prepare a public example
 
-The following shell examples use synthetic data. Review the literal packet first. Only create this approval if the example can go to both signed-in accounts and those models are available. The CLI trusts this file for policy approval and cannot check that the contents are public. Named seats stay `preview-only`. The operator still confirms which account is signed in: before `--run-public` launches a provider for a `current` seat, Engine verifies that the installed CLI proves an active user identity and binds the run to an ephemeral per-run fingerprint (never exported or compared across runs) so any mid-run account change stops handoff.
+**This step writes an approval to `~/.engine/public-audit.json`.** It lasts 15 minutes and refuses to overwrite existing settings. Stop if creation fails. Use a regular file and directory without symlinks.
+
+1. Review the exact synthetic packet below. The CLI cannot verify that its contents are public.
+2. Confirm that both signed-in accounts may receive that packet and that both models are available.
+3. Create the file only if you have permission to approve this example. The public runner trusts the file for local approval.
 
 ```sh
 packet() {
@@ -49,7 +73,7 @@ packet | bun --no-env-file -e '
 '
 ```
 
-This creates `~/.engine/public-audit.json` with a 15-minute expiration and refuses to overwrite existing settings. Stop if creation fails. Use a regular file and directory without symlinks. The lowercase SHA-256 digest binds the exact UTF-8 packet, including its final newline. Any change requires fresh review and approval.
+The lowercase SHA-256 digest binds the exact UTF-8 packet, including its final newline. Any change requires fresh review and approval.
 
 ## Preview the project decision
 
@@ -82,7 +106,17 @@ Version 1 records the project, policy profile, revision, expiry and snapshot tim
 | `preview-only` | The policy, named seat or delegated model requires an executor that can verify it. Named accounts (`account` other than `current`) remain `preview-only`. |
 | `manual` | At least one required role lacks a selection. Keep working manually. The CLI exits 2. |
 
-Reports are untrusted snapshots. Never use a saved report as approval or pass it to a provider. They include approved account labels and quota details, so keep them local. The input and report are each limited to 64 KiB. Invalid input or oversized output exits 1 without a report.
+Reports are untrusted snapshots. Never use a saved report as approval or pass it to a provider. They include approved account labels and quota details, so keep them local. The input and report are each limited to 64 KiB.
+
+### Read the result in a script
+
+Keep standard output separate from diagnostics on standard error. Check the preview exit code before using the JSON.
+
+| Exit | Preview result | Next action |
+| --- | --- | --- |
+| 0 | All required roles have selections. | Review the destination, account and policy. A `preview-only` result also exits 0. |
+| 2 | JSON is available, but a required role has no selection. | Check `blocked` in the project report. Continue manually. |
+| 1 | No report. | Check arguments, JSON shape and size. For a saved project, verify the settings file and any Programa export. |
 
 ## Use Programa capacity
 
@@ -90,13 +124,24 @@ To use an exported snapshot, set `"capacitySource": "programa"` in the approval 
 
 ## Run only after approval
 
-**This command sends the packet to providers and consumes usage.** The operator still confirms which account each provider CLI has signed in, and runs this command only for the approved example. Executable availability alone does not prove account identity: before reading evidence and again immediately before each provider launch, `--run-public` probes each required provider CLI (`claude auth status --json`, `codex app-server` `account/read`, and `agy login --status`), binds the run to an ephemeral per-run HMAC fingerprint (never exported, logged, or compared across runs) derived from a per-user identity, and blocks launch when a CLI is missing, signed out, cannot prove an active user identity, returns stale evidence, or switches accounts between pre-launch checks. An unprovable CLI blocks `--run-public`, while `--preview-public` and `--explain` stay offline and remain usable. An unavoidable race window remains between the final pre-spawn check and the provider CLI reading its own credentials. The runner rejects recognized API key, endpoint, OAuth token, Vertex/GenAI and credential overrides in the environment. Bun's `--no-env-file` skips dotenv files but still inherits exported variables.
+**This command sends the packet to providers and consumes usage.** Each call includes the packet. A later failure cannot retract earlier sends. Review any completed stages before retrying.
+
+- Confirm the project, revision, `approved-cloud` policy and exact public evidence. The packet must contain nonblank text and fit within 64,000 bytes.
+- Verify each signed-in account. The public runner requires `current` seats. Named seats stay `preview-only`.
+- If `DARKROOM_PG_CONN_STRING` is set or `--require-ledger` is supplied, Engine also requires a matching ledger approval. The synthetic `public-demo` identifier cannot satisfy this check.
+- Check the environment. Bun's `--no-env-file` skips dotenv files but inherits exported variables. The runner rejects recognized API key, endpoint, OAuth token, Vertex/GenAI and credential overrides.
 
 ```sh
 packet | bun --no-env-file src/scripts/audit-route.ts --run-public public-demo demo-1
 ```
 
-The runner requires `approved-cloud`, `current` accounts, matching project and revision, verified provider account identity, and nonblank evidence up to 64,000 bytes. It rechecks settings and re-probes the target provider's account identity immediately before each provider launch, reading the approval after any Programa capacity snapshot. The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. Each call includes the packet. With performance off the director receives one call. A later failure cannot retract earlier sends. A successful report still needs verification against real measurements.
+The director briefs the specialist, the specialist sends its diagnosis back, and the director returns a single report in JSON. With performance off the director receives one call. Verify the report against real measurements.
+
+### If the run stops
+
+Engine checks provider identity before reading evidence and again before each launch. It uses `claude auth status --json`, `codex app-server` `account/read` or `agy login --status` as needed. A missing CLI, sign-out, stale reading, unverified identity or account switch blocks the handoff. You can still use `--preview-public` and `--explain` offline.
+
+The runner rechecks settings before each launch, reading the approval after any Programa capacity snapshot. It compares a per-run HMAC fingerprint derived from the user identity and never exports, logs or compares it across runs. The account can still change between the final check and the provider CLI reading its credentials.
 
 ## Run a private client audit with the PostgreSQL ledger
 

@@ -3,8 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#0b0b0b" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f7f8f5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)" />
     <title>Engine: Darkroom's setup for Claude Code, Codex, and Antigravity</title>
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
@@ -52,7 +53,7 @@
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "featureList": [
           "Coding standards and guardrails every tool reads",
-          "24 skills: fix, build, review, land, audit and more",
+          "Skills for fixes, builds, reviews, audits and more",
           "9 role agents",
           "22 hooks that block destructive commands and inject context",
           "Rollback and uninstall that leave your own configuration alone"
@@ -78,7 +79,7 @@
     <main tabindex="-1" style="outline: none">
       <header class="max-inline-size-frame mis-auto mie-auto pis-safe pie-safe">
         <div
-          class="d-grid rg-dp20 pbs-dp48 pbe-dp48 desktop-rg-dp28 desktop-pbs-dp96 desktop-pbe-dp72"
+          class="intro d-grid rg-dp20 pbs-dp48 pbe-dp48 desktop-rg-dp28 desktop-pbs-dp96 desktop-pbe-dp72"
         >
           <h1
             class="ff-sans fs-max-calc-44-dp-0-75rem lh-1 ls-n0_035em fw-700 desktop-fs-max-calc-72-dp-0-75rem"
@@ -88,15 +89,15 @@
           <p
             class="ff-sans fs-max-calc-20-dp-0-75rem lh-1_35 ls-n0_01em fw-400 desktop-fs-max-calc-24-dp-0-75rem max-inline-size-measure c-dim"
           >
-            Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task
-            workflows, safety checks, and proof gates. One installer makes a new machine behave like
-            the rest of the team without replacing personal configuration that Engine does not
-            own.
+            Use Darkroom’s coding standards, workflows and safety checks in
+            Claude Code, Codex and Antigravity. Engine keeps your personal settings intact.
           </p>
-          <div class="d-grid rg-dp16 max-inline-size-dp760">
+          <div class="installation d-grid rg-dp20">
+            <p>Install and sign in to the tools you use first. Engine configures them.
+              You supply the subscriptions.</p>
             <div class="d-grid rg-dp8">
               <h2 class="ff-sans fs-max-calc-15-dp-0-75rem lh-1_4 ls-0em fw-400 c-dim">
-                Any platform (Node 18+)
+                macOS, Linux or Windows · Node 18+
               </h2>
               <div
                 class="pos-relative d-flex ai-stretch cg-dp8 max-inline-size-100% bg-well border-top-width-1px border-right-width-1px border-bottom-width-1px border-left-width-1px border-top-style-solid border-right-style-solid border-bottom-style-solid border-left-style-solid border-top-color-rule border-right-color-rule border-bottom-color-rule border-left-color-rule rtl-8px rtr-8px rbr-8px rbl-8px"
@@ -121,7 +122,7 @@
             </div>
             <div class="d-grid rg-dp8">
               <h2 class="ff-sans fs-max-calc-15-dp-0-75rem lh-1_4 ls-0em fw-400 c-dim">
-                macOS or Linux, without Node
+                macOS or Linux · Without Node
               </h2>
               <div
                 class="pos-relative d-flex ai-stretch cg-dp8 max-inline-size-100% bg-well border-top-width-1px border-right-width-1px border-bottom-width-1px border-left-width-1px border-top-style-solid border-right-style-solid border-bottom-style-solid border-left-style-solid border-top-color-rule border-right-color-rule border-bottom-color-rule border-left-color-rule rtl-8px rtr-8px rbr-8px rbl-8px"
@@ -144,24 +145,14 @@
                 ></span>
               </div>
             </div>
+            <p class="c-dim">Add <code>--dry-run</code> to the npx command to preview changes.
+              To update, run the installer again. Restart each tool after installation.</p>
+            <nav aria-label="Installation" class="d-flex flex-wrap-wrap cg-dp24">
+              <a href="https://github.com/darkroomengineering/engine/blob/main/docs/install.md">PowerShell, options and rollback</a>
+              <a href="/support">Get help</a>
+            </nav>
           </div>
-          <p
-            class="ff-sans fs-max-calc-15-dp-0-75rem lh-1_4 ls-0em fw-400 max-inline-size-measure c-dim"
-          >
-            Install and sign in to the tools you use first. Engine configures
-            them and does not include a subscription. Restart them after the install. Windows
-            PowerShell, every installer flag and how to undo it are in the
-            <a
-              class="c-ink text-decoration-line-underline text-underline-offset-0_2em hover-c-accent active-c-accent"
-              href="https://github.com/darkroomengineering/engine/blob/main/docs/install.md"
-              >installation reference</a
-            >. Free and open source under MIT,
-            <a
-              class="c-ink text-decoration-line-underline text-underline-offset-0_2em hover-c-accent active-c-accent"
-              href="https://github.com/darkroomengineering/engine"
-              >on GitHub</a
-            >.
-          </p>
+          <a class="justify-self-start" href="https://github.com/darkroomengineering/engine">GitHub · Free under MIT</a>
         </div>
       </header>
       <div class="max-inline-size-frame mis-auto mie-auto pis-safe pie-safe">
@@ -207,8 +198,8 @@
                 <a href="https://github.com/darkroomengineering/engine/blob/main/profiles/android.md">Android</a>.
               </li>
               <li>
-                24 skills, named workflows picked from plain language: fix, build, review, land,
-                audit, handoff and the rest.
+                Skills turn plain-language requests into workflows for fixes, builds,
+                reviews, audits and handoffs.
               </li>
               <li>
                 9 role agents, so big work is split between a planner, explorer, implementer,
