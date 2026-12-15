@@ -811,6 +811,85 @@ describe("Mandatory human approval gate non-bypassability", () => {
 });
 
 describe("CLI end-to-end workflow and run-state persistence", () => {
+  for (const decision of ["approved", "rejected"] as const) {
+    test(`run-checks preserves a concurrent ${decision} decision`, async () => {
+      await withTempDir(async (dir) => {
+        const state = join(dir, "state.json");
+        const blueprint = join(dir, "parallel.json");
+        await writeFile(
+          blueprint,
+          JSON.stringify({
+            version: 1,
+            name: "parallel",
+            description: "Review while verification runs.",
+            skills: ["build"],
+            stages: [
+              {
+                id: "verify",
+                kind: "verify",
+                needs: [],
+                checks: [{ id: "check", command: "bun decide.ts" }],
+              },
+              {
+                id: "review",
+                kind: "approve",
+                needs: [],
+                prompt: "Approve?",
+                approvers: ["alice"],
+              },
+              { id: "land", kind: "land", needs: ["verify", "review"] },
+            ],
+          }),
+        );
+        const args = ["--repo", dir, "--blueprint", blueprint, "--state", state, "--json"];
+        expect((await runCli(["init", ...args], dir)).exitCode).toBe(0);
+        await runCli(["start", ...args, "--stage", "verify"], dir);
+        const gate = await runCli(["start", ...args, "--stage", "review"], dir);
+        const token = JSON.parse(gate.stdout).state.stages.review.approvalToken;
+        const approval = [
+          "approve",
+          ...args,
+          "--stage",
+          "review",
+          "--decision",
+          decision,
+          "--approver",
+          "alice",
+          "--token",
+          token,
+          "--reason",
+          "reviewed",
+        ];
+        // Invoke a second writer inside the check so the interleaving needs no timer.
+        await writeFile(
+          join(dir, "decide.ts"),
+          `Bun.spawnSync(${JSON.stringify(["bun", CLI_SCRIPT, ...approval])});`,
+        );
+        const checks = await runCli(["run-checks", ...args, "--stage", "verify"], dir);
+        const saved = await loadRunState(state);
+        if (!saved.ok) throw new Error(saved.errors.join("\n"));
+        expect(saved.state.stages.review?.status).toBe(decision);
+        expect(
+          saved.state.history.filter((entry) => entry.event === "record_approval"),
+        ).toHaveLength(1);
+        expect(checks.exitCode).toBe(1);
+        expect(JSON.parse(checks.stderr).code).toBe("STATE_CONFLICT");
+        expect((await runCli(approval, dir)).exitCode).toBe(1);
+        expect((await runCli(["init", ...args], dir)).exitCode).toBe(1);
+        expect(await loadRunState(state)).toEqual(saved);
+        if (decision === "rejected") {
+          expect(saved.state.lifecycle.phase).toBe("blocked");
+          expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(1);
+        } else {
+          expect((await runCli(["run-checks", ...args, "--stage", "verify"], dir)).exitCode).toBe(
+            0,
+          );
+          expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(0);
+        }
+      });
+    });
+  }
+
   test("drives full blueprint lifecycle via CLI including exit code 2 at approval gate", async () => {
     await withTempDir(async (dir) => {
       await mkdir(join(dir, ".engine", "blueprints"), { recursive: true });
