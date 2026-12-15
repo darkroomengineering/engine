@@ -17,7 +17,9 @@
 //   2 — paused awaiting mandatory human approval
 //   1 — validation error, check failure, blocked run, or refused transition/bypass
 
-import { join, resolve } from "node:path";
+import { lstat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   assertNoBypassFlags,
   createBlueprintRun,
@@ -31,6 +33,7 @@ import {
   type TransitionResult,
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
+import { withStateLock } from "../lib/hook-runtime.ts";
 import { type Blueprint, type BlueprintRunState, BlueprintSkill } from "../schemas/blueprint.ts";
 
 interface ParsedFlags {
@@ -170,6 +173,50 @@ async function resolveSelectedBlueprint(
   const loaded = await selectBlueprint(repoRoot, { name, skill });
   if (!loaded.ok) return { ok: false, errors: loaded.errors };
   return { ok: true, blueprint: loaded.blueprint, path: loaded.path };
+}
+
+// Checks can take minutes. Lock only the comparison and write so a reviewer can
+// still record a decision while the checks run.
+async function persistTransition(
+  path: string,
+  expected: BlueprintRunState | null,
+  next: BlueprintRunState,
+  jsonMode: boolean,
+): Promise<boolean> {
+  try {
+    return await withStateLock(
+      basename(path),
+      async () => {
+        if (expected === null) {
+          const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return null;
+          });
+          if (existing) {
+            const message = "Run state already exists. Resume it or choose a new state path.";
+            printError(jsonMode, { ok: false, code: "STATE_EXISTS", message }, message);
+            return false;
+          }
+        } else {
+          const current = await loadRunState(path);
+          if (!current.ok) throw new Error(current.errors.join("\n"));
+          if (!isDeepStrictEqual(current.state, expected)) {
+            const message =
+              "Run state changed. Review the latest status before retrying this command.";
+            printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
+            return false;
+          }
+        }
+        await saveRunState(path, next);
+        return true;
+      },
+      dirname(path),
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
+    return false;
+  }
 }
 
 export async function runBlueprintsCli(argv: readonly string[]): Promise<number> {
@@ -334,7 +381,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         repoRoot,
         flags.get("--state") ?? join(".engine", "runs", `${state.runId}.json`),
       );
-      await saveRunState(statePath, state);
+      if (!(await persistTransition(statePath, null, state, jsonMode))) return 1;
       const evalResult = evaluateBlueprintRun(selected.blueprint, state);
       printOutput(
         jsonMode,
@@ -458,7 +505,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           printError(jsonMode, outcome, `${outcome.code}: ${outcome.message}`);
           return 1;
         }
-        await saveRunState(statePath, outcome.state);
+        if (!(await persistTransition(statePath, loadedState.state, outcome.state, jsonMode)))
+          return 1;
         const stageState = outcome.state.stages[stageId];
         const passed = stageState?.status === "completed";
         const checkLines = (outcome.checkResults ?? []).map(
@@ -547,7 +595,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         return 1;
       }
 
-      await saveRunState(statePath, transition.state);
+      if (!(await persistTransition(statePath, loadedState.state, transition.state, jsonMode)))
+        return 1;
       const evalAfter = evaluateBlueprintRun(selected.blueprint, transition.state);
       const lines = summarizeRun(selected.blueprint, transition.state);
       if (evalAfter.ok && evalAfter.next.kind === "await_approval") {

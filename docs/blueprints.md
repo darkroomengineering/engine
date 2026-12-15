@@ -80,6 +80,8 @@ Each blueprint run is persisted as a validated JSON state file (default `.engine
 
 ### Structural invariants
 
+The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the path is taken. Writers share a SQLite lock beside the state file during the final comparison and save. Checks run outside that lock. If a reviewer or another command changes the run in the meantime, the stale command exits with code `1` and `STATE_CONFLICT`, leaving the latest decision and history intact. Inspect `status` before retrying because a check may already have produced external effects.
+
 1. **Preconditions:** a stage cannot start until every stage in its resolved `needs` is satisfied (`completed` for work/check stages, `approved` for `approve` stages).
 2. **Hard verification gates:** a stage with `checks` cannot be marked `completed` unless every declared check ID has a passing result (`exitCode === 0`, `timedOut === false`).
 3. **Bounded retries:** each work/verify stage has `maxAttempts = (stage.maxRetries ?? defaults.maxRetries ?? 0) + 1`. Failing below the cap transitions to `retry_waiting`; hitting the cap transitions to `exhausted`, blocks the run, and refuses further retries.
