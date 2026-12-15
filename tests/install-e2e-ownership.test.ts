@@ -673,6 +673,7 @@ describe("install E2E — uninstall ownership", () => {
             "rules/windows-design.md",
             "rules/writing.md",
             "skills/1password/SKILL.md",
+            "skills/1password/scripts/migrate-envs.ts",
             "skills/1password/scripts/vercel-sync.ts",
             "skills/audit/references/bundle-attribution.py",
             "skills/audit/references/codebase.md",
