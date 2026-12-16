@@ -2,13 +2,23 @@
 // delivery pattern. Every fixture is synthetic.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   appendRun,
   getRun,
   ledgerJsonlPath,
+  ledgerSyncChain,
   listRuns,
   recordRun,
   replayLedger,
@@ -301,6 +311,22 @@ describe("replay of attempt events", () => {
       } finally {
         await chmod(locked, 0o755);
       }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a symlinked ledger directory syncs its physical parents",
+    async () => {
+      const root = await realpath(await makeTempDir("replay-symlink-"));
+      const target = join(root, "physical", "ledger");
+      await mkdir(target, { recursive: true });
+      await mkdir(join(root, "links"));
+      const link = join(root, "links", "ledger");
+      await symlink(target, link);
+      const chain = await ledgerSyncChain(link);
+      expect(chain.slice(0, 3)).toEqual([target, join(root, "physical"), root]);
+      expect(chain).not.toContain(join(root, "links"));
+      expect(chain.at(-1)).toBe(dirname(chain.at(-1) ?? ""));
     },
   );
 

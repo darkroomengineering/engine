@@ -16,7 +16,7 @@
 // All persisted strings and metadata values pass through canonical secret
 // redaction (reusing src/lib/redact.ts) before schema validation and disk I/O.
 
-import { mkdir, open, readdir, readFile, truncate } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, truncate } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   type ArtifactKind,
@@ -497,20 +497,29 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
-/** Flush a directory and every ancestor (POSIX only). Every append does this,
- *  not only the one that created the log: directories the first write created
- *  need their entries flushed in their parents, and a sync that failed before
- *  is retried instead of skipped. The log's own directory must open; a parent
- *  that refuses to open is skipped. */
-async function syncDirectoryChain(start: string): Promise<void> {
-  if (process.platform === "win32") return;
-  let current = start;
+/** The directories whose entries hold a log at `logDir`: its physical path,
+ *  symlinks resolved, then each parent up to the root. */
+export async function ledgerSyncChain(logDir: string): Promise<string[]> {
+  const chain: string[] = [];
+  let current = await realpath(logDir);
   for (;;) {
-    await syncDirectory(current, current !== start);
+    chain.push(current);
     const parent = dirname(current);
-    if (parent === current) return;
+    if (parent === current) return chain;
     current = parent;
   }
+}
+
+/** Flush a directory and every physical ancestor (POSIX only). Every append
+ *  does this, not only the one that created the log: directories the first
+ *  write created need their entries flushed in their parents, and a sync that
+ *  failed before is retried instead of skipped. The log's own directory must
+ *  open; a parent that refuses to open is skipped. */
+async function syncDirectoryChain(start: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const [own, ...parents] = await ledgerSyncChain(start);
+  if (own) await syncDirectory(own, false);
+  for (const parent of parents) await syncDirectory(parent, true);
 }
 
 async function syncDirectory(path: string, isParent: boolean): Promise<void> {
