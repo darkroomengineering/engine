@@ -68,7 +68,9 @@ const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
 const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
 // cmd has no exec, so on Windows a Bun gate holds the same line, then spawns
 // the check argv unchanged and owns its timeout. The gate's pid is the one
-// registered; it lives until the check exits.
+// registered; it lives until the check exits. When its timeout kills the
+// check, it ends stderr with this marker so the caller can report it exactly.
+const RUNTIME_GATE_TIMEOUT_MARKER = "[engine] check killed at its time limit";
 const RUNTIME_CHECK_GATE = `
 const [argvJson, timeoutMs] = process.argv.slice(1);
 const reader = Bun.stdin.stream().getReader();
@@ -83,10 +85,15 @@ const check = Bun.spawn(JSON.parse(argvJson), {
   stdin: "ignore",
   stdout: "inherit",
   stderr: "inherit",
-  timeout: Number(timeoutMs),
-  killSignal: "SIGKILL",
 });
+let timedOut = false;
+const timer = setTimeout(() => {
+  timedOut = true;
+  check.kill("SIGKILL");
+}, Number(timeoutMs));
 const code = await check.exited;
+clearTimeout(timer);
+if (timedOut) await Bun.write(Bun.stderr, "\\n" + ${JSON.stringify(RUNTIME_GATE_TIMEOUT_MARKER)} + "\\n");
 process.exit(typeof code === "number" ? code : 1);
 `;
 // Backstop for a gate that outlives its own timeout handling.
@@ -1194,10 +1201,12 @@ export async function runStageChecks(
       ? {
           argv: runtimeGatedArgv(["cmd", "/c", check.command], timeoutMs),
           timeout: timeoutMs + RUNTIME_GATE_GRACE_MS,
+          reportsTimeout: true,
         }
       : {
           argv: ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command],
           timeout: timeoutMs,
+          reportsTimeout: false,
         };
     const started = Date.now();
     const proc = Bun.spawn(gated.argv, {
@@ -1206,27 +1215,38 @@ export async function runStageChecks(
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: gated.timeout,
-      killSignal: "SIGKILL",
     });
+    // Bun's `killed` turns true on every exit, so the limit keeps its own flag.
+    let killedAtLimit = false;
+    const limit = setTimeout(() => {
+      killedAtLimit = true;
+      proc.kill("SIGKILL");
+    }, gated.timeout);
+    let output: [string, string, number];
     try {
-      await options.onSpawn?.(proc.pid);
-    } catch (error) {
+      try {
+        await options.onSpawn?.(proc.pid);
+      } catch (error) {
+        await proc.stdin.end();
+        await proc.exited;
+        throw error;
+      }
+      proc.stdin.write("\n");
       await proc.stdin.end();
-      await proc.exited;
-      throw error;
+      output = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+    } finally {
+      clearTimeout(limit);
     }
-    proc.stdin.write("\n");
-    await proc.stdin.end();
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    const [stdout, stderr, exitCode] = output;
     const durationMs = Math.max(0, Date.now() - started);
-    // The Windows gate kills its check at the limit itself, so a failure that
-    // ends at or past the limit counts as a timeout too.
-    const timedOut = exitCode !== 0 && (proc.killed || durationMs >= timeoutMs);
+    const timedOut =
+      exitCode !== 0 &&
+      (killedAtLimit ||
+        (gated.reportsTimeout && stderr.trimEnd().endsWith(RUNTIME_GATE_TIMEOUT_MARKER)));
     results.push({
       id: check.id,
       command: check.command,
