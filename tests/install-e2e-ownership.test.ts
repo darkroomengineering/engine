@@ -839,6 +839,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/sync-targets.ts",
             "src/lib/token-usage.ts",
             "src/lib/update-resume.ts",
+            "src/lib/writer-scope.ts",
             "src/schemas/blueprint.ts",
             "src/schemas/failure-packet.ts",
             "src/schemas/knowledge-index.ts",
