@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { envWithoutPath, prependTestPath } from "./support/portable-process.ts";
@@ -346,3 +346,52 @@ test("a killed claimant does not block a waiting request", async () => {
     expect(await calls(fx)).toBe(2);
   });
 }, 60_000);
+
+test("an older review still in flight never overwrites a --fresh result", async () => {
+  await withFixture(async (fx) => {
+    const older = start(fx, fx.main, [], { AGY_DELAY_MS: "3000" });
+    await until(async () => (await calls(fx)) === 1);
+    const forced = await run(fx, fx.worktree, ["--fresh"]);
+    expect(forced.exit).toBe(0);
+    expect((await older.done).exit).toBe(0);
+    expect(await calls(fx)).toBe(2);
+
+    const after = await run(fx, fx.main);
+    expect(reused(after.stdout)).toBe(true);
+    expect(after.stdout.split("\n\n")[1]).toBe(forced.stdout.split("\n\n")[1]);
+    expect(await calls(fx)).toBe(2);
+  });
+}, 60_000);
+
+test("a store that cannot be created never blocks the review", async () => {
+  await withFixture(async (fx) => {
+    await mkdir(dirname(fx.store), { recursive: true });
+    await writeFile(fx.store, "not a directory");
+    const result = await run(fx, fx.main);
+    expect(result.exit).toBe(0);
+    expect(result.stdout).toStartWith("Provider: gemini\n");
+    expect(result.stderr).toContain("Review reuse is unavailable");
+    expect(await calls(fx)).toBe(1);
+  });
+}, 60_000);
+
+// POSIX permissions only; root ignores them.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "a store that cannot be written still returns the finished review",
+  async () => {
+    await withFixture(async (fx) => {
+      const leader = start(fx, fx.main, [], { AGY_DELAY_MS: "1500" });
+      await until(async () => (await storeFiles(fx, ".claim")).length === 1);
+      await chmod(fx.store, 0o500);
+      try {
+        const result = await leader.done;
+        expect(result.exit).toBe(0);
+        expect(result.stdout).toContain("Finding from call ");
+        expect(result.stderr).toContain("could not be stored for reuse");
+      } finally {
+        await chmod(fx.store, 0o700);
+      }
+    });
+  },
+  60_000,
+);
