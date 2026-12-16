@@ -125,7 +125,7 @@ import {
   readPersonalOverrides,
 } from "./lib/personal-overrides.ts";
 import { CLAUDE_DIR, getTimestamp, installPaths, isWindows } from "./lib/platform.ts";
-import { isInteractive, promptYn } from "./lib/prompts.ts";
+import { isInteractive, PromptInterrupted, promptYn } from "./lib/prompts.ts";
 import { askRsrcUpfront, installRsrc } from "./lib/rsrc.ts";
 import { snapshotAutoUpdateState } from "./lib/schedule.ts";
 import {
@@ -1012,6 +1012,10 @@ if (import.meta.main) {
   main()
     .then((code) => process.exit(code))
     .catch((err) => {
+      if (err instanceof PromptInterrupted) {
+        console.error(err.message);
+        process.exit(130);
+      }
       const detail =
         err instanceof Error
           ? [err.message, err.stack]

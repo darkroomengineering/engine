@@ -46,16 +46,23 @@ export async function promptSecret(message: string): Promise<string> {
   }
 }
 
-/** Yes/No prompt. Defaults to yes. Returns true for yes. */
+export class PromptInterrupted extends Error {
+  constructor() {
+    super("Setup canceled at the confirmation prompt.");
+  }
+}
+
+/** Only Enter accepts the displayed default. Both yes and no can change saved choices. */
 export async function promptYn(message: string, defaultYes = true): Promise<boolean> {
   if (!isInteractive()) return defaultYes;
+  if (process.stdin.readableEnded || process.stdin.destroyed) throw new PromptInterrupted();
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  // Ctrl+C while the question is pending: abort the read so question() rejects
-  // and we fall back to the default. readline's close() alone does NOT unblock
-  // a pending question() — only an AbortSignal rejects it — so without this the
-  // prompt would hang on SIGINT (the behavior @inquirer/confirm gave for free).
+  // Closing readline alone does not settle a pending question on every runtime.
   const ac = new AbortController();
-  rl.once("SIGINT", () => ac.abort());
+  const interrupt = () => ac.abort();
+  rl.once("SIGINT", interrupt);
+  rl.once("close", interrupt);
+  process.stdin.once("close", interrupt);
   try {
     const hint = defaultYes ? "(Y/n)" : "(y/N)";
     const answer = (await rl.question(`${message} ${hint} `, { signal: ac.signal }))
@@ -63,11 +70,11 @@ export async function promptYn(message: string, defaultYes = true): Promise<bool
       .toLowerCase();
     if (answer === "") return defaultYes;
     return answer === "y" || answer === "yes";
-  } catch {
-    // EOF / closed stream (Ctrl+D, piped input ending) or SIGINT (AbortError)
-    // → use the default.
-    return defaultYes;
+  } catch (err) {
+    if (ac.signal.aborted) throw new PromptInterrupted();
+    throw err;
   } finally {
+    process.stdin.off("close", interrupt);
     rl.close();
   }
 }
