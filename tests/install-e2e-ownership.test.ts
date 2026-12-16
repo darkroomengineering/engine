@@ -812,6 +812,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/codex-runtime-manifests.ts",
             "src/lib/codex-runtime.ts",
             "src/lib/codex-skill-budget.ts",
+            "src/lib/compaction-consent.ts",
             "src/lib/copilot-instructions.ts",
             "src/lib/cow-worktree.ts",
             "src/lib/failure-packet.ts",

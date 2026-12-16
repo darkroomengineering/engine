@@ -3,6 +3,7 @@
 // Having a typed intermediate lets us unit-test the data-gathering logic
 // without capturing console output.
 
+import type { CompactionConsent } from "./compaction-consent.ts";
 import type { AutoUpdateScheduleStatus } from "./schedule.ts";
 
 export interface VersionSentinelData {
@@ -56,6 +57,11 @@ export interface McpData {
   servers: string[];
 }
 
+export interface CompactionStatus {
+  projectDir: string;
+  consent: CompactionConsent;
+}
+
 export interface StatusWarning {
   message: string;
 }
@@ -80,6 +86,8 @@ export interface StatusData {
   envVars: EnvVarEntry[];
   permissions: PermissionsData;
   mcp: McpData;
+  /** Third-party compaction state for the project `setup --status` ran in. */
+  compaction: CompactionStatus;
   /** Auto-update job status — macOS only (undefined on other platforms). */
   autoUpdate?: AutoUpdateData;
   /** Aggregated warnings (skill gaps, version mismatch, missing env vars). */

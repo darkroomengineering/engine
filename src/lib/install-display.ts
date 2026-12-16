@@ -2,8 +2,8 @@
 //
 // Pure output rendering: countEntries, showSummary, cmdDryRun, printStatus.
 // No coupling to install execution; import them from setup.ts's install
-// phases. Exception: PLUGIN_INSTALL_COMMANDS/UPSTREAM_PINNED_SHA from
-// claude-install-settings.ts are inert data (a command list and a SHA
+// phases. Exception: PLUGIN_INSTALL_COMMANDS/NATIVE_DEFAULT_SUMMARY from
+// claude-install-settings.ts are inert data (a command list and a command
 // string, never a function that touches disk or the network) — cmdDryRun
 // prints them so its --dry-run report can't drift from what installPlugins
 // actually runs, without a second hand-maintained copy of the command list.
@@ -11,8 +11,9 @@
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { PLUGIN_INSTALL_COMMANDS, UPSTREAM_PINNED_SHA } from "./claude-install-settings.ts";
+import { NATIVE_DEFAULT_SUMMARY, PLUGIN_INSTALL_COMMANDS } from "./claude-install-settings.ts";
 import { heading, palette, progressOk, success, terminalText, warn } from "./colors.ts";
+import { describeCompactionConsent } from "./compaction-consent.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { LIGHT_SKILLS, PROFILE_MANIFEST } from "./light-profile.ts";
 import { ACTIVE_SKILLS } from "./managed-skills.ts";
@@ -315,12 +316,13 @@ export async function cmdDryRun(
     console.log("");
     console.log(
       terminalText(
-        "A key supplied at the prompt or with --typesafe-key=<key> also goes to --config apiKey=<redacted> and TYPESAFE_API_KEY in settings.json env.",
+        "A key supplied at the prompt or with --typesafe-key=<key> goes to TYPESAFE_API_KEY in settings.json env, and to the plugin's apiKey option on stdin (claude plugin configure --values-stdin) only when fast-jev-compaction is already installed and held off at user scope.",
       ),
     );
+    console.log(terminalText("Plugins: compaction-trigger, context-report, drift-fuse"));
     console.log(
       terminalText(
-        `Plugins: fast-jev-compaction (declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)}), compaction-trigger, context-report, drift-fuse`,
+        `Setup never installs fast-jev-compaction and keeps it off in settings.json. ${NATIVE_DEFAULT_SUMMARY}. The plugin itself does not read that variable (OSS-412).`,
       ),
     );
   }
@@ -397,6 +399,15 @@ export function printStatus(data: StatusData): void {
       2,
     ),
   );
+
+  console.log("");
+  console.log("Compaction (this project):");
+  console.log(terminalText(data.compaction.projectDir, 2));
+  const compaction = describeCompactionConsent(data.compaction.consent);
+  const compactionMark = compaction.warn
+    ? `${palette.yellow}✗${palette.reset}`
+    : `${palette.green}✓${palette.reset}`;
+  console.log(terminalText(`${compactionMark} ${compaction.line}`, 2));
 
   if (data.autoUpdate) {
     const { enrolled, plistPresent, jobState, lastRun } = data.autoUpdate;

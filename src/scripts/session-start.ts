@@ -23,11 +23,15 @@ import { basename, join } from "node:path";
 import { sweepStaleWorktreeTmp } from "../hooks/session-worktrees.ts";
 import { pruneArtifacts, pruneStaleFiles } from "../lib/artifact-store.ts";
 import { type EngineDescriptor, resolveEngine } from "../lib/code-intel-engine.ts";
+import {
+  describeCompactionConsent,
+  readConsentLayers,
+  resolveCompactionConsent,
+} from "../lib/compaction-consent.ts";
 import { runGit } from "../lib/git.ts";
 import { gitTransportAwareness } from "../lib/git-transport.ts";
 import { getClaudeMdMonitor } from "../lib/hook-config.ts";
 import { readHookInput, readState, writeState } from "../lib/hook-runtime.ts";
-import { readJsonOrNull } from "../lib/json-io.ts";
 import { KNOWLEDGE_REPO } from "../lib/knowledge-index.ts";
 import { CLAUDE_DIR, hasCommand, hookBunArgv, localDatetime } from "../lib/platform.ts";
 import { projectAwareness } from "../lib/project-awareness.ts";
@@ -471,22 +475,16 @@ try {
   // Probe failed — skip the line.
 }
 
-// Compaction-plugin awareness — prints only the non-default state.
-// fast-jev-compaction + compaction-trigger are always enabled (see config/10-core.json's enabledPlugins), but
-// fast-jev-compaction falls back to Claude Code's native summary compaction
-// without a TypeSafe key. Check the process env first, then the installed
-// settings.json's own env block (where a user may have set it instead of
-// their shell). Fail-soft — a broken settings.json must not cost the banner.
+// Third-party compaction: prints only when fast-jev-compaction would send
+// this project's conversation without its consent (enabled at user scope, or
+// enabled here without CC_TYPESAFE_PROJECT=1). Native compaction, the
+// default, prints nothing. Fail-soft: unreadable settings skip the line.
 try {
-  let hasTypesafeKey = Boolean(process.env.TYPESAFE_API_KEY);
-  if (!hasTypesafeKey) {
-    const settings = await readJsonOrNull(join(CLAUDE_DIR, "settings.json"));
-    const env = (settings as { env?: Record<string, unknown> } | null)?.env;
-    hasTypesafeKey = typeof env?.TYPESAFE_API_KEY === "string" && env.TYPESAFE_API_KEY.length > 0;
-  }
-  if (!hasTypesafeKey) {
-    console.log("Compaction: native; set TYPESAFE_API_KEY for verbatim Jev compaction");
-  }
+  const consent = resolveCompactionConsent(
+    await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
+  );
+  const { line, warn } = describeCompactionConsent(consent);
+  if (warn) console.log(`Compaction: ${line}`);
 } catch {
   // Settings unreadable — skip the line rather than fail the session start.
 }

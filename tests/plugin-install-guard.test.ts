@@ -8,13 +8,14 @@ import { join, resolve } from "node:path";
 import {
   decidePluginCommands,
   engineMarketplaceVerified,
-  FAST_JEV_PLUGIN_ID,
   marketplaceCloneMatchesSource,
   type ParsedMarketplaceEntry,
   type ParsedPluginEntry,
+  PLUGIN_INSTALL_COMMANDS,
   pluginInstallAllowed,
   UPSTREAM_PINNED_SHA,
 } from "../src/lib/claude-install-settings.ts";
+import { FAST_JEV_PLUGIN_ID } from "../src/lib/compaction-consent.ts";
 import { killProcessTree } from "../src/lib/process-tree.ts";
 import { GIT_ISOLATION_ENV } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
@@ -22,6 +23,7 @@ import { spawnCapture } from "./support/proc.ts";
 test("plugin discovery finishes when a helper retains stdout after the CLI exits", async () => {
   const script = `
 import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+import { CLAUDE_DIR } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/platform.ts"))};
 Bun.which = () => "claude";
 Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
 const realSetTimeout = globalThis.setTimeout;
@@ -64,19 +66,32 @@ const finish = await Promise.race([
   installPlugins("full", false, { resolvedKey: null }).then(() => "finished"),
   flushDeadlines(),
 ]);
-console.log(JSON.stringify({ finish, cancelled, ranCommands: commandsAfterProbe > 1, launchedInGroup, signals }));
+console.log(JSON.stringify({ finish, cancelled, ranCommands: commandsAfterProbe > 1, launchedInGroup, signals, claudeDir: CLAUDE_DIR }));
 `;
-  const result = await spawnCapture([process.execPath, "-e", script], {
-    env: { CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1", CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined },
-  });
-  expect(result.exit).toBe(0);
-  expect(JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "")).toEqual({
-    finish: "finished",
-    cancelled: true,
-    ranCommands: true,
-    launchedInGroup: process.platform !== "win32",
-    signals: process.platform === "win32" ? [] : [[-99999999, "SIGKILL"]],
-  });
+  // The forced install runs every setup step after the mocked commands, so
+  // it gets a disposable HOME: CLAUDE_DIR must never be the real one.
+  const home = await mkdtemp(join(tmpdir(), "cc-plugin-guard-home-"));
+  try {
+    const result = await spawnCapture([process.execPath, "-e", script], {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+        CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+      },
+    });
+    expect(result.exit).toBe(0);
+    expect(JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "")).toEqual({
+      finish: "finished",
+      cancelled: true,
+      ranCommands: true,
+      launchedInGroup: process.platform !== "win32",
+      signals: process.platform === "win32" ? [] : [[-99999999, "SIGKILL"]],
+      claudeDir: join(home, ".claude"),
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("kills a detached helper started by the plugin launcher", async () => {
@@ -196,14 +211,11 @@ describe("pluginInstallAllowed", () => {
 //      differs from what the marketplace now offers must still run.
 //   3. disabled plugin skipped — an installed-but-disabled plugin must not
 //      be treated as "already current"; it must still run.
-//   4. key-bearing install skipped — fast-jev-compaction with storeKey=true
-//      (a freshly supplied API key riding the command) must never be
-//      skipped, even if it's already installed, enabled, and pinned.
+//   4. fast-jev-compaction installed by setup — `plugin install` enables it,
+//      so it must never be in the command list setup runs.
 //   5. list failure skips anything — if either `claude plugin ... list`
 //      call failed to parse (represented here as null), every command must
 //      run and nothing may be marked skipped.
-//   6. pinned-SHA mismatch skipped — fast-jev-compaction must not be
-//      skipped when the marketplace clone's HEAD isn't UPSTREAM_PINNED_SHA.
 //   7. stale plugin reinstalled instead of updated — `plugin install` is a
 //      no-op on an installed plugin, so a stale enabled one needs `update`.
 describe("decidePluginCommands", () => {
@@ -220,13 +232,6 @@ describe("decidePluginCommands", () => {
     "tamaratran/fast-jev-compaction",
   ] as const;
   const marketplaceUpdate = ["plugin", "marketplace", "update", "cc-settings"] as const;
-  const installFastJev = [
-    "plugin",
-    "install",
-    FAST_JEV_PLUGIN_ID,
-    "--config",
-    "compactAtPercent=100",
-  ] as const;
   const installCompactionTrigger = ["plugin", "install", "compaction-trigger@cc-settings"] as const;
 
   const registeredMarketplaces: ParsedMarketplaceEntry[] = [
@@ -248,28 +253,19 @@ describe("decidePluginCommands", () => {
       [],
       registeredMarketplaces,
       {},
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([]);
     expect(decision.skipped).toHaveLength(2);
   });
 
   test("an unregistered marketplace is still added", () => {
-    const decision = decidePluginCommands([marketplaceAddCcSettings], [], [], {}, false, false);
+    const decision = decidePluginCommands([marketplaceAddCcSettings], [], [], {});
     expect(decision.toRun).toEqual([marketplaceAddCcSettings]);
     expect(decision.skipped).toEqual([]);
   });
 
   test("marketplace update always runs regardless of registration state", () => {
-    const decision = decidePluginCommands(
-      [marketplaceUpdate],
-      [],
-      registeredMarketplaces,
-      {},
-      false,
-      false,
-    );
+    const decision = decidePluginCommands([marketplaceUpdate], [], registeredMarketplaces, {});
     expect(decision.toRun).toEqual([marketplaceUpdate]);
     expect(decision.skipped).toEqual([]);
   });
@@ -283,8 +279,6 @@ describe("decidePluginCommands", () => {
       installed,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([["plugin", "update", "compaction-trigger@cc-settings"]]);
     expect(decision.skipped).toEqual([]);
@@ -299,8 +293,6 @@ describe("decidePluginCommands", () => {
       installed,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([]);
     expect(decision.skipped).toHaveLength(1);
@@ -315,35 +307,27 @@ describe("decidePluginCommands", () => {
       installed,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([installCompactionTrigger]);
     expect(decision.skipped).toEqual([]);
   });
 
-  test("4. a key-bearing fast-jev install is never skipped", () => {
-    const installed: ParsedPluginEntry[] = [{ id: FAST_JEV_PLUGIN_ID, enabled: true }];
-    const decision = decidePluginCommands(
-      [installFastJev],
-      installed,
-      registeredMarketplaces,
-      {},
-      true, // pinnedShaMatch — even a matching pin must not save a key-bearing install
-      true, // storeKey
-    );
-    expect(decision.toRun).toEqual([installFastJev]);
-    expect(decision.skipped).toEqual([]);
+  test("4. setup never installs fast-jev-compaction", () => {
+    expect(PLUGIN_INSTALL_COMMANDS.some((args) => args.includes(FAST_JEV_PLUGIN_ID))).toBe(false);
+    expect(PLUGIN_INSTALL_COMMANDS.some((args) => args[1] === "enable")).toBe(false);
   });
 
   test("5. a failed plugin list skips nothing and runs every command", () => {
     const decision = decidePluginCommands(
-      [marketplaceAddCcSettings, marketplaceUpdate, installFastJev, installCompactionTrigger],
+      [
+        marketplaceAddCcSettings,
+        marketplaceUpdate,
+        marketplaceAddFastJev,
+        installCompactionTrigger,
+      ],
       null,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      true,
-      false,
     );
     expect(decision.toRun).toHaveLength(4);
     expect(decision.skipped).toEqual([]);
@@ -358,39 +342,9 @@ describe("decidePluginCommands", () => {
       installed,
       null,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toHaveLength(2);
     expect(decision.skipped).toEqual([]);
-  });
-
-  test("6. a pinned-SHA mismatch is not skipped", () => {
-    const installed: ParsedPluginEntry[] = [{ id: FAST_JEV_PLUGIN_ID, enabled: true }];
-    const decision = decidePluginCommands(
-      [installFastJev],
-      installed,
-      registeredMarketplaces,
-      {},
-      false, // pinnedShaMatch: clone HEAD !== UPSTREAM_PINNED_SHA
-      false,
-    );
-    expect(decision.toRun).toEqual([installFastJev]);
-    expect(decision.skipped).toEqual([]);
-  });
-
-  test("6. a matching pinned SHA skips an installed, enabled fast-jev", () => {
-    const installed: ParsedPluginEntry[] = [{ id: FAST_JEV_PLUGIN_ID, enabled: true }];
-    const decision = decidePluginCommands(
-      [installFastJev],
-      installed,
-      registeredMarketplaces,
-      {},
-      true,
-      false,
-    );
-    expect(decision.toRun).toEqual([]);
-    expect(decision.skipped[0]).toContain(UPSTREAM_PINNED_SHA.slice(0, 7));
   });
 });
 
@@ -504,5 +458,473 @@ describe("marketplaceCloneMatchesSource", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+test("holds fast-jev-compaction off at user scope through the CLI, never by writing settings", async () => {
+  const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+import { existsSync } from "node:fs";
+import { CLAUDE_DIR } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/platform.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args);
+  const out = args[1] === "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  return {
+    exitCode: 0,
+    exited: Promise.resolve(0),
+    kill() {},
+    stdout: new Blob([args[2] === "list" ? "[]" : out]).stream(),
+    stderr: new Blob().stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: null });
+console.log(JSON.stringify({ commands, settingsWritten: existsSync(CLAUDE_DIR + "/settings.json") }));
+`;
+  const home = await mkdtemp(join(tmpdir(), "cc-plugin-hold-home-"));
+  try {
+    const result = await spawnCapture([process.execPath, "-e", script], {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+        CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+      },
+    });
+    expect(result.exit).toBe(0);
+    const out = JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "");
+    expect(out.commands).toContainEqual([
+      "plugin",
+      "disable",
+      FAST_JEV_PLUGIN_ID,
+      "--scope",
+      "user",
+    ]);
+    expect(out.settingsWritten).toBe(false);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a failed user-scope disable is reported, never summarized as native compaction", async () => {
+  const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+Bun.spawn = ([, ...args]) => {
+  const failed = args[1] === "disable";
+  const out = args[1] === "list" && args[2] !== "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  return {
+    exitCode: failed ? 1 : 0,
+    exited: Promise.resolve(failed ? 1 : 0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob([failed ? "boom" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: null });
+`;
+  const home = await mkdtemp(join(tmpdir(), "cc-plugin-hold-fail-home-"));
+  try {
+    const result = await spawnCapture([process.execPath, "-e", script], {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+        CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+      },
+    });
+    expect(result.exit).toBe(0);
+    const output = result.stdout;
+    expect(output).toContain("disabling it at user scope failed");
+    expect(output).toContain("Compaction may send to api.typesafe.ai from every project");
+    expect(output).not.toContain("Compaction stays native");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+describe("the TypeSafe key is stored only after fast-jev-compaction is held off", () => {
+  // A dummy key: the fake CLI below never reaches a network or the real store.
+  const DUMMY = "tsk-dummy-ordering-test";
+  async function run(fail: { disable?: "always" | "never"; configure?: boolean; stderr?: string }) {
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args.join(" "));
+  const failed =
+    (args[1] === "disable" && ${JSON.stringify(fail.disable === "always")}) ||
+    (args[1] === "configure" && ${JSON.stringify(!!fail.configure)});
+  const out = args[1] === "list" && args[2] !== "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  return {
+    exitCode: failed ? 1 : 0,
+    exited: Promise.resolve(failed ? 1 : 0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob([failed ? ${JSON.stringify(fail.stderr ?? "boom")} : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: { key: ${JSON.stringify(DUMMY)}, source: "flag" } });
+console.log("COMMANDS " + JSON.stringify(commands));
+`;
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-key-order-home-"));
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+        },
+      });
+      expect(result.exit).toBe(0);
+      const line =
+        result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
+      const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
+      const at = (prefix: string) => commands.findIndex((c) => c.startsWith(prefix));
+      return { commands, at, output: result.stdout };
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  test("the user-scope disable runs before the key is configured", async () => {
+    const { at } = await run({});
+    expect(at(`plugin disable ${FAST_JEV_PLUGIN_ID}`)).toBeGreaterThanOrEqual(0);
+    expect(at(`plugin configure ${FAST_JEV_PLUGIN_ID}`)).toBeGreaterThan(
+      at(`plugin disable ${FAST_JEV_PLUGIN_ID}`),
+    );
+  });
+
+  test("a failed disable stores no key in the plugin and says so", async () => {
+    const { commands, output } = await run({ disable: "always" });
+    expect(commands.some((c) => c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`))).toBe(
+      false,
+    );
+    expect(commands.some((c) => c.includes("apiKey="))).toBe(false);
+    expect(output).toContain("Did not store the TypeSafe key");
+    expect(output).not.toContain("Compaction stays native");
+  });
+
+  test("a failed configure's output is redacted before it is cut to length", async () => {
+    // The key straddles the 300-character cut, so truncating first would leave
+    // its prefix in the warning.
+    const { output } = await run({ configure: true, stderr: `${"x".repeat(290)}${DUMMY}` });
+    expect(output).toContain("Did not store the TypeSafe key");
+    expect(output).not.toContain(DUMMY.slice(0, 8));
+  });
+
+  test("a failed configure stores no key and runs no keyed install", async () => {
+    const { commands, output } = await run({ configure: true });
+    expect(commands.some((c) => c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`))).toBe(true);
+    expect(commands.some((c) => c.includes("apiKey="))).toBe(false);
+    expect(commands.some((c) => c.includes(DUMMY))).toBe(false);
+    expect(output).toContain("Did not store the TypeSafe key");
+    expect(output).not.toContain(DUMMY);
+  });
+});
+
+// Setup can be killed inside any `claude plugin` command. The fake CLI below
+// keeps user-scope plugin state in a file the way Claude Code does: `install`
+// enables at the scope it installs to, `disable --scope user` turns it off.
+// Setup is killed inside each command in turn, after the command's effect,
+// and the recorded effects must never enable fast-jev-compaction at user
+// scope or store a key in it while it is on.
+describe("an interrupted setup never turns fast-jev-compaction on", () => {
+  interface Scenario {
+    name: string;
+    installed: boolean;
+    enabled: boolean;
+    key: { key: string; source: "flag" | "settings" } | null;
+  }
+  // Dummy keys: the fake CLI never reaches a network or the real store.
+  const scenarios: Scenario[] = [
+    {
+      name: "fresh machine, key already in settings env",
+      installed: false,
+      enabled: false,
+      key: { key: "tsk-dummy-existing", source: "settings" },
+    },
+    {
+      name: "fresh machine, new key by flag",
+      installed: false,
+      enabled: false,
+      key: { key: "tsk-dummy-flag", source: "flag" },
+    },
+    {
+      name: "earlier install held off, key stored, new key by flag",
+      installed: true,
+      enabled: false,
+      key: { key: "tsk-dummy-flag", source: "flag" },
+    },
+    {
+      name: "earlier install left on at user scope",
+      installed: true,
+      enabled: true,
+      key: { key: "tsk-dummy-existing", source: "settings" },
+    },
+  ];
+
+  async function run(s: Scenario, killAt: number | null) {
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-interrupt-home-"));
+    const stateFile = join(home, "fake-cli-state.json");
+    const script = `
+import { readFileSync, writeFileSync } from "node:fs";
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const file = ${JSON.stringify(stateFile)};
+const FAST = ${JSON.stringify(FAST_JEV_PLUGIN_ID)};
+const killAt = ${JSON.stringify(killAt)};
+const PINNED = ${JSON.stringify(UPSTREAM_PINNED_SHA)};
+// A verified Engine marketplace, so the cc-settings update and installs run.
+const marketplaces = JSON.stringify([
+  { name: "cc-settings", repo: "darkroomengineering/engine", installLocation: "/fake/cc-settings" },
+  { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
+]);
+const gitReply = (args) =>
+  args.includes("--is-inside-work-tree") ? "true\\n"
+  : args.includes("get-url") ? "https://github.com/darkroomengineering/engine.git\\n"
+  : args.includes("HEAD") ? PINNED + "\\n"
+  : "";
+let n = 0;
+Bun.spawn = ([bin, ...args]) => {
+  if (bin === "git") {
+    return {
+      exitCode: 0,
+      exited: Promise.resolve(0),
+      kill() {},
+      stdout: new Blob([gitReply(args)]).stream(),
+      stderr: new Blob().stream(),
+    };
+  }
+  const st = JSON.parse(readFileSync(file, "utf8"));
+  n++;
+  st.commands.push(args.join(" "));
+  let out = "";
+  let code = 0;
+  const [, verb, id] = args;
+  const scope = args.includes("--scope") ? args[args.indexOf("--scope") + 1] : "user";
+  if (verb === "list") out = "[]";
+  else if (verb === "marketplace") out = args[2] === "list" ? marketplaces : "";
+  if (verb === "list" && args[0] === "plugin")
+    out = JSON.stringify(st.installed.map((p) => ({ id: p, enabled: st.user[p] === true })));
+  if (verb === "install" || verb === "enable") {
+    if (!st.installed.includes(id)) st.installed.push(id);
+    if (scope === "user") {
+      st.user[id] = true;
+      if (id === FAST) st.violations.push("enabled at user scope by: " + args.join(" "));
+    }
+  } else if (verb === "disable") {
+    if (st.installed.includes(id)) { if (scope === "user") st.user[id] = false; }
+    else code = 1;
+  } else if (verb === "configure") {
+    if (st.user[FAST] === true) st.violations.push("key stored while enabled at user scope");
+  }
+  writeFileSync(file, JSON.stringify(st));
+  if (killAt === n) process.exit(137);
+  return {
+    exitCode: code,
+    exited: Promise.resolve(code),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob([code ? "not installed" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
+`;
+    try {
+      await writeFile(
+        stateFile,
+        JSON.stringify({
+          installed: s.installed ? [FAST_JEV_PLUGIN_ID] : [],
+          user: s.installed ? { [FAST_JEV_PLUGIN_ID]: s.enabled } : {},
+          commands: [],
+          violations: [],
+        }),
+      );
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          TYPESAFE_API_KEY: undefined,
+        },
+      });
+      const state = JSON.parse(await Bun.file(stateFile).text()) as {
+        user: Record<string, boolean>;
+        commands: string[];
+        violations: string[];
+      };
+      return { exit: result.exit, ...state };
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  for (const s of scenarios) {
+    test(s.name, async () => {
+      const full = await run(s, null);
+      expect(full.exit).toBe(0);
+      expect(full.violations).toEqual([]);
+      // Setup touches only user scope; a project's own choice is never written.
+      expect(full.commands.filter((c) => /--scope (project|local)/.test(c))).toEqual([]);
+      // The Engine marketplace verified, so the interruptions below also land
+      // inside its refresh and plugin installs.
+      expect(full.commands).toContain("plugin marketplace update cc-settings");
+      expect(full.commands).toContain("plugin install compaction-trigger@cc-settings");
+      expect(full.commands).toContain("plugin install drift-fuse@cc-settings");
+      if (s.installed) expect(full.user[FAST_JEV_PLUGIN_ID]).toBe(false);
+      else expect(full.user[FAST_JEV_PLUGIN_ID]).toBeUndefined();
+      // Kill setup inside each command in turn.
+      for (let k = 1; k <= full.commands.length; k++) {
+        const cut = await run(s, k);
+        expect(cut.exit).toBe(137);
+        expect({ k, violations: cut.violations }).toEqual({ k, violations: [] });
+        // Never turned on; only an install that was already on can still be on.
+        expect({ k, on: cut.user[FAST_JEV_PLUGIN_ID] === true }).toEqual({
+          k,
+          on: s.enabled && cut.user[FAST_JEV_PLUGIN_ID] === true,
+        });
+      }
+    }, 60_000);
+  }
+});
+
+describe("any user-scope fast-jev-compaction entry not explicitly off is held off", () => {
+  const cases: [string, unknown[]][] = [
+    ["an enabled entry after a disabled one", [{ enabled: false }, { enabled: true }]],
+    ["an entry without an enabled field", [{}]],
+  ];
+  for (const [name, entries] of cases) {
+    test(name, async () => {
+      const list = JSON.stringify(
+        entries.map((e) => ({ id: FAST_JEV_PLUGIN_ID, ...(e as object) })),
+      );
+      const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args.join(" "));
+  const out = args[1] === "list" ? ${JSON.stringify(list)} : "[]";
+  return {
+    exitCode: 0,
+    exited: Promise.resolve(0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob().stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: { key: "tsk-dummy-mask", source: "flag" } });
+console.log("COMMANDS " + JSON.stringify(commands));
+`;
+      const home = await mkdtemp(join(tmpdir(), "cc-plugin-mask-home-"));
+      try {
+        const result = await spawnCapture([process.execPath, "-e", script], {
+          env: {
+            HOME: home,
+            USERPROFILE: home,
+            CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+            CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          },
+        });
+        expect(result.exit).toBe(0);
+        const line =
+          result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
+        const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
+        const disable = commands.indexOf(`plugin disable ${FAST_JEV_PLUGIN_ID} --scope user`);
+        const configure = commands.findIndex((c) =>
+          c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`),
+        );
+        expect(disable).toBeGreaterThanOrEqual(0);
+        expect(configure).toBeGreaterThan(disable);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("the fast-jev-compaction checkout is checked before any project installs it", () => {
+  async function run(
+    head: string | null,
+    opts: { listedOnlyAfterAdd?: boolean; pluginProbeFails?: boolean } = {},
+  ): Promise<string> {
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const marketplaces = JSON.stringify([
+  { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
+]);
+let marketplaceLists = 0;
+Bun.spawn = ([bin, ...args]) => {
+  let code = 0;
+  let out = "[]";
+  if (bin === "git") {
+    out = ${JSON.stringify(head === null ? "" : `${head}\n`)};
+    code = ${head === null ? 1 : 0};
+  } else if (args[1] === "marketplace" && args[2] === "list") {
+    marketplaceLists++;
+    out = ${JSON.stringify(!!opts.listedOnlyAfterAdd)} && marketplaceLists === 1 ? "[]" : marketplaces;
+  } else if (args[1] === "list" && ${JSON.stringify(!!opts.pluginProbeFails)}) {
+    code = 1;
+    out = "";
+  }
+  return {
+    exitCode: code,
+    exited: Promise.resolve(code),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob().stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: null });
+`;
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-checkout-home-"));
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          NO_COLOR: "1",
+        },
+      });
+      expect(result.exit).toBe(0);
+      return result.stdout;
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  test("warns when the plugin is not installed and the checkout is unreviewed", async () => {
+    expect(await run("0".repeat(40))).toContain("not the reviewed");
+  });
+
+  test("stays quiet at the reviewed commit", async () => {
+    const output = await run(UPSTREAM_PINNED_SHA);
+    expect(output).not.toContain("not the reviewed");
+    expect(output).not.toContain("Could not verify");
+  });
+
+  test("checks a marketplace registered by this run, even when the plugin probe fails", async () => {
+    const output = await run("0".repeat(40), { listedOnlyAfterAdd: true, pluginProbeFails: true });
+    expect(output).toContain("not the reviewed");
+  });
+
+  test("warns when the checkout's revision cannot be read", async () => {
+    expect(await run(null)).toContain(
+      "Could not verify the fast-jev-compaction marketplace checkout",
+    );
   });
 });
