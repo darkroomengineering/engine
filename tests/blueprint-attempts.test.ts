@@ -12,6 +12,7 @@ import {
   createBlueprintRun,
   loadRunState,
   runStageChecks,
+  runtimeGatedArgv,
   saveRunState,
   transitionBlueprintRun,
 } from "../src/lib/blueprints.ts";
@@ -359,31 +360,28 @@ async function killRunner(dir: string, runner: ReturnType<typeof spawnCli>): Pro
 }
 
 describe("run-checks claims an attempt before executing", () => {
-  test.skipIf(process.platform === "win32")(
-    "a check never runs when its pid cannot be registered",
-    async () => {
-      await withTempDir(async (dir) => {
-        const blueprint = blueprintWith(0);
-        const stage = blueprint.stages.find((item) => item.id === "verify");
-        if (!stage) throw new Error("no verify stage");
-        await writeFile(
-          join(dir, "check.ts"),
-          'import { appendFileSync } from "node:fs";\nappendFileSync("counter", "x\\n");',
-        );
-        const refused = runStageChecks(blueprint, stage, {
-          cwd: dir,
-          onSpawn: async () => {
-            throw new Error("registration failed");
-          },
-        });
-        await expect(refused).rejects.toThrow("registration failed");
-        expect(await counterLines(dir)).toBe(0);
-        const results = await runStageChecks(blueprint, stage, { cwd: dir });
-        expect(results.map((res) => res.exitCode)).toEqual([0]);
-        expect(await counterLines(dir)).toBe(1);
+  test("a check never runs when its pid cannot be registered", async () => {
+    await withTempDir(async (dir) => {
+      const blueprint = blueprintWith(0);
+      const stage = blueprint.stages.find((item) => item.id === "verify");
+      if (!stage) throw new Error("no verify stage");
+      await writeFile(
+        join(dir, "check.ts"),
+        'import { appendFileSync } from "node:fs";\nappendFileSync("counter", "x\\n");',
+      );
+      const refused = runStageChecks(blueprint, stage, {
+        cwd: dir,
+        onSpawn: async () => {
+          throw new Error("registration failed");
+        },
       });
-    },
-  );
+      await expect(refused).rejects.toThrow("registration failed");
+      expect(await counterLines(dir)).toBe(0);
+      const results = await runStageChecks(blueprint, stage, { cwd: dir });
+      expect(results.map((res) => res.exitCode)).toEqual([0]);
+      expect(await counterLines(dir)).toBe(1);
+    });
+  });
 
   test("a person reconciles a claim from another host; run-checks never reruns it", async () => {
     await withTempDir(async (dir) => {
@@ -591,6 +589,74 @@ describe("run-checks claims an attempt before executing", () => {
       expect(blocked.exitCode).toBe(1);
       expect(JSON.parse(blocked.stderr).code).toBe("RUN_BLOCKED");
       expect(await counterLines(dir)).toBe(1);
+    });
+  }, 30_000);
+});
+
+// The Windows check gate. Its inner argv is portable here, so every OS runs it.
+describe("the runtime check gate", () => {
+  function spawnGate(dir: string, timeoutMs = 30_000) {
+    return Bun.spawn(runtimeGatedArgv([process.execPath, join(dir, "check.ts")], timeoutMs), {
+      cwd: dir,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  }
+
+  test("runs nothing, project preload included, when stdin closes before the line", async () => {
+    await withTempDir(async (dir) => {
+      await writeFile(join(dir, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+      await writeFile(
+        join(dir, "preload.ts"),
+        'import { writeFileSync } from "node:fs";\nwriteFileSync("preloaded", "");',
+      );
+      await writeFile(
+        join(dir, "check.ts"),
+        'import { appendFileSync } from "node:fs";\nappendFileSync("counter", "x\\n");',
+      );
+      const gate = spawnGate(dir);
+      await gate.stdin.end();
+      expect(await gate.exited).not.toBe(0);
+      expect(existsSync(join(dir, "preloaded"))).toBe(false);
+      expect(await counterLines(dir)).toBe(0);
+    });
+  }, 30_000);
+
+  test("after the line, runs the check once and passes its output and exit code", async () => {
+    await withTempDir(async (dir) => {
+      await writeFile(
+        join(dir, "check.ts"),
+        'import { appendFileSync } from "node:fs";\nappendFileSync("counter", "x\\n");\nconsole.log("checked");\nprocess.exit(7);',
+      );
+      const gate = spawnGate(dir);
+      gate.stdin.write("\n");
+      await gate.stdin.end();
+      const [stdout, exitCode] = await Promise.all([new Response(gate.stdout).text(), gate.exited]);
+      expect(exitCode).toBe(7);
+      expect(stdout).toContain("checked");
+      expect(await counterLines(dir)).toBe(1);
+    });
+  }, 30_000);
+
+  test("kills a check that passes its time limit before it acts", async () => {
+    await withTempDir(async (dir) => {
+      await writeFile(
+        join(dir, "check.ts"),
+        [
+          'import { appendFileSync, writeFileSync } from "node:fs";',
+          'writeFileSync("check.pid", String(process.pid));',
+          "await Bun.sleep(30_000);",
+          'appendFileSync("counter", "x\\n");',
+        ].join("\n"),
+      );
+      const gate = spawnGate(dir, 1_000);
+      gate.stdin.write("\n");
+      await gate.stdin.end();
+      expect(await gate.exited).not.toBe(0);
+      const checkPid = Number(await readFile(join(dir, "check.pid"), "utf8"));
+      expect(ownerActivity(claimFor("check", { pid: checkPid, host: hostname() }))).toBe("gone");
+      expect(await counterLines(dir)).toBe(0);
     });
   }, 30_000);
 });
