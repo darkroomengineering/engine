@@ -397,12 +397,17 @@ export async function createEvidenceArtifactRef(
   };
 }
 
+const MAX_RECEIPT_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_RECEIPTS_TOTAL = 1_000;
+
 /** Load raw evidence receipt JSON object(s) from one or more file/directory paths. */
 export async function loadEvidenceReceipts(
   evidencePaths: readonly string[],
-  options: { fs?: Partial<EvidenceFsDeps> } = {},
+  options: { fs?: Partial<EvidenceFsDeps>; maxBytes?: number; maxReceipts?: number } = {},
 ): Promise<LoadReceiptsResult> {
   const fs = mergeFs(options.fs);
+  const maxBytes = options.maxBytes ?? MAX_RECEIPT_FILE_BYTES;
+  const maxReceipts = options.maxReceipts ?? MAX_RECEIPTS_TOTAL;
   const receipts: unknown[] = [];
 
   for (const rawPath of evidencePaths) {
@@ -474,12 +479,28 @@ export async function loadEvidenceReceipts(
                 path: filePath,
               };
             }
+            if (fileStat.size > maxBytes) {
+              return {
+                ok: false,
+                code: "invalid_receipt",
+                detail: `evidence receipt exceeds size limit (${fileStat.size} > ${maxBytes} bytes): ${filePath}`,
+                path: filePath,
+              };
+            }
             bytes = await handle.readFile();
           } finally {
             await handle.close();
           }
         } else {
           bytes = await fs.readFile(filePath);
+        }
+        if (bytes.byteLength > maxBytes) {
+          return {
+            ok: false,
+            code: "invalid_receipt",
+            detail: `evidence receipt exceeds size limit (${bytes.byteLength} > ${maxBytes} bytes): ${filePath}`,
+            path: filePath,
+          };
         }
       } catch (err) {
         const code = errnoCode(err);
@@ -502,8 +523,26 @@ export async function loadEvidenceReceipts(
         };
       }
       if (Array.isArray(parsed)) {
-        receipts.push(...parsed);
+        for (const entry of parsed) {
+          if (receipts.length >= maxReceipts) {
+            return {
+              ok: false,
+              code: "invalid_receipt",
+              detail: `evidence receipt count exceeds limit (${maxReceipts}): ${filePath}`,
+              path: filePath,
+            };
+          }
+          receipts.push(entry);
+        }
       } else {
+        if (receipts.length >= maxReceipts) {
+          return {
+            ok: false,
+            code: "invalid_receipt",
+            detail: `evidence receipt count exceeds limit (${maxReceipts}): ${filePath}`,
+            path: filePath,
+          };
+        }
         receipts.push(parsed);
       }
     }
@@ -1001,7 +1040,12 @@ export async function verifyStageEvidence(
     throw new Error(`invalid evaluation timestamp: "${evaluatedAt}"`);
   }
 
-  const requirements = getCheckableRequiredOutputs(input.stage);
+  const rawRequirements = getCheckableRequiredOutputs(input.stage);
+  const requirements = rawRequirements.map((req) =>
+    req.maxAgeSeconds === undefined && input.defaultMaxAgeSeconds !== undefined
+      ? { ...req, maxAgeSeconds: input.defaultMaxAgeSeconds }
+      : req,
+  );
   const validRevision =
     input.expectedRevision !== null && GitRevisionSchema.safeParse(input.expectedRevision).success
       ? input.expectedRevision
@@ -1335,7 +1379,17 @@ export function replayStageEvidence(
     const manifestReqById = new Map(manifest.requirements.map((r) => [r.id, r]));
     for (const req of required) {
       const recorded = manifestReqById.get(req.id);
-      if (!recorded || canonicalJson(recorded) !== canonicalJson(req)) {
+      const matchesCore =
+        recorded !== undefined &&
+        recorded.id === req.id &&
+        recorded.kind === req.kind &&
+        recorded.gate === req.gate &&
+        recorded.artifactKind === req.artifactKind &&
+        recorded.path === req.path &&
+        recorded.description === req.description &&
+        (req.maxAgeSeconds === undefined ||
+          (recorded.maxAgeSeconds !== undefined && recorded.maxAgeSeconds <= req.maxAgeSeconds));
+      if (!matchesCore) {
         unmet.push({
           requirementId: req.id,
           gate: req.gate,

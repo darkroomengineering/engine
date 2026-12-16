@@ -1037,9 +1037,36 @@ export function transitionBlueprintRun(
         };
       }
 
+      const claimRevision = current.claim?.revision ?? undefined;
+      if (
+        claimRevision !== undefined &&
+        event.revision !== undefined &&
+        event.revision !== claimRevision
+      ) {
+        const unmet: UnmetEvidenceRequirement[] = [
+          {
+            requirementId: stage.id,
+            code: "revision_mismatch",
+            detail: `completion revision ${event.revision.slice(0, 12)} disagrees with active claim revision ${claimRevision.slice(0, 12)}`,
+            ...(GitRevisionSchema.safeParse(claimRevision).success
+              ? { expectedRevision: claimRevision }
+              : {}),
+            actualRevision: event.revision,
+          },
+        ];
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete with mismatched claim revision: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
+        };
+      }
+      const boundRevision = claimRevision ?? event.revision;
+      const boundClaimId = current.claim?.id;
+
       const checkRevisionMismatches = findCheckRevisionMismatches(
         results,
-        event.evidenceManifest?.revision ?? event.revision,
+        boundRevision ?? event.evidenceManifest?.revision ?? undefined,
       );
       if (checkRevisionMismatches.length > 0) {
         return {
@@ -1052,7 +1079,7 @@ export function transitionBlueprintRun(
 
       const checkableOutputs = getCheckableRequiredOutputs(stage);
       if (checkableOutputs.length > 0) {
-        if (event.revision === undefined) {
+        if (boundRevision === undefined) {
           const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
             requirementId: req.id,
             gate: req.gate,
@@ -1086,7 +1113,8 @@ export function transitionBlueprintRun(
           runId: state.runId,
           stage,
           expectedAttempt: current.attempt,
-          expectedRevision: event.revision,
+          ...(boundClaimId ? { expectedClaimId: boundClaimId } : {}),
+          expectedRevision: boundRevision,
           checkExpiryAt: now,
         });
         if (!replayed.ok || replayed.verdict !== "pass") {
@@ -1104,7 +1132,8 @@ export function transitionBlueprintRun(
           runId: state.runId,
           stage,
           expectedAttempt: current.attempt,
-          expectedRevision: event.revision,
+          ...(boundClaimId ? { expectedClaimId: boundClaimId } : {}),
+          expectedRevision: boundRevision,
           checkExpiryAt: now,
         });
         if (!replayed.ok || replayed.verdict !== "pass") {

@@ -608,6 +608,29 @@ export async function runClaimedStageChecks(
 
   if (failed.length === 0) {
     const headAfterChecks = await resolveHeadFn(baseCwd);
+    let cwdDriftUnmet: UnmetEvidenceRequirement | null = null;
+    if (
+      headBefore !== null &&
+      headAfterChecks === headBefore &&
+      stage.kind !== "approve" &&
+      stage.checks
+    ) {
+      for (const check of stage.checks) {
+        if (!check.cwd) continue;
+        const checkHeadAfter = await resolveHeadFn(resolve(baseCwd, check.cwd));
+        if (checkHeadAfter !== headBefore) {
+          cwdDriftUnmet = {
+            requirementId: check.id,
+            code: "revision_mismatch",
+            detail: `check "${check.id}" cwd "${check.cwd}" changed revision during checks from ${headBefore.slice(0, 12)} to ${checkHeadAfter ? checkHeadAfter.slice(0, 12) : "unavailable"}`,
+            ...(checkHeadAfter ? { expectedRevision: checkHeadAfter } : {}),
+            actualRevision: headBefore,
+          };
+          break;
+        }
+      }
+    }
+
     if (headBefore !== null && headAfterChecks !== headBefore) {
       const unmet: UnmetEvidenceRequirement[] = [
         {
@@ -618,6 +641,15 @@ export async function runClaimedStageChecks(
           actualRevision: headBefore,
         },
       ];
+      settleOptions = {
+        evidenceFailure: {
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
+        },
+      };
+    } else if (cwdDriftUnmet !== null) {
+      const unmet = [cwdDriftUnmet];
       settleOptions = {
         evidenceFailure: {
           code: "REVISION_MISMATCH",
