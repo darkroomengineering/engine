@@ -62,6 +62,10 @@ export const RESERVED_AUTOMATED_APPROVERS = new Set([
 ]);
 
 const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
+// The check shell waits for one line on stdin before it runs the command, so a
+// caller can register the pid first. If the caller dies, stdin closes and the
+// command never runs.
+const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
 const MAX_CAPTURE_CHARS = 16_384;
 
 export type BlueprintLoadResult =
@@ -706,7 +710,7 @@ export function evaluateBlueprintRun(
   return { ok: true, lifecycle, next: { kind: "run_stage", stageIds: readyIds } };
 }
 
-function withStageUpdate(
+export function withStageUpdate(
   blueprint: Blueprint,
   state: BlueprintRunState,
   stageId: string,
@@ -1127,7 +1131,11 @@ function tailText(text: string, limit: number = MAX_CAPTURE_CHARS): string {
 export async function runStageChecks(
   blueprint: Blueprint,
   stage: BlueprintStage,
-  options: { cwd?: string } = {},
+  options: {
+    cwd?: string;
+    env?: Readonly<Record<string, string>>;
+    onSpawn?: (pid: number) => Promise<void>;
+  } = {},
 ): Promise<CheckRunResult[]> {
   if (stage.kind === "approve" || !stage.checks || stage.checks.length === 0) {
     return [];
@@ -1139,16 +1147,31 @@ export async function runStageChecks(
   for (const check of stage.checks) {
     const checkCwd = check.cwd ? resolve(baseCwd, check.cwd) : baseCwd;
     const timeoutSeconds = check.timeoutSeconds ?? defaultTimeout;
-    const argv = isWindows() ? ["cmd", "/c", check.command] : ["sh", "-c", check.command];
+    // SHORTCUT: Windows checks start ungated.
+    // ceiling: a runner that dies before registering the check pid can hide a live check.
+    // upgrade: gate cmd the same way once run-checks drives side-effecting checks on Windows.
+    const argv = isWindows()
+      ? ["cmd", "/c", check.command]
+      : ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command];
     const started = Date.now();
     const proc = Bun.spawn(argv, {
       cwd: checkCwd,
-      env: scrubProjectSubprocessEnv(),
+      env: { ...scrubProjectSubprocessEnv(), ...options.env },
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
       timeout: timeoutSeconds * 1000,
       killSignal: "SIGKILL",
     });
+    try {
+      await options.onSpawn?.(proc.pid);
+    } catch (error) {
+      await proc.stdin.end();
+      await proc.exited;
+      throw error;
+    }
+    proc.stdin.write("\n");
+    await proc.stdin.end();
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -1168,81 +1191,6 @@ export async function runStageChecks(
   }
 
   return results;
-}
-
-export async function executeStageChecks(
-  blueprint: Blueprint,
-  state: BlueprintRunState,
-  stageId: string,
-  options: { cwd?: string; now?: string } = {},
-): Promise<TransitionResult & { checkResults?: readonly CheckRunResult[] }> {
-  const stage = blueprint.stages.find((item) => item.id === stageId);
-  if (!stage) {
-    return {
-      ok: false,
-      code: "UNKNOWN_STAGE",
-      message: `unknown stage "${stageId}" in blueprint "${blueprint.name}"`,
-    };
-  }
-  if (stage.kind === "approve") {
-    return {
-      ok: false,
-      code: "APPROVAL_GATE_NON_BYPASSABLE",
-      message: `human approval gate "${stage.id}" has no automated checks and cannot be executed automatically`,
-    };
-  }
-  if (!stage.checks || stage.checks.length === 0) {
-    return {
-      ok: false,
-      code: "CHECKS_INCOMPLETE",
-      message: `stage "${stage.id}" defines no checks; use complete_stage after work finishes`,
-    };
-  }
-
-  let working = state;
-  const current = working.stages[stageId];
-  if (current?.status === "pending" || current?.status === "retry_waiting") {
-    const started = transitionBlueprintRun(
-      blueprint,
-      working,
-      { type: "start_stage", stageId },
-      options.now,
-    );
-    if (!started.ok) return started;
-    working = started.state;
-  } else if (current?.status !== "running") {
-    const attempted = transitionBlueprintRun(
-      blueprint,
-      working,
-      { type: "start_stage", stageId },
-      options.now,
-    );
-    if (!attempted.ok) return attempted;
-    working = attempted.state;
-  }
-
-  const checkResults = await runStageChecks(blueprint, stage, { cwd: options.cwd });
-  const failed = checkResults.filter((res) => res.exitCode !== 0 || res.timedOut);
-  if (failed.length === 0) {
-    const completed = transitionBlueprintRun(
-      blueprint,
-      working,
-      { type: "complete_stage", stageId, checkResults },
-      options.now,
-    );
-    return { ...completed, checkResults };
-  }
-
-  const errorSummary = failed
-    .map((res) => `${res.id} exited ${res.exitCode}${res.timedOut ? " (timeout)" : ""}`)
-    .join("; ");
-  const failedResult = transitionBlueprintRun(
-    blueprint,
-    working,
-    { type: "fail_stage", stageId, error: errorSummary, checkResults },
-    options.now,
-  );
-  return { ...failedResult, checkResults };
 }
 
 export async function loadRunState(
