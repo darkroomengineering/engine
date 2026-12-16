@@ -605,3 +605,77 @@ await installPlugins("full", false, { resolvedKey: null });
     await rm(home, { recursive: true, force: true });
   }
 });
+
+describe("the TypeSafe key is stored only after fast-jev-compaction is held off", () => {
+  // A dummy key: the fake CLI below never reaches a network or the real store.
+  const DUMMY = "tsk-dummy-ordering-test";
+  async function run(fail: { disable?: "always" | "never"; configure?: boolean }) {
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args.join(" "));
+  const failed =
+    (args[1] === "disable" && ${JSON.stringify(fail.disable === "always")}) ||
+    (args[1] === "configure" && ${JSON.stringify(!!fail.configure)});
+  const out = args[1] === "list" && args[2] !== "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  return {
+    exitCode: failed ? 1 : 0,
+    exited: Promise.resolve(failed ? 1 : 0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob([failed ? "boom" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: { key: ${JSON.stringify(DUMMY)}, source: "flag" } });
+console.log("COMMANDS " + JSON.stringify(commands));
+`;
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-key-order-home-"));
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+        },
+      });
+      expect(result.exit).toBe(0);
+      const line =
+        result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
+      const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
+      const at = (prefix: string) => commands.findIndex((c) => c.startsWith(prefix));
+      const lastAt = (prefix: string) => commands.findLastIndex((c) => c.startsWith(prefix));
+      return { commands, at, lastAt, output: result.stdout };
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  test("the user-scope disable runs before the key is configured", async () => {
+    const { at } = await run({});
+    expect(at(`plugin disable ${FAST_JEV_PLUGIN_ID}`)).toBeGreaterThanOrEqual(0);
+    expect(at(`plugin configure ${FAST_JEV_PLUGIN_ID}`)).toBeGreaterThan(
+      at(`plugin disable ${FAST_JEV_PLUGIN_ID}`),
+    );
+  });
+
+  test("a failed disable stores no key in the plugin and says so", async () => {
+    const { commands, output } = await run({ disable: "always" });
+    expect(commands.some((c) => c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`))).toBe(
+      false,
+    );
+    expect(commands.some((c) => c.includes("apiKey="))).toBe(false);
+    expect(output).toContain("Did not store the TypeSafe key");
+    expect(output).not.toContain("Compaction stays native");
+  });
+
+  test("a configure fallback that reinstalls is followed by another disable", async () => {
+    const { lastAt } = await run({ configure: true });
+    const reinstall = lastAt(`plugin install ${FAST_JEV_PLUGIN_ID} --config`);
+    expect(reinstall).toBeGreaterThanOrEqual(0);
+    expect(lastAt(`plugin disable ${FAST_JEV_PLUGIN_ID}`)).toBeGreaterThan(reinstall);
+  });
+});

@@ -1133,15 +1133,20 @@ export async function installPlugins(
     !!storeKey,
   );
   for (const args of installDecision.toRun) await execute(args);
-  const reinstalledWithKey = storeKey ? await storePluginKey(resolved.key) : false;
-  // Decided from what this run already knows, without a second probe. An
-  // unreadable probe (null) fails open like the rest of this phase.
+  // Disable before the key is stored, so a usable key never sits in a plugin
+  // enabled for every project. Decided from what this run already knows,
+  // without a second probe; an unreadable probe (null) counts as enabled.
   const fastJevMayBeEnabled =
     installedPlugins === null ||
     installedPlugins.some((p) => p.id === FAST_JEV_PLUGIN_ID && p.enabled) ||
-    installDecision.toRun.some((args) => args[1] === "install" && args[2] === FAST_JEV_PLUGIN_ID) ||
-    reinstalledWithKey;
-  const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
+    installDecision.toRun.some((args) => args[1] === "install" && args[2] === FAST_JEV_PLUGIN_ID);
+  let heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
+  if (storeKey && heldOff) {
+    // The legacy fallback reinstalls the plugin, which enables it again.
+    if (await storePluginKey(resolved.key)) heldOff = await holdThirdPartyCompactionOff();
+  } else if (storeKey) {
+    warn("Did not store the TypeSafe key in fast-jev-compaction while it may be on everywhere");
+  }
 
   const allSkipped = [
     ...marketplaceDecision.skipped,
