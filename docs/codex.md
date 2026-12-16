@@ -211,6 +211,7 @@ bun --no-env-file --config="$DR_REVIEW_RUNTIME/bunfig.toml" \
 ```
 
 Both operations are read-only and require network access to the selected model provider.
+An identical review requested from another worktree reuses the first result; `--fresh` runs a new one.
 For an explicit Claude pass, add `--provider claude`. See the
 [bridge guide](./codex-bridge.md#independent-advice-and-review) for routes and availability.
 

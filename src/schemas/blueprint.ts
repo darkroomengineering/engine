@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+import { ArtifactKindSchema, IsoTimestampSchema, ProofVerdictSchema } from "./run-ledger.ts";
 
 // Declarative workflow blueprint schema.
 //
@@ -23,6 +24,53 @@ export const BlueprintStageKind = z.enum([
 ]);
 export type BlueprintStageKind = z.infer<typeof BlueprintStageKind>;
 
+export const BlueprintStageRole = z.enum(["read-only", "writer"]);
+export type BlueprintStageRole = z.infer<typeof BlueprintStageRole>;
+
+// Portable repository-relative scope path pattern (shared with emitted JSON Schema):
+// rejects empty/whitespace-only, NUL/newlines, leading / or \, Windows drive prefixes,
+// and any exact `..` parent traversal segment.
+const SCOPE_FIRST_SEG =
+  "(?:[^A-Za-z.\\r\\n\\0/\\\\\\s][^\\r\\n\\0/\\\\]*|[A-Za-z](?:[^:\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*)?|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)";
+const SCOPE_NEXT_SEG =
+  "(?:[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)";
+export const DECLARED_SCOPE_PATH_RE = new RegExp(
+  `^${SCOPE_FIRST_SEG}(?:[/\\\\]+${SCOPE_NEXT_SEG})*[/\\\\]*$`,
+);
+
+export const DeclaredScopePathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .regex(
+    DECLARED_SCOPE_PATH_RE,
+    "scope path must be a normalized repository-relative path without parent (..) traversal",
+  );
+
+/**
+ * Validate a static repository-relative scope path declared in a blueprint file.
+ * Returns null when valid, or an error message describing why it is invalid.
+ */
+export function validateDeclaredScopePath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "scope path must not be empty";
+  if (trimmed.includes("\0")) return "scope path must not contain NUL bytes";
+  const posix = trimmed.replaceAll("\\", "/");
+  if (posix.startsWith("/") || /^[A-Za-z]:/.test(posix)) {
+    return `scope path "${raw}" must be repository-relative`;
+  }
+  const segments = posix.split("/");
+  for (const segment of segments) {
+    if (segment === "..") {
+      return `scope path "${raw}" must not contain parent traversal (..)`;
+    }
+  }
+  if (!DECLARED_SCOPE_PATH_RE.test(trimmed)) {
+    return `scope path "${raw}" must be a single-line repository-relative path`;
+  }
+  return null;
+}
+
 export const StageIdSchema = z
   .string()
   .min(1)
@@ -35,6 +83,124 @@ const NonEmptyLine = z
   .regex(/^[^\r\n]+$/, "must be a single non-empty line");
 
 const NonEmptyText = z.string().trim().min(1);
+
+export const GitRevisionSchema = z
+  .string()
+  .regex(
+    /^[0-9a-f]{40}([0-9a-f]{24})?$/,
+    "must be a 40- or 64-character lowercase hex git commit SHA",
+  );
+export type GitRevision = z.infer<typeof GitRevisionSchema>;
+
+export const Sha256HexSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, "must be a 64-character lowercase hex SHA-256 digest");
+export type Sha256Hex = z.infer<typeof Sha256HexSchema>;
+
+export const RequiredProofReceiptOutputSchema = z.strictObject({
+  id: StageIdSchema,
+  kind: z.literal("proof_receipt"),
+  gate: NonEmptyLine,
+  artifactKind: ArtifactKindSchema.optional(),
+  path: NonEmptyLine.optional(),
+  maxAgeSeconds: z.number().int().min(1).max(31_536_000).optional(),
+  description: NonEmptyText.optional(),
+});
+export type RequiredProofReceiptOutput = z.infer<typeof RequiredProofReceiptOutputSchema>;
+
+export const RequiredOutputSchema = z.union([NonEmptyLine, RequiredProofReceiptOutputSchema]);
+export type RequiredOutput = z.infer<typeof RequiredOutputSchema>;
+
+export const EvidenceFailureCodeSchema = z.enum([
+  "missing",
+  "changed",
+  "revision_mismatch",
+  "attempt_mismatch",
+  "expired",
+  "outside_project",
+  "inaccessible",
+  "invalid_receipt",
+]);
+export type EvidenceFailureCode = z.infer<typeof EvidenceFailureCodeSchema>;
+
+export const EvidenceArtifactRefSchema = z.strictObject({
+  kind: ArtifactKindSchema,
+  path: NonEmptyLine,
+  sha256: Sha256HexSchema,
+  sizeBytes: z.number().int().min(0).optional(),
+});
+export type EvidenceArtifactRef = z.infer<typeof EvidenceArtifactRefSchema>;
+
+export const StageEvidenceReceiptSchema = z.strictObject({
+  schemaVersion: z.literal(1).default(1),
+  requirementId: StageIdSchema.optional(),
+  runId: NonEmptyLine,
+  stageId: StageIdSchema,
+  attempt: z.number().int().min(1),
+  claimId: NonEmptyLine.optional(),
+  revision: GitRevisionSchema,
+  gate: NonEmptyLine,
+  verdict: ProofVerdictSchema,
+  command: NonEmptyText.optional(),
+  detail: z.string().optional(),
+  recordedAt: IsoTimestampSchema,
+  expiresAt: IsoTimestampSchema.optional(),
+  artifacts: z.array(EvidenceArtifactRefSchema).min(1),
+  receiptDigest: Sha256HexSchema.optional(),
+});
+export type StageEvidenceReceipt = z.infer<typeof StageEvidenceReceiptSchema>;
+export type StageEvidenceReceiptInput = z.input<typeof StageEvidenceReceiptSchema>;
+
+export const UnmetEvidenceRequirementSchema = z.strictObject({
+  requirementId: NonEmptyLine,
+  gate: NonEmptyLine.optional(),
+  code: EvidenceFailureCodeSchema,
+  detail: NonEmptyText,
+  path: NonEmptyLine.optional(),
+  expectedRevision: GitRevisionSchema.optional(),
+  actualRevision: NonEmptyLine.optional(),
+  expectedAttempt: z.number().int().min(1).optional(),
+  actualAttempt: z.number().int().min(1).optional(),
+});
+export type UnmetEvidenceRequirement = z.infer<typeof UnmetEvidenceRequirementSchema>;
+
+export const EvidenceObservationSchema = z.strictObject({
+  requirementId: StageIdSchema,
+  gate: NonEmptyLine,
+  path: NonEmptyLine,
+  contained: z.boolean(),
+  expectedSha256: Sha256HexSchema,
+  observedSha256: Sha256HexSchema.optional(),
+  observedSizeBytes: z.number().int().min(0).optional(),
+  status: z.enum(["verified", "missing", "changed", "outside_project", "inaccessible"]),
+});
+export type EvidenceObservation = z.infer<typeof EvidenceObservationSchema>;
+
+export const StageEvidenceManifestSchema = z.strictObject({
+  version: z.literal(1),
+  runId: NonEmptyLine,
+  blueprintHash: NonEmptyLine,
+  stageId: StageIdSchema,
+  attempt: z.number().int().min(1),
+  claimId: NonEmptyLine.optional(),
+  revision: GitRevisionSchema.nullable(),
+  evaluatedAt: IsoTimestampSchema,
+  requirements: z.array(RequiredProofReceiptOutputSchema),
+  receipts: z.array(StageEvidenceReceiptSchema),
+  observations: z.array(EvidenceObservationSchema),
+  verdict: z.enum(["pass", "fail"]),
+  unmetRequirements: z.array(UnmetEvidenceRequirementSchema),
+  replayDigest: Sha256HexSchema,
+});
+export type StageEvidenceManifest = z.infer<typeof StageEvidenceManifestSchema>;
+
+function isUnsafeBlueprintOutputPath(value: string): boolean {
+  if (value.length === 0 || value.includes("\0")) return true;
+  if (value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(value)) {
+    return true;
+  }
+  return value.split(/[\\/]/).some((segment) => segment === "..");
+}
 
 export const BlueprintCheckSchema = z.strictObject({
   id: StageIdSchema,
@@ -55,7 +221,9 @@ const WorkStageBaseFields = {
   ...BaseStageFields,
   maxRetries: z.number().int().min(0).max(20).optional(),
   skill: NonEmptyLine.optional(),
-  requiredOutputs: z.array(NonEmptyLine).min(1).optional(),
+  requiredOutputs: z.array(RequiredOutputSchema).min(1).optional(),
+  role: BlueprintStageRole.optional(),
+  paths: z.array(DeclaredScopePathSchema).min(1).optional(),
 };
 
 // `verify` stages are hard verification gates and MUST declare at least one
@@ -188,6 +356,21 @@ export const BlueprintSchema = BlueprintBaseSchema.superRefine((bp, ctx) => {
       seenStageIds.set(stage.id, i);
     }
 
+    if ("paths" in stage && stage.paths) {
+      for (let p = 0; p < stage.paths.length; p++) {
+        const entry = stage.paths[p];
+        if (entry === undefined) continue;
+        const pathError = validateDeclaredScopePath(entry);
+        if (pathError) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["stages", i, "paths", p],
+            message: pathError,
+          });
+        }
+      }
+    }
+
     if ("checks" in stage && stage.checks) {
       const seenChecks = new Set<string>();
       for (let c = 0; c < stage.checks.length; c++) {
@@ -201,6 +384,30 @@ export const BlueprintSchema = BlueprintBaseSchema.superRefine((bp, ctx) => {
           });
         } else {
           seenChecks.add(check.id);
+        }
+      }
+    }
+
+    if ("requiredOutputs" in stage && stage.requiredOutputs) {
+      const seenOutputIds = new Set<string>();
+      for (let o = 0; o < stage.requiredOutputs.length; o++) {
+        const output = stage.requiredOutputs[o];
+        if (!output || typeof output === "string") continue;
+        if (seenOutputIds.has(output.id)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["stages", i, "requiredOutputs", o, "id"],
+            message: `duplicate requiredOutput id "${output.id}" in stage "${stage.id}"`,
+          });
+        } else {
+          seenOutputIds.add(output.id);
+        }
+        if (output.path !== undefined && isUnsafeBlueprintOutputPath(output.path)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["stages", i, "requiredOutputs", o, "path"],
+            message: `requiredOutput "${output.id}" path must be relative to the project root without ".." traversal`,
+          });
         }
       }
     }
@@ -297,6 +504,7 @@ export const CheckRunResultSchema = z.strictObject({
   timedOut: z.boolean(),
   stdout: z.string(),
   stderr: z.string(),
+  revision: GitRevisionSchema.optional(),
 });
 export type CheckRunResult = z.infer<typeof CheckRunResultSchema>;
 
@@ -310,6 +518,22 @@ export const RecordedHumanApprovalSchema = z.strictObject({
 });
 export type RecordedHumanApproval = z.infer<typeof RecordedHumanApprovalSchema>;
 
+// The process that owns a running attempt. Written under the state lock before
+// any check launches, so a second runner sees it and reports the owner instead
+// of executing the check again.
+export const AttemptClaimSchema = z.strictObject({
+  id: z.string().regex(/^[A-Za-z0-9-]{8,64}$/),
+  owner: z.strictObject({
+    pid: z.number().int().min(1),
+    host: NonEmptyLine,
+  }),
+  revision: NonEmptyLine.nullable(),
+  claimedAt: NonEmptyLine,
+  // The check process the owner launched last. It can outlive the owner.
+  checkPid: z.number().int().min(1).optional(),
+});
+export type AttemptClaim = z.infer<typeof AttemptClaimSchema>;
+
 export const StageStateSchema = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("pending"),
@@ -318,6 +542,8 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     status: z.literal("running"),
     attempt: z.number().int().min(1),
     startedAt: NonEmptyLine,
+    // Absent when a person started the stage with `start`.
+    claim: AttemptClaimSchema.optional(),
   }),
   z.strictObject({
     status: z.literal("retry_waiting"),
@@ -359,6 +585,8 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     completedAt: NonEmptyLine,
     checkResults: z.array(CheckRunResultSchema),
     note: NonEmptyText.optional(),
+    revision: GitRevisionSchema.optional(),
+    evidence: StageEvidenceManifestSchema.optional(),
   }),
 ]);
 export type StageState = z.infer<typeof StageStateSchema>;

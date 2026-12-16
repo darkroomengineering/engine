@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -22,6 +23,15 @@ import { createConnection } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withStateLock } from "../lib/hook-runtime.ts";
+import {
+  claimWriterScope,
+  releaseWriterScope,
+  renewWriterScope,
+  restoreWriterScopeExpiry,
+  type ScopeClaim,
+  verifyScopeOwnership,
+} from "../lib/writer-scope.ts";
+import { BlueprintStageRole } from "../schemas/blueprint.ts";
 
 const TTL_MS = 15 * 60_000;
 const GRACE_MS = 60_000;
@@ -30,9 +40,9 @@ const SOCKET_LIMIT = 103;
 const LOG_LIMIT = 1024 * 1024;
 const ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
 const OWNER = /^[a-z\d][a-z\d_.:@/-]{0,127}$/i;
-const USAGE = `Usage: process-lease start <owner> [--id <uuid>] [--ttl-ms <ms>] [--grace-ms <ms>] [--apply] -- <command> [args...]
-       process-lease claim <id> <owner> [--ttl-ms <ms>]
-       process-lease release <id> <owner>
+const USAGE = `Usage: process-lease start <owner> [--id <uuid>] [--ttl-ms <ms>] [--grace-ms <ms>] [--apply] [--role <writer|read-only>] [--path <path> ...] [--scopes <path>] -- <command> [args...]
+       process-lease claim <id> <owner> [--ttl-ms <ms>] [--role <writer|read-only>] [--path <path> ...] [--scopes <path>] [--scope-token <token>]
+       process-lease release <id> <owner> [--scopes <path>] [--scope-token <token>]
        process-lease status <id>
        process-lease keep <id>
        process-lease unkeep <id>
@@ -98,6 +108,9 @@ interface Start {
   ttlMs: number;
   graceMs: number;
   apply: boolean;
+  role?: BlueprintStageRole;
+  paths?: string[];
+  scopesPath?: string;
   command: string;
   args: string[];
 }
@@ -224,6 +237,18 @@ async function reclaimStartupFiles(endpoint: string, logPath: string): Promise<v
   }
 }
 
+function roleArg(value: string | undefined): BlueprintStageRole {
+  const parsed = BlueprintStageRole.safeParse(value);
+  if (!parsed.success) throw new Error('Role must be "writer" or "read-only"');
+  return parsed.data;
+}
+
+function nonEmptyArg(value: string | undefined, flagName: string): string {
+  if (!value || value.trim().length === 0)
+    throw new Error(`${flagName} requires a non-empty value`);
+  return value;
+}
+
 function startOptions(argv: string[]): Start {
   const divider = argv.indexOf("--");
   const command = argv[divider + 1];
@@ -233,6 +258,9 @@ function startOptions(argv: string[]): Start {
   let ttlMs = TTL_MS;
   let graceMs = GRACE_MS;
   let apply = false;
+  let role: BlueprintStageRole | undefined;
+  let scopesPath: string | undefined;
+  const paths: string[] = [];
   const flags = argv.slice(1, divider);
   for (let index = 0; index < flags.length; index++) {
     switch (flags[index]) {
@@ -251,11 +279,31 @@ function startOptions(argv: string[]): Start {
       case "--apply":
         apply = true;
         break;
+      case "--role":
+        role = roleArg(flags[++index]);
+        break;
+      case "--path":
+        paths.push(nonEmptyArg(flags[++index], "--path"));
+        break;
+      case "--scopes":
+        scopesPath = nonEmptyArg(flags[++index], "--scopes");
+        break;
       default:
         throw new Error(`Unexpected start option ${flags[index]}`);
     }
   }
-  return { id, owner, ttlMs, graceMs, apply, command, args: argv.slice(divider + 2) };
+  return {
+    id,
+    owner,
+    ttlMs,
+    graceMs,
+    apply,
+    ...(role ? { role } : {}),
+    ...(paths.length > 0 ? { paths } : {}),
+    ...(scopesPath ? { scopesPath } : {}),
+    command,
+    args: argv.slice(divider + 2),
+  };
 }
 
 function parseControl(value: unknown): Control {
@@ -591,6 +639,48 @@ function recordLaunch(directory: string, status: Status): void {
   }
 }
 
+interface LeaseScopeBinding {
+  readonly claim: ScopeClaim;
+  readonly storePath: string;
+  readonly releasing?: boolean;
+}
+
+function scopeBindingsFile(directory: string, id: string): string {
+  if (!ID.test(id)) throw new Error("Invalid lease ID");
+  return join(directory, `${id}.scopes.json`);
+}
+
+function readScopeBindings(directory: string, id: string): Record<string, LeaseScopeBinding> {
+  const dict = Object.create(null) as Record<string, LeaseScopeBinding>;
+  try {
+    const parsed = JSON.parse(readFileSync(scopeBindingsFile(directory, id), "utf8"));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed as Record<string, LeaseScopeBinding>)) {
+        dict[key] = value;
+      }
+    }
+    return dict;
+  } catch (error) {
+    if (!hasCode(error, "ENOENT")) throw error;
+    return dict;
+  }
+}
+
+function writeScopeBindings(
+  directory: string,
+  id: string,
+  bindings: Record<string, LeaseScopeBinding>,
+): void {
+  const filePath = scopeBindingsFile(directory, id);
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(bindings), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, filePath);
+  } finally {
+    removeOwnFile(tmp);
+  }
+}
+
 function launchReceipt(directory: string, id: string): string | undefined {
   try {
     return readFileSync(join(directory, `${id}.started.json`), "utf8");
@@ -602,75 +692,144 @@ function launchReceipt(directory: string, id: string): string | undefined {
 async function start(directory: string, argv: string[]): Promise<unknown> {
   const options = startOptions(argv);
   const id = options.id ?? randomUUID();
-  const prior = launchReceipt(directory, id);
-  if (prior !== undefined) return JSON.parse(prior);
+  const wantsScope =
+    options.role !== undefined ||
+    (options.paths !== undefined && options.paths.length > 0) ||
+    options.scopesPath !== undefined;
 
-  const logPath = logFile(directory, id);
-  const diagnostic = `Process lease ID: ${id}\n`;
-  if (!options.id) writeSync(2, diagnostic);
-  try {
-    const worker = spawn(
-      process.execPath,
-      ["--no-env-file", fileURLToPath(import.meta.url), "_supervise", id, ...argv],
-      {
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-      },
-    );
-    worker.unref();
-    return await new Promise<Status>((resolve, reject) => {
-      let launch: Launch = { kind: "starting", id };
-      function fail(error: unknown): void {
-        clearTimeout(timer);
-        launch = transitionLaunch(launch, { kind: "abandoned" });
-        if (worker.connected) worker.disconnect();
-        reject(error);
+  const launch = async (): Promise<unknown> => {
+    const prior = launchReceipt(directory, id);
+    if (prior !== undefined) {
+      const parsed = JSON.parse(prior);
+      const savedBinding = readScopeBindings(directory, id)[options.owner];
+      return savedBinding ? { ...parsed, scopeClaim: savedBinding.claim } : parsed;
+    }
+
+    let acquiredBinding: LeaseScopeBinding | undefined;
+    if (wantsScope) {
+      const resolvedScopesPath = options.scopesPath
+        ? resolve(process.cwd(), options.scopesPath)
+        : undefined;
+      const scopeResult = await claimWriterScope({
+        repoRoot: process.cwd(),
+        storePath: resolvedScopesPath,
+        owner: options.owner,
+        role: options.role,
+        paths: options.paths,
+        ttlMs: options.ttlMs,
+      });
+      if (!scopeResult.ok) {
+        throw new Error(`${scopeResult.code}: ${scopeResult.message}`);
       }
-      const timer = setTimeout(() => {
-        fail(new Error(`Supervisor did not start. See ${logPath}`));
-      }, 5000);
-      worker.on("message", (value: StartupReply) => {
-        if (value.kind === "prepared") {
-          launch = transitionLaunch(launch, { kind: "prepared", status: value.status });
-          if (launch.kind !== "prepared") return;
-          if (options.id) {
-            try {
-              writeSync(2, diagnostic);
-            } catch {
-              // The caller already has the recovery ID.
-            }
-          }
-          try {
-            worker.send("commit", (error) => {
-              if (error) fail(error);
-            });
-          } catch (error) {
-            fail(error);
-          }
-          return;
+      acquiredBinding = { claim: scopeResult.claim, storePath: scopeResult.storePath };
+    }
+
+    const logPath = logFile(directory, id);
+    const diagnostic = `Process lease ID: ${id}\n`;
+    if (!options.id) writeSync(2, diagnostic);
+    try {
+      if (acquiredBinding) {
+        const current = readScopeBindings(directory, id);
+        current[options.owner] = acquiredBinding;
+        writeScopeBindings(directory, id, current);
+      }
+      const worker = spawn(
+        process.execPath,
+        ["--no-env-file", fileURLToPath(import.meta.url), "_supervise", id, ...argv],
+        {
+          detached: true,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+        },
+      );
+      worker.unref();
+      const status = await new Promise<Status>((resolve, reject) => {
+        let launchState: Launch = { kind: "starting", id };
+        function fail(error: unknown): void {
+          clearTimeout(timer);
+          launchState = transitionLaunch(launchState, { kind: "abandoned" });
+          if (worker.connected) worker.disconnect();
+          reject(error);
         }
-        clearTimeout(timer);
-        if (value.kind === "committed") {
-          launch = transitionLaunch(launch, value);
-          if (launch.kind === "committed") {
-            resolve(launch.status);
+        const timer = setTimeout(() => {
+          fail(new Error(`Supervisor did not start. See ${logPath}`));
+        }, 5000);
+        worker.on("message", (value: StartupReply) => {
+          if (value.kind === "prepared") {
+            launchState = transitionLaunch(launchState, {
+              kind: "prepared",
+              status: value.status,
+            });
+            if (launchState.kind !== "prepared") return;
+            if (options.id) {
+              try {
+                writeSync(2, diagnostic);
+              } catch {
+                // The caller already has the recovery ID.
+              }
+            }
+            try {
+              worker.send("commit", (error) => {
+                if (error) fail(error);
+              });
+            } catch (error) {
+              fail(error);
+            }
             return;
           }
-        }
-        fail(new Error(value.kind === "error" ? value.error : "Unexpected startup response"));
+          clearTimeout(timer);
+          if (value.kind === "committed") {
+            launchState = transitionLaunch(launchState, value);
+            if (launchState.kind === "committed") {
+              resolve(launchState.status);
+              return;
+            }
+          }
+          fail(new Error(value.kind === "error" ? value.error : "Unexpected startup response"));
+        });
+        worker.once("error", fail);
+        worker.once("disconnect", () => {
+          if (launchState.kind !== "committed") {
+            fail(new Error(`Supervisor exited before reporting readiness. See ${logPath}`));
+          }
+        });
       });
-      worker.once("error", fail);
-      worker.once("disconnect", () => {
-        if (launch.kind !== "committed") {
-          fail(new Error(`Supervisor exited before reporting readiness. See ${logPath}`));
+      return acquiredBinding ? { ...status, scopeClaim: acquiredBinding.claim } : status;
+    } catch (error) {
+      const committed = launchReceipt(directory, id);
+      if (committed !== undefined) {
+        const parsed = JSON.parse(committed);
+        const savedBinding = readScopeBindings(directory, id)[options.owner] ?? acquiredBinding;
+        return savedBinding ? { ...parsed, scopeClaim: savedBinding.claim } : parsed;
+      }
+      if (acquiredBinding) {
+        try {
+          const current = readScopeBindings(directory, id);
+          if (current[options.owner]?.claim.claimToken === acquiredBinding.claim.claimToken) {
+            delete current[options.owner];
+            writeScopeBindings(directory, id, current);
+          }
+        } catch (cleanupError) {
+          console.error(`Failed to clean up scope binding for ${id}: ${errMessage(cleanupError)}`);
+        } finally {
+          await releaseWriterScope({
+            repoRoot: process.cwd(),
+            storePath: acquiredBinding.storePath,
+            owner: options.owner,
+            claimToken: acquiredBinding.claim.claimToken,
+          }).catch((cleanupError) => {
+            console.error(`Failed to release scope claim for ${id}: ${errMessage(cleanupError)}`);
+          });
         }
-      });
-    });
-  } catch (error) {
-    const committed = launchReceipt(directory, id);
-    if (committed !== undefined) return JSON.parse(committed);
-    throw error;
+      }
+      throw error;
+    }
+  };
+
+  // Serialize scoped startup by lease ID from receipt check through launch and rollback.
+  if (wantsScope || options.id) {
+    return withStateLock(`${id}.scopes`, launch, directory);
   }
+  return launch();
 }
 
 function send(directory: string, id: string | undefined, control: Control): Promise<unknown> {
@@ -726,13 +885,97 @@ async function list(directory: string): Promise<unknown[]> {
   );
 }
 
+function parseClaimOptions(args: string[]): {
+  id: string;
+  owner: string;
+  ttlMs: number;
+  role?: BlueprintStageRole;
+  paths?: string[];
+  scopesPath?: string;
+  scopeToken?: string;
+} {
+  const [id, rawOwner, ...rest] = args;
+  if (!id || !rawOwner) {
+    throw new Error("claim requires a lease ID and owner, with optional --ttl-ms");
+  }
+  const owner = ownerName(rawOwner);
+  let ttlMs = TTL_MS;
+  let role: BlueprintStageRole | undefined;
+  let scopesPath: string | undefined;
+  let scopeToken: string | undefined;
+  const paths: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    switch (rest[i]) {
+      case "--ttl-ms":
+        ttlMs = durationArg(rest[++i], 1);
+        break;
+      case "--role":
+        role = roleArg(rest[++i]);
+        break;
+      case "--path":
+        paths.push(nonEmptyArg(rest[++i], "--path"));
+        break;
+      case "--scopes":
+        scopesPath = nonEmptyArg(rest[++i], "--scopes");
+        break;
+      case "--scope-token":
+        scopeToken = nonEmptyArg(rest[++i], "--scope-token");
+        break;
+      default:
+        throw new Error(`Unexpected claim option ${rest[i]}`);
+    }
+  }
+  return {
+    id,
+    owner,
+    ttlMs,
+    ...(role ? { role } : {}),
+    ...(paths.length > 0 ? { paths } : {}),
+    ...(scopesPath ? { scopesPath } : {}),
+    ...(scopeToken ? { scopeToken } : {}),
+  };
+}
+
+function parseReleaseOptions(args: string[]): {
+  id: string;
+  owner: string;
+  scopesPath?: string;
+  scopeToken?: string;
+} {
+  const [id, rawOwner, ...rest] = args;
+  if (!id || !rawOwner) {
+    throw new Error("release requires a lease ID and owner");
+  }
+  const owner = ownerName(rawOwner);
+  let scopesPath: string | undefined;
+  let scopeToken: string | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    switch (rest[i]) {
+      case "--scopes":
+        scopesPath = nonEmptyArg(rest[++i], "--scopes");
+        break;
+      case "--scope-token":
+        scopeToken = nonEmptyArg(rest[++i], "--scope-token");
+        break;
+      default:
+        throw new Error(`Unexpected release option ${rest[i]}`);
+    }
+  }
+  return {
+    id,
+    owner,
+    ...(scopesPath ? { scopesPath } : {}),
+    ...(scopeToken ? { scopeToken } : {}),
+  };
+}
+
 async function main([action, ...args]: string[]): Promise<void> {
   if (!action || action === "--help" || action === "-h") {
     console.log(USAGE);
     return;
   }
   const directory = registry();
-  const [id, owner, flag, amount] = args;
+  const [id] = args;
   let result: unknown;
   switch (action) {
     case "start":
@@ -753,20 +996,304 @@ async function main([action, ...args]: string[]): Promise<void> {
       if (args.length !== 1) throw new Error(`${action} requires a lease ID`);
       result = await send(directory, id, { action });
       break;
-    case "claim":
-      if (args.length !== 2 && (args.length !== 4 || flag !== "--ttl-ms")) {
-        throw new Error("claim requires a lease ID and owner, with optional --ttl-ms");
-      }
-      result = await send(directory, id, {
-        action,
-        owner: ownerName(owner),
-        ttlMs: amount === undefined ? TTL_MS : durationArg(amount, 1),
-      });
+    case "claim": {
+      const claimOpts = parseClaimOptions(args);
+      const wantsScope =
+        claimOpts.role !== undefined ||
+        (claimOpts.paths !== undefined && claimOpts.paths.length > 0) ||
+        claimOpts.scopesPath !== undefined ||
+        claimOpts.scopeToken !== undefined;
+      result = await withStateLock(
+        `${claimOpts.id}.scopes`,
+        async () => {
+          const bindings = readScopeBindings(directory, claimOpts.id);
+          let existingBinding = bindings[claimOpts.owner];
+          if (!wantsScope && !existingBinding) {
+            return send(directory, claimOpts.id, {
+              action,
+              owner: claimOpts.owner,
+              ttlMs: claimOpts.ttlMs,
+            });
+          }
+          if (existingBinding && !claimOpts.scopeToken) {
+            // Recover confirmed expired/pruned bindings under lock while rejecting active ones.
+            const checkExisting = await verifyScopeOwnership({
+              repoRoot: existingBinding.claim.worktreePath,
+              storePath: existingBinding.storePath,
+              owner: claimOpts.owner,
+              claimToken: existingBinding.claim.claimToken,
+              requireActive: true,
+            });
+            if (
+              !checkExisting.ok &&
+              (checkExisting.code === "CLAIM_EXPIRED" ||
+                checkExisting.code === "CLAIM_NOT_FOUND" ||
+                checkExisting.code === "OWNERSHIP_CHANGED")
+            ) {
+              delete bindings[claimOpts.owner];
+              writeScopeBindings(directory, claimOpts.id, bindings);
+              existingBinding = undefined;
+            } else {
+              throw new Error(
+                `SCOPE_TOKEN_REQUIRED: owner "${claimOpts.owner}" already holds a scope binding on process lease ${claimOpts.id}; pass --scope-token to renew it`,
+              );
+            }
+          }
+          let scopeBinding: LeaseScopeBinding | undefined;
+          let priorScopeBinding: LeaseScopeBinding | undefined;
+          let newlyClaimed = false;
+          if (claimOpts.scopeToken) {
+            if (!existingBinding || existingBinding.claim.claimToken !== claimOpts.scopeToken) {
+              throw new Error(
+                `SCOPE_LEASE_MISMATCH: scope token is not bound to process lease ${claimOpts.id} for "${claimOpts.owner}"`,
+              );
+            }
+            const liveStatus = (await send(directory, claimOpts.id, {
+              action: "status",
+            })) as Status;
+            if (liveStatus.stopping) throw new Error("The lease is stopping");
+            const renewed = await renewWriterScope({
+              repoRoot: existingBinding.claim.worktreePath,
+              storePath: existingBinding.storePath,
+              owner: claimOpts.owner,
+              claimToken: claimOpts.scopeToken,
+              ttlMs: claimOpts.ttlMs,
+            });
+            if (!renewed.ok) throw new Error(`${renewed.code}: ${renewed.message}`);
+            // Capture the pre-renewal timestamps from the scope store (not the possibly stale
+            // process-lease cache) so rollback never undoes an earlier standalone scope renewal.
+            priorScopeBinding = {
+              claim: renewed.previousClaim ?? existingBinding.claim,
+              storePath: renewed.storePath,
+            };
+            scopeBinding = { claim: renewed.claim, storePath: renewed.storePath };
+            try {
+              bindings[claimOpts.owner] = scopeBinding;
+              writeScopeBindings(directory, claimOpts.id, bindings);
+            } catch (error) {
+              const rollback = await restoreWriterScopeExpiry({
+                repoRoot: scopeBinding.claim.worktreePath,
+                storePath: scopeBinding.storePath,
+                owner: claimOpts.owner,
+                claimToken: scopeBinding.claim.claimToken,
+                fencingToken: scopeBinding.claim.fencingToken,
+                expiresAt: priorScopeBinding.claim.expiresAt,
+                updatedAt: priorScopeBinding.claim.updatedAt,
+                expectedUpdatedAt: scopeBinding.claim.updatedAt,
+                expectedExpiresAt: scopeBinding.claim.expiresAt,
+              }).catch((rollbackError) => ({
+                ok: false as const,
+                code: "STORE_UNAVAILABLE" as const,
+                message: errMessage(rollbackError),
+              }));
+              if (!rollback.ok) {
+                console.error(
+                  `Skipped scope renewal rollback for ${claimOpts.id}: ${rollback.code}: ${rollback.message}`,
+                );
+              }
+              throw error;
+            }
+          } else if (wantsScope) {
+            const liveStatus = (await send(directory, claimOpts.id, {
+              action: "status",
+            })) as Status;
+            if (liveStatus.stopping) throw new Error("The lease is stopping");
+            const launchCwd = liveStatus.cwd;
+            const resolvedScopesPath = claimOpts.scopesPath
+              ? resolve(process.cwd(), claimOpts.scopesPath)
+              : undefined;
+            const claimed = await claimWriterScope({
+              repoRoot: launchCwd,
+              worktreeDir: launchCwd,
+              storePath: resolvedScopesPath,
+              owner: claimOpts.owner,
+              role: claimOpts.role,
+              paths: claimOpts.paths,
+              ttlMs: claimOpts.ttlMs,
+            });
+            if (!claimed.ok) throw new Error(`${claimed.code}: ${claimed.message}`);
+            scopeBinding = { claim: claimed.claim, storePath: claimed.storePath };
+            newlyClaimed = true;
+            // Persist the binding BEFORE extending the supervisor lease so a binding write failure
+            // rolls back cleanly without extending the process lease.
+            try {
+              bindings[claimOpts.owner] = scopeBinding;
+              writeScopeBindings(directory, claimOpts.id, bindings);
+            } catch (error) {
+              await releaseWriterScope({
+                repoRoot: scopeBinding.claim.worktreePath,
+                storePath: scopeBinding.storePath,
+                owner: claimOpts.owner,
+                claimToken: scopeBinding.claim.claimToken,
+              }).catch(() => {});
+              throw error;
+            }
+          }
+          try {
+            const status = await send(directory, claimOpts.id, {
+              action,
+              owner: claimOpts.owner,
+              ttlMs: claimOpts.ttlMs,
+            });
+            return scopeBinding && typeof status === "object" && status !== null
+              ? { ...status, scopeClaim: scopeBinding.claim }
+              : status;
+          } catch (error) {
+            if (newlyClaimed && scopeBinding) {
+              try {
+                if (bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken) {
+                  delete bindings[claimOpts.owner];
+                  writeScopeBindings(directory, claimOpts.id, bindings);
+                }
+              } catch (cleanupError) {
+                console.error(
+                  `Failed to clean up scope binding for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                );
+              } finally {
+                await releaseWriterScope({
+                  repoRoot: scopeBinding.claim.worktreePath,
+                  storePath: scopeBinding.storePath,
+                  owner: claimOpts.owner,
+                  claimToken: scopeBinding.claim.claimToken,
+                }).catch((cleanupError) => {
+                  console.error(
+                    `Failed to release scope claim for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                  );
+                });
+              }
+            } else if (priorScopeBinding && scopeBinding) {
+              const rollback = await restoreWriterScopeExpiry({
+                repoRoot: scopeBinding.claim.worktreePath,
+                storePath: scopeBinding.storePath,
+                owner: claimOpts.owner,
+                claimToken: scopeBinding.claim.claimToken,
+                fencingToken: scopeBinding.claim.fencingToken,
+                expiresAt: priorScopeBinding.claim.expiresAt,
+                updatedAt: priorScopeBinding.claim.updatedAt,
+                expectedUpdatedAt: scopeBinding.claim.updatedAt,
+                expectedExpiresAt: scopeBinding.claim.expiresAt,
+              }).catch((cleanupError) => ({
+                ok: false as const,
+                code: "STORE_UNAVAILABLE" as const,
+                message: errMessage(cleanupError),
+              }));
+              if (rollback.ok) {
+                try {
+                  if (
+                    bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken
+                  ) {
+                    bindings[claimOpts.owner] = priorScopeBinding;
+                    writeScopeBindings(directory, claimOpts.id, bindings);
+                  }
+                } catch (cleanupError) {
+                  console.error(
+                    `Failed to restore scope binding for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                  );
+                }
+              } else {
+                console.error(
+                  `Skipped scope renewal rollback for ${claimOpts.id}: ${rollback.code}: ${rollback.message}`,
+                );
+              }
+            }
+            throw error;
+          }
+        },
+        directory,
+      );
       break;
-    case "release":
-      if (args.length !== 2) throw new Error("release requires a lease ID and owner");
-      result = await send(directory, id, { action, owner: ownerName(owner) });
+    }
+    case "release": {
+      const releaseOpts = parseReleaseOptions(args);
+      result = await withStateLock(
+        `${releaseOpts.id}.scopes`,
+        async () => {
+          const bindings = readScopeBindings(directory, releaseOpts.id);
+          const existingBinding = bindings[releaseOpts.owner];
+          if (releaseOpts.scopeToken === undefined && !existingBinding) {
+            return send(directory, releaseOpts.id, {
+              action,
+              owner: releaseOpts.owner,
+            });
+          }
+          if (existingBinding && releaseOpts.scopeToken === undefined) {
+            throw new Error(
+              `SCOPE_TOKEN_REQUIRED: owner "${releaseOpts.owner}" holds a scope binding on process lease ${releaseOpts.id}; pass --scope-token to release it`,
+            );
+          }
+          const resolvedStorePath = existingBinding?.storePath ?? releaseOpts.scopesPath;
+          const scopeRepoRoot = existingBinding?.claim.worktreePath ?? process.cwd();
+          const resumingRelease = existingBinding?.releasing === true;
+          if (releaseOpts.scopeToken !== undefined) {
+            if (!existingBinding || existingBinding.claim.claimToken !== releaseOpts.scopeToken) {
+              throw new Error(
+                `SCOPE_LEASE_MISMATCH: scope token is not bound to process lease ${releaseOpts.id} for "${releaseOpts.owner}"`,
+              );
+            }
+            if (!resumingRelease) {
+              const verified = await verifyScopeOwnership({
+                repoRoot: scopeRepoRoot,
+                storePath: resolvedStorePath,
+                owner: releaseOpts.owner,
+                claimToken: releaseOpts.scopeToken,
+                requireActive: false,
+              });
+              if (!verified.ok) throw new Error(`${verified.code}: ${verified.message}`);
+              bindings[releaseOpts.owner] = { ...existingBinding, releasing: true };
+              writeScopeBindings(directory, releaseOpts.id, bindings);
+            }
+          }
+          let status: unknown;
+          try {
+            status = await send(directory, releaseOpts.id, {
+              action,
+              owner: releaseOpts.owner,
+            });
+          } catch (error) {
+            if (!resumingRelease && existingBinding && releaseOpts.scopeToken !== undefined) {
+              try {
+                if (bindings[releaseOpts.owner]?.claim.claimToken === releaseOpts.scopeToken) {
+                  bindings[releaseOpts.owner] = existingBinding;
+                  writeScopeBindings(directory, releaseOpts.id, bindings);
+                }
+              } catch (cleanupError) {
+                console.error(
+                  `Failed to revert release marker for ${releaseOpts.id}: ${errMessage(cleanupError)}`,
+                );
+              }
+            }
+            throw error;
+          }
+          let releasedScope: ScopeClaim | undefined;
+          if (releaseOpts.scopeToken !== undefined) {
+            const released = await releaseWriterScope({
+              repoRoot: scopeRepoRoot,
+              storePath: resolvedStorePath,
+              owner: releaseOpts.owner,
+              claimToken: releaseOpts.scopeToken,
+            });
+            if (!released.ok) {
+              if (resumingRelease && released.code === "CLAIM_NOT_FOUND") {
+                releasedScope = existingBinding?.claim;
+              } else {
+                throw new Error(`${released.code}: ${released.message}`);
+              }
+            } else {
+              releasedScope = released.released;
+            }
+            if (bindings[releaseOpts.owner]?.claim.claimToken === releaseOpts.scopeToken) {
+              delete bindings[releaseOpts.owner];
+              writeScopeBindings(directory, releaseOpts.id, bindings);
+            }
+          }
+          return releasedScope && typeof status === "object" && status !== null
+            ? { ...status, releasedScope }
+            : status;
+        },
+        directory,
+      );
       break;
+    }
     default:
       throw new Error(`Unknown process-lease command ${action}`);
   }
