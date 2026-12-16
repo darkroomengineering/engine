@@ -681,8 +681,28 @@ Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
 const file = ${JSON.stringify(stateFile)};
 const FAST = ${JSON.stringify(FAST_JEV_PLUGIN_ID)};
 const killAt = ${JSON.stringify(killAt)};
+const PINNED = ${JSON.stringify(UPSTREAM_PINNED_SHA)};
+// A verified Engine marketplace, so the cc-settings update and installs run.
+const marketplaces = JSON.stringify([
+  { name: "cc-settings", repo: "darkroomengineering/engine", installLocation: "/fake/cc-settings" },
+  { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
+]);
+const gitReply = (args) =>
+  args.includes("--is-inside-work-tree") ? "true\\n"
+  : args.includes("get-url") ? "https://github.com/darkroomengineering/engine.git\\n"
+  : args.includes("HEAD") ? PINNED + "\\n"
+  : "";
 let n = 0;
-Bun.spawn = ([, ...args]) => {
+Bun.spawn = ([bin, ...args]) => {
+  if (bin === "git") {
+    return {
+      exitCode: 0,
+      exited: Promise.resolve(0),
+      kill() {},
+      stdout: new Blob([gitReply(args)]).stream(),
+      stderr: new Blob().stream(),
+    };
+  }
   const st = JSON.parse(readFileSync(file, "utf8"));
   n++;
   st.commands.push(args.join(" "));
@@ -691,7 +711,7 @@ Bun.spawn = ([, ...args]) => {
   const [, verb, id] = args;
   const scope = args.includes("--scope") ? args[args.indexOf("--scope") + 1] : "user";
   if (verb === "list") out = "[]";
-  else if (verb === "marketplace") out = args[2] === "list" ? "[]" : "";
+  else if (verb === "marketplace") out = args[2] === "list" ? marketplaces : "";
   if (verb === "list" && args[0] === "plugin")
     out = JSON.stringify(st.installed.map((p) => ({ id: p, enabled: st.user[p] === true })));
   if (verb === "install" || verb === "enable") {
@@ -755,6 +775,11 @@ await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
       expect(full.violations).toEqual([]);
       // Setup touches only user scope; a project's own choice is never written.
       expect(full.commands.filter((c) => /--scope (project|local)/.test(c))).toEqual([]);
+      // The Engine marketplace verified, so the interruptions below also land
+      // inside its refresh and plugin installs.
+      expect(full.commands).toContain("plugin marketplace update cc-settings");
+      expect(full.commands).toContain("plugin install compaction-trigger@cc-settings");
+      expect(full.commands).toContain("plugin install drift-fuse@cc-settings");
       if (s.installed) expect(full.user[FAST_JEV_PLUGIN_ID]).toBe(false);
       else expect(full.user[FAST_JEV_PLUGIN_ID]).toBeUndefined();
       // Kill setup inside each command in turn.
