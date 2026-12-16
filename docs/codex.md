@@ -211,7 +211,7 @@ bun --no-env-file --config="$DR_REVIEW_RUNTIME/bunfig.toml" \
 ```
 
 Both operations are read-only and require network access to the selected model provider.
-An identical review requested from another worktree reuses the first result; `--fresh` runs a new one.
+In a repository opted in with `git config darkroom.reviewReuse public`, an identical review requested from another worktree reuses the first result; `--fresh` runs a new one. Without the opt-in nothing is stored.
 For an explicit Claude pass, add `--provider claude`. See the
 [bridge guide](./codex-bridge.md#independent-advice-and-review) for routes and availability.
 
