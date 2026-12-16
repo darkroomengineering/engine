@@ -295,6 +295,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
       removed: [],
     },
   },
+  {
+    version: 83,
+    full: { added: ["src/lib/blueprint-evidence.ts"], removed: [] },
+    light: { added: ["src/lib/blueprint-evidence.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -419,4 +424,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     added: ["src/lib/run-ledger.ts", "src/schemas/run-ledger.ts", "src/scripts/run-ledger.ts"],
     removed: [],
   },
+  { version: 67, added: ["src/lib/blueprint-evidence.ts"], removed: [] },
 ];
