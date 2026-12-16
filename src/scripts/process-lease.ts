@@ -675,50 +675,6 @@ function writeScopeBindings(
   }
 }
 
-async function bindLeaseScope(
-  directory: string,
-  id: string,
-  owner: string,
-  binding: LeaseScopeBinding,
-): Promise<void> {
-  await withStateLock(
-    `${id}.scopes`,
-    async () => {
-      const current = readScopeBindings(directory, id);
-      current[owner] = binding;
-      writeScopeBindings(directory, id, current);
-    },
-    directory,
-  );
-}
-
-async function unbindLeaseScope(
-  directory: string,
-  id: string,
-  owner: string,
-  claimToken: string,
-): Promise<void> {
-  await withStateLock(
-    `${id}.scopes`,
-    async () => {
-      const current = readScopeBindings(directory, id);
-      if (current[owner]?.claim.claimToken === claimToken) {
-        delete current[owner];
-        writeScopeBindings(directory, id, current);
-      }
-    },
-    directory,
-  );
-}
-
-function getBoundScope(
-  directory: string,
-  id: string,
-  owner: string,
-): LeaseScopeBinding | undefined {
-  return readScopeBindings(directory, id)[owner];
-}
-
 function launchReceipt(directory: string, id: string): string | undefined {
   try {
     return readFileSync(join(directory, `${id}.started.json`), "utf8");
@@ -730,120 +686,134 @@ function launchReceipt(directory: string, id: string): string | undefined {
 async function start(directory: string, argv: string[]): Promise<unknown> {
   const options = startOptions(argv);
   const id = options.id ?? randomUUID();
-  const prior = launchReceipt(directory, id);
-  if (prior !== undefined) {
-    const parsed = JSON.parse(prior);
-    const savedBinding = readScopeBindings(directory, id)[options.owner];
-    return savedBinding ? { ...parsed, scopeClaim: savedBinding.claim } : parsed;
-  }
-
   const wantsScope =
     options.role !== undefined ||
     (options.paths !== undefined && options.paths.length > 0) ||
     options.scopesPath !== undefined;
-  let acquiredBinding: LeaseScopeBinding | undefined;
-  if (wantsScope) {
-    const scopeResult = await claimWriterScope({
-      repoRoot: process.cwd(),
-      storePath: options.scopesPath,
-      owner: options.owner,
-      role: options.role,
-      paths: options.paths,
-      ttlMs: options.ttlMs,
-    });
-    if (!scopeResult.ok) {
-      throw new Error(`${scopeResult.code}: ${scopeResult.message}`);
-    }
-    acquiredBinding = { claim: scopeResult.claim, storePath: scopeResult.storePath };
-  }
 
-  const logPath = logFile(directory, id);
-  const diagnostic = `Process lease ID: ${id}\n`;
-  if (!options.id) writeSync(2, diagnostic);
-  try {
-    if (acquiredBinding) {
-      // Persist the lease-to-scope binding inside the rollback block BEFORE the supervisor
-      // commits its launch receipt so any binding failure releases the acquired scope cleanly.
-      await bindLeaseScope(directory, id, options.owner, acquiredBinding);
-    }
-    const worker = spawn(
-      process.execPath,
-      ["--no-env-file", fileURLToPath(import.meta.url), "_supervise", id, ...argv],
-      {
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-      },
-    );
-    worker.unref();
-    const status = await new Promise<Status>((resolve, reject) => {
-      let launch: Launch = { kind: "starting", id };
-      function fail(error: unknown): void {
-        clearTimeout(timer);
-        launch = transitionLaunch(launch, { kind: "abandoned" });
-        if (worker.connected) worker.disconnect();
-        reject(error);
-      }
-      const timer = setTimeout(() => {
-        fail(new Error(`Supervisor did not start. See ${logPath}`));
-      }, 5000);
-      worker.on("message", (value: StartupReply) => {
-        if (value.kind === "prepared") {
-          launch = transitionLaunch(launch, { kind: "prepared", status: value.status });
-          if (launch.kind !== "prepared") return;
-          if (options.id) {
-            try {
-              writeSync(2, diagnostic);
-            } catch {
-              // The caller already has the recovery ID.
-            }
-          }
-          try {
-            worker.send("commit", (error) => {
-              if (error) fail(error);
-            });
-          } catch (error) {
-            fail(error);
-          }
-          return;
-        }
-        clearTimeout(timer);
-        if (value.kind === "committed") {
-          launch = transitionLaunch(launch, value);
-          if (launch.kind === "committed") {
-            resolve(launch.status);
-            return;
-          }
-        }
-        fail(new Error(value.kind === "error" ? value.error : "Unexpected startup response"));
-      });
-      worker.once("error", fail);
-      worker.once("disconnect", () => {
-        if (launch.kind !== "committed") {
-          fail(new Error(`Supervisor exited before reporting readiness. See ${logPath}`));
-        }
-      });
-    });
-    return acquiredBinding ? { ...status, scopeClaim: acquiredBinding.claim } : status;
-  } catch (error) {
-    const committed = launchReceipt(directory, id);
-    if (committed !== undefined) {
-      const parsed = JSON.parse(committed);
-      const savedBinding = readScopeBindings(directory, id)[options.owner] ?? acquiredBinding;
+  const launch = async (): Promise<unknown> => {
+    const prior = launchReceipt(directory, id);
+    if (prior !== undefined) {
+      const parsed = JSON.parse(prior);
+      const savedBinding = readScopeBindings(directory, id)[options.owner];
       return savedBinding ? { ...parsed, scopeClaim: savedBinding.claim } : parsed;
     }
-    if (acquiredBinding) {
-      await unbindLeaseScope(directory, id, options.owner, acquiredBinding.claim.claimToken).catch(
-        () => {},
-      );
-      await releaseWriterScope({
+
+    let acquiredBinding: LeaseScopeBinding | undefined;
+    if (wantsScope) {
+      const scopeResult = await claimWriterScope({
         repoRoot: process.cwd(),
-        storePath: acquiredBinding.storePath,
+        storePath: options.scopesPath,
         owner: options.owner,
-        claimToken: acquiredBinding.claim.claimToken,
-      }).catch(() => {});
+        role: options.role,
+        paths: options.paths,
+        ttlMs: options.ttlMs,
+      });
+      if (!scopeResult.ok) {
+        throw new Error(`${scopeResult.code}: ${scopeResult.message}`);
+      }
+      acquiredBinding = { claim: scopeResult.claim, storePath: scopeResult.storePath };
     }
-    throw error;
+
+    const logPath = logFile(directory, id);
+    const diagnostic = `Process lease ID: ${id}\n`;
+    if (!options.id) writeSync(2, diagnostic);
+    try {
+      if (acquiredBinding) {
+        const current = readScopeBindings(directory, id);
+        current[options.owner] = acquiredBinding;
+        writeScopeBindings(directory, id, current);
+      }
+      const worker = spawn(
+        process.execPath,
+        ["--no-env-file", fileURLToPath(import.meta.url), "_supervise", id, ...argv],
+        {
+          detached: true,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+        },
+      );
+      worker.unref();
+      const status = await new Promise<Status>((resolve, reject) => {
+        let launchState: Launch = { kind: "starting", id };
+        function fail(error: unknown): void {
+          clearTimeout(timer);
+          launchState = transitionLaunch(launchState, { kind: "abandoned" });
+          if (worker.connected) worker.disconnect();
+          reject(error);
+        }
+        const timer = setTimeout(() => {
+          fail(new Error(`Supervisor did not start. See ${logPath}`));
+        }, 5000);
+        worker.on("message", (value: StartupReply) => {
+          if (value.kind === "prepared") {
+            launchState = transitionLaunch(launchState, {
+              kind: "prepared",
+              status: value.status,
+            });
+            if (launchState.kind !== "prepared") return;
+            if (options.id) {
+              try {
+                writeSync(2, diagnostic);
+              } catch {
+                // The caller already has the recovery ID.
+              }
+            }
+            try {
+              worker.send("commit", (error) => {
+                if (error) fail(error);
+              });
+            } catch (error) {
+              fail(error);
+            }
+            return;
+          }
+          clearTimeout(timer);
+          if (value.kind === "committed") {
+            launchState = transitionLaunch(launchState, value);
+            if (launchState.kind === "committed") {
+              resolve(launchState.status);
+              return;
+            }
+          }
+          fail(new Error(value.kind === "error" ? value.error : "Unexpected startup response"));
+        });
+        worker.once("error", fail);
+        worker.once("disconnect", () => {
+          if (launchState.kind !== "committed") {
+            fail(new Error(`Supervisor exited before reporting readiness. See ${logPath}`));
+          }
+        });
+      });
+      return acquiredBinding ? { ...status, scopeClaim: acquiredBinding.claim } : status;
+    } catch (error) {
+      const committed = launchReceipt(directory, id);
+      if (committed !== undefined) {
+        const parsed = JSON.parse(committed);
+        const savedBinding = readScopeBindings(directory, id)[options.owner] ?? acquiredBinding;
+        return savedBinding ? { ...parsed, scopeClaim: savedBinding.claim } : parsed;
+      }
+      if (acquiredBinding) {
+        const current = readScopeBindings(directory, id);
+        if (current[options.owner]?.claim.claimToken === acquiredBinding.claim.claimToken) {
+          delete current[options.owner];
+          writeScopeBindings(directory, id, current);
+        }
+        await releaseWriterScope({
+          repoRoot: process.cwd(),
+          storePath: acquiredBinding.storePath,
+          owner: options.owner,
+          claimToken: acquiredBinding.claim.claimToken,
+        }).catch(() => {});
+      }
+      throw error;
+    }
+  };
+
+  // Serialize scoped startup by lease ID from receipt check through launch and rollback.
+  if (wantsScope || options.id) {
+    return withStateLock(`${id}.scopes`, launch, directory);
   }
+  return launch();
 }
 
 function send(directory: string, id: string | undefined, control: Control): Promise<unknown> {
@@ -1017,19 +987,18 @@ async function main([action, ...args]: string[]): Promise<void> {
         (claimOpts.paths !== undefined && claimOpts.paths.length > 0) ||
         claimOpts.scopesPath !== undefined ||
         claimOpts.scopeToken !== undefined;
-      if (!wantsScope && !getBoundScope(directory, claimOpts.id, claimOpts.owner)) {
-        result = await send(directory, claimOpts.id, {
-          action,
-          owner: claimOpts.owner,
-          ttlMs: claimOpts.ttlMs,
-        });
-        break;
-      }
       result = await withStateLock(
         `${claimOpts.id}.scopes`,
         async () => {
           const bindings = readScopeBindings(directory, claimOpts.id);
           let existingBinding = bindings[claimOpts.owner];
+          if (!wantsScope && !existingBinding) {
+            return send(directory, claimOpts.id, {
+              action,
+              owner: claimOpts.owner,
+              ttlMs: claimOpts.ttlMs,
+            });
+          }
           if (existingBinding && !claimOpts.scopeToken) {
             // Recover confirmed expired/pruned bindings under lock while rejecting active ones.
             const checkExisting = await verifyScopeOwnership({
@@ -1060,9 +1029,6 @@ async function main([action, ...args]: string[]): Promise<void> {
                 `SCOPE_LEASE_MISMATCH: scope token is not bound to process lease ${claimOpts.id} for "${claimOpts.owner}"`,
               );
             }
-            // Confirm the process supervisor is reachable and not stopping BEFORE renewing the scope,
-            // then atomically renew the scope under fencing BEFORE extending the process lease so a
-            // concurrent expiry/reassignment can never extend the process lease.
             const liveStatus = (await send(directory, claimOpts.id, {
               action: "status",
             })) as Status;
@@ -1078,7 +1044,7 @@ async function main([action, ...args]: string[]): Promise<void> {
             scopeBinding = { claim: renewed.claim, storePath: renewed.storePath };
             bindings[claimOpts.owner] = scopeBinding;
             writeScopeBindings(directory, claimOpts.id, bindings);
-          } else {
+          } else if (wantsScope) {
             const claimed = await claimWriterScope({
               repoRoot: process.cwd(),
               storePath: claimOpts.scopesPath,
@@ -1090,6 +1056,20 @@ async function main([action, ...args]: string[]): Promise<void> {
             if (!claimed.ok) throw new Error(`${claimed.code}: ${claimed.message}`);
             scopeBinding = { claim: claimed.claim, storePath: claimed.storePath };
             newlyClaimed = true;
+            // Persist the binding BEFORE extending the supervisor lease so a binding write failure
+            // rolls back cleanly without extending the process lease.
+            try {
+              bindings[claimOpts.owner] = scopeBinding;
+              writeScopeBindings(directory, claimOpts.id, bindings);
+            } catch (error) {
+              await releaseWriterScope({
+                repoRoot: process.cwd(),
+                storePath: scopeBinding.storePath,
+                owner: claimOpts.owner,
+                claimToken: scopeBinding.claim.claimToken,
+              }).catch(() => {});
+              throw error;
+            }
           }
           try {
             const status = await send(directory, claimOpts.id, {
@@ -1097,15 +1077,15 @@ async function main([action, ...args]: string[]): Promise<void> {
               owner: claimOpts.owner,
               ttlMs: claimOpts.ttlMs,
             });
-            if (newlyClaimed && scopeBinding) {
-              bindings[claimOpts.owner] = scopeBinding;
-              writeScopeBindings(directory, claimOpts.id, bindings);
-            }
             return scopeBinding && typeof status === "object" && status !== null
               ? { ...status, scopeClaim: scopeBinding.claim }
               : status;
           } catch (error) {
             if (newlyClaimed && scopeBinding) {
+              if (bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken) {
+                delete bindings[claimOpts.owner];
+                writeScopeBindings(directory, claimOpts.id, bindings);
+              }
               await releaseWriterScope({
                 repoRoot: process.cwd(),
                 storePath: scopeBinding.storePath,
@@ -1122,21 +1102,17 @@ async function main([action, ...args]: string[]): Promise<void> {
     }
     case "release": {
       const releaseOpts = parseReleaseOptions(args);
-      if (
-        releaseOpts.scopeToken === undefined &&
-        !getBoundScope(directory, releaseOpts.id, releaseOpts.owner)
-      ) {
-        result = await send(directory, releaseOpts.id, {
-          action,
-          owner: releaseOpts.owner,
-        });
-        break;
-      }
       result = await withStateLock(
         `${releaseOpts.id}.scopes`,
         async () => {
           const bindings = readScopeBindings(directory, releaseOpts.id);
           const existingBinding = bindings[releaseOpts.owner];
+          if (releaseOpts.scopeToken === undefined && !existingBinding) {
+            return send(directory, releaseOpts.id, {
+              action,
+              owner: releaseOpts.owner,
+            });
+          }
           if (existingBinding && releaseOpts.scopeToken === undefined) {
             throw new Error(
               `SCOPE_TOKEN_REQUIRED: owner "${releaseOpts.owner}" holds a scope binding on process lease ${releaseOpts.id}; pass --scope-token to release it`,

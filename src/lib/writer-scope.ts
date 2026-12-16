@@ -1250,6 +1250,14 @@ export async function reassignWriterScope(options: {
   }
 
   const worktreeDir = options.worktreeDir ?? options.repoRoot;
+  if (!options.claimId && (!options.paths || options.paths.length === 0)) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "reassign requires --claim-id <id> or at least one --path <path>",
+      preservedUncommittedWork: true,
+    };
+  }
   const ctx = await resolveRepoContext(worktreeDir);
   const storePath = await resolveStorePath(ctx, options.storePath);
   if (!storePath) {
