@@ -41,6 +41,7 @@ import {
   withStageUpdate,
 } from "./blueprints.ts";
 import { withStateLock } from "./hook-runtime.ts";
+import { posixCheckGone } from "./process-tree.ts";
 
 type RunningStage = Extract<StageState, { status: "running" }>;
 
@@ -407,6 +408,9 @@ function processExists(pid: number): boolean {
  */
 export function ownerActivity(claim: AttemptClaim): OwnerActivity {
   if (claim.owner.host !== hostname()) return "unverifiable";
+  if (claim.checkPid && process.platform !== "win32") {
+    return posixCheckGone(claim.checkPid, claim.owner.pid) ? "gone" : "alive";
+  }
   const pids = [claim.owner.pid, ...(claim.checkPid ? [claim.checkPid] : [])];
   return pids.some(processExists) ? "alive" : "gone";
 }

@@ -81,6 +81,84 @@ interface ProcessIdentity {
   created?: bigint;
 }
 
+type CheckGroupState = "alone" | "active" | "gone" | "unknown";
+
+// A shell may exit before its children, and a container's init may never reap
+// them. Only a live member of the original process group can still act.
+export function posixCheckState(
+  snapshot: string,
+  snapshotPid: number,
+  checkPid: number,
+  ownerPid?: number,
+): CheckGroupState {
+  let leader = false;
+  let observed = false;
+  for (const line of snapshot.trim().split("\n")) {
+    const row = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)$/);
+    if (!row) return "unknown";
+    const pid = Number(row[1]);
+    const group = Number(row[2]);
+    if (pid === snapshotPid) {
+      observed = true;
+      continue;
+    }
+    if (row[3]?.startsWith("Z")) continue;
+    if (pid === checkPid && group === checkPid) leader = true;
+    else if (pid === ownerPid || pid === checkPid || group === checkPid) return "active";
+  }
+  if (!observed) return "unknown";
+  return leader ? "alone" : "gone";
+}
+
+const CHECK_SNAPSHOT = ["/bin/ps", "-A", "-o", "pid=,pgid=,stat="];
+
+/** Recovery only observes recorded PIDs. A missing snapshot cannot clear a claim. */
+export function posixCheckGone(checkPid: number, ownerPid?: number): boolean {
+  try {
+    const ps = Bun.spawnSync(CHECK_SNAPSHOT, {
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: KILL_DRAIN_GRACE_MS,
+    });
+    return (
+      ps.success && posixCheckState(ps.stdout.toString(), ps.pid, checkPid, ownerPid) === "gone"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Runs only inside the detached check gate. Keep the timer live during ps. */
+export async function supervisePosixCheck(argv: string[], timeoutMs: number): Promise<number> {
+  const group = process.pid;
+  async function state() {
+    const ps = Bun.spawn(CHECK_SNAPSHOT, {
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: KILL_DRAIN_GRACE_MS,
+    });
+    const [snapshot, code] = await Promise.all([new Response(ps.stdout).text(), ps.exited]);
+    return code === 0 ? posixCheckState(snapshot, ps.pid, group) : "unknown";
+  }
+
+  // Never signal a group obtained from a claim, the caller, or a retired PID.
+  if (group <= 1 || (await state()) !== "alone") {
+    throw new Error("Cannot verify the check's isolated process group");
+  }
+  const stop = () => process.kill(-group, "SIGKILL");
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  const deadline = performance.now() + timeoutMs;
+  const timer = setTimeout(stop, timeoutMs);
+  const check = Bun.spawn(argv, { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+  const code = await check.exited;
+  if (check.signalCode) stop();
+  while ((await state()) !== "alone") await Bun.sleep(50);
+  if (performance.now() >= deadline) stop();
+  clearTimeout(timer);
+  return code;
+}
+
 export function descendantPids(root: number, snapshot: string): ProcessIdentity[] {
   const childrenOf = new Map<number, ProcessIdentity[]>();
   let rootCreated: bigint | undefined;

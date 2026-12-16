@@ -437,7 +437,11 @@ function checkScript(effect: "before-barrier" | "after-barrier"): string {
 }
 
 async function waitForFile(path: string): Promise<void> {
-  while (!existsSync(path)) await Bun.sleep(10);
+  const until = Date.now() + 10_000;
+  while (!existsSync(path)) {
+    if (Date.now() > until) throw new Error(`missing test fixture: ${path}`);
+    await Bun.sleep(10);
+  }
 }
 
 async function counterLines(dir: string): Promise<number> {
@@ -911,6 +915,119 @@ describe("the runtime check gate", () => {
       expect(await counterLines(dir)).toBe(0);
     });
   }, 30_000);
+});
+
+describe.skipIf(process.platform === "win32")("POSIX check lifetime", () => {
+  function pair(command: string, timeoutSeconds: number): Blueprint {
+    return BlueprintSchema.parse({
+      version: 1,
+      name: "lifetime",
+      description: "Two checks on the same claimed attempt",
+      stages: [
+        {
+          id: "verify",
+          kind: "verify",
+          checks: [
+            { id: "first", command, timeoutSeconds },
+            { id: "second", command: "echo next >> counter" },
+          ],
+        },
+      ],
+    });
+  }
+
+  test("an exited shell with an inherited pipe fails at the deadline before its child can act", async () => {
+    await withTempDir(async (dir) => {
+      const bp = pair("echo started; (sleep 2; echo late >> counter) & exit 0", 1);
+      const start = Date.now();
+      const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+      expect(results[0]?.stdout).toContain("started");
+      expect(results).toHaveLength(1);
+      expect(results[0]?.timedOut).toBe(true);
+      expect(results[0]?.exitCode).not.toBe(0);
+      expect(Date.now() - start).toBeLessThan(5000);
+      await Bun.sleep(Math.max(0, 2300 - (Date.now() - start)));
+      expect(await counterLines(dir)).toBe(0);
+    });
+  }, 10_000);
+
+  test("an interrupted check does not launch the next command", async () => {
+    await withTempDir(async (dir) => {
+      const bp = pair("kill -TERM $$", 3);
+      const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+      expect(results).toHaveLength(1);
+      expect(results[0]?.exitCode).not.toBe(0);
+      expect(results[0]?.timedOut).toBe(false);
+      expect(await counterLines(dir)).toBe(0);
+    });
+  }, 10_000);
+
+  test("a clean background child finishes before the next check runs once", async () => {
+    await withTempDir(async (dir) => {
+      const bp = pair("(sleep 0.3; echo first >> counter) >/dev/null 2>&1 & exit 0", 3);
+      const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+      expect(results.map((result) => result.exitCode)).toEqual([0, 0]);
+      expect(await readFile(join(dir, "counter"), "utf8")).toBe("first\nnext\n");
+    });
+  }, 10_000);
+
+  test("when the CLI dies the check stays claimed until background work reaches the limit", async () => {
+    await withTempDir(async (dir) => {
+      const path = join(dir, "lifetime.json");
+      const bp = pair(
+        "bun child.ts >/dev/null 2>&1 & while [ ! -f release ]; do sleep 0.05; done; echo done > exited; exit 0",
+        3,
+      );
+      await writeFile(path, JSON.stringify(bp));
+      await writeFile(
+        join(dir, "child.ts"),
+        [
+          'import { writeFileSync } from "node:fs";',
+          'writeFileSync("check.pid", String(process.pid));',
+          "await Bun.sleep(3800);",
+          'writeFileSync("counter", "late\\n");',
+        ].join("\n"),
+      );
+      const args = [
+        "--repo",
+        dir,
+        "--blueprint",
+        path,
+        "--state",
+        join(dir, "state.json"),
+        "--json",
+      ];
+      expect((await runCli(["init", ...args], dir)).exitCode).toBe(0);
+      const stage = [...args, "--stage", "verify"];
+      const runner = spawnCli(["run-checks", ...stage], dir);
+      try {
+        const claim = await runningClaim(dir);
+        const started = Date.now();
+        runner.proc.kill("SIGKILL");
+        await runner.result;
+        await writeFile(join(dir, "release"), "");
+        await waitForFile(join(dir, "exited"));
+        for (const operation of [["run-checks"], ["complete"], ["fail", "--error", "manual"]]) {
+          const held = await runCli([...operation, ...stage], dir);
+          expect(JSON.parse(held.stderr).code).toBe("STAGE_CLAIMED");
+        }
+        await Bun.sleep(Math.max(0, 4200 - (Date.now() - started)));
+        expect(ownerActivity(claim)).toBe("gone");
+        expect(await counterLines(dir)).toBe(0);
+        const abandoned = await runCli(["run-checks", ...stage], dir);
+        expect(JSON.parse(abandoned.stderr).code).toBe("ATTEMPT_ABANDONED");
+        expect(await counterLines(dir)).toBe(0);
+      } finally {
+        await writeFile(join(dir, "release"), "");
+      }
+    });
+  }, 15_000);
+
+  function firstStage(blueprint: Blueprint) {
+    const stage = blueprint.stages[0];
+    if (!stage) throw new Error("no stage");
+    return stage;
+  }
 });
 
 describe("check time limits", () => {

@@ -23,7 +23,13 @@ import {
 import { getCheckableRequiredOutputs, replayStageEvidence } from "./blueprint-evidence.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { isWindows, sha256 } from "./platform.ts";
-import { killProcessTree } from "./process-tree.ts";
+import {
+  collectText,
+  KILL_DRAIN_GRACE_MS,
+  killProcessTree,
+  posixCheckGone,
+  settlesWithin,
+} from "./process-tree.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
 export type BlueprintFormat = "json" | "yaml";
@@ -67,25 +73,20 @@ export const RESERVED_AUTOMATED_APPROVERS = new Set([
 ]);
 
 const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
-// The check shell waits for one line on stdin before it runs the command, so a
+// The detached gate waits for one line on stdin before running the command, so a
 // caller can register the pid first. If the caller dies, stdin closes and the
 // command never runs.
-const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
-// cmd has no exec, so on Windows a Bun gate holds the same line, then spawns
-// the check argv unchanged and owns its timeout. The gate's pid is the one
-// registered; it lives until the check exits. It starts detached: Bun puts
+// On POSIX the gate leads the group until its last live member exits.
+// On Windows the gate spawns the check argv unchanged. Bun puts
 // every other child in a job that Windows kills with the parent, while the
 // commands cmd starts leave that job, so a killed runner would take the gate
 // and leave the check running unregistered. Detached, the gate has no console,
 // so the console cmd gets is hidden. When its timeout kills the
 // check, it ends stderr with this marker so the caller can report it exactly.
-// Both time limits stop the whole tree: a shell that forks its command (cmd
-// always, dash on Linux) would otherwise leave the command running, acting
-// after the limit and holding the output pipes open.
 const RUNTIME_GATE_TIMEOUT_MARKER = "[engine] check killed at its time limit";
 const PROCESS_TREE_MODULE = join(import.meta.dir, "process-tree.ts");
 const RUNTIME_CHECK_GATE = `
-const [argvJson, timeoutMs, processTreeModule] = process.argv.slice(1);
+const [argvJson, timeoutMs, processTreeModule, mode] = process.argv.slice(1);
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
 let line = "";
@@ -94,7 +95,10 @@ while (!line.includes("\\n")) {
   if (done) process.exit(1);
   line += decoder.decode(value, { stream: true });
 }
-const { killProcessTree } = await import(processTreeModule);
+const { killProcessTree, supervisePosixCheck } = await import(processTreeModule);
+if (mode === "posix-group") {
+  process.exit(await supervisePosixCheck(JSON.parse(argvJson), Number(timeoutMs)));
+}
 const check = Bun.spawn(JSON.parse(argvJson), {
   windowsHide: true,
   stdin: "ignore",
@@ -1429,25 +1433,16 @@ export async function runStageChecks(
     const checkCwd = check.cwd ? resolve(baseCwd, check.cwd) : baseCwd;
     const timeoutSeconds = check.timeoutSeconds ?? defaultTimeout;
     const timeoutMs = timeoutSeconds * 1000;
-    const gated = isWindows()
-      ? {
-          // cmd does not parse the escaped quotes Bun writes into an argument,
-          // so a command with quotes of its own reaches it verbatim. /s strips
-          // only the outer pair added here; /d skips the user's AutoRun hooks.
-          argv: runtimeGatedArgv(["cmd", "/d", "/s", "/c", `"${check.command}"`], timeoutMs),
-          timeout: timeoutMs + RUNTIME_GATE_GRACE_MS,
-          reportsTimeout: true,
-          detached: true,
-        }
-      : {
-          argv: ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command],
-          timeout: timeoutMs,
-          reportsTimeout: false,
-          detached: false,
-        };
-    const started = Date.now();
-    const proc = Bun.spawn(gated.argv, {
-      detached: gated.detached,
+    const windows = isWindows();
+    // cmd does not parse the escaped quotes Bun writes into an argument,
+    // so a command with quotes of its own reaches it verbatim. /s strips
+    // only the outer pair added here; /d skips the user's AutoRun hooks.
+    const argv = windows
+      ? runtimeGatedArgv(["cmd", "/d", "/s", "/c", `"${check.command}"`], timeoutMs)
+      : [...runtimeGatedArgv(["sh", "-c", check.command], timeoutMs), "posix-group"];
+    const started = performance.now();
+    const proc = Bun.spawn(argv, {
+      detached: true,
       cwd: checkCwd,
       env: { ...scrubProjectSubprocessEnv(), ...options.env },
       stdin: "pipe",
@@ -1459,8 +1454,10 @@ export async function runStageChecks(
     const limit = setTimeout(() => {
       killedAtLimit = true;
       killProcessTree(proc);
-    }, gated.timeout);
-    let output: [string, string, number];
+    }, timeoutMs + RUNTIME_GATE_GRACE_MS);
+    let exitCode: number;
+    let stdout: string;
+    let stderr: string;
     try {
       try {
         await options.onSpawn?.(proc.pid);
@@ -1471,20 +1468,38 @@ export async function runStageChecks(
       }
       proc.stdin.write("\n");
       await proc.stdin.end();
-      output = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
+      const out = collectText(proc.stdout);
+      const err = collectText(proc.stderr);
+      const drained = Promise.all([out.done, err.done]);
+      exitCode = await proc.exited;
+      clearTimeout(limit);
+      if (!(await settlesWithin(drained, KILL_DRAIN_GRACE_MS))) {
+        out.cancel();
+        err.cancel();
+        throw new Error(`Check "${check.id}" left output pipes open. Inspect the attempt.`);
+      }
+      await drained;
+      stdout = out.text();
+      stderr = err.text();
+      if (!windows) {
+        const until = performance.now() + KILL_DRAIN_GRACE_MS;
+        while (!posixCheckGone(proc.pid)) {
+          if (performance.now() >= until) {
+            throw new Error(`Cannot verify that check "${check.id}" stopped. Inspect the attempt.`);
+          }
+          await Bun.sleep(25);
+        }
+      }
     } finally {
       clearTimeout(limit);
     }
-    const [stdout, stderr, exitCode] = output;
-    const durationMs = Math.max(0, Date.now() - started);
+    const durationMs = Math.round(performance.now() - started);
     const timedOut =
-      exitCode !== 0 &&
-      (killedAtLimit ||
-        (gated.reportsTimeout && stderr.trimEnd().endsWith(RUNTIME_GATE_TIMEOUT_MARKER)));
+      killedAtLimit ||
+      (windows
+        ? exitCode !== 0 && stderr.trimEnd().endsWith(RUNTIME_GATE_TIMEOUT_MARKER)
+        : proc.signalCode === "SIGKILL" && durationMs >= timeoutMs);
+    if ((timedOut || proc.signalCode) && !exitCode) exitCode = 1;
     results.push({
       id: check.id,
       command: check.command,
@@ -1495,6 +1510,7 @@ export async function runStageChecks(
       stderr: tailText(stderr),
       ...(stampedRevision ? { revision: stampedRevision } : {}),
     });
+    if (!windows && (timedOut || proc.signalCode)) break;
   }
 
   return results;

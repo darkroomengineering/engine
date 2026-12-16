@@ -1,5 +1,21 @@
 import { expect, mock, spyOn, test } from "bun:test";
-import { descendantPids, killProcessTree, stopTimedOutProvider } from "../src/lib/process-tree.ts";
+import {
+  descendantPids,
+  killProcessTree,
+  posixCheckState,
+  stopTimedOutProvider,
+} from "../src/lib/process-tree.ts";
+
+test("a check group tracks orphaned members and ignores zombies and the snapshot itself", () => {
+  const rows = "100 100 Ss\n101 100 Z+\n102 100 R\n200 200 S";
+  expect(posixCheckState(rows, 102, 100)).toBe("alone");
+  expect(posixCheckState(`${rows}\n103 100 S`, 102, 100)).toBe("active");
+  expect(posixCheckState("102 200 R\n103 100 S", 102, 100)).toBe("active");
+  expect(posixCheckState("102 200 R\n103 100 Z", 102, 100)).toBe("gone");
+  expect(posixCheckState("102 200 R\n100 200 S", 102, 100)).toBe("active");
+  expect(posixCheckState("102 200 R\n103 200 S", 102, 100, 103)).toBe("active");
+  expect(posixCheckState("incomplete", 102, 100)).toBe("unknown");
+});
 
 test("finds descendants and preserves their exact creation times", () => {
   const snapshot = [
