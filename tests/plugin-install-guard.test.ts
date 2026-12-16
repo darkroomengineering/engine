@@ -13,6 +13,7 @@ import {
   type ParsedPluginEntry,
   PLUGIN_INSTALL_COMMANDS,
   pluginInstallAllowed,
+  UPSTREAM_PINNED_SHA,
 } from "../src/lib/claude-install-settings.ts";
 import { FAST_JEV_PLUGIN_ID } from "../src/lib/compaction-consent.ts";
 import { killProcessTree } from "../src/lib/process-tree.ts";
@@ -825,4 +826,53 @@ console.log("COMMANDS " + JSON.stringify(commands));
       }
     });
   }
+});
+
+describe("the fast-jev-compaction checkout is checked before any project installs it", () => {
+  async function run(head: string): Promise<string> {
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const marketplaces = JSON.stringify([
+  { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
+]);
+Bun.spawn = ([bin, ...args]) => {
+  const out =
+    bin === "git" ? ${JSON.stringify(`${head}\n`)} : args[2] === "list" ? marketplaces : "[]";
+  return {
+    exitCode: 0,
+    exited: Promise.resolve(0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob().stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: null });
+`;
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-checkout-home-"));
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          NO_COLOR: "1",
+        },
+      });
+      expect(result.exit).toBe(0);
+      return result.stdout;
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  test("warns when the plugin is not installed and the checkout is unreviewed", async () => {
+    expect(await run("0".repeat(40))).toContain("not the reviewed");
+  });
+
+  test("stays quiet at the reviewed commit", async () => {
+    expect(await run(UPSTREAM_PINNED_SHA)).not.toContain("not the reviewed");
+  });
 });

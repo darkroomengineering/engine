@@ -1117,9 +1117,12 @@ export async function installPlugins(
   const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
   // A successful disable after an unreadable probe shows the plugin exists.
   const fastJevInstalled = installedPlugins === null ? heldOff : fastJevEntries.length > 0;
-  if (fastJevInstalled && fastJevCloneHead && fastJevCloneHead !== UPSTREAM_PINNED_SHA) {
+  // A project install takes whatever this checkout holds, so warn before any
+  // project opts in. The checkout's HEAD says nothing about the revision an
+  // existing install already runs.
+  if (fastJevCloneHead && fastJevCloneHead !== UPSTREAM_PINNED_SHA) {
     warn(
-      `The fast-jev-compaction marketplace clone is at ${fastJevCloneHead.slice(0, 7)}, not the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}`,
+      `The fast-jev-compaction marketplace checkout is at ${fastJevCloneHead.slice(0, 7)}, not the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}; a project install would take that revision`,
     );
   }
   if (storeKey && !heldOff) {
