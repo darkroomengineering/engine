@@ -45,13 +45,13 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
 - Without the project's own consent, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before it requests a compaction. That closes the env route only; the plugin's stored `apiKey` still works.
 - `bun src/setup.ts --status`, run in a project, reports its compaction state. Status and the SessionStart banner warn when the plugin is enabled at user scope, or enabled in the project without the project's own consent.
 
-A project that authorizes Jev compaction installs the plugin at project scope, from the project directory:
+Installing the plugin in a project is what authorizes Jev compaction there. From the moment the install enables it, the plugin sends that project's conversations on each compaction with any key it already holds, whatever `CC_TYPESAFE_PROJECT` says. Install only after the project's confidentiality terms allow it, from the project directory:
 
 ```sh
 claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
 ```
 
-That records the enable in the project's `.claude/settings.json`. `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone. Store a key in the plugin afterwards with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`. The project's files then hold both:
+That records the enable in the project's `.claude/settings.json`. `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone. Store a key in the plugin afterwards with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`. Setting `CC_TYPESAFE_PROJECT=1` as well is a separate step: it lets compaction-trigger leave Engine's `TYPESAFE_API_KEY` in the session env, and turns on drift scoring. The project's files then hold both:
 
 ```json
 {

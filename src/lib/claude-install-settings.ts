@@ -423,10 +423,11 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "  - drift-fuse sends the task prompt, edited file paths, Bash command heads and the start of the answer, each scored turn",
   "  - fast-jev-compaction sends the conversation (messages, tool calls and results) when a session compacts",
   "That can be client material. A project approves them in its own .claude/settings.json or settings.local.json:",
-  '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring, and with it',
-  `  ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in the project, writes`,
-  '  "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } there and turns on Jev compaction.',
+  '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring.',
   "  Drift scoring also accepts that variable from the shell or ~/.claude/settings.json, for every project.",
+  `Jev compaction is a separate approval: ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in the project,`,
+  '  writes "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } there. That install alone',
+  "  lets the plugin send the project's conversations with any key it holds, whatever CC_TYPESAFE_PROJECT says.",
   "Setup never installs fast-jev-compaction and keeps fast-jev-compaction off in ~/.claude/settings.json:",
   "  the plugin cannot read that variable, so a user-scope enable would send from every project.",
   "  Elsewhere Claude Code compacts natively.",
@@ -1142,11 +1143,11 @@ export async function installPlugins(
     warn("Compaction may send to api.typesafe.ai from every project until that command succeeds");
   } else if (resolved) {
     progressOk(
-      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native until a project runs ${FAST_JEV_PROJECT_INSTALL_COMMAND} and sets CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json`,
+      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native until a project runs ${FAST_JEV_PROJECT_INSTALL_COMMAND}. That install alone authorizes Jev to send the project's conversations, with any key the plugin already holds; CC_TYPESAFE_PROJECT=1 in the project's .claude/settings.json also hands it Engine's key`,
     );
   } else {
     progressArrow(
-      `Compaction stays native. A project opts in with ${FAST_JEV_PROJECT_INSTALL_COMMAND}; store a key with ${LATER_KEY_COMMAND}`,
+      `Compaction stays native. ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in a project, authorizes Jev to send that project's conversations; store a key with ${LATER_KEY_COMMAND}`,
     );
   }
 }

@@ -325,7 +325,7 @@ export async function cmdDryRun(
     console.log(terminalText("Plugins: compaction-trigger, context-report, drift-fuse"));
     console.log(
       terminalText(
-        `Setup never installs fast-jev-compaction and keeps it off in settings.json. A project opts in with ${FAST_JEV_PROJECT_INSTALL_COMMAND} and CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json.`,
+        `Setup never installs fast-jev-compaction and keeps it off in settings.json. ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in a project, authorizes Jev to send that project's conversations with any key the plugin holds; the plugin does not read CC_TYPESAFE_PROJECT, which only decides whether Engine hands it TYPESAFE_API_KEY.`,
       ),
     );
   }
