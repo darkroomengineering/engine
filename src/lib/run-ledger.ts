@@ -488,26 +488,45 @@ async function appendDurable(path: string, text: string): Promise<void> {
  *  is nothing further to flush on them. */
 const DIR_SYNC_UNSUPPORTED = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
 
+/** Open codes for a parent the user may enter but not read. Such a parent
+ *  cannot be flushed, and the event is already committed, so the write goes on. */
+const DIR_OPEN_DENIED = new Set(["EACCES", "EPERM"]);
+
+function errorCode(error: unknown): string | undefined {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  return typeof code === "string" ? code : undefined;
+}
+
 /** Flush a directory and every ancestor (POSIX only). Every append does this,
  *  not only the one that created the log: directories the first write created
  *  need their entries flushed in their parents, and a sync that failed before
- *  is retried instead of skipped. */
+ *  is retried instead of skipped. The log's own directory must open; a parent
+ *  that refuses to open is skipped. */
 async function syncDirectoryChain(start: string): Promise<void> {
   if (process.platform === "win32") return;
   let current = start;
   for (;;) {
-    const dir = await open(current, "r");
-    try {
-      await dir.sync();
-    } catch (error) {
-      const code = error instanceof Error && "code" in error ? error.code : undefined;
-      if (typeof code !== "string" || !DIR_SYNC_UNSUPPORTED.has(code)) throw error;
-    } finally {
-      await dir.close();
-    }
+    await syncDirectory(current, current !== start);
     const parent = dirname(current);
     if (parent === current) return;
     current = parent;
+  }
+}
+
+async function syncDirectory(path: string, isParent: boolean): Promise<void> {
+  let dir: Awaited<ReturnType<typeof open>>;
+  try {
+    dir = await open(path, "r");
+  } catch (error) {
+    if (isParent && DIR_OPEN_DENIED.has(errorCode(error) ?? "")) return;
+    throw error;
+  }
+  try {
+    await dir.sync();
+  } catch (error) {
+    if (!DIR_SYNC_UNSUPPORTED.has(errorCode(error) ?? "")) throw error;
+  } finally {
+    await dir.close();
   }
 }
 

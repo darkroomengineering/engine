@@ -286,6 +286,24 @@ describe("replay of attempt events", () => {
     expect(await getRun(RUN_ID, dir)).not.toBeNull();
   });
 
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a parent directory that cannot be read does not fail a committed write",
+    async () => {
+      const root = await makeTempDir("replay-locked-");
+      const locked = join(root, "locked");
+      const dir = join(locked, "ledger");
+      await mkdir(dir, { recursive: true });
+      await chmod(locked, 0o311);
+      try {
+        await deliver(dir, HISTORY.slice(0, 1));
+        await deliver(dir, HISTORY.slice(0, 1));
+        expect(await logLines(dir)).toHaveLength(1);
+      } finally {
+        await chmod(locked, 0o755);
+      }
+    },
+  );
+
   test("one-off and identified event ids never collide", () => {
     const oneOff = runEventId(RUN_ID, undefined);
     const [, , uuid] = oneOff.split("/");
