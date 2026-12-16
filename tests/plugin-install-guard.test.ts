@@ -8,13 +8,13 @@ import { join, resolve } from "node:path";
 import {
   decidePluginCommands,
   engineMarketplaceVerified,
-  FAST_JEV_PLUGIN_ID,
   marketplaceCloneMatchesSource,
   type ParsedMarketplaceEntry,
   type ParsedPluginEntry,
   pluginInstallAllowed,
   UPSTREAM_PINNED_SHA,
 } from "../src/lib/claude-install-settings.ts";
+import { FAST_JEV_PLUGIN_ID } from "../src/lib/compaction-consent.ts";
 import { killProcessTree } from "../src/lib/process-tree.ts";
 import { GIT_ISOLATION_ENV } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
@@ -22,6 +22,7 @@ import { spawnCapture } from "./support/proc.ts";
 test("plugin discovery finishes when a helper retains stdout after the CLI exits", async () => {
   const script = `
 import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+import { CLAUDE_DIR } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/platform.ts"))};
 Bun.which = () => "claude";
 Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
 const realSetTimeout = globalThis.setTimeout;
@@ -64,19 +65,32 @@ const finish = await Promise.race([
   installPlugins("full", false, { resolvedKey: null }).then(() => "finished"),
   flushDeadlines(),
 ]);
-console.log(JSON.stringify({ finish, cancelled, ranCommands: commandsAfterProbe > 1, launchedInGroup, signals }));
+console.log(JSON.stringify({ finish, cancelled, ranCommands: commandsAfterProbe > 1, launchedInGroup, signals, claudeDir: CLAUDE_DIR }));
 `;
-  const result = await spawnCapture([process.execPath, "-e", script], {
-    env: { CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1", CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined },
-  });
-  expect(result.exit).toBe(0);
-  expect(JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "")).toEqual({
-    finish: "finished",
-    cancelled: true,
-    ranCommands: true,
-    launchedInGroup: process.platform !== "win32",
-    signals: process.platform === "win32" ? [] : [[-99999999, "SIGKILL"]],
-  });
+  // The forced install runs every setup step after the mocked commands, so
+  // it gets a disposable HOME: CLAUDE_DIR must never be the real one.
+  const home = await mkdtemp(join(tmpdir(), "cc-plugin-guard-home-"));
+  try {
+    const result = await spawnCapture([process.execPath, "-e", script], {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+        CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+      },
+    });
+    expect(result.exit).toBe(0);
+    expect(JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "")).toEqual({
+      finish: "finished",
+      cancelled: true,
+      ranCommands: true,
+      launchedInGroup: process.platform !== "win32",
+      signals: process.platform === "win32" ? [] : [[-99999999, "SIGKILL"]],
+      claudeDir: join(home, ".claude"),
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("kills a detached helper started by the plugin launcher", async () => {
@@ -505,4 +519,51 @@ describe("marketplaceCloneMatchesSource", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("holds fast-jev-compaction off at user scope through the CLI, never by writing settings", async () => {
+  const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+import { existsSync } from "node:fs";
+import { CLAUDE_DIR } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/platform.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args);
+  const out = args[1] === "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  return {
+    exitCode: 0,
+    exited: Promise.resolve(0),
+    kill() {},
+    stdout: new Blob([args[2] === "list" ? "[]" : out]).stream(),
+    stderr: new Blob().stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: null });
+console.log(JSON.stringify({ commands, settingsWritten: existsSync(CLAUDE_DIR + "/settings.json") }));
+`;
+  const home = await mkdtemp(join(tmpdir(), "cc-plugin-hold-home-"));
+  try {
+    const result = await spawnCapture([process.execPath, "-e", script], {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+        CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+      },
+    });
+    expect(result.exit).toBe(0);
+    const out = JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "");
+    expect(out.commands).toContainEqual([
+      "plugin",
+      "disable",
+      FAST_JEV_PLUGIN_ID,
+      "--scope",
+      "user",
+    ]);
+    expect(out.settingsWritten).toBe(false);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

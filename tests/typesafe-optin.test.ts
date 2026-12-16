@@ -48,8 +48,9 @@ describe("TYPESAFE_DISCLOSURE", () => {
     expect(text).toContain(TYPESAFE_OPT_IN_VAR);
   });
 
-  test("says fast-jev-compaction is not gated by the opt-in and how to turn it off per project", () => {
-    expect(text).toContain("cannot gate");
-    expect(text).toContain('"fast-jev-compaction@fast-jev-compaction": false');
+  test("says fast-jev-compaction is off at user scope and how a project turns it on", () => {
+    expect(text).toContain("keeps fast-jev-compaction off in ~/.claude/settings.json");
+    expect(text).toContain('"fast-jev-compaction@fast-jev-compaction": true');
+    expect(text).toContain("compacts natively");
   });
 });

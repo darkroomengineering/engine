@@ -19,6 +19,7 @@ import { join } from "node:path";
 import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { debug, info, success } from "./colors.ts";
+import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
 import {
   isManagedHookCommand,
   knownSafetyNetIds,
@@ -995,6 +996,28 @@ function retiredDefaultStrategy(): Strategy {
   };
 }
 
+// enabledPlugins: the user's entries win like any deep merge, except
+// fast-jev-compaction, which the team holds off at user scope. A user-scope
+// `true` sends every project's conversations to a third party, so it is not a
+// per-project authorization; a project enables the plugin in its own
+// .claude/settings.json. The user's value is taken out before the merge so an
+// interactive run never asks about it.
+export const enabledPluginsStrategy: Strategy = async (key, team, user, ctx) => {
+  if (!isPlainObject(team) || typeof team[FAST_JEV_PLUGIN_ID] !== "boolean") {
+    return userWinsScalarStrategy(key, team, user, ctx);
+  }
+  const held = team[FAST_JEV_PLUGIN_ID];
+  const userRest = isPlainObject(user) ? { ...user } : user;
+  const userHeld = isPlainObject(userRest) ? userRest[FAST_JEV_PLUGIN_ID] : undefined;
+  if (isPlainObject(userRest)) delete userRest[FAST_JEV_PLUGIN_ID];
+  const { [FAST_JEV_PLUGIN_ID]: _held, ...teamRest } = team;
+  const merged = await userWinsScalarStrategy(key, teamRest, userRest, ctx);
+  const base = merged.keep && isPlainObject(merged.value) ? merged.value : {};
+  if (userHeld === undefined) ctx.accounting.defaultsAdded++;
+  else if (userHeld !== held) ctx.accounting.defaultsUpdated++;
+  return { keep: true, value: { ...base, [FAST_JEV_PLUGIN_ID]: held } };
+};
+
 // extraKnownMarketplaces: the entries cc-settings ships (cc-settings,
 // fast-jev-compaction) are team-owned, like `hooks`: a rerun replaces whatever
 // is on disk under those names, so a planted repo or sha does not survive and
@@ -1064,6 +1087,7 @@ export const STRATEGIES: Record<string, Strategy> = {
   permissions: permissionsStrategy,
   hooks: hooksStrategy,
   env: envStrategy,
+  enabledPlugins: enabledPluginsStrategy,
   extraKnownMarketplaces: marketplacesStrategy,
   statusLine: statusLineStrategy,
   autoMode: autoModeStrategy,

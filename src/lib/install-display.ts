@@ -324,6 +324,11 @@ export async function cmdDryRun(
         `Plugins: fast-jev-compaction (declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)}), compaction-trigger, context-report, drift-fuse`,
       ),
     );
+    console.log(
+      terminalText(
+        "fast-jev-compaction is installed but held off in settings.json; a project enables it with CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json.",
+      ),
+    );
   }
 }
 

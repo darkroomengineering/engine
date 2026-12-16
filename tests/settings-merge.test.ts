@@ -12,6 +12,7 @@ import type { MergeAccounting, MergeOptions, StrategyContext } from "../src/lib/
 import {
   autoModeStrategy,
   DEPRECATED_COMMAND_PATTERNS,
+  enabledPluginsStrategy,
   envStrategy,
   hooksStrategy,
   isStaleManagedHookCommand,
@@ -1384,6 +1385,61 @@ describe("userWinsScalarStrategy", () => {
       "compaction-trigger@cc-settings": true,
     });
     expect(ctx.accounting.defaultsAdded).toBe(2);
+  });
+
+  test("enabledPlugins: an upgrade turns a user-scope fast-jev-compaction true off", async () => {
+    const ctx = makeCtx();
+    const team = {
+      "fast-jev-compaction@fast-jev-compaction": false,
+      "compaction-trigger@cc-settings": true,
+    };
+    const user = {
+      "fast-jev-compaction@fast-jev-compaction": true,
+      "compaction-trigger@cc-settings": false,
+      "my-own-plugin@my-marketplace": true,
+    };
+    const result = await enabledPluginsStrategy("enabledPlugins", team, user, ctx);
+    expect(result.keep).toBe(true);
+    if (!result.keep) return;
+    expect(result.value).toEqual({
+      "fast-jev-compaction@fast-jev-compaction": false,
+      "compaction-trigger@cc-settings": false,
+      "my-own-plugin@my-marketplace": true,
+    });
+    expect(ctx.accounting.defaultsUpdated).toBe(1);
+  });
+
+  test("enabledPlugins: clean install and no user block both get fast-jev-compaction false", async () => {
+    for (const user of [undefined, {}]) {
+      const ctx = makeCtx();
+      const team = { "fast-jev-compaction@fast-jev-compaction": false };
+      const result = await enabledPluginsStrategy("enabledPlugins", team, user, ctx);
+      expect(result).toEqual({
+        keep: true,
+        value: { "fast-jev-compaction@fast-jev-compaction": false },
+      });
+      expect(ctx.accounting.defaultsAdded).toBe(1);
+    }
+  });
+
+  test("enabledPlugins: an interactive run never asks about fast-jev-compaction", async () => {
+    const ask = spyOn(prompts, "promptYn").mockResolvedValue(false);
+    try {
+      const ctx = makeCtx({ interactive: true });
+      const result = await enabledPluginsStrategy(
+        "enabledPlugins",
+        { "fast-jev-compaction@fast-jev-compaction": false },
+        { "fast-jev-compaction@fast-jev-compaction": true },
+        ctx,
+      );
+      expect(ask).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        keep: true,
+        value: { "fast-jev-compaction@fast-jev-compaction": false },
+      });
+    } finally {
+      ask.mockRestore();
+    }
   });
 
   test("team-added marketplace entries land into a user's existing extraKnownMarketplaces block", async () => {

@@ -7,6 +7,7 @@ import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { type EngineDescriptor, ensureEngineInstalled } from "./code-intel-engine.ts";
 import { debug, info, progressArrow, progressOk, warn, withProgress } from "./colors.ts";
+import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
 import { composeSettings } from "./compose-settings.ts";
 import { runGit } from "./git.ts";
 import { writeFingerprint as writeHooksFingerprint } from "./hooks-fingerprint.ts";
@@ -400,7 +401,6 @@ function canonical(path: string): string {
   return abs.replace(/[\\/]+$/, "");
 }
 
-export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
 const LATER_KEY_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --config apiKey=<key>`;
 
 /** Replace every occurrence of a secret in text with a redaction marker, so
@@ -419,10 +419,12 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "TypeSafe sends session content to api.typesafe.ai, a third party. With a key:",
   "  - drift-fuse sends the task prompt, edited file paths, Bash command heads and the start of the answer, each scored turn",
   "  - fast-jev-compaction sends the conversation (messages, tool calls and results) when a session compacts",
-  "That can be client material. Drift scoring stays off in a project until it sets",
-  '  "env": { "CC_TYPESAFE_PROJECT": "1" } in that project\'s .claude/settings.json or settings.local.json.',
-  "fast-jev-compaction is upstream code that variable cannot gate: it sends in every project where it is enabled.",
-  '  Keep a client project off it with "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": false } in that project\'s .claude/settings.json.',
+  "That can be client material. Both stay off in a project until it authorizes them in its own",
+  "  .claude/settings.json or settings.local.json:",
+  '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring, and with it',
+  '  "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } turns on Jev compaction.',
+  "Setup keeps fast-jev-compaction off in ~/.claude/settings.json: the plugin cannot read that variable,",
+  "  so a user-scope enable would send from every project. Elsewhere Claude Code compacts natively.",
 ];
 
 /** Find a TypeSafe key: the flag, the environment, the installed settings'
@@ -654,8 +656,10 @@ export function decidePluginCommands(
       if (pluginId === FAST_JEV_PLUGIN_ID) {
         // A key-bearing command must always run — it's the only way a freshly
         // supplied key reaches the plugin's sensitive config option.
+        // Installed counts even when disabled: setup holds it off at user
+        // scope, and projects enable it themselves.
         const entry = installedById.get(pluginId);
-        if (!storeKey && entry?.enabled && pinnedShaMatch) {
+        if (!storeKey && entry && pinnedShaMatch) {
           skipped.push(`${pluginId} already at declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)}`);
           continue;
         }
@@ -878,9 +882,30 @@ const PLUGIN_CONFIGURE_ARGS = [
  *  /proc/<pid>/cmdline). `plugin configure --values-stdin` needs Claude Code
  *  2.1.285+; on an older CLI the call fails and the key falls back to
  *  `plugin install --config apiKey=<key>`. */
-async function storePluginKey(key: string): Promise<void> {
+/** `claude plugin install` enables at user scope, where the plugin would send
+ *  every project's conversations. Disable it there through Claude Code, which
+ *  owns settings.json; a project enables it in its own .claude/settings.json. */
+async function holdThirdPartyCompactionOff(): Promise<void> {
+  const result = await runClaudeCommand(PLUGIN_HOLD_OFF_ARGS);
+  if (claudeCommandSucceeded(result)) {
+    progressArrow("fast-jev-compaction held off at user scope; projects enable it themselves");
+    return;
+  }
+  warn(`Could not hold fast-jev-compaction off. Run: claude ${PLUGIN_HOLD_OFF_ARGS.join(" ")}`);
+}
+
+export const PLUGIN_HOLD_OFF_ARGS = [
+  "plugin",
+  "disable",
+  FAST_JEV_PLUGIN_ID,
+  "--scope",
+  "user",
+] as const;
+
+/** Returns true when it fell back to `plugin install`, which enables the plugin. */
+async function storePluginKey(key: string): Promise<boolean> {
   const configured = await runClaudeCommand(PLUGIN_CONFIGURE_ARGS, JSON.stringify({ apiKey: key }));
-  if (claudeCommandSucceeded(configured)) return;
+  if (claudeCommandSucceeded(configured)) return false;
   warn(
     "claude plugin configure --values-stdin failed (Claude Code before 2.1.285?); passing the key as an argument instead",
   );
@@ -897,6 +922,7 @@ async function storePluginKey(key: string): Promise<void> {
       .slice(0, 300);
     warn(`Storing the TypeSafe key in the plugin failed: ${redactKey(detail, key)}`);
   }
+  return true;
 }
 
 /**
@@ -1102,7 +1128,15 @@ export async function installPlugins(
     !!storeKey,
   );
   for (const args of installDecision.toRun) await execute(args);
-  if (storeKey) await storePluginKey(resolved.key);
+  const reinstalledWithKey = storeKey ? await storePluginKey(resolved.key) : false;
+  // Decided from what this run already knows, without a second probe. An
+  // unreadable probe (null) fails open like the rest of this phase.
+  const fastJevMayBeEnabled =
+    installedPlugins === null ||
+    installedPlugins.some((p) => p.id === FAST_JEV_PLUGIN_ID && p.enabled) ||
+    installDecision.toRun.some((args) => args[1] === "install" && args[2] === FAST_JEV_PLUGIN_ID) ||
+    reinstalledWithKey;
+  if (fastJevMayBeEnabled) await holdThirdPartyCompactionOff();
 
   const allSkipped = [
     ...marketplaceDecision.skipped,
@@ -1114,7 +1148,7 @@ export async function installPlugins(
   if (installed.length > 0) progressOk(`Plugins: ${installed.join(", ")}`);
   if (resolved) {
     progressOk(
-      `Compaction: verbatim (Jev), key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Prompt and drift scoring send only in projects that set CC_TYPESAFE_PROJECT=1`,
+      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native until a project enables fast-jev-compaction and sets CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json`,
     );
   } else {
     progressArrow(`Compaction stays native. Later: ${LATER_KEY_COMMAND}`);
