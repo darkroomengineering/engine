@@ -431,7 +431,7 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   '  as the last step, which writes "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } there.',
   "  Authorizing Jev this way also turns on drift scoring.",
   "Setup never installs fast-jev-compaction and keeps fast-jev-compaction off in ~/.claude/settings.json.",
-  "  Without a project's authorization, Claude Code compacts natively.",
+  "  Where the plugin is not enabled, Claude Code compacts natively; CC_TYPESAFE_PROJECT does not gate an enabled plugin.",
   "Upstream behavior Engine cannot change: the plugin does not read CC_TYPESAFE_PROJECT. Wherever it is",
   "  enabled it sends with the key it holds; setup --status flags an enable without the variable as unconsented (OSS-412).",
   "  Drift scoring also accepts the variable from the shell or ~/.claude/settings.json, for every project (OSS-413).",

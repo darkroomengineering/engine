@@ -47,7 +47,7 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
 
 **Authorizing Jev in a project** takes both of these, in the project's own files. This is the state `setup --status` reports as consented. Check the project's confidentiality terms first: the same variable also turns on drift scoring, which sends its own data (see the table above).
 
-1. Record consent first, in `.claude/settings.json` or `.claude/settings.local.json`. Jev does not send yet, since the plugin is not enabled, but drift scoring starts immediately for a session with a key.
+1. Run `bun src/setup.ts --status` in the project first. It should report third-party compaction off; if the plugin is already enabled there, for example from a collaborator's committed settings, it can already send, and the order below no longer protects anything. Then record consent, in `.claude/settings.json` or `.claude/settings.local.json`. With the plugin off, Jev does not send yet, but drift scoring starts immediately for a session with a key.
 
    ```json
    { "env": { "CC_TYPESAFE_PROJECT": "1" } }
