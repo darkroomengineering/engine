@@ -409,7 +409,7 @@ export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A projec
 
 /** How to store a key later without typing it: the credential manager writes
  *  the JSON to stdin, so the key never lands in shell history or argv. */
-const LATER_KEY_COMMAND = `claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin, with your credential manager piping {"apiKey": <your key>} on stdin (never type the key into the command, where shell history and argv keep it)`;
+const LATER_KEY_COMMAND = `claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin, with your credential manager piping {"apiKey": "<your key>"} on stdin, the key JSON-escaped as a string (never type the key into the command, where shell history and argv keep it)`;
 
 /** Replace every occurrence of a secret in text with a redaction marker, so
  *  warnings and dry-run lines can never leak it. */
