@@ -116,6 +116,8 @@ bun --no-env-file --config="$DR_REVIEW_RUNTIME/bunfig.toml" \
   "$DR_REVIEW_RUNTIME/scripts/independent-review.ts" ask --author codex -- 'Which failure modes does this retry policy miss?'
 ```
 
+An identical review from another worktree of the same repository is served once. Two concurrent identical requests share one provider call, and a later one within 30 minutes reuses the stored result. The output then carries a `Reused:` line with the original provider, model and time. A review is identical only when the reviewed patch bytes (staged and unstaged), HEAD, the resolved base, the author and exclusions, the reviewer chain and models, and the routing code all match, and the original reviewer still passes its access check. Failed or interrupted reviews are never stored, and only findings and attribution are kept, never the patch or prompt. Pass `--fresh` to run a new review; its result replaces the stored one.
+
 Use headless providers you have installed and authenticated. The Gemini route pins a Gemini model in `agy` and supplies the selected tracked diff or question to a tool-free agent. `AGY_REVIEW_MODEL` selects another Gemini model slug. Follow the repository's provider access rules.
 
 Run one independent pass on the complete patch being landed. For a direct push, review the commits going out against the destination ref when risk, a user request, or repository rules warrant it. Reuse a review that covers the same patch and refresh it after material changes. If no eligible provider succeeds, report the gap and continue with the applicable repository gates.
