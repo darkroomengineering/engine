@@ -77,13 +77,10 @@ const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
 // caller can register the pid first. If the caller dies, stdin closes and the
 // command never runs.
 // On POSIX the gate leads the group until its last live member exits.
-// On Windows the gate spawns the check argv unchanged. Bun puts
-// every other child in a job that Windows kills with the parent, while the
-// commands cmd starts leave that job, so a killed runner would take the gate
-// and leave the check running unregistered. Detached, the gate has no console,
-// so the console cmd gets is hidden. When its timeout kills the
-// check, it ends stderr with this marker so the caller can report it exactly.
+// On Windows the detached gate survives a killed runner. Its job owner
+// releases the check only after binding and waits for all members to exit.
 const RUNTIME_GATE_TIMEOUT_MARKER = "[engine] check killed at its time limit";
+const WINDOWS_GATE_FAILURE = "[engine] Windows check supervision failed";
 const PROCESS_TREE_MODULE = join(import.meta.dir, "process-tree.ts");
 const RUNTIME_CHECK_GATE = `
 const [argvJson, timeoutMs, processTreeModule, mode] = process.argv.slice(1);
@@ -95,7 +92,19 @@ while (!line.includes("\\n")) {
   if (done) process.exit(1);
   line += decoder.decode(value, { stream: true });
 }
-const { killProcessTree, supervisePosixCheck } = await import(processTreeModule);
+const { killProcessTree, supervisePosixCheck, superviseWindowsCheck } = await import(processTreeModule);
+if (process.platform === "win32") {
+  try {
+    const nonce = mode === "windows-job" ? line.slice(0, line.indexOf("\\n")) : "";
+    if (mode === "windows-job" && !nonce) process.exit(1);
+    const code = await superviseWindowsCheck(argvJson, Number(timeoutMs), nonce);
+    if (nonce) await Bun.write(Bun.stderr, "\\n" + nonce + ":gate:" + code + "\\n");
+    process.exit(code);
+  } catch {
+    await Bun.write(Bun.stderr, "\\n" + ${JSON.stringify(WINDOWS_GATE_FAILURE)} + "\\n");
+    process.exit(1);
+  }
+}
 if (mode === "posix-group") {
   process.exit(await supervisePosixCheck(JSON.parse(argvJson), Number(timeoutMs)));
 }
@@ -1408,6 +1417,21 @@ export function runtimeGatedArgv(inner: readonly string[], timeoutMs: number): s
   ];
 }
 
+// Both processes must confirm the same exit. The private suffix is removed
+// before output is saved, and an incomplete receipt never enters diagnostics.
+export function verifyWindowsCheckCompletion(stderr: string, nonce: string, code: number) {
+  const gate = `\n${nonce}:gate:${code}\n`;
+  const exited = `\n${nonce}:exit:${code}\n${gate}`;
+  const timeout = `\n${nonce}:timeout:1\n${gate}`;
+  if (nonce && stderr.endsWith(exited)) {
+    return { stderr: stderr.slice(0, -exited.length), timedOut: false };
+  }
+  if (nonce && code === 1 && stderr.endsWith(timeout)) {
+    return { stderr: stderr.slice(0, -timeout.length), timedOut: true };
+  }
+  throw new Error("Windows check completion could not be verified. Inspect the attempt.");
+}
+
 export async function runStageChecks(
   blueprint: Blueprint,
   stage: BlueprintStage,
@@ -1434,11 +1458,15 @@ export async function runStageChecks(
     const timeoutSeconds = check.timeoutSeconds ?? defaultTimeout;
     const timeoutMs = timeoutSeconds * 1000;
     const windows = isWindows();
+    const nonce = windows ? crypto.randomUUID() : "";
     // cmd does not parse the escaped quotes Bun writes into an argument,
     // so a command with quotes of its own reaches it verbatim. /s strips
     // only the outer pair added here; /d skips the user's AutoRun hooks.
     const argv = windows
-      ? runtimeGatedArgv(["cmd", "/d", "/s", "/c", `"${check.command}"`], timeoutMs)
+      ? [
+          ...runtimeGatedArgv(["cmd", "/d", "/s", "/c", `"${check.command}"`], timeoutMs),
+          "windows-job",
+        ]
       : [...runtimeGatedArgv(["sh", "-c", check.command], timeoutMs), "posix-group"];
     const started = performance.now();
     const proc = Bun.spawn(argv, {
@@ -1466,7 +1494,7 @@ export async function runStageChecks(
         await proc.exited;
         throw error;
       }
-      proc.stdin.write("\n");
+      proc.stdin.write(`${nonce}\n`);
       await proc.stdin.end();
       const out = collectText(proc.stdout);
       const err = collectText(proc.stderr);
@@ -1481,6 +1509,9 @@ export async function runStageChecks(
       await drained;
       stdout = out.text();
       stderr = err.text();
+      if (windows && (killedAtLimit || proc.signalCode)) {
+        throw new Error(`Windows check "${check.id}" was interrupted. Inspect the attempt.`);
+      }
       if (!windows) {
         const until = performance.now() + KILL_DRAIN_GRACE_MS;
         while (!posixCheckGone(proc.pid)) {
@@ -1494,11 +1525,10 @@ export async function runStageChecks(
       clearTimeout(limit);
     }
     const durationMs = Math.round(performance.now() - started);
+    const completion = windows ? verifyWindowsCheckCompletion(stderr, nonce, exitCode) : undefined;
     const timedOut =
-      killedAtLimit ||
-      (windows
-        ? exitCode !== 0 && stderr.trimEnd().endsWith(RUNTIME_GATE_TIMEOUT_MARKER)
-        : proc.signalCode === "SIGKILL" && durationMs >= timeoutMs);
+      completion?.timedOut ??
+      (killedAtLimit || (proc.signalCode === "SIGKILL" && durationMs >= timeoutMs));
     if ((timedOut || proc.signalCode) && !exitCode) exitCode = 1;
     results.push({
       id: check.id,
@@ -1507,10 +1537,10 @@ export async function runStageChecks(
       durationMs,
       timedOut,
       stdout: tailText(stdout),
-      stderr: tailText(stderr),
+      stderr: tailText(completion?.stderr ?? stderr),
       ...(stampedRevision ? { revision: stampedRevision } : {}),
     });
-    if (!windows && (timedOut || proc.signalCode)) break;
+    if (timedOut || proc.signalCode) break;
   }
 
   return results;

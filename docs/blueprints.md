@@ -90,7 +90,9 @@ The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the pa
 
 An abandoned attempt may have produced its effect. Inspect it, then record the outcome with `fail --error <what you found>`. That consumes the attempt, so the retry cap still bounds reruns. `complete` and `fail` refuse a claimed attempt whose runner or check is still alive. A claim from another host cannot be checked, so `run-checks` never reruns it, but a person who has confirmed that host can no longer act may reconcile it with `fail`.
 
-A detached Bun process waits for the runner to save its PID on the claim before starting the check. It ignores the project's env file and `bunfig.toml`. Once released it enforces the time limit even if the runner dies. Windows uses `cmd /c` and stops the process tree at the limit.
+A detached Bun process waits for the runner to save its PID on the claim before starting the check. It ignores the project's env file and `bunfig.toml`. Once released it enforces the time limit even if the runner dies.
+
+On Windows, the gate uses Windows PowerShell without profiles and loads the Windows Job Object APIs through `Add-Type`. The job owner verifies the launcher belongs to its private job before sending it the command. The time limit starts at release and includes background jobs that outlive `cmd /c`. The owner waits for the job to empty before returning. A timeout stops the job and skips subsequent checks. If local policy blocks setup or nested jobs, Engine withholds the command and leaves the attempt for inspection. External services that accept work from the check are outside the job.
 
 On macOS and Linux the check runs under `sh -c` in the Bun process's own group. Background jobs in that group keep the attempt active after the shell exits. The next check waits for all live members to exit. A timeout or interruption stops the group and skips remaining checks. Recovery requires a successful `/bin/ps` snapshot and ignores zombies. A daemon that leaves the group can keep running. If it holds an output pipe open, inspect the attempt before reconciling it.
 

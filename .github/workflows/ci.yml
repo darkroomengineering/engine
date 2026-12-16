@@ -157,7 +157,13 @@ jobs:
       - run: bun test tests/linear-map.test.ts -t 'past the hook budget'
       - run: bun test tests/process-tree.test.ts
       - run: bun test tests/independent-review-reuse.test.ts -t 'interrupted review|SIGTERM releases|killed claimant'
-      - run: bun test tests/blueprint-attempts.test.ts -t 'runner killed|killed runner'
+      - name: Check Windows blueprint jobs and recovery after a killed runner
+        env:
+          HOME: ${{ runner.temp }}/blueprint-jobs-home
+          USERPROFILE: ${{ runner.temp }}/blueprint-jobs-home
+        run: |
+          New-Item -ItemType Directory -Force $env:HOME | Out-Null
+          bun test tests/blueprint-attempts.test.ts -t 'runner killed|killed runner|Windows check lifetime|runtime check gate|check time limits|pid cannot be registered'
       - run: bun test tests/tool-cadence.test.ts
         env:
           CC_SETTINGS_HOME: ${{ runner.temp }}/inherited-runtime
