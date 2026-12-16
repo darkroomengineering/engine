@@ -16,8 +16,8 @@
 // All persisted strings and metadata values pass through canonical secret
 // redaction (reusing src/lib/redact.ts) before schema validation and disk I/O.
 
-import { appendFile, mkdir, readdir, readFile, truncate } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir, open, readdir, readFile, truncate } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import {
   type ArtifactKind,
   type ProofReceipt,
@@ -395,7 +395,7 @@ export async function recordRun(input: RecordRunInput, dir?: string): Promise<Ru
     async () => {
       await mkdir(runEntriesDir(targetDir), { recursive: true });
       await prepareLedgerForAppend(targetDir);
-      await appendFile(ledgerJsonlPath(targetDir), `${snapshotLine(entry)}\n`);
+      await appendDurable(ledgerJsonlPath(targetDir), `${snapshotLine(entry)}\n`);
       await refreshCache(runEntryPath(entry.runId, targetDir), entry);
     },
     targetDir,
@@ -462,13 +462,36 @@ export async function appendRun(
       }
 
       if (pending.length > 0) {
-        await appendFile(ledgerJsonlPath(targetDir), `${pending.join("\n")}\n`);
+        await appendDurable(ledgerJsonlPath(targetDir), `${pending.join("\n")}\n`);
       }
       await refreshCache(path, next);
       return next;
     },
     targetDir,
   );
+}
+
+/** Append to the log and flush it to disk before the write is acknowledged,
+ *  so a committed event survives a machine crash, not only a process exit.
+ *  A newly created log also flushes its directory entry (POSIX only). */
+async function appendDurable(path: string, text: string): Promise<void> {
+  const handle = await open(path, "a");
+  let created = false;
+  try {
+    created = (await handle.stat()).size === 0;
+    await handle.appendFile(text);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  if (created && process.platform !== "win32") {
+    const dir = await open(dirname(path), "r");
+    try {
+      await dir.sync();
+    } finally {
+      await dir.close();
+    }
+  }
 }
 
 /** Read one run by `runId` from the replayed log, or null when missing or
