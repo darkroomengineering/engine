@@ -19,6 +19,7 @@ import {
 } from "../schemas/blueprint.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { isWindows, sha256 } from "./platform.ts";
+import { killProcessTree } from "./process-tree.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
 export type BlueprintFormat = "json" | "yaml";
@@ -70,9 +71,13 @@ const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
 // the check argv unchanged and owns its timeout. The gate's pid is the one
 // registered; it lives until the check exits. When its timeout kills the
 // check, it ends stderr with this marker so the caller can report it exactly.
+// Both time limits stop the whole tree: a shell that forks its command (cmd
+// always, dash on Linux) would otherwise leave the command running, acting
+// after the limit and holding the output pipes open.
 const RUNTIME_GATE_TIMEOUT_MARKER = "[engine] check killed at its time limit";
+const PROCESS_TREE_MODULE = join(import.meta.dir, "process-tree.ts");
 const RUNTIME_CHECK_GATE = `
-const [argvJson, timeoutMs] = process.argv.slice(1);
+const [argvJson, timeoutMs, processTreeModule] = process.argv.slice(1);
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
 let line = "";
@@ -81,6 +86,7 @@ while (!line.includes("\\n")) {
   if (done) process.exit(1);
   line += decoder.decode(value, { stream: true });
 }
+const { killProcessTree } = await import(processTreeModule);
 const check = Bun.spawn(JSON.parse(argvJson), {
   stdin: "ignore",
   stdout: "inherit",
@@ -89,7 +95,7 @@ const check = Bun.spawn(JSON.parse(argvJson), {
 let timedOut = false;
 const timer = setTimeout(() => {
   timedOut = true;
-  check.kill("SIGKILL");
+  killProcessTree(check);
 }, Number(timeoutMs));
 const code = await check.exited;
 clearTimeout(timer);
@@ -1174,6 +1180,7 @@ export function runtimeGatedArgv(inner: readonly string[], timeoutMs: number): s
     RUNTIME_CHECK_GATE,
     JSON.stringify(inner),
     String(timeoutMs),
+    PROCESS_TREE_MODULE,
   ];
 }
 
@@ -1220,7 +1227,7 @@ export async function runStageChecks(
     let killedAtLimit = false;
     const limit = setTimeout(() => {
       killedAtLimit = true;
-      proc.kill("SIGKILL");
+      killProcessTree(proc);
     }, gated.timeout);
     let output: [string, string, number];
     try {
