@@ -597,7 +597,7 @@ await installPlugins("full", false, { resolvedKey: null });
       },
     });
     expect(result.exit).toBe(0);
-    const output = `${result.stdout}\n${result.stderr}`;
+    const output = result.stdout;
     expect(output).toContain("disabling it at user scope failed");
     expect(output).toContain("Compaction may send to api.typesafe.ai from every project");
     expect(output).not.toContain("Compaction stays native");
