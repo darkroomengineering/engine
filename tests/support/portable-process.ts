@@ -36,6 +36,11 @@ export function gitBashPath(path: string): string {
   return path.replaceAll("\\", "/");
 }
 
+/** Fixture file names only. cmd treats backslashes literally, including UNC prefixes. */
+export function quoteFixturePath(path: string, platform = process.platform): string {
+  return platform === "win32" ? `"${path}"` : JSON.stringify(path);
+}
+
 /** Encode a shell fixture as an explicit Bash command for test-only process seams. */
 export function shellFixtureCommand(script: string): string {
   const bash = Bun.which("bash");

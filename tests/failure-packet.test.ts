@@ -21,6 +21,7 @@ import {
 } from "../src/lib/failure-packet.ts";
 import { FailurePacketSchema, VerificationLoopStateSchema } from "../src/schemas/failure-packet.ts";
 import { parseFailurePacketCliArgs, runFailurePacketCli } from "../src/scripts/failure-packet.ts";
+import { quoteFixturePath } from "./support/portable-process.ts";
 
 describe("capUtf8Bytes", () => {
   test("passes short strings through unchanged", () => {
@@ -380,6 +381,52 @@ describe("bounded self-correction loop state machine", () => {
     expect(escalationText).toContain("```diff");
     expect(escalationText).not.toContain("supersecretjwt");
     expect(escalationText).not.toContain("ghp_1234567890abcdef1234");
+  });
+});
+
+describe("quoted failure packet commands", () => {
+  test("cmd fixture paths preserve drive, UNC and extended prefixes without touching a share", () => {
+    for (const path of [
+      String.raw`C:\Tools\bun.exe`,
+      String.raw`C:\Program Files\Bun\bun.exe`,
+      String.raw`\\fixture\tools\Bun CLI\bun.exe`,
+      String.raw`\\?\C:\Program Files\Bun\bun.exe`,
+      String.raw`\\?\UNC\fixture\tools\Bun CLI\bun.exe`,
+    ]) {
+      expect(quoteFixturePath(path, "win32")).toBe(`"${path}"`);
+    }
+  });
+
+  test("a shell command preserves the child's arguments, exit code and original packet label", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "engine packet "));
+    try {
+      const script = join(dir, "read arguments.js");
+      await writeFile(
+        script,
+        "console.log(JSON.stringify(process.argv.slice(2))); process.exit(37);",
+      );
+      const command = `${quoteFixturePath(process.execPath)} ${quoteFixturePath(script)} "two words" "nested 'single quotes'"`;
+      const result = await runCommandWithFailurePacket({ command, cwd: dir, collectGit: false });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.packet.exitCode).toBe(37);
+        expect(result.packet.output).toBe(JSON.stringify(["two words", "nested 'single quotes'"]));
+        expect(result.packet.command).toBe(command);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("explicit argv takes precedence and preserves literal quotes", async () => {
+    const args = ["two words", 'nested "double quotes"'];
+    const result = await runCommandWithFailurePacket({
+      argv: [process.execPath, "-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...args],
+      command: "exit 39",
+      collectGit: false,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.stdout.trim()).toBe(JSON.stringify(args));
   });
 });
 

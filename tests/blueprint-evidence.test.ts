@@ -30,6 +30,7 @@ import {
 import { proofReceiptsFromGateResults } from "../src/lib/run-ledger.ts";
 import { type Blueprint, BlueprintSchema } from "../src/schemas/blueprint.ts";
 import { git, makeRepo } from "./support/git.ts";
+import { quoteFixturePath } from "./support/portable-process.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const CLI_SCRIPT = resolve(ROOT, "src", "scripts", "blueprints.ts");
@@ -1859,7 +1860,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       const commitB = await resolveGitHead(repo);
       if (!commitB) throw new Error("expected commitB");
 
-      const counterCmd = `${JSON.stringify(process.execPath)} -e "require('node:fs').appendFileSync('counter.log', '1\\n')"`;
+      const counterCmd = `${quoteFixturePath(process.execPath)} -e "require('node:fs').appendFileSync('counter.log', '1\\n')"`;
       const bp = BlueprintSchema.parse({
         version: 1,
         name: "single-effect-evidence",
@@ -1979,7 +1980,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
             checks: [
               {
                 id: "barrier",
-                command: `${JSON.stringify(process.execPath)} ${JSON.stringify(barrierScript)}`,
+                command: `${quoteFixturePath(process.execPath)} ${quoteFixturePath(barrierScript)}`,
               },
             ],
             requiredOutputs: [
@@ -2074,8 +2075,8 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       const refB = await createEvidenceArtifactRef(repo, "artifacts/b.json", "report");
 
       // Checks run in the repo, so relative names keep Windows backslashes out of the JS source.
-      const cmdA = `${JSON.stringify(process.execPath)} -e "require('node:fs').appendFileSync('counter-a.log', '1\\n'); Bun.sleepSync(80);"`;
-      const cmdB = `${JSON.stringify(process.execPath)} -e "require('node:fs').appendFileSync('counter-b.log', '1\\n'); Bun.sleepSync(80);"`;
+      const cmdA = `${quoteFixturePath(process.execPath)} -e "require('node:fs').appendFileSync('counter-a.log', '1\\n'); Bun.sleepSync(80);"`;
+      const cmdB = `${quoteFixturePath(process.execPath)} -e "require('node:fs').appendFileSync('counter-b.log', '1\\n'); Bun.sleepSync(80);"`;
 
       const bp = BlueprintSchema.parse({
         version: 1,
@@ -2237,7 +2238,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
             checks: [
               {
                 id: "barrier",
-                command: `${JSON.stringify(process.execPath)} ${JSON.stringify(barrierScript)}`,
+                command: `${quoteFixturePath(process.execPath)} ${quoteFixturePath(barrierScript)}`,
               },
             ],
             requiredOutputs: [
@@ -2494,7 +2495,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
             checks: [
               {
                 id: "barrier",
-                command: `${JSON.stringify(process.execPath)} ${JSON.stringify(barrierScript)}`,
+                command: `${quoteFixturePath(process.execPath)} ${quoteFixturePath(barrierScript)}`,
               },
             ],
             requiredOutputs: [
