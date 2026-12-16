@@ -1153,7 +1153,7 @@ export async function installPlugins(
     warn("Compaction may send to api.typesafe.ai from every project until that command succeeds");
   } else if (resolved) {
     progressOk(
-      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native by default at user scope; a project turns Jev on with ${FAST_JEV_PROJECT_INSTALL_COMMAND}. That install alone authorizes Jev to send the project's conversations, with any key the plugin already holds; CC_TYPESAFE_PROJECT=1 in the project's .claude/settings.json also hands it Engine's key`,
+      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native by default at user scope; a project turns Jev on with ${FAST_JEV_PROJECT_INSTALL_COMMAND}. That install alone authorizes Jev to send the project's conversations, with any key the plugin already holds; without CC_TYPESAFE_PROJECT=1 in the project's .claude/settings.json, compaction-trigger strips TYPESAFE_API_KEY only from the compactions it requests, not from a manual /compact or Claude Code's own auto-compaction`,
     );
   } else {
     progressArrow(
