@@ -707,9 +707,12 @@ async function start(directory: string, argv: string[]): Promise<unknown> {
 
     let acquiredBinding: LeaseScopeBinding | undefined;
     if (wantsScope) {
+      const resolvedScopesPath = options.scopesPath
+        ? resolve(process.cwd(), options.scopesPath)
+        : undefined;
       const scopeResult = await claimWriterScope({
         repoRoot: process.cwd(),
-        storePath: options.scopesPath,
+        storePath: resolvedScopesPath,
         owner: options.owner,
         role: options.role,
         paths: options.paths,

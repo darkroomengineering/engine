@@ -946,6 +946,9 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         );
         return 1;
       }
+      // Preserve the caller's selected project directory when --worktree is omitted (e.g., a
+      // repo subdirectory), while always using the canonical worktree root for scope validation.
+      const effectiveProjectRoot = worktreeArg !== undefined ? worktreeCtx.worktreeRoot : repoRoot;
       const effectiveWorktree = worktreeCtx.worktreeRoot;
       const scopeToken = flags.get("--scope-token");
       const targetStageDef = selected.blueprint.stages.find((item) => item.id === stageId);
@@ -1002,7 +1005,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             selected.blueprint,
             statePath,
             stageId,
-            effectiveWorktree,
+            effectiveProjectRoot,
             {
               ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
               ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
@@ -1243,7 +1246,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             evidencePaths.length > 0 ||
             suppliedRevision !== undefined)
         ) {
-          const actualHead = await resolveGitHead(effectiveWorktree);
+          const actualHead = await resolveGitHead(effectiveProjectRoot);
           if (actualHead === null) {
             const detail =
               suppliedRevision !== undefined
@@ -1288,7 +1291,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             let receipts: readonly unknown[] = [];
             if (evidencePaths.length > 0) {
               const loaded = await loadEvidenceReceipts(
-                evidencePaths.map((p) => resolve(effectiveWorktree, p)),
+                evidencePaths.map((p) => resolve(effectiveProjectRoot, p)),
               );
               if (!loaded.ok) {
                 const unmet = [
@@ -1320,7 +1323,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
               stage: stageDef,
               attempt: stageState.attempt,
               ...(stageState.claim ? { claimId: stageState.claim.id } : {}),
-              projectRoot: effectiveWorktree,
+              projectRoot: effectiveProjectRoot,
               expectedRevision: actualHead,
               receipts,
             });
@@ -1349,7 +1352,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             evidenceManifest = verified.manifest;
           }
 
-          const headAfter = await resolveGitHead(effectiveWorktree);
+          const headAfter = await resolveGitHead(effectiveProjectRoot);
           if (headAfter !== actualHead) {
             const detail = `repository HEAD changed during stage "${stageId}" verification from ${actualHead.slice(0, 12)} to ${headAfter ? headAfter.slice(0, 12) : "unavailable"}`;
             const unmet = [

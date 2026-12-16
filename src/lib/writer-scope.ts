@@ -1787,6 +1787,15 @@ export async function reassignWriterScope(options: {
       const isoNow = new Date(nowMs).toISOString();
       const isoExpires = new Date(nowMs + ttlMs).toISOString();
       const fencingToken = store.nextFencingToken;
+      // Preserve the original baseline commit for same-worktree handoffs so any out-of-scope
+      // commit created by the former owner in this worktree is still caught at reconciliation.
+      const sameWorktreeReplaced = replaced.find(
+        (prev) =>
+          prev.baseCommit !== undefined &&
+          foldCase(realpathExistingPrefix(prev.worktreePath), ctx.ignoreCase) ===
+            foldCase(ctx.worktreeRoot, ctx.ignoreCase),
+      );
+      const effectiveBaseCommit = sameWorktreeReplaced?.baseCommit ?? baseCommit;
       const base = {
         id: randomUUID(),
         claimToken: randomBytes(16).toString("hex"),
@@ -1796,7 +1805,7 @@ export async function reassignWriterScope(options: {
         ...(stageId ? { stageId } : {}),
         ...(runId ? { runId } : {}),
         ...(attemptClaimId ? { attemptClaimId } : {}),
-        ...(baseCommit ? { baseCommit } : {}),
+        ...(effectiveBaseCommit ? { baseCommit: effectiveBaseCommit } : {}),
         worktreePath: ctx.worktreeRoot,
         claimedAt: isoNow,
         updatedAt: isoNow,
