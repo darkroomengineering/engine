@@ -609,7 +609,7 @@ await installPlugins("full", false, { resolvedKey: null });
 describe("the TypeSafe key is stored only after fast-jev-compaction is held off", () => {
   // A dummy key: the fake CLI below never reaches a network or the real store.
   const DUMMY = "tsk-dummy-ordering-test";
-  async function run(fail: { disable?: "always" | "never"; configure?: boolean }) {
+  async function run(fail: { disable?: "always" | "never"; configure?: boolean; stderr?: string }) {
     const script = `
 import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
 Bun.which = () => "claude";
@@ -626,7 +626,7 @@ Bun.spawn = ([, ...args]) => {
     exited: Promise.resolve(failed ? 1 : 0),
     kill() {},
     stdout: new Blob([out]).stream(),
-    stderr: new Blob([failed ? "boom" : ""]).stream(),
+    stderr: new Blob([failed ? ${JSON.stringify(fail.stderr ?? "boom")} : ""]).stream(),
   };
 };
 await installPlugins("full", false, { resolvedKey: { key: ${JSON.stringify(DUMMY)}, source: "flag" } });
@@ -669,6 +669,14 @@ console.log("COMMANDS " + JSON.stringify(commands));
     expect(commands.some((c) => c.includes("apiKey="))).toBe(false);
     expect(output).toContain("Did not store the TypeSafe key");
     expect(output).not.toContain("Compaction stays native");
+  });
+
+  test("a failed configure's output is redacted before it is cut to length", async () => {
+    // The key straddles the 300-character cut, so truncating first would leave
+    // its prefix in the warning.
+    const { output } = await run({ configure: true, stderr: `${"x".repeat(290)}${DUMMY}` });
+    expect(output).toContain("Did not store the TypeSafe key");
+    expect(output).not.toContain(DUMMY.slice(0, 8));
   });
 
   test("a failed configure stores no key and runs no keyed install", async () => {

@@ -911,13 +911,13 @@ export const PLUGIN_HOLD_OFF_ARGS = [
 async function storePluginKey(key: string): Promise<void> {
   const configured = await runClaudeCommand(PLUGIN_CONFIGURE_ARGS, JSON.stringify({ apiKey: key }));
   if (claudeCommandSucceeded(configured)) return;
-  const detail = (
-    configured.kind === "timed-out" ? "timed out" : configured.stderr || configured.stdout
-  )
-    .trim()
-    .slice(0, 300);
+  // Redact before truncating: a cut through the key would leave a prefix
+  // that redactKey, which matches the whole key, cannot find.
+  const raw =
+    configured.kind === "timed-out" ? "timed out" : configured.stderr || configured.stdout;
+  const detail = redactKey(raw.trim(), key).slice(0, 300);
   warn(
-    `Did not store the TypeSafe key in fast-jev-compaction: claude ${PLUGIN_CONFIGURE_ARGS.join(" ")} failed (needs Claude Code 2.1.285+): ${redactKey(detail, key)}`,
+    `Did not store the TypeSafe key in fast-jev-compaction: claude ${PLUGIN_CONFIGURE_ARGS.join(" ")} failed (needs Claude Code 2.1.285+): ${detail}`,
   );
 }
 
