@@ -1,0 +1,307 @@
+// Cross-worktree reuse for independent reviews.
+//
+// Two worktrees of one repository can ask for the same read-only review. A
+// review is identified by every input that can change its findings: the exact
+// prompt bytes (which embed the staged and unstaged patch), HEAD and the
+// resolved base, the shared Git directory, the author and exclusions, the
+// ordered reviewer chain with each reviewer's model, and a digest of the
+// routing code. One process claims the key and calls the provider; an
+// identical concurrent request waits for that result instead of paying again.
+//
+// Only a complete successful result is stored, and only its findings and
+// attribution: never the prompt or patch. A stored result is served while it is
+// fresh and only after the caller confirms its reviewer is still eligible.
+// A failed, interrupted or killed claimant leaves no result, so the next
+// request runs its own review.
+
+import { readFileSync, rmSync } from "node:fs";
+import { mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import type { ReviewScope } from "./codex.ts";
+import { runGit } from "./git.ts";
+import { withStateLock } from "./hook-runtime.ts";
+import { atomicWriteJson } from "./json-io.ts";
+import { claudePath, sha256 } from "./platform.ts";
+
+export const FAMILIES = ["claude", "codex", "gemini"] as const;
+export type Family = (typeof FAMILIES)[number];
+
+/** How long a stored review stays reusable. */
+export const REUSE_TTL_MS = 30 * 60_000;
+const POLL_MS = 200;
+const LOCK_NAME = "independent-review-reuse";
+const KEY_RE = /^[0-9a-f]{64}$/;
+
+const EntrySchema = z.strictObject({
+  version: z.literal(1),
+  key: z.string().regex(KEY_RE),
+  provider: z.enum(FAMILIES),
+  model: z.string().optional(),
+  output: z.string().min(1),
+  createdAt: z.iso.datetime(),
+});
+export type ReviewEntry = z.infer<typeof EntrySchema>;
+
+const ClaimSchema = z.strictObject({
+  pid: z.number().int().positive(),
+  token: z.string().min(1),
+  startedAt: z.number(),
+});
+type Claim = z.infer<typeof ClaimSchema>;
+
+export interface ReviewIdentity {
+  repository: string;
+  head: string;
+  base?: { ref: string; commit: string; mergeBase: string };
+  scope: ReviewScope["kind"];
+  author: Family;
+  excluded: Family[];
+  reviewers: { family: Family; model: string }[];
+  prompt: string;
+  policy: string;
+}
+
+export interface ReviewResult {
+  provider: Family;
+  model?: string;
+  output: string;
+}
+
+export type Acquired =
+  | { kind: "reused"; entry: ReviewEntry }
+  | { kind: "claimed"; settle: (result: ReviewResult | null) => Promise<void> };
+
+const storeDir = () => claudePath("state", "independent-review");
+const entryPath = (key: string) => join(storeDir(), `${key}.json`);
+const claimPath = (key: string) => join(storeDir(), `${key}.claim`);
+
+/** The Git facts that bound a review: the directory every worktree shares,
+ *  HEAD, and for a base scope the resolved base and merge base. */
+export async function repositoryState(
+  scope: ReviewScope,
+): Promise<Pick<ReviewIdentity, "repository" | "head" | "base">> {
+  const git = (...args: string[]) => runGit(args, { throwOnFailure: true });
+  const common = await git("rev-parse", "--path-format=absolute", "--git-common-dir");
+  const head = (await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])) || "unborn";
+  const base =
+    scope.kind === "base"
+      ? {
+          ref: scope.branch,
+          commit: await git(
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            `${scope.branch}^{commit}`,
+          ),
+          mergeBase: await git("merge-base", scope.branch, "HEAD"),
+        }
+      : undefined;
+  return { repository: await realpath(common), head, ...(base ? { base } : {}) };
+}
+
+/** Digest of the code that routes and frames a review, so a policy change
+ *  never serves a result produced under the old policy. */
+export async function policyDigest(sources: string[]): Promise<string> {
+  const files = await Promise.all(
+    [import.meta.path, ...sources].map((path) => readFile(path, "utf8")),
+  );
+  return sha256(files.join("\0"));
+}
+
+export function reviewKey(identity: ReviewIdentity): string {
+  return sha256(JSON.stringify({ version: 1, ...identity, prompt: sha256(identity.prompt) }));
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function readParsed<T>(path: string, schema: z.ZodType<T>): Promise<T | null> {
+  try {
+    const parsed = schema.safeParse(JSON.parse(await readFile(path, "utf8")));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function isFresh(entry: ReviewEntry, now: number): boolean {
+  const age = now - Date.parse(entry.createdAt);
+  return age >= 0 && age < REUSE_TTL_MS;
+}
+
+async function readFreshEntry(key: string): Promise<ReviewEntry | null> {
+  const entry = await readParsed(entryPath(key), EntrySchema);
+  return entry && entry.key === key && isFresh(entry, Date.now()) ? entry : null;
+}
+
+async function pruneExpired(): Promise<void> {
+  const now = Date.now();
+  for (const name of await readdir(storeDir()).catch(() => [])) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(storeDir(), name);
+    const entry = await readParsed(path, EntrySchema);
+    if (!entry || !isFresh(entry, now)) await rm(path, { force: true });
+  }
+}
+
+function releaseClaimSync(key: string, token: string): void {
+  try {
+    const claim = ClaimSchema.safeParse(JSON.parse(readFileSync(claimPath(key), "utf8")));
+    if (claim.success && claim.data.token === token) rmSync(claimPath(key), { force: true });
+  } catch {
+    // Nothing to release.
+  }
+}
+
+type Step = { kind: "candidate"; entry: ReviewEntry } | { kind: "wait" } | { kind: "claimed" };
+
+/**
+ * Serve a fresh eligible result, wait for an identical review in flight, or
+ * claim the key. A claimant must call `settle` exactly once: with the result on
+ * success, or null on failure. `fresh` skips reuse and coalescing but still
+ * stores the new result. A claim older than `claimTtlMs`, or whose process has
+ * exited, no longer blocks anyone.
+ */
+export async function acquireReview(
+  key: string,
+  options: { fresh: boolean; claimTtlMs: number; usable: (entry: ReviewEntry) => Promise<boolean> },
+): Promise<Acquired> {
+  if (!KEY_RE.test(key)) throw new Error("Invalid review key.");
+  await mkdir(storeDir(), { recursive: true, mode: 0o700 });
+  const token = crypto.randomUUID();
+  let rejected = options.fresh;
+
+  for (;;) {
+    const step = await withStateLock<Step>(LOCK_NAME, async () => {
+      const entry = rejected ? null : await readFreshEntry(key);
+      if (entry) return { kind: "candidate", entry };
+      if (options.fresh) return { kind: "claimed" };
+      const claim = await readParsed(claimPath(key), ClaimSchema);
+      if (claim && isAlive(claim.pid) && Date.now() - claim.startedAt < options.claimTtlMs) {
+        return { kind: "wait" };
+      }
+      const record: Claim = { pid: process.pid, token, startedAt: Date.now() };
+      await atomicWriteJson(claimPath(key), record, 0o600);
+      return { kind: "claimed" };
+    });
+
+    if (step.kind === "wait") {
+      await Bun.sleep(POLL_MS);
+      continue;
+    }
+    if (step.kind === "candidate") {
+      if (await options.usable(step.entry)) return { kind: "reused", entry: step.entry };
+      rejected = true;
+      continue;
+    }
+    return { kind: "claimed", settle: claimSettler(key, token, options.fresh) };
+  }
+}
+
+function claimSettler(key: string, token: string, fresh: boolean) {
+  // An interrupted claimant releases its claim so a waiting request runs its
+  // own review instead of waiting out the claim lifetime.
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (!fresh) releaseClaimSync(key, token);
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  if (!fresh) {
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+  }
+  let settled = false;
+  return async (result: ReviewResult | null) => {
+    if (settled) return;
+    settled = true;
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await withStateLock(LOCK_NAME, async () => {
+      if (result) {
+        const entry: ReviewEntry = {
+          version: 1,
+          key,
+          provider: result.provider,
+          ...(result.model ? { model: result.model } : {}),
+          output: result.output,
+          createdAt: new Date().toISOString(),
+        };
+        await atomicWriteJson(entryPath(key), entry, 0o600);
+        await pruneExpired();
+      }
+      if (!fresh) releaseClaimSync(key, token);
+    });
+  };
+}
+
+export interface ReuseRequest {
+  scope: ReviewScope;
+  fresh: boolean;
+  author: Family;
+  excluded: Family[];
+  reviewers: { family: Family; model: string }[];
+  /** The prompt before redaction, so it carries the exact reviewed bytes. */
+  prompt: string;
+  /** Source files whose code shapes the review, hashed into the key. */
+  policySources: string[];
+  claimTtlMs: number;
+  eligible: (provider: Family) => Promise<boolean>;
+  run: () => Promise<ReviewResult | null>;
+}
+
+/** Run a review once per identical request across worktrees: serve a fresh
+ *  stored result, wait for one in flight, or run it and store it. `reused` is
+ *  set when no provider was called. */
+export async function reviewOnce(
+  request: ReuseRequest,
+): Promise<{ result: ReviewResult | null; reused?: ReviewEntry }> {
+  const { reviewers } = request;
+  const key = reviewKey({
+    ...(await repositoryState(request.scope)),
+    scope: request.scope.kind,
+    author: request.author,
+    excluded: request.excluded,
+    reviewers,
+    prompt: request.prompt,
+    policy: await policyDigest(request.policySources),
+  });
+  const acquired = await acquireReview(key, {
+    fresh: request.fresh,
+    claimTtlMs: request.claimTtlMs,
+    // Reviewer independence and access are checked again at the moment of
+    // reuse; the key alone does not prove the reviewer may still be used.
+    usable: async (entry) =>
+      entry.provider !== request.author &&
+      !request.excluded.includes(entry.provider) &&
+      reviewers.some((r) => r.family === entry.provider && r.model === entry.model) &&
+      (await request.eligible(entry.provider)),
+  });
+  if (acquired.kind === "reused") {
+    const { provider, model, output } = acquired.entry;
+    return { result: { provider, ...(model ? { model } : {}), output }, reused: acquired.entry };
+  }
+  let result: ReviewResult | null = null;
+  try {
+    result = await request.run();
+  } finally {
+    await acquired.settle(result);
+  }
+  return { result };
+}
+
+/** The CLI answer. A reused review keeps its original provider and model and
+ *  says it is the same review, so it never counts as a second reviewer. */
+export function formatReport(result: ReviewResult, reused?: ReviewEntry): string {
+  const model = result.model ? `\nModel: ${result.model}` : "";
+  const origin = reused
+    ? `\nReused: review ${reused.key.slice(0, 12)} from ${reused.createdAt}. ` +
+      "No provider was called; pass --fresh for a new review."
+    : "";
+  return `Provider: ${result.provider}${model}${origin}\n\n${result.output}`;
+}

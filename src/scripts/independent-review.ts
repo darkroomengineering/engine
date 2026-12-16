@@ -3,9 +3,10 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { resolveClaudeModel, runClaudePrint } from "../lib/claude-bridge.ts";
+import { preflightClaudeBridge, resolveClaudeModel, runClaudePrint } from "../lib/claude-bridge.ts";
 import {
   buildReviewPrompt,
+  codexPreflight,
   parseReviewArgs,
   type ReviewScope,
   resolveCodexModel,
@@ -22,20 +23,37 @@ import {
   stopTimedOutProvider,
 } from "../lib/process-tree.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "../lib/redact.ts";
+import {
+  FAMILIES,
+  type Family,
+  formatReport,
+  REUSE_TTL_MS,
+  type ReviewResult,
+  reviewOnce,
+} from "../lib/review-reuse.ts";
 
-type Family = "claude" | "codex" | "gemini";
 interface AuditPin {
   model: string;
   revalidate: () => Promise<void>;
 }
-type Request = { kind: "ask"; question: string } | { kind: "review"; scope: ReviewScope };
+type Request =
+  | { kind: "ask"; question: string }
+  | { kind: "review"; scope: ReviewScope; fresh: boolean };
 type Result = { output: string; model?: string } | { error: string };
+type ModelChoice = { model: string } | { error: string };
+interface Parsed {
+  request: Request;
+  author: Family;
+  excluded: Family[];
+  providers: Family[];
+}
 
 const USAGE =
   "Usage: independent-review.ts <ask|review> --author <claude|codex|gemini> " +
   "[--exclude <family>]... [--provider <family>] " +
-  "(ask: -- <question>; review: [--staged | --base <ref> | --commit <sha>])\n" +
-  "Stage new files to include them in the Git diff.";
+  "(ask: -- <question>; review: [--staged | --base <ref> | --commit <sha>] [--fresh])\n" +
+  "Stage new files to include them in the Git diff. An identical review from the last " +
+  `${REUSE_TTL_MS / 60_000} minutes is reused; --fresh runs a new one.`;
 const ROUTES = {
   ask: {
     claude: ["codex", "gemini"],
@@ -54,10 +72,10 @@ const AGY_MODEL = "gemini-4-hydrogen-medium";
 const CODEX_MODEL = "gpt-6.3-astra";
 
 function isFamily(value: string | undefined): value is Family {
-  return value === "claude" || value === "codex" || value === "gemini";
+  return FAMILIES.some((family) => family === value);
 }
 
-function parseArgs(args: string[]): { request: Request; providers: Family[] } {
+function parseArgs(args: string[]): Parsed {
   const [kind, ...flags] = args;
   if (kind !== "ask" && kind !== "review") throw new Error("Choose ask or review.");
 
@@ -84,16 +102,20 @@ function parseArgs(args: string[]): { request: Request; providers: Family[] } {
   }
 
   const providers = provider ? [provider] : ROUTES[kind][author].filter((p) => !excluded.has(p));
+  const route = { author, excluded: [...excluded].sort(), providers };
   const rest = flags.slice(index);
   if (kind === "ask") {
     const question = rest.slice(1).join(" ").trim();
     if (rest[0] !== "--" || !question) throw new Error("Pass the question after --.");
-    return { request: { kind, question }, providers };
+    return { request: { kind, question }, ...route };
   }
-  const review = parseReviewArgs(rest);
+  const scopeArgs = rest.filter((arg) => arg !== "--fresh");
+  if (rest.length - scopeArgs.length > 1) throw new Error("--fresh can only be set once.");
+  const review = parseReviewArgs(scopeArgs);
   if (!review.ok) throw new Error(review.error);
   if (review.force || review.model) throw new Error("Choose a provider with --provider.");
-  return { request: { kind, scope: review.scope }, providers };
+  const fresh = scopeArgs.length !== rest.length;
+  return { request: { kind, scope: review.scope, fresh }, ...route };
 }
 
 async function reviewSnapshot(scope: ReviewScope): Promise<string> {
@@ -197,13 +219,14 @@ function agyResult(stdout: string, model: string): Result {
   return { error: "agy did not return a valid headless result." };
 }
 
-async function runGemini(prompt: string, dir: string, pin?: AuditPin): Promise<Result> {
+async function runGemini(
+  prompt: string,
+  dir: string,
+  model: string,
+  pin?: AuditPin,
+): Promise<Result> {
   const agy = whichCommand("agy");
   if (!agy) return { error: "agy is not installed on PATH." };
-  const model = pin?.model ?? (process.env.AGY_REVIEW_MODEL?.trim() || AGY_MODEL);
-  if (!/^gemini-[0-9][a-z0-9.-]*$/.test(model)) {
-    return { error: "AGY_REVIEW_MODEL must be a Gemini model slug." };
-  }
   const agentsDir = join(dir, ".agents", "agents");
   await mkdir(agentsDir, { recursive: true });
   await writeFile(
@@ -279,6 +302,38 @@ async function runGemini(prompt: string, dir: string, pin?: AuditPin): Promise<R
   return exit === 0 ? agyResult(stdout.text(), model) : { error: `agy exited ${exit}.` };
 }
 
+/** The model a provider would run, from the pin or its environment override. */
+function providerModel(provider: Family, kind: Request["kind"], pinned?: string): ModelChoice {
+  if (provider === "gemini") {
+    const model = pinned ?? (process.env.AGY_REVIEW_MODEL?.trim() || AGY_MODEL);
+    return /^gemini-[0-9][a-z0-9.-]*$/.test(model)
+      ? { model }
+      : { error: "AGY_REVIEW_MODEL must be a Gemini model slug." };
+  }
+  if (provider === "claude") {
+    const choice = resolveClaudeModel(pinned);
+    if (!choice.ok) return { error: choice.error };
+    return /^(?:claude-[a-z0-9.-]+|(?:opus|sonnet|haiku|fable)(?:\[1m\])?)$/i.test(choice.model)
+      ? { model: choice.model }
+      : { error: "CLAUDE_BRIDGE_MODEL must select a Claude model." };
+  }
+  const choice = resolveCodexModel(kind, pinned);
+  if (!choice.ok) return { error: choice.error };
+  const model = choice.model ?? CODEX_MODEL;
+  return /^(?:gpt-[a-z0-9.-]+|o[0-9][a-z0-9.-]*)$/i.test(model)
+    ? { model }
+    : { error: "The configured Codex override must select an OpenAI model." };
+}
+
+/** Whether a provider would pass the same gate a new call passes now. */
+async function providerEligible(provider: Family): Promise<boolean> {
+  if (provider === "gemini") return whichCommand("agy") !== null;
+  if (provider === "claude") {
+    return preflightClaudeBridge(process.env, undefined, true).state === "available";
+  }
+  return (await codexPreflight()) === null;
+}
+
 async function consult(
   provider: Family,
   kind: Request["kind"],
@@ -286,31 +341,22 @@ async function consult(
   cwd: string,
   pin?: AuditPin,
 ): Promise<Result> {
-  if (provider === "gemini") return runGemini(prompt, cwd, pin);
+  const choice = providerModel(provider, kind, pin?.model);
+  if ("error" in choice) return choice;
+  const { model } = choice;
+  if (provider === "gemini") return runGemini(prompt, cwd, model, pin);
   if (provider === "claude") {
-    const model = resolveClaudeModel(pin?.model);
-    if (!model.ok) return { error: model.error };
-    if (!/^(?:claude-[a-z0-9.-]+|(?:opus|sonnet|haiku|fable)(?:\[1m\])?)$/i.test(model.model)) {
-      return { error: "CLAUDE_BRIDGE_MODEL must select a Claude model." };
-    }
     const result = await runClaudePrint({
       prompt,
       cwd,
-      model: model.model,
+      model,
       timeoutMs: TIMEOUT_MS,
       independentRoute: true,
       beforeSend: pin ? () => pin.revalidate() : undefined,
     });
     return result.kind === "succeeded"
-      ? { output: result.output, model: model.model }
+      ? { output: result.output, model }
       : { error: result.detail };
-  }
-
-  const choice = resolveCodexModel(kind, pin?.model);
-  if (!choice.ok) return { error: choice.error };
-  const model = choice.model ?? CODEX_MODEL;
-  if (!/^(?:gpt-[a-z0-9.-]+|o[0-9][a-z0-9.-]*)$/i.test(model)) {
-    return { error: "The configured Codex override must select an OpenAI model." };
   }
   const result = await runCodexExec({
     prompt,
@@ -349,12 +395,41 @@ export async function consultPinned(
   }
 }
 
+/** Try each eligible provider in order and return the first non-empty answer. */
+async function runProviders(
+  providers: Family[],
+  kind: Request["kind"],
+  prompt: string,
+): Promise<ReviewResult | null> {
+  const cwd = await mkdtemp(join(tmpdir(), "darkroom-independent-"));
+  try {
+    for (const provider of providers) {
+      try {
+        const result = await consult(provider, kind, prompt, cwd);
+        if ("output" in result) {
+          const output = sanitizeOutput(result.output).trim();
+          if (output) return { provider, ...(result.model ? { model: result.model } : {}), output };
+        }
+        console.error(
+          `${provider}: ${"error" in result ? sanitizeOutput(result.error) : "empty response."}`,
+        );
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error(`${provider}: ${sanitizeOutput(detail)}`);
+      }
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+  return null;
+}
+
 async function main(): Promise<number> {
   if (process.env.CC_SETTINGS_INDEPENDENT_REVIEW) {
     console.error("Independent review cannot call another model bridge.");
     return 2;
   }
-  let parsed: ReturnType<typeof parseArgs>;
+  let parsed: Parsed;
   try {
     parsed = parseArgs(process.argv.slice(2));
   } catch (error) {
@@ -383,30 +458,30 @@ async function main(): Promise<number> {
   const prompt = rawPrompt.split("\n").map(redactReviewEvidence).join("\n");
   if (prompt !== rawPrompt)
     console.error("Recognized secret patterns were redacted from the input.");
-  const cwd = await mkdtemp(join(tmpdir(), "darkroom-independent-"));
-  try {
-    for (const provider of parsed.providers) {
-      try {
-        const result = await consult(provider, request.kind, prompt, cwd);
-        if ("output" in result) {
-          const output = sanitizeOutput(result.output).trim();
-          if (output) {
-            const model = result.model ? `\nModel: ${result.model}` : "";
-            console.log(`Provider: ${provider}${model}\n\n${output}`);
-            return 0;
-          }
-        }
-        console.error(
-          `${provider}: ${"error" in result ? sanitizeOutput(result.error) : "empty response."}`,
-        );
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        console.error(`${provider}: ${sanitizeOutput(detail)}`);
-      }
-    }
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
+  let result: ReviewResult | null;
+  if (request.kind === "review") {
+    const outcome = await reviewOnce({
+      scope: request.scope,
+      fresh: request.fresh,
+      author: parsed.author,
+      excluded: parsed.excluded,
+      reviewers: parsed.providers.map((family) => {
+        const choice = providerModel(family, "review");
+        return { family, model: "model" in choice ? choice.model : `invalid:${choice.error}` };
+      }),
+      prompt: rawPrompt,
+      policySources: [import.meta.path],
+      claimTtlMs: parsed.providers.length * TIMEOUT_MS + 60_000,
+      eligible: providerEligible,
+      run: () => runProviders(parsed.providers, "review", prompt),
+    });
+    result = outcome.result;
+    if (result) console.log(formatReport(result, outcome.reused));
+  } else {
+    result = await runProviders(parsed.providers, request.kind, prompt);
+    if (result) console.log(formatReport(result));
   }
+  if (result) return 0;
   console.error("No eligible model provider completed the independent pass.");
   return 1;
 }
