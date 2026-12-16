@@ -469,16 +469,26 @@ async function setup(
   return args;
 }
 
-// Simulate a crash of the runner and its check, then reap both.
-async function killRunner(dir: string, runner: ReturnType<typeof spawnCli>): Promise<void> {
+// The verify claim once its check process is registered and the check runs.
+async function runningClaim(dir: string): Promise<AttemptClaim> {
   await waitForFile(join(dir, "check.pid"));
+  const loaded = await loadRunState(join(dir, "state.json"));
+  const stage = loaded.ok ? loaded.state.stages.verify : undefined;
+  const claim = stage?.status === "running" ? stage.claim : undefined;
+  if (!claim?.checkPid) throw new Error("the running check is not registered on its claim");
+  return claim;
+}
+
+// Simulate a crash of the runner and its check, then wait until every process
+// the claim names is gone. On Windows the registered gate outlives the check
+// by a moment.
+async function killRunner(dir: string, runner: ReturnType<typeof spawnCli>): Promise<void> {
+  const claim = await runningClaim(dir);
   const checkPid = Number(await readFile(join(dir, "check.pid"), "utf8"));
   runner.proc.kill("SIGKILL");
   process.kill(checkPid, "SIGKILL");
   await runner.result;
-  while (ownerActivity(claimFor("check", { pid: checkPid, host: hostname() })) !== "gone") {
-    await Bun.sleep(10);
-  }
+  while (ownerActivity(claim) !== "gone") await Bun.sleep(10);
 }
 
 describe("run-checks claims an attempt before executing", () => {
@@ -649,16 +659,9 @@ describe("run-checks claims an attempt before executing", () => {
   test("a check that outlives its killed runner keeps the attempt claimed", async () => {
     await withTempDir(async (dir) => {
       const args = await setup(dir, 0, "after-barrier");
-      const statePath = join(dir, "state.json");
       const verify = ["run-checks", ...args, "--stage", "verify", "--json"];
       const runner = spawnCli(verify, dir);
-      let claim: AttemptClaim | undefined;
-      while (!claim?.checkPid) {
-        const loaded = await loadRunState(statePath);
-        const stage = loaded.ok ? loaded.state.stages.verify : undefined;
-        claim = stage?.status === "running" ? stage.claim : undefined;
-        if (!claim?.checkPid) await Bun.sleep(10);
-      }
+      const claim = await runningClaim(dir);
       runner.proc.kill("SIGKILL");
       await runner.result;
 

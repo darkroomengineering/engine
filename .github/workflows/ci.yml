@@ -156,6 +156,8 @@ jobs:
       - run: bun test tests/codex.test.ts -t 'holds the pipes'
       - run: bun test tests/linear-map.test.ts -t 'past the hook budget'
       - run: bun test tests/process-tree.test.ts
+      - run: bun test tests/independent-review-reuse.test.ts -t 'interrupted review|SIGTERM releases|killed claimant'
+      - run: bun test tests/blueprint-attempts.test.ts -t 'runner killed|killed runner'
       - run: bun test tests/tool-cadence.test.ts
         env:
           CC_SETTINGS_HOME: ${{ runner.temp }}/inherited-runtime
