@@ -1052,7 +1052,7 @@ test("an OpenAI author's advisor is Claude and a Claude author's advisor is read
       "read-only",
       "--ignore-user-config",
       "features.shell_tool=false",
-      "gpt-6.2-sol",
+      "gpt-6.3-astra",
     ]),
   );
 }, 30_000);

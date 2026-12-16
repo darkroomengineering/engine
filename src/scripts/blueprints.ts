@@ -6,6 +6,7 @@
 //   bun run blueprints validate [file...] [--repo <dir>] [--json]
 //   bun run blueprints init --blueprint <name|path> [--run <id>] [--state <path>] [--repo <dir>] [--json]
 //   bun run blueprints status --blueprint <name|path> --state <path> [--repo <dir>] [--json]
+//   bun run blueprints mission --state <path> --slots <0..100> [--repo <dir>] [--json]
 //   bun run blueprints start --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
 //   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
 //   bun run blueprints complete --blueprint <name|path> --state <path> --stage <id> [--note <text>] [--repo <dir>] [--json]
@@ -17,20 +18,25 @@
 //   2 — paused awaiting mandatory human approval
 //   1 — validation error, check failure, blocked run, or refused transition/bypass
 
-import { join, resolve } from "node:path";
+import { lstat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   assertNoBypassFlags,
   createBlueprintRun,
   discoverBlueprints,
   evaluateBlueprintRun,
   executeStageChecks,
+  isStageSatisfied,
   loadBlueprintDocument,
   loadRunState,
+  type NextAction,
   saveRunState,
   selectBlueprint,
   type TransitionResult,
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
+import { withStateLock } from "../lib/hook-runtime.ts";
 import { type Blueprint, type BlueprintRunState, BlueprintSkill } from "../schemas/blueprint.ts";
 
 interface ParsedFlags {
@@ -45,6 +51,7 @@ const VALUE_FLAGS = new Set([
   "--blueprint",
   "--run",
   "--state",
+  "--slots",
   "--stage",
   "--note",
   "--error",
@@ -100,6 +107,7 @@ function usage(): string {
     "  validate    Validate blueprint file(s) or all discovered repo blueprints",
     "  init        Initialize a deterministic blueprint run state file",
     "  status      Evaluate run state and report the next required action (exit 2 when awaiting approval)",
+    "  mission     Preview worker demand from --state and --slots <0..100> without starting work",
     "  start       Start a ready stage or enter a mandatory human approval gate",
     "  run-checks  Execute required check commands for a stage and record pass/fail",
     "  complete    Complete a running check-free stage",
@@ -122,6 +130,49 @@ function printError(jsonMode: boolean, payload: unknown, message: string): void 
   } else {
     console.error(`blueprints: ${message}`);
   }
+}
+
+function missionSummary(
+  blueprint: Blueprint,
+  state: BlueprintRunState,
+  next: NextAction,
+  slots: number,
+) {
+  const readyIds = new Set(next.kind === "run_stage" ? next.stageIds : []);
+  const stages = blueprint.stages.filter((stage) => readyIds.has(stage.id));
+  const phase = () => {
+    switch (next.kind) {
+      case "run_stage":
+        if (stages.some((stage) => stage.kind === "approve")) return "approval";
+        return slots === 0 ? "capacity" : "ready";
+      case "await_approval":
+        return "approval";
+      case "retry_stage":
+        return "retry";
+      case "in_progress":
+        return "running";
+      case "blocked":
+      case "completed":
+        return next.kind;
+    }
+  };
+  const current = phase();
+  const ready = current === "approval" ? 0 : stages.length;
+  // Planning and landing each need one owner, even on a wide frontier.
+  const serial = stages.some((stage) => stage.kind === "plan" || stage.kind === "land");
+  return {
+    version: 1,
+    phase: current,
+    total: blueprint.stages.length,
+    completed: blueprint.stages.filter((stage) => {
+      const entry = state.stages[stage.id];
+      return entry && isStageSatisfied(stage, entry);
+    }).length,
+    running: Object.values(state.stages).filter((stage) => stage.status === "running").length,
+    ready,
+    slots,
+    recommended: Math.min(ready, slots, serial ? 1 : ready),
+  };
 }
 
 function summarizeRun(blueprint: Blueprint, state: BlueprintRunState): string[] {
@@ -170,6 +221,50 @@ async function resolveSelectedBlueprint(
   const loaded = await selectBlueprint(repoRoot, { name, skill });
   if (!loaded.ok) return { ok: false, errors: loaded.errors };
   return { ok: true, blueprint: loaded.blueprint, path: loaded.path };
+}
+
+// Checks can take minutes. Lock only the comparison and write so a reviewer can
+// still record a decision while the checks run.
+async function persistTransition(
+  path: string,
+  expected: BlueprintRunState | null,
+  next: BlueprintRunState,
+  jsonMode: boolean,
+): Promise<boolean> {
+  try {
+    return await withStateLock(
+      basename(path),
+      async () => {
+        if (expected === null) {
+          const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return null;
+          });
+          if (existing) {
+            const message = "Run state already exists. Resume it or choose a new state path.";
+            printError(jsonMode, { ok: false, code: "STATE_EXISTS", message }, message);
+            return false;
+          }
+        } else {
+          const current = await loadRunState(path);
+          if (!current.ok) throw new Error(current.errors.join("\n"));
+          if (!isDeepStrictEqual(current.state, expected)) {
+            const message =
+              "Run state changed. Review the latest status before retrying this command.";
+            printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
+            return false;
+          }
+        }
+        await saveRunState(path, next);
+        return true;
+      },
+      dirname(path),
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
+    return false;
+  }
 }
 
 export async function runBlueprintsCli(argv: readonly string[]): Promise<number> {
@@ -334,7 +429,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         repoRoot,
         flags.get("--state") ?? join(".engine", "runs", `${state.runId}.json`),
       );
-      await saveRunState(statePath, state);
+      if (!(await persistTransition(statePath, null, state, jsonMode))) return 1;
       const evalResult = evaluateBlueprintRun(selected.blueprint, state);
       printOutput(
         jsonMode,
@@ -355,6 +450,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       return 0;
     }
 
+    case "mission":
     case "status": {
       const stateArg = flags.get("--state");
       if (!stateArg) {
@@ -387,6 +483,26 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       if (!evalResult.ok) {
         printError(jsonMode, evalResult, `${evalResult.code}: ${evalResult.message}`);
         return 1;
+      }
+      if (command === "mission") {
+        const slots = flags.get("--slots");
+        if (slots === undefined || !/^(0|[1-9][0-9]?|100)$/.test(slots)) {
+          const error = "expected --slots with an integer from 0 to 100";
+          printError(jsonMode, { ok: false, error }, error);
+          return 1;
+        }
+        const summary = missionSummary(
+          selected.blueprint,
+          loadedState.state,
+          evalResult.next,
+          Number(slots),
+        );
+        printOutput(jsonMode, summary, [
+          `Mission: ${summary.phase} (${summary.completed}/${summary.total} completed, ${summary.running} running)`,
+          `Ready: ${summary.ready}. Free slots: ${summary.slots}. Recommended workers: ${summary.recommended}.`,
+        ]);
+        if (summary.phase === "approval") return 2;
+        return summary.phase === "blocked" ? 1 : 0;
       }
       const lines = [
         ...summarizeRun(selected.blueprint, loadedState.state),
@@ -458,7 +574,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           printError(jsonMode, outcome, `${outcome.code}: ${outcome.message}`);
           return 1;
         }
-        await saveRunState(statePath, outcome.state);
+        if (!(await persistTransition(statePath, loadedState.state, outcome.state, jsonMode)))
+          return 1;
         const stageState = outcome.state.stages[stageId];
         const passed = stageState?.status === "completed";
         const checkLines = (outcome.checkResults ?? []).map(
@@ -547,7 +664,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         return 1;
       }
 
-      await saveRunState(statePath, transition.state);
+      if (!(await persistTransition(statePath, loadedState.state, transition.state, jsonMode)))
+        return 1;
       const evalAfter = evaluateBlueprintRun(selected.blueprint, transition.state);
       const lines = summarizeRun(selected.blueprint, transition.state);
       if (evalAfter.ok && evalAfter.next.kind === "await_approval") {

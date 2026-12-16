@@ -297,6 +297,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 83,
+    full: { added: ["src/lib/run-ledger-replay.ts"], removed: [] },
+    light: { added: ["src/lib/run-ledger-replay.ts"], removed: [] },
+  },
+  {
+    version: 84,
     full: {
       added: [
         "skills/1password/SKILL.md",
@@ -432,8 +437,9 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     added: ["src/lib/run-ledger.ts", "src/schemas/run-ledger.ts", "src/scripts/run-ledger.ts"],
     removed: [],
   },
+  { version: 67, added: ["src/lib/run-ledger-replay.ts"], removed: [] },
   {
-    version: 67,
+    version: 68,
     added: [
       "skills/1password/SKILL.md",
       "skills/1password/scripts/migrate-envs.ts",
