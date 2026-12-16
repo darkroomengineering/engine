@@ -16,6 +16,7 @@ import {
   runtimeGatedArgv,
   saveRunState,
   transitionBlueprintRun,
+  verifyWindowsCheckCompletion,
 } from "../src/lib/blueprints.ts";
 import {
   type AttemptClaim,
@@ -810,6 +811,33 @@ describe("run-checks claims an attempt before executing", () => {
 
 // The Windows check gate. Its inner argv is portable here, so every OS runs it.
 describe("the runtime check gate", () => {
+  test("a numeric exit alone cannot settle an interrupted Windows check", () => {
+    const nonce = "test-nonce";
+    const owner = "\ntest-nonce:exit:7\n";
+    const gate = "\ntest-nonce:gate:7\n";
+    for (const stderr of ["", owner, gate, `${owner}\nother:gate:7\n`, owner + gate.slice(0, -1)]) {
+      expect(() => verifyWindowsCheckCompletion(stderr, nonce, 7)).toThrow("completion");
+    }
+    expect(() => verifyWindowsCheckCompletion(owner + gate, nonce, 1)).toThrow("completion");
+    expect(() => verifyWindowsCheckCompletion("", nonce, 0)).toThrow("completion");
+    const output = "ordinary data\r\n[engine] check killed at its time limit\n";
+    expect(verifyWindowsCheckCompletion(output + owner + gate, nonce, 7)).toEqual({
+      stderr: output,
+      timedOut: false,
+    });
+    expect(
+      verifyWindowsCheckCompletion("\ntest-nonce:exit:0\n\ntest-nonce:gate:0\n", nonce, 0),
+    ).toEqual({
+      stderr: "",
+      timedOut: false,
+    });
+    const timeout = "\ntest-nonce:timeout:1\n\ntest-nonce:gate:1\n";
+    expect(verifyWindowsCheckCompletion(`partial${timeout}`, nonce, 1)).toEqual({
+      stderr: "partial",
+      timedOut: true,
+    });
+  });
+
   function spawnGate(
     dir: string,
     timeoutMs = 30_000,
@@ -917,7 +945,8 @@ describe("the runtime check gate", () => {
   }, 30_000);
 });
 
-describe.skipIf(process.platform === "win32")("POSIX check lifetime", () => {
+const windows = process.platform === "win32";
+describe(windows ? "Windows check lifetime" : "POSIX check lifetime", () => {
   function pair(command: string, timeoutSeconds: number): Blueprint {
     return BlueprintSchema.parse({
       version: 1,
@@ -929,53 +958,111 @@ describe.skipIf(process.platform === "win32")("POSIX check lifetime", () => {
           kind: "verify",
           checks: [
             { id: "first", command, timeoutSeconds },
-            { id: "second", command: "echo next >> counter" },
+            { id: "second", command: "echo next>>counter" },
           ],
         },
       ],
     });
   }
 
-  test("an exited shell with an inherited pipe fails at the deadline before its child can act", async () => {
-    await withTempDir(async (dir) => {
-      const bp = pair("echo started; (sleep 2; echo late >> counter) & exit 0", 1);
-      const start = Date.now();
-      const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
-      expect(results[0]?.stdout).toContain("started");
-      expect(results).toHaveLength(1);
-      expect(results[0]?.timedOut).toBe(true);
-      expect(results[0]?.exitCode).not.toBe(0);
-      expect(Date.now() - start).toBeLessThan(5000);
-      await Bun.sleep(Math.max(0, 2300 - (Date.now() - start)));
-      expect(await counterLines(dir)).toBe(0);
-    });
-  }, 10_000);
+  test.if(windows)(
+    "stderr text cannot turn an exit 7 into a timeout",
+    async () => {
+      await withTempDir(async (dir) => {
+        const stderr = "ordinary output\r\n[engine] check killed at its time limit\n";
+        await writeFile(
+          join(dir, "ordinary.ts"),
+          `await Bun.write(Bun.stderr, ${JSON.stringify(stderr)}); process.exit(7);`,
+        );
+        const bp = pair("bun ordinary.ts", 3);
+        const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+        expect(results[0]).toMatchObject({ exitCode: 7, timedOut: false, stdout: "", stderr });
+        expect(results[1]).toMatchObject({ exitCode: 0, timedOut: false, stderr: "" });
+        expect(await counterLines(dir)).toBe(1);
+      });
+    },
+    20_000,
+  );
 
-  test("an interrupted check does not launch the next command", async () => {
-    await withTempDir(async (dir) => {
-      const bp = pair("kill -TERM $$", 3);
-      const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
-      expect(results).toHaveLength(1);
-      expect(results[0]?.exitCode).not.toBe(0);
-      expect(results[0]?.timedOut).toBe(false);
-      expect(await counterLines(dir)).toBe(0);
-    });
-  }, 10_000);
+  test(
+    "an exited shell with an inherited pipe fails at the deadline before its child can act",
+    async () => {
+      await withTempDir(async (dir) => {
+        if (windows) {
+          await writeFile(
+            join(dir, "late.ts"),
+            'import { writeFileSync } from "node:fs";\nconsole.log("started");\nawait Bun.sleep(2000);\nwriteFileSync("counter", "late");',
+          );
+        }
+        const bp = pair(
+          windows
+            ? 'start "" /b bun late.ts'
+            : "echo started; (sleep 2; echo late >> counter) & exit 0",
+          1,
+        );
+        const start = Date.now();
+        const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+        expect(results[0]?.stdout).toContain("started");
+        expect(results).toHaveLength(1);
+        expect(results[0]?.timedOut).toBe(true);
+        expect(results[0]?.exitCode).not.toBe(0);
+        expect(Date.now() - start).toBeLessThan(windows ? 10_000 : 5000);
+        await Bun.sleep(windows ? 2200 : Math.max(0, 2300 - (Date.now() - start)));
+        expect(await counterLines(dir)).toBe(0);
+      });
+    },
+    windows ? 15_000 : 10_000,
+  );
+
+  test.skipIf(windows)(
+    "an interrupted check does not launch the next command",
+    async () => {
+      await withTempDir(async (dir) => {
+        const bp = pair("kill -TERM $$", 3);
+        const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+        expect(results).toHaveLength(1);
+        expect(results[0]?.exitCode).not.toBe(0);
+        expect(results[0]?.timedOut).toBe(false);
+        expect(await counterLines(dir)).toBe(0);
+      });
+    },
+    10_000,
+  );
 
   test("a clean background child finishes before the next check runs once", async () => {
     await withTempDir(async (dir) => {
-      const bp = pair("(sleep 0.3; echo first >> counter) >/dev/null 2>&1 & exit 0", 3);
+      if (windows) {
+        await writeFile(
+          join(dir, "first.ts"),
+          'import { appendFileSync } from "node:fs";\nawait Bun.sleep(300);\nappendFileSync("counter", "first\\n");',
+        );
+      }
+      const bp = pair(
+        windows
+          ? 'start "" /b bun first.ts >NUL 2>&1'
+          : "(sleep 0.3; echo first >> counter) >/dev/null 2>&1 & exit 0",
+        3,
+      );
       const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
       expect(results.map((result) => result.exitCode)).toEqual([0, 0]);
-      expect(await readFile(join(dir, "counter"), "utf8")).toBe("first\nnext\n");
+      const lines = await readFile(join(dir, "counter"), "utf8");
+      expect(windows ? lines.replaceAll("\r\n", "\n") : lines).toBe("first\nnext\n");
     });
   }, 10_000);
 
   test("when the CLI dies the check stays claimed until background work reaches the limit", async () => {
     await withTempDir(async (dir) => {
       const path = join(dir, "lifetime.json");
+      if (windows) {
+        await writeFile(
+          join(dir, "wait.ts"),
+          'import { existsSync, writeFileSync } from "node:fs";\nwhile (!existsSync("release")) await Bun.sleep(50);\nwriteFileSync("exited", "done");',
+        );
+      }
       const bp = pair(
-        "bun child.ts >/dev/null 2>&1 & while [ ! -f release ]; do sleep 0.05; done; echo done > exited; exit 0",
+        windows
+          ? 'start "" /b bun child.ts >NUL 2>&1 && bun wait.ts'
+          : "bun child.ts >/dev/null 2>&1 & while [ ! -f release ]; do sleep 0.05; done; echo done > exited; exit 0",
         3,
       );
       await writeFile(path, JSON.stringify(bp));
