@@ -1107,7 +1107,9 @@ export async function installPlugins(
   // by an earlier setup, or by the user at user scope, is held off before a
   // key is stored in it, so a usable key never sits in a plugin enabled for
   // every project. An unreadable probe (null) counts as enabled.
-  // Every user-scope entry counts, and one without an `enabled` field counts as
+  // installedPlugins holds user-scope (or unscoped) entries only; parsePluginListJson
+  // drops project and local installs, so a project's own choice never triggers
+  // the user-scope disable. Every user-scope entry counts, and one without an `enabled` field counts as
   // on: only an explicit false lets setup skip the disable.
   const fastJevEntries = installedPlugins?.filter((p) => p.id === FAST_JEV_PLUGIN_ID) ?? [];
   const fastJevMayBeEnabled =
