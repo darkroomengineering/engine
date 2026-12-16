@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   extract,
   migrate,
@@ -50,6 +53,12 @@ describe("parseEnvText", () => {
     const { problems } = parseEnvText(`A=${SECRET}\nA=other`);
     expect(problems).toEqual(["line 2: A appears twice with different values; keep one"]);
   });
+  test("a padded value with no key is reported by line, never as a key name", () => {
+    const { entries, problems } = parseEnvText("A=1\nYWJjZA==\nYWJjZGU=\nEMPTY=");
+    expect([...entries.keys()]).toEqual(["A", "EMPTY"]);
+    expect(problems).toHaveLength(2);
+    expect(problems.join(" ")).not.toContain("YWJj");
+  });
   test("free text and open quotes are reported by line only", () => {
     const { problems } = parseEnvText(`token is ${SECRET}\nB="${SECRET}`);
     expect(problems.join(" ")).not.toContain(SECRET);
@@ -73,6 +82,26 @@ describe("extract", () => {
   });
   test("a single-value note becomes the named key", () => {
     expect(extract(note(SECRET), { title: "t", key: "TOKEN" }).entries.get("TOKEN")).toBe(SECRET);
+  });
+  test.each(["YWJjZA==", "YWJjZGU=", "ab+/cd==", " padded text ", "https://x.test/?a=b"])(
+    "a single-value note keeps %p byte for byte",
+    (literal) => {
+      const r = extract(note(`${literal}\n`), { title: "t", key: "TOKEN" });
+      expect(r.problems).toEqual([]);
+      expect(r.entries.get("TOKEN")).toBe(literal);
+    },
+  );
+  test("a single-value note that assigns the named key yields its value", () => {
+    const r = extract(note('TOKEN="YWJjZA=="'), { title: "t", key: "TOKEN" });
+    expect(r.entries.get("TOKEN")).toBe("YWJjZA==");
+  });
+  test("a single-value note is refused when it is empty or assigns another name", () => {
+    for (const body of ["TOKEN=", `OTHER=${SECRET}`]) {
+      const r = extract(note(body), { title: "t", key: "TOKEN" });
+      expect(r.entries.size).toBe(0);
+      expect(r.problems).toHaveLength(1);
+      expect(r.problems[0]).not.toContain(SECRET);
+    }
   });
   test("a single concealed field becomes the named key", () => {
     const item = note("", [{ type: "CONCEALED", label: "credential", value: SECRET }]);
@@ -134,6 +163,41 @@ describe("migrate", () => {
     });
     expect(lines.join("\n")).not.toContain(SECRET);
     expect(lines.at(-2)).toContain("match the source");
+  });
+  const dir = mkdtempSync(join(tmpdir(), "migrate-envs-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("an occupied --env-op path stops the run before op is called", async () => {
+    const file = join(dir, "kept.env.op");
+    const link = join(dir, "broken-link.env.op");
+    writeFileSync(file, "KEEP=op://V/i/KEEP\n# mine\n");
+    symlinkSync(join(dir, "missing"), link);
+    for (const envOp of [file, link]) {
+      const { run, calls } = fake({ old: note("A=1") });
+      expect(await migrate({ ...options(true), envOp }, run, () => {})).toBe(1);
+      expect(calls).toEqual([]);
+    }
+    expect(readFileSync(file, "utf8")).toBe("KEEP=op://V/i/KEEP\n# mine\n");
+  });
+  test("a file that appears during the run survives, and the references are printed", async () => {
+    const envOp = join(dir, "raced.env.op");
+    const { run, calls } = fake({ old: note(`A=${SECRET}`) });
+    const racing: Runner = (argv, input) => {
+      if (argv[2] === "create") writeFileSync(envOp, "theirs");
+      return run(argv, input);
+    };
+    const lines: string[] = [];
+    expect(await migrate({ ...options(true), envOp }, racing, (l) => lines.push(l))).toBe(1);
+    expect(calls.some((c) => c[2] === "create")).toBe(true);
+    expect(readFileSync(envOp, "utf8")).toBe("theirs");
+    expect(lines.join("\n")).toContain("A=op://V/p-production-envs/A");
+    expect(lines.join("\n")).not.toContain(SECRET);
+  });
+  test("a free --env-op path gets the references", async () => {
+    const envOp = join(dir, "new.env.op");
+    const { run } = fake({ old: note("A=1") });
+    expect(await migrate({ ...options(true), envOp }, run, () => {})).toBe(0);
+    expect(readFileSync(envOp, "utf8")).toBe("A=op://V/p-production-envs/A\n");
   });
   test("an existing target is never overwritten", async () => {
     const { run, calls } = fake({ old: note("A=1"), "p-production-envs": note("") });

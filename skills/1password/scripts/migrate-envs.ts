@@ -16,7 +16,7 @@
 // the source items: archive those by hand once the project runs on the new one.
 // Self-contained: it runs from ~/.claude/skills and cannot import from src/.
 
-import { writeFileSync } from "node:fs";
+import { lstatSync, writeFileSync } from "node:fs";
 
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const TARGET = /^[a-z0-9]+(?:-[a-z0-9]+)*-envs$/;
@@ -105,6 +105,11 @@ export interface Parsed {
 /** Env keys are upper case; other labels (Owner, website) are item metadata. */
 const ENV_KEY = /^[A-Z_][A-Z0-9_]*$/;
 
+const ASSIGNMENT = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
+
+/** Base64 such as "YWJjZA==" also matches ASSIGNMENT; only its padding follows the name. */
+const isPadding = (afterEquals: string) => afterEquals === "" || afterEquals === "=";
+
 /** KEY=value lines. Problems name the line, never its content. */
 export function parseEnvText(text: string): Parsed {
   const entries = new Map<string, string>();
@@ -112,13 +117,18 @@ export function parseEnvText(text: string): Parsed {
   for (const [n, raw] of text.split(/\r?\n/).entries()) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#")) continue;
-    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
+    const match = ASSIGNMENT.exec(line);
     if (!match) {
       problems.push(`line ${n + 1} is not KEY=value`);
       continue;
     }
     const key = match[1] as string;
     let value = (match[2] as string).trim();
+    // Key names are printed, so a bare padded value must not be taken for one.
+    if (value === "=" || (value === "" && !ENV_KEY.test(key))) {
+      problems.push(`line ${n + 1} looks like a padded value with no key; move it by hand`);
+      continue;
+    }
     const quote = value[0];
     if (quote === '"' || quote === "'") {
       if (value.length < 2 || !value.endsWith(quote)) {
@@ -141,6 +151,27 @@ export function parseEnvText(text: string): Parsed {
 
 const isNotes = (f: OpField) => f.purpose === "NOTES" || f.id === "notesPlain";
 
+/** The value of a one-line note that the caller named `key`, byte for byte unless it is KEY=value. */
+function singleValue(line: string, key: string): Parsed {
+  const match = ASSIGNMENT.exec(line.trim());
+  if (match?.[1] === key) {
+    const parsed = parseEnvText(line);
+    if (parsed.problems.length === 0 && !parsed.entries.get(key)) {
+      return { entries: new Map(), problems: [`${key} has no value`] };
+    }
+    return parsed;
+  }
+  if (match && !isPadding(match[2] as string)) {
+    return {
+      entries: new Map(),
+      problems: [
+        `the note could be a value or an assignment to a name other than ${key}; move it by hand`,
+      ],
+    };
+  }
+  return { entries: new Map([[key, line]]), problems: [] };
+}
+
 /** Values from one source item, keyed by env name. */
 export function extract(item: OpItem, source: Source): Parsed {
   const fields = item.fields ?? [];
@@ -152,14 +183,7 @@ export function extract(item: OpItem, source: Source): Parsed {
     }
     if (valued.length === 0) {
       const lines = notes.split(/\r?\n/).filter((l) => l.trim() !== "");
-      if (lines.length === 1) {
-        const parsed = parseEnvText(notes);
-        const only = parsed.entries.size === 1 ? [...parsed.entries.values()][0] : undefined;
-        return {
-          entries: new Map([[source.key, only ?? (lines[0] as string).trim()]]),
-          problems: [],
-        };
-      }
+      if (lines.length === 1) return singleValue(lines[0] as string, source.key);
     }
     const labels = valued.map((f) => f.label ?? f.id ?? "?").join(", ") || "none";
     return {
@@ -207,6 +231,9 @@ export function envOpText(vault: string, to: string, keys: string[]): string {
   return `${keys.map((k) => `${k}=op://${vault}/${to}/${k}`).join("\n")}\n`;
 }
 
+/** True for any entry at the path, a broken symlink included. */
+const isOccupied = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+
 /** JSON.parse errors quote the input, which can be a value. */
 function parseJson<T>(text: string): T {
   try {
@@ -227,6 +254,10 @@ export async function migrate(
   run: Runner,
   log: (line: string) => void = console.log,
 ): Promise<number> {
+  if (options.envOp && isOccupied(options.envOp)) {
+    log(`${options.envOp} already exists; pick another --env-op path. Nothing created.`);
+    return 1;
+  }
   const list = await run(["op", "item", "list", "--vault", options.vault, "--format", "json"]);
   if (list.code !== 0) {
     log(`op item list failed for vault ${options.vault} (exit ${list.code})`);
@@ -293,7 +324,15 @@ export async function migrate(
   }
   log(`Created ${options.to} in ${options.vault}; all ${keys.length} field(s) match the source.`);
   if (options.envOp) {
-    writeFileSync(options.envOp, envOpText(options.vault, options.to, keys));
+    const references = envOpText(options.vault, options.to, keys);
+    try {
+      writeFileSync(options.envOp, references, { flag: "wx" });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? "unknown error";
+      log(`The item is complete, but ${options.envOp} was not written (${code}). Its content:`);
+      log(references.trimEnd());
+      return 1;
+    }
     log(`Wrote ${keys.length} reference(s) to ${options.envOp}.`);
   }
   log("The source items are unchanged. Archive them once the project runs on the new item.");
