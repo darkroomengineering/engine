@@ -683,19 +683,21 @@ export async function runCommandWithFailurePacket(
   const argv = opts.argv ? [...opts.argv] : undefined;
   const shellCommand = opts.command;
   const commandLabel = shellCommand ?? (argv ? argv.join(" ") : "");
+  const windowsShell = process.platform === "win32" && !argv?.length;
   let spawnArgs: string[];
   if (argv && argv.length > 0) {
     spawnArgs = argv;
   } else if (shellCommand) {
-    spawnArgs =
-      process.platform === "win32"
-        ? ["cmd", "/d", "/s", "/c", shellCommand]
-        : ["sh", "-c", shellCommand];
+    // cmd /s removes the outer pair. Preserve all inner quotes verbatim.
+    spawnArgs = windowsShell
+      ? ["cmd", "/d", "/s", "/c", `"${shellCommand}"`]
+      : ["sh", "-c", shellCommand];
   } else {
     throw new Error("runCommandWithFailurePacket requires either argv or command");
   }
 
   const proc = Bun.spawn(spawnArgs, {
+    windowsVerbatimArguments: windowsShell,
     cwd,
     env: scrubProjectSubprocessEnv(),
     stdout: "pipe",
