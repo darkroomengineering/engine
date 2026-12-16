@@ -2,7 +2,7 @@
 //
 // Pure output rendering: countEntries, showSummary, cmdDryRun, printStatus.
 // No coupling to install execution; import them from setup.ts's install
-// phases. Exception: PLUGIN_INSTALL_COMMANDS/FAST_JEV_PROJECT_INSTALL_COMMAND from
+// phases. Exception: PLUGIN_INSTALL_COMMANDS/NATIVE_DEFAULT_SUMMARY from
 // claude-install-settings.ts are inert data (a command list and a command
 // string, never a function that touches disk or the network) — cmdDryRun
 // prints them so its --dry-run report can't drift from what installPlugins
@@ -11,10 +11,7 @@
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  FAST_JEV_PROJECT_INSTALL_COMMAND,
-  PLUGIN_INSTALL_COMMANDS,
-} from "./claude-install-settings.ts";
+import { NATIVE_DEFAULT_SUMMARY, PLUGIN_INSTALL_COMMANDS } from "./claude-install-settings.ts";
 import { heading, palette, progressOk, success, terminalText, warn } from "./colors.ts";
 import { describeCompactionConsent } from "./compaction-consent.ts";
 import { readJsonOrNull } from "./json-io.ts";
@@ -325,7 +322,7 @@ export async function cmdDryRun(
     console.log(terminalText("Plugins: compaction-trigger, context-report, drift-fuse"));
     console.log(
       terminalText(
-        `Setup never installs fast-jev-compaction and keeps it off in settings.json. ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in a project, authorizes Jev to send that project's conversations with any key the plugin holds; the plugin does not read CC_TYPESAFE_PROJECT. Without it, compaction-trigger strips TYPESAFE_API_KEY only from the compactions it requests, not from a manual /compact or Claude Code's own auto-compaction.`,
+        `Setup never installs fast-jev-compaction and keeps it off in settings.json. ${NATIVE_DEFAULT_SUMMARY}. The plugin itself does not read that variable (OSS-412).`,
       ),
     );
   }
