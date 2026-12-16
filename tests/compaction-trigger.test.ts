@@ -404,14 +404,32 @@ describe("register", () => {
 });
 
 describe("syncTypesafeKey", () => {
+  /**
+   * `consent` is the project's own .claude/settings.json value (null: no
+   * entry; undefined would take the default). `layers` overrides any source
+   * whole, e.g. a user-scope value or a malformed local file. The merged
+   * read, which only supplies the key, sees user < project < local.
+   */
   const fake = (
     settingsKey: string | undefined,
     envKey: string | undefined,
-    /** null: no CC_TYPESAFE_PROJECT entry (undefined would take the default). */
     consent: string | null = "1",
     sessionConsent?: string,
+    layers: { user?: unknown; project?: unknown; local?: unknown } = {},
   ) => {
     const sets: Array<[string, string | undefined]> = [];
+    const user = layers.user ?? (settingsKey ? { env: { TYPESAFE_API_KEY: settingsKey } } : {});
+    const project =
+      "project" in layers
+        ? layers.project
+        : consent === null
+          ? {}
+          : { env: { CC_TYPESAFE_PROJECT: consent } };
+    const local = layers.local ?? {};
+    const envOf = (layer: unknown) =>
+      layer && typeof layer === "object" && !Array.isArray(layer)
+        ? ((layer as { env?: unknown }).env ?? {})
+        : {};
     const $ = {
       env: {
         get: async (name: string) =>
@@ -425,12 +443,17 @@ describe("syncTypesafeKey", () => {
         },
       },
       settings: {
-        read: async () => ({
-          env: {
-            ...(settingsKey ? { TYPESAFE_API_KEY: settingsKey } : {}),
-            ...(consent === null ? {} : { CC_TYPESAFE_PROJECT: consent }),
-          },
-        }),
+        read: async (args?: { source?: "project" | "local" }) => {
+          if (args?.source === "project") return project as Record<string, unknown>;
+          if (args?.source === "local") return local as Record<string, unknown>;
+          const merged: Record<string, unknown> = {};
+          for (const layer of [user, project, local]) {
+            const env = envOf(layer);
+            if (env && typeof env === "object") Object.assign(merged, env);
+          }
+          if (settingsKey) merged.TYPESAFE_API_KEY = settingsKey;
+          return { env: merged };
+        },
       },
     };
     return { $, sets };
@@ -480,10 +503,61 @@ describe("syncTypesafeKey", () => {
     expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
-  test("the session env consents when settings carry no value", async () => {
-    const { $, sets } = fake("settings-key", undefined, null, "1");
-    expect(await syncTypesafeKey($)).toBe("refreshed");
-    expect(sets).toEqual([["TYPESAFE_API_KEY", "settings-key"]]);
+  test("a shell or session env 1 alone is not the project's approval", async () => {
+    const copy = fake("settings-key", undefined, null, "1");
+    expect(await syncTypesafeKey(copy.$)).toBe("unchanged");
+    expect(copy.sets).toEqual([]);
+    const held = fake("settings-key", "settings-key", null, "1");
+    expect(await syncTypesafeKey(held.$)).toBe("withheld");
+    expect(held.sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a user-scope (global) 1 is not the project's approval", async () => {
+    const user = { env: { TYPESAFE_API_KEY: "settings-key", CC_TYPESAFE_PROJECT: "1" } };
+    const { $, sets } = fake("settings-key", "settings-key", null, undefined, { user });
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("settings.local.json decides first: a local 0 beats a project 1, a local 1 approves", async () => {
+    const denied = fake("settings-key", "settings-key", "1", undefined, {
+      local: { env: { CC_TYPESAFE_PROJECT: "0" } },
+    });
+    expect(await syncTypesafeKey(denied.$)).toBe("withheld");
+    const approved = fake("settings-key", undefined, null, undefined, {
+      local: { env: { CC_TYPESAFE_PROJECT: "1" } },
+    });
+    expect(await syncTypesafeKey(approved.$)).toBe("refreshed");
+  });
+
+  test("malformed consent input withholds", async () => {
+    const cases: Array<{ project?: unknown; local?: unknown }> = [
+      { project: { env: { CC_TYPESAFE_PROJECT: 1 } } },
+      { project: { env: ["CC_TYPESAFE_PROJECT=1"] } },
+      { project: { env: "CC_TYPESAFE_PROJECT=1" } },
+      {
+        project: { env: { CC_TYPESAFE_PROJECT: "1" } },
+        local: { env: { CC_TYPESAFE_PROJECT: true } },
+      },
+      { project: { env: { CC_TYPESAFE_PROJECT: "1" } }, local: { env: null } },
+      { project: [] },
+    ];
+    for (const layers of cases) {
+      const { $, sets } = fake("settings-key", "settings-key", null, undefined, layers);
+      expect(await syncTypesafeKey($)).toBe("withheld");
+      expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+    }
+  });
+
+  test("an unreadable settings source withholds", async () => {
+    const { $, sets } = fake("settings-key", "settings-key");
+    const merged = $.settings.read;
+    $.settings.read = async (args?: { source?: "project" | "local" }) => {
+      if (args?.source) throw new Error("unreadable");
+      return merged(args);
+    };
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
   test("settingsTypesafeKey ignores non-string and empty values", () => {

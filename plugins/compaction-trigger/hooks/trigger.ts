@@ -68,22 +68,38 @@ export function settingsTypesafeKey(settings: Readonly<Record<string, unknown>>)
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+type SettingsLayer = Readonly<Record<string, unknown>>;
 type KeyEngine = {
   env: { get: (name: string) => Promise<string | undefined>; set: (name: string, value: string | undefined) => Promise<void> };
-  settings: { read: () => Promise<Readonly<Record<string, unknown>>> };
+  settings: { read: (args?: { source?: "project" | "local" }) => Promise<SettingsLayer> };
 };
 
-/** True when CC_TYPESAFE_PROJECT is exactly "1" as the session sees it: an
- *  explicit value in the merged settings `env` block wins over the process
- *  env, which can hold a value from before a mid-session withdrawal. Same
- *  precedence as Engine's resolveCompactionConsent (plugins cannot import
- *  it). */
+/**
+ * True only when the project approved third-party compaction itself:
+ * CC_TYPESAFE_PROJECT is exactly "1" in its .claude/settings.local.json or,
+ * when local has no value, its .claude/settings.json. The local value decides,
+ * so a local denial beats a project approval. ~/.claude/settings.json and the
+ * process env (an inherited shell, or a value from before a withdrawal) are
+ * never a project's approval. A malformed `env` block or value, or a source
+ * that cannot be read, withholds. Mirrors Engine's projectConsented (plugins
+ * cannot import Engine code).
+ */
 export async function projectOptedIn($: KeyEngine): Promise<boolean> {
-  const env = (await $.settings.read()).env;
-  const fromSettings =
-    env && typeof env === "object" ? (env as Record<string, unknown>).CC_TYPESAFE_PROJECT : undefined;
-  if (typeof fromSettings === "string") return fromSettings === "1";
-  return (await $.env.get("CC_TYPESAFE_PROJECT")) === "1";
+  let layers: SettingsLayer[];
+  try {
+    layers = await Promise.all([$.settings.read({ source: "local" }), $.settings.read({ source: "project" })]);
+  } catch {
+    return false;
+  }
+  for (const layer of layers) {
+    if (!layer || typeof layer !== "object" || Array.isArray(layer)) return false;
+    const env = layer.env;
+    if (env === undefined) continue;
+    if (!env || typeof env !== "object" || Array.isArray(env)) return false;
+    if (!("CC_TYPESAFE_PROJECT" in env)) continue;
+    return (env as Record<string, unknown>).CC_TYPESAFE_PROJECT === "1";
+  }
+  return false;
 }
 
 export type KeySync = "refreshed" | "withheld" | "unchanged";
@@ -95,8 +111,8 @@ export type KeySync = "refreshed" | "withheld" | "unchanged";
  * rotation kept sending the stale key and fell back to the built-in summary
  * on every 401: copy the rotated key in. Without opt-in, take any key out of
  * the env ("withheld"), so a consent withdrawn mid-session stops the env
- * route. The plugin's own `apiKey` option is out of reach here; setup keeps
- * the plugin off at user scope for that.
+ * route. This closes only Engine's route: the plugin also reads the key setup
+ * stored in its own `apiKey` option, which this hook cannot reach (OSS-412).
  */
 export async function syncTypesafeKey($: KeyEngine): Promise<KeySync> {
   if (!(await projectOptedIn($))) {
