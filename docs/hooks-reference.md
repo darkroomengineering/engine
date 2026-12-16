@@ -45,21 +45,30 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
 - Without the project's own consent, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before each compaction it requests. That covers only those compactions and only the env route: a manual `/compact` or Claude Code's own auto-compaction is not covered, and the plugin's stored `apiKey` still works.
 - `bun src/setup.ts --status`, run in a project, reports its compaction state. Status and the SessionStart banner warn when the plugin is enabled at user scope, or enabled in the project without the project's own consent.
 
-Installing the plugin in a project is what authorizes Jev compaction there. From the moment the install enables it, the plugin sends that project's conversations on each compaction with any key it already holds, whatever `CC_TYPESAFE_PROJECT` says. Install only after the project's confidentiality terms allow it, from the project directory:
+**Authorizing Jev in a project** takes both of these, in the project's own files. This is the state `setup --status` reports as consented. Check the project's confidentiality terms first: the same variable also turns on drift scoring, which sends its own data (see the table above).
 
-```sh
-claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
-```
+1. Install the plugin at project scope, from the project directory. That records the enable in the project's `.claude/settings.json`; `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone.
 
-That records the enable in the project's `.claude/settings.json`. `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone. Store a key in the plugin afterwards with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`. For Jev alone, the project's settings then hold only:
+   ```sh
+   claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
+   ```
 
-```json
-{ "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } }
-```
+2. Set the consent variable in `.claude/settings.json` or `.claude/settings.local.json`:
 
-`CC_TYPESAFE_PROJECT=1` is optional and separate. It also turns on drift scoring, which sends more data (see the table above), and lets compaction-trigger leave Engine's `TYPESAFE_API_KEY` in place on the compactions it requests. Without it, the trigger strips the key only from those; a manual `/compact` or Claude Code's own auto-compaction is not covered, and the plugin may still read the key there.
+   ```json
+   {
+     "env": { "CC_TYPESAFE_PROJECT": "1" },
+     "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true }
+   }
+   ```
 
-To withdraw, set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. Clearing `CC_TYPESAFE_PROJECT` alone is not enough: an enabled plugin can still send with its stored key (OSS-412).
+Store a key in the plugin with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`.
+
+**What the upstream plugin does regardless.** The plugin does not read `CC_TYPESAFE_PROJECT`. Wherever Claude Code enables it, it sends that project's conversations on each compaction with any key it holds. A project with the plugin enabled but no consent variable is not a supported setup: `setup --status` and the SessionStart banner flag it as unconsented, and the plugin still sends there (OSS-412). Engine's only control in that state is compaction-trigger stripping `TYPESAFE_API_KEY` from the compactions it requests; a manual `/compact`, Claude Code's own auto-compaction and the plugin's stored `apiKey` are not covered.
+
+**Drift scoring outside a project's authorization.** drift-fuse is Engine's plugin, but it still reads `CC_TYPESAFE_PROJECT` from the shell and `~/.claude/settings.json` as well as the project (OSS-413). Keep the variable out of both so drift scoring stays off in projects that have not authorized it.
+
+**Withdrawing.** Set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. Remove `CC_TYPESAFE_PROJECT` from the project's files to stop drift scoring. Then run `/reload-plugins` or start a new session, since a running session keeps the plugins it loaded. Clearing the variable alone does not stop the plugin (OSS-412).
 
 ### Verbatim compaction with Jev
 
