@@ -1135,7 +1135,7 @@ export async function installPlugins(
     await storePluginKey(resolved.key);
   } else if (storeKey) {
     progressArrow(
-      "fast-jev-compaction is not installed, so its plugin key was not set; TYPESAFE_API_KEY stays in settings env",
+      `No user-scope fast-jev-compaction install, so no plugin key was set; TYPESAFE_API_KEY is in settings env. A project install keeps its own stored key: update it from that project with ${LATER_KEY_COMMAND}`,
     );
   }
 
@@ -1153,11 +1153,11 @@ export async function installPlugins(
     warn("Compaction may send to api.typesafe.ai from every project until that command succeeds");
   } else if (resolved) {
     progressOk(
-      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native until a project runs ${FAST_JEV_PROJECT_INSTALL_COMMAND}. That install alone authorizes Jev to send the project's conversations, with any key the plugin already holds; CC_TYPESAFE_PROJECT=1 in the project's .claude/settings.json also hands it Engine's key`,
+      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native by default at user scope; a project turns Jev on with ${FAST_JEV_PROJECT_INSTALL_COMMAND}. That install alone authorizes Jev to send the project's conversations, with any key the plugin already holds; CC_TYPESAFE_PROJECT=1 in the project's .claude/settings.json also hands it Engine's key`,
     );
   } else {
     progressArrow(
-      `Compaction stays native. ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in a project, authorizes Jev to send that project's conversations; store a key with ${LATER_KEY_COMMAND}`,
+      `Compaction stays native by default at user scope. ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in a project, authorizes Jev to send that project's conversations; store a key with ${LATER_KEY_COMMAND}`,
     );
   }
 }
