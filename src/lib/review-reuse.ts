@@ -195,10 +195,11 @@ async function pruneExpired(): Promise<void> {
 }
 
 /** Delete a declined repository's stored results, and any entry this version
- *  cannot read. Leaves the store untouched when it does not exist. */
+ *  cannot read. Leaves the store untouched when it does not exist: a claimant
+ *  creates it before claiming, so none can be publishing. Otherwise the scan
+ *  runs under the lock, after any publish already in progress. */
 async function forgetRepository(repository: string): Promise<void> {
-  const names = await readdir(storeDir()).catch(() => null);
-  if (!names?.some((name) => name.endsWith(".json"))) return;
+  if (!(await readdir(storeDir()).catch(() => null))) return;
   await withStateLock(LOCK_NAME, async () => {
     for (const name of await readdir(storeDir()).catch(() => [])) {
       if (!name.endsWith(".json")) continue;
@@ -393,15 +394,16 @@ async function planReview(request: ReuseRequest): Promise<Plan> {
   const acquired = await acquireReview(key, repository, {
     fresh: request.fresh,
     claimTtlMs: request.claimTtlMs,
-    // Opt-in, reviewer independence and access are checked again at the
+    // Reviewer independence, access and the opt-in are checked again at the
     // moment of reuse; the key alone does not prove the result may be served.
+    // The opt-in comes last, closest to serving the result.
     usable: async (entry) =>
       entry.repository === repository &&
       entry.provider !== request.author &&
       !request.excluded.includes(entry.provider) &&
       reviewers.some((r) => r.family === entry.provider && r.model === entry.model) &&
-      (await reuseApproved()) &&
-      (await request.eligible(entry.provider)),
+      (await request.eligible(entry.provider)) &&
+      (await reuseApproved()),
   });
   return { kind: "keyed", key, acquired };
 }
