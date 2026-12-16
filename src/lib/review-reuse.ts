@@ -23,6 +23,7 @@ import { runGit } from "./git.ts";
 import { withStateLock } from "./hook-runtime.ts";
 import { atomicWriteJson } from "./json-io.ts";
 import { claudePath, sha256 } from "./platform.ts";
+import { appendRun } from "./run-ledger.ts";
 
 export const FAMILIES = ["claude", "codex", "gemini"] as const;
 export type Family = (typeof FAMILIES)[number];
@@ -287,11 +288,12 @@ export async function reviewOnce(
   request: ReuseRequest,
 ): Promise<{ result: ReviewResult | null; reused?: ReviewEntry }> {
   const { reviewers } = request;
+  let key: string | undefined;
   let acquired: Acquired;
   // Reuse only saves a call; a store that cannot be read or written must never
   // block a review or drop its result.
   try {
-    const key = reviewKey({
+    const reviewId = reviewKey({
       ...(await repositoryState(request.scope)),
       scope: request.scope.kind,
       author: request.author,
@@ -300,7 +302,8 @@ export async function reviewOnce(
       prompt: request.prompt,
       policy: await policyDigest(request.policySources),
     });
-    acquired = await acquireReview(key, {
+    key = reviewId;
+    acquired = await acquireReview(reviewId, {
       fresh: request.fresh,
       claimTtlMs: request.claimTtlMs,
       // Reviewer independence and access are checked again at the moment of
@@ -315,7 +318,7 @@ export async function reviewOnce(
     console.error(
       `Review reuse is unavailable (${errorText(error)}); running the review directly.`,
     );
-    return { result: await request.run() };
+    return { result: await runAndRecord(request, key) };
   }
   if (acquired.kind === "reused") {
     const { provider, model, output } = acquired.entry;
@@ -323,13 +326,40 @@ export async function reviewOnce(
   }
   let result: ReviewResult | null = null;
   try {
-    result = await request.run();
+    result = await runAndRecord(request, key);
   } finally {
     await acquired.settle(result).catch((error: unknown) => {
       console.error(`The review result could not be stored for reuse (${errorText(error)}).`);
     });
   }
   return { result };
+}
+
+/** Run the review and, when the caller names a Run Ledger run, record one
+ *  usage event for the provider call it made. A reused review makes no call
+ *  and records nothing, so one review is never charged twice. */
+async function runAndRecord(
+  request: ReuseRequest,
+  key: string | undefined,
+): Promise<ReviewResult | null> {
+  const started = Date.now();
+  const result = await request.run();
+  const runId = process.env.ENGINE_RUN_LEDGER_RUN_ID?.trim();
+  if (!result || !runId) return result;
+  // Unique per provider call: a --fresh rerun of the same review counts again.
+  const attemptId = `review:${key ?? `unkeyed-${crypto.randomUUID()}`}:${new Date().toISOString()}`;
+  const usage = {
+    wallClockMs: Date.now() - started,
+    models: [{ provider: result.provider, model: result.model ?? "default" }],
+  };
+  await appendRun(runId, { usage }, undefined, { attemptId, type: "review-usage" }).catch(
+    (error: unknown) => {
+      console.error(
+        `The review usage could not be recorded in the Run Ledger (${errorText(error)}).`,
+      );
+    },
+  );
+  return result;
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
