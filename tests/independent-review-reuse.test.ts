@@ -1,176 +1,26 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { expect, test } from "bun:test";
+import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { delimiter, dirname, join } from "node:path";
 import { replayLedger } from "../src/lib/run-ledger.ts";
 import { envWithoutPath, prependTestPath } from "./support/portable-process.ts";
+import {
+  CLI,
+  calls,
+  type Fixture,
+  MARKER,
+  reused,
+  run,
+  start,
+  storeFiles,
+  until,
+  useAgy,
+  withFixture as withReuseFixture,
+} from "./support/review-reuse.ts";
 
-// Identical reviews from two worktrees share one provider call. Every provider
-// here is a compiled fake `agy`; no real model CLI or user state is reachable.
-const CLI = resolve(import.meta.dir, "../src/scripts/independent-review.ts");
-const MARKER = "synthetic-change-marker";
-// `--author codex --exclude claude` routes to Gemini only, through `agy`.
-const ROUTE = ["review", "--author", "codex", "--exclude", "claude"];
-
-let bin: string;
-let emptyBin: string;
-beforeAll(async () => {
-  bin = await mkdtemp(join(tmpdir(), "cc-review-reuse-bin-"));
-  emptyBin = await mkdtemp(join(tmpdir(), "cc-review-reuse-empty-"));
-  const source = join(bin, "agy.js");
-  await writeFile(
-    source,
-    `import { appendFileSync } from "node:fs";
-const args = process.argv.slice(2);
-await Bun.stdin.text();
-appendFileSync(process.env.REVIEW_TRACE, JSON.stringify({ pid: process.pid }) + "\\n");
-await Bun.sleep(Number(process.env.AGY_DELAY_MS ?? 0));
-if (process.env.AGY_FAIL === "1") process.exit(3);
-const model = args[args.indexOf("--model") + 1];
-console.log(JSON.stringify({ event: "init", init: { model, permission_mode: "strict" } }));
-console.log(JSON.stringify({
-  event: "result",
-  result: { status: "SUCCESS", response: "Finding from call " + process.pid },
-}));
-`,
-  );
-  const suffix = process.platform === "win32" ? ".exe" : "";
-  const build = Bun.spawn(
-    [process.execPath, "build", "--compile", source, "--outfile", join(bin, `agy${suffix}`)],
-    { cwd: bin, stderr: "inherit" },
-  );
-  if ((await build.exited) !== 0) throw new Error("Failed to build the agy fixture");
-}, 30_000);
-
-afterAll(async () => {
-  await rm(bin, { recursive: true, force: true });
-  await rm(emptyBin, { recursive: true, force: true });
-});
-
-interface Fixture {
-  home: string;
-  main: string;
-  worktree: string;
-  trace: string;
-  store: string;
-}
-
-async function git(cwd: string, ...args: string[]): Promise<void> {
-  const proc = Bun.spawn(
-    [
-      "git",
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.org",
-      "-c",
-      "commit.gpgsign=false",
-      ...args,
-    ],
-    {
-      cwd,
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-      stdout: "ignore",
-      stderr: "pipe",
-    },
-  );
-  const stderr = await new Response(proc.stderr).text();
-  if ((await proc.exited) !== 0) throw new Error(stderr);
-}
-
-/** A public-style repo with one commit and a second worktree, both holding
- *  the same staged synthetic change. */
-async function setup(): Promise<Fixture> {
-  const home = await mkdtemp(join(tmpdir(), "cc-review-reuse-"));
-  const main = join(home, "repo");
-  const worktree = join(home, "worktree");
-  await mkdir(main);
-  await git(main, "init", "-q");
-  await writeFile(join(main, "lib.ts"), "export const answer = 41;\n");
-  await git(main, "add", "--", "lib.ts");
-  await git(main, "commit", "-qm", "base");
-  await git(main, "worktree", "add", "-q", "--detach", worktree);
-  for (const dir of [main, worktree]) await stage(dir, `export const answer = 42; // ${MARKER}\n`);
-  return {
-    home,
-    main,
-    worktree,
-    trace: join(home, "trace.jsonl"),
-    store: join(home, "state", "independent-review"),
-  };
-}
-
-async function stage(dir: string, content: string): Promise<void> {
-  await writeFile(join(dir, "lib.ts"), content);
-  await git(dir, "add", "--", "lib.ts");
-}
-
-function start(
-  fx: Fixture,
-  cwd: string,
-  args: string[] = [],
-  env: Record<string, string | undefined> = {},
-) {
-  const proc = Bun.spawn([process.execPath, "--no-env-file", CLI, ...ROUTE, ...args], {
-    cwd,
-    env: {
-      ...envWithoutPath(),
-      PATH: prependTestPath(bin),
-      HOME: fx.home,
-      USERPROFILE: fx.home,
-      CC_SETTINGS_HOME: fx.home,
-      CC_SETTINGS_INDEPENDENT_REVIEW: undefined,
-      AGY_REVIEW_MODEL: undefined,
-      ENGINE_RUN_LEDGER_RUN_ID: undefined,
-      ENGINE_RUN_LEDGER_DIR: undefined,
-      ENGINE_RUN_LEDGER: undefined,
-      ENGINE_RUN_ATTEMPT_ID: undefined,
-      GIT_CONFIG_NOSYSTEM: "1",
-      REVIEW_TRACE: fx.trace,
-      ...env,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 30_000,
-  });
-  const done = Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]).then(([stdout, stderr, exit]) => ({ stdout, stderr, exit }));
-  return { proc, done };
-}
-
-const run = (...args: Parameters<typeof start>) => start(...args).done;
-
-async function calls(fx: Fixture): Promise<number> {
-  const text = await readFile(fx.trace, "utf8").catch(() => "");
-  return text.split("\n").filter(Boolean).length;
-}
-
-async function storeFiles(fx: Fixture, suffix: string): Promise<string[]> {
-  const names = await readdir(fx.store).catch(() => []);
-  return names.filter((name) => name.endsWith(suffix)).map((name) => join(fx.store, name));
-}
-
-async function until(check: () => Promise<boolean>, ms = 15_000): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > deadline) throw new Error("Condition not reached in time.");
-    await Bun.sleep(25);
-  }
-}
-
-async function withFixture(body: (fx: Fixture) => Promise<void>): Promise<void> {
-  const fx = await setup();
-  try {
-    await body(fx);
-  } finally {
-    await rm(fx.home, { recursive: true, force: true });
-  }
-}
-
-const reused = (stdout: string) => stdout.includes("\nReused: review ");
+// Identical reviews from two worktrees of an opted-in repository share one
+// provider call. Every provider here is a compiled fake `agy`.
+const agy = useAgy();
+const withFixture = (body: (fx: Fixture) => Promise<void>) => withReuseFixture(agy, body);
 
 test("two simultaneous identical reviews from two worktrees call the provider once", async () => {
   await withFixture(async (fx) => {
@@ -261,7 +111,7 @@ test("a changed diff, scope, model or author never reuses a review", async () =>
         cwd: fx.main,
         env: {
           ...envWithoutPath(),
-          PATH: prependTestPath(bin),
+          PATH: prependTestPath(fx.bin),
           HOME: fx.home,
           USERPROFILE: fx.home,
           CC_SETTINGS_HOME: fx.home,
@@ -285,7 +135,7 @@ test("a reviewer that is no longer available is not reused", async () => {
     // reviewer eligible nor receive a real request.
     const git = Bun.which("git");
     if (!git) throw new Error("git is required");
-    const path = [emptyBin, dirname(git)].join(delimiter);
+    const path = [agy.emptyBin, dirname(git)].join(delimiter);
     expect(Bun.which("agy", { PATH: path })).toBeNull();
     const revoked = await run(fx, fx.worktree, [], { PATH: path });
     expect(revoked.exit).toBe(1);
