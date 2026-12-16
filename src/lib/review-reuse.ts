@@ -1,18 +1,27 @@
 // Cross-worktree reuse for independent reviews.
 //
-// Two worktrees of one repository can ask for the same read-only review. A
-// review is identified by every input that can change its findings: the exact
-// prompt bytes (which embed the staged and unstaged patch), HEAD and the
-// resolved base, the shared Git directory, the author and exclusions, the
-// ordered reviewer chain with each reviewer's model, and a digest of the
-// routing code. One process claims the key and calls the provider; an
-// identical concurrent request waits for that result instead of paying again.
+// Reuse is off unless the repository opts in from its own local Git config:
+// `git config darkroom.reviewReuse public` states that its review findings are
+// not private and may be stored on this machine. Any other value, or none,
+// means no stored result is read or written and every review runs on its own;
+// declining also deletes the repository's stored results. A clone never
+// carries local config, so a repository cannot opt itself in.
 //
-// Only a complete successful result is stored: its findings and attribution.
-// The prompt and patch are not stored, though findings can quote them. A stored result is served while it is
-// fresh and only after the caller confirms its reviewer is still eligible.
-// A failed, interrupted or killed claimant leaves no result, so the next
-// request runs its own review.
+// In an approved repository, two worktrees can ask for the same read-only
+// review. A review is identified by every input that can change its findings:
+// a digest of the exact bytes Git wrote for the patch, the prompt sent to the
+// provider, HEAD and the resolved base, the shared Git directory, the author
+// and exclusions, the ordered reviewer chain with each reviewer's model, and a
+// digest of the routing code. The digests stay in memory. One process claims
+// the key and calls the provider; an identical concurrent request waits for
+// that result instead of paying again.
+//
+// Only a complete successful result whose output passes the review secret
+// screen is stored: its findings and attribution. The prompt and patch are not
+// stored, though findings can quote them. A stored result is served while it
+// is fresh, while the opt-in holds, and only after the caller confirms its
+// reviewer is still eligible. A failed, interrupted or killed claimant leaves
+// no result, so the next request runs its own review.
 
 import { readFileSync, rmSync } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
@@ -23,6 +32,7 @@ import { runGit } from "./git.ts";
 import { withStateLock, withStateLockSync } from "./hook-runtime.ts";
 import { atomicWriteJson } from "./json-io.ts";
 import { claudePath, sha256 } from "./platform.ts";
+import { PRIVATE_KEY_HEADER, redactReviewText } from "./redact.ts";
 import { appendRun } from "./run-ledger.ts";
 
 export const FAMILIES = ["claude", "codex", "gemini"] as const;
@@ -36,10 +46,14 @@ const KEY_RE = /^[0-9a-f]{64}$/;
 // Libraries that build the prompt, run the provider, or read and redact its
 // reply. A change to any of them invalidates stored reviews.
 const ROUTING_LIBS = ["claude-bridge.ts", "codex.ts", "process-tree.ts", "redact.ts"];
+/** The repo-local Git config key, and the one value that opts in. */
+export const REUSE_CONFIG_KEY = "darkroom.reviewReuse";
+const REUSE_APPROVED = "public";
 
 const EntrySchema = z.strictObject({
-  version: z.literal(1),
+  version: z.literal(2),
   key: z.string().regex(KEY_RE),
+  repository: z.string().regex(KEY_RE),
   provider: z.enum(FAMILIES),
   model: z.string().optional(),
   output: z.string().min(1),
@@ -62,7 +76,10 @@ export interface ReviewIdentity {
   author: Family;
   excluded: Family[];
   reviewers: { family: Family; model: string }[];
+  /** The prompt sent to the provider, after redaction. */
   prompt: string;
+  /** Digest of the exact patch bytes Git wrote, before decoding or redaction. */
+  snapshot: string;
   policy: string;
 }
 
@@ -116,7 +133,27 @@ export async function policyDigest(sources: string[]): Promise<string> {
 }
 
 export function reviewKey(identity: ReviewIdentity): string {
-  return sha256(JSON.stringify({ version: 1, ...identity, prompt: sha256(identity.prompt) }));
+  return sha256(
+    JSON.stringify({
+      version: 2,
+      optIn: REUSE_APPROVED,
+      ...identity,
+      prompt: sha256(identity.prompt),
+    }),
+  );
+}
+
+/** Whether this repository's own local config opts in. Global, system,
+ *  command-line and included config never count, so neither a tracked file nor
+ *  the environment can opt a repository in. */
+export async function reuseApproved(): Promise<boolean> {
+  const value = await runGit(["config", "--local", "--no-includes", "--get", REUSE_CONFIG_KEY]);
+  return value === REUSE_APPROVED;
+}
+
+/** Output may be stored only when the review secret screen leaves it as is. */
+export function storable(output: string): boolean {
+  return !PRIVATE_KEY_HEADER.test(output) && redactReviewText(output) === output;
 }
 
 function isAlive(pid: number): boolean {
@@ -157,6 +194,21 @@ async function pruneExpired(): Promise<void> {
   }
 }
 
+/** Delete a declined repository's stored results, and any entry this version
+ *  cannot read. Leaves the store untouched when it does not exist. */
+async function forgetRepository(repository: string): Promise<void> {
+  const names = await readdir(storeDir()).catch(() => null);
+  if (!names?.some((name) => name.endsWith(".json"))) return;
+  await withStateLock(LOCK_NAME, async () => {
+    for (const name of await readdir(storeDir()).catch(() => [])) {
+      if (!name.endsWith(".json")) continue;
+      const path = join(storeDir(), name);
+      const entry = await readParsed(path, EntrySchema);
+      if (!entry || entry.repository === repository) await rm(path, { force: true });
+    }
+  });
+}
+
 function releaseClaimSync(key: string, token: string): void {
   try {
     const claim = ClaimSchema.safeParse(JSON.parse(readFileSync(claimPath(key), "utf8")));
@@ -177,6 +229,7 @@ type Step = { kind: "candidate"; entry: ReviewEntry } | { kind: "wait" } | { kin
  */
 export async function acquireReview(
   key: string,
+  repository: string,
   options: { fresh: boolean; claimTtlMs: number; usable: (entry: ReviewEntry) => Promise<boolean> },
 ): Promise<Acquired> {
   if (!KEY_RE.test(key)) throw new Error("Invalid review key.");
@@ -215,7 +268,8 @@ export async function acquireReview(
       rejected = step.entry.createdAt;
       continue;
     }
-    return { kind: "claimed", settle: claimSettler(key, token, startedAt, options.fresh) };
+    const claim = { key, repository, token, startedAt, fresh: options.fresh };
+    return { kind: "claimed", settle: claimSettler(claim) };
   }
 }
 
@@ -231,7 +285,39 @@ async function mayPublish(key: string, token: string, startedAt: number, fresh: 
   return !current || Date.parse(current.createdAt) < startedAt;
 }
 
-function claimSettler(key: string, token: string, startedAt: number, fresh: boolean) {
+interface Claimed {
+  key: string;
+  repository: string;
+  token: string;
+  startedAt: number;
+  fresh: boolean;
+}
+
+/** Store a finished result only if it may be published, passes the secret
+ *  screen, and the repository still opts in at this moment. */
+async function publish(claim: Claimed, result: ReviewResult): Promise<void> {
+  const { key, repository, token, startedAt, fresh } = claim;
+  if (!(await mayPublish(key, token, startedAt, fresh))) return;
+  if (!storable(result.output)) {
+    console.error("The review output matched a secret pattern, so it was not stored for reuse.");
+    return;
+  }
+  if (!(await reuseApproved())) return;
+  const entry: ReviewEntry = {
+    version: 2,
+    key,
+    repository,
+    provider: result.provider,
+    ...(result.model ? { model: result.model } : {}),
+    output: result.output,
+    createdAt: new Date().toISOString(),
+  };
+  await atomicWriteJson(entryPath(key), entry, 0o600);
+  await pruneExpired();
+}
+
+function claimSettler(claim: Claimed) {
+  const { key, token, fresh } = claim;
   // An interrupted claimant releases its claim so a waiting request runs its
   // own review instead of waiting out the claim lifetime.
   const onSignal = (signal: NodeJS.Signals) => {
@@ -256,19 +342,11 @@ function claimSettler(key: string, token: string, startedAt: number, fresh: bool
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     await withStateLock(LOCK_NAME, async () => {
-      if (result && (await mayPublish(key, token, startedAt, fresh))) {
-        const entry: ReviewEntry = {
-          version: 1,
-          key,
-          provider: result.provider,
-          ...(result.model ? { model: result.model } : {}),
-          output: result.output,
-          createdAt: new Date().toISOString(),
-        };
-        await atomicWriteJson(entryPath(key), entry, 0o600);
-        await pruneExpired();
+      try {
+        if (result) await publish(claim, result);
+      } finally {
+        if (!fresh) releaseClaimSync(key, token);
       }
-      if (!fresh) releaseClaimSync(key, token);
     });
   };
 }
@@ -279,8 +357,10 @@ export interface ReuseRequest {
   author: Family;
   excluded: Family[];
   reviewers: { family: Family; model: string }[];
-  /** The prompt before redaction, so it carries the exact reviewed bytes. */
+  /** The prompt sent to the provider. */
   prompt: string;
+  /** In-memory digest of the exact patch bytes, before decoding or redaction. */
+  snapshotDigest: string;
   /** Source files whose code shapes the review, hashed into the key. */
   policySources: string[];
   claimTtlMs: number;
@@ -288,52 +368,71 @@ export interface ReuseRequest {
   run: () => Promise<ReviewResult | null>;
 }
 
-/** Run a review once per identical request across worktrees: serve a fresh
- *  stored result, wait for one in flight, or run it and store it. `reused` is
- *  set when no provider was called. */
+type Plan = { kind: "direct" } | { kind: "keyed"; key: string; acquired: Acquired };
+
+/** Decide how to run: directly when the repository does not opt in, else by
+ *  key, reusing, waiting or claiming. */
+async function planReview(request: ReuseRequest): Promise<Plan> {
+  const state = await repositoryState(request.scope);
+  const repository = sha256(state.repository);
+  if (!(await reuseApproved())) {
+    await forgetRepository(repository);
+    return { kind: "direct" };
+  }
+  const { reviewers } = request;
+  const key = reviewKey({
+    ...state,
+    scope: request.scope.kind,
+    author: request.author,
+    excluded: request.excluded,
+    reviewers,
+    prompt: request.prompt,
+    snapshot: request.snapshotDigest,
+    policy: await policyDigest(request.policySources),
+  });
+  const acquired = await acquireReview(key, repository, {
+    fresh: request.fresh,
+    claimTtlMs: request.claimTtlMs,
+    // Opt-in, reviewer independence and access are checked again at the
+    // moment of reuse; the key alone does not prove the result may be served.
+    usable: async (entry) =>
+      entry.repository === repository &&
+      entry.provider !== request.author &&
+      !request.excluded.includes(entry.provider) &&
+      reviewers.some((r) => r.family === entry.provider && r.model === entry.model) &&
+      (await reuseApproved()) &&
+      (await request.eligible(entry.provider)),
+  });
+  return { kind: "keyed", key, acquired };
+}
+
+/** Run a review once per identical request across worktrees of an opted-in
+ *  repository: serve a fresh stored result, wait for one in flight, or run it
+ *  and store it. Otherwise run it directly. `reused` is set when no provider
+ *  was called. */
 export async function reviewOnce(
   request: ReuseRequest,
 ): Promise<{ result: ReviewResult | null; reused?: ReviewEntry }> {
-  const { reviewers } = request;
-  let key: string | undefined;
-  let acquired: Acquired;
+  let plan: Plan;
   // Reuse only saves a call; a store that cannot be read or written must never
   // block a review or drop its result.
   try {
-    const reviewId = reviewKey({
-      ...(await repositoryState(request.scope)),
-      scope: request.scope.kind,
-      author: request.author,
-      excluded: request.excluded,
-      reviewers,
-      prompt: request.prompt,
-      policy: await policyDigest(request.policySources),
-    });
-    key = reviewId;
-    acquired = await acquireReview(reviewId, {
-      fresh: request.fresh,
-      claimTtlMs: request.claimTtlMs,
-      // Reviewer independence and access are checked again at the moment of
-      // reuse; the key alone does not prove the reviewer may still be used.
-      usable: async (entry) =>
-        entry.provider !== request.author &&
-        !request.excluded.includes(entry.provider) &&
-        reviewers.some((r) => r.family === entry.provider && r.model === entry.model) &&
-        (await request.eligible(entry.provider)),
-    });
+    plan = await planReview(request);
   } catch (error) {
     console.error(
       `Review reuse is unavailable (${errorText(error)}); running the review directly.`,
     );
-    return { result: await runAndRecord(request, key) };
+    plan = { kind: "direct" };
   }
+  if (plan.kind === "direct") return { result: await runAndRecord(request, undefined) };
+  const { acquired } = plan;
   if (acquired.kind === "reused") {
     const { provider, model, output } = acquired.entry;
     return { result: { provider, ...(model ? { model } : {}), output }, reused: acquired.entry };
   }
   let result: ReviewResult | null = null;
   try {
-    result = await runAndRecord(request, key);
+    result = await runAndRecord(request, plan.key);
   } finally {
     await acquired.settle(result).catch((error: unknown) => {
       console.error(`The review result could not be stored for reuse (${errorText(error)}).`);

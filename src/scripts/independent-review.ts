@@ -13,7 +13,7 @@ import {
   runCodexExec,
   sanitizeOutput,
 } from "../lib/codex.ts";
-import { runGit } from "../lib/git.ts";
+import { runGit, runGitBytes } from "../lib/git.ts";
 import { isPlainObject } from "../lib/merge-keyed.ts";
 import { whichCommand } from "../lib/platform.ts";
 import {
@@ -22,7 +22,7 @@ import {
   settlesWithin,
   stopTimedOutProvider,
 } from "../lib/process-tree.ts";
-import { PRIVATE_KEY_HEADER, redactSecrets } from "../lib/redact.ts";
+import { PRIVATE_KEY_HEADER, redactReviewText } from "../lib/redact.ts";
 import {
   FAMILIES,
   type Family,
@@ -52,7 +52,8 @@ const USAGE =
   "Usage: independent-review.ts <ask|review> --author <claude|codex|gemini> " +
   "[--exclude <family>]... [--provider <family>] " +
   "(ask: -- <question>; review: [--staged | --base <ref> | --commit <sha>] [--fresh])\n" +
-  "Stage new files to include them in the Git diff. An identical review from the last " +
+  "Stage new files to include them in the Git diff. In a repository opted in with " +
+  "`git config darkroom.reviewReuse public`, an identical review from the last " +
   `${REUSE_TTL_MS / 60_000} minutes is reused; --fresh runs a new one.`;
 const ROUTES = {
   ask: {
@@ -118,7 +119,15 @@ function parseArgs(args: string[]): Parsed {
   return { request: { kind, scope: review.scope, fresh }, ...route };
 }
 
-async function reviewSnapshot(scope: ReviewScope): Promise<string> {
+/** The patch text, and a digest of the exact bytes Git wrote for it. The digest
+ *  stays in memory: it tells apart snapshots that decode or redact alike. */
+async function reviewSnapshot(scope: ReviewScope): Promise<{ text: string; digest: string }> {
+  const hasher = new Bun.CryptoHasher("sha256");
+  const text = await snapshotText(scope, hasher);
+  return { text, digest: hasher.digest("hex") };
+}
+
+async function snapshotText(scope: ReviewScope, hasher: Bun.CryptoHasher): Promise<string> {
   const diffFlags = [
     "--no-ext-diff",
     "--no-textconv",
@@ -131,7 +140,9 @@ async function reviewSnapshot(scope: ReviewScope): Promise<string> {
   ];
   const git = (...args: string[]) => runGit(args, { trim: false, throwOnFailure: true });
   async function capture(command: "diff" | "show", ...args: string[]): Promise<string> {
-    const output = await git(command, ...diffFlags, ...args, "--");
+    const bytes = await runGitBytes([command, ...diffFlags, ...args, "--"]);
+    hasher.update(`${command}:${bytes.length}:`).update(bytes);
+    const output = new TextDecoder().decode(bytes);
     if (!output) return "";
     // Read paths and patch from the same Git invocation. Disabling rename
     // detection gives every raw entry one path, including both sides of a move.
@@ -175,20 +186,6 @@ async function reviewSnapshot(scope: ReviewScope): Promise<string> {
         .join("\n");
     }
   }
-}
-
-function redactReviewEvidence(line: string): string {
-  return redactSecrets(
-    line
-      .replace(
-        /\b((?:AWS_SECRET_ACCESS_KEY|DATABASE_URL)\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi,
-        "$1[redacted]",
-      )
-      .replace(
-        /("(?:password|api[_-]?key|access[_-]?token|secret|AWS_SECRET_ACCESS_KEY|DATABASE_URL)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
-        '$1"[redacted]"',
-      ),
-  );
 }
 
 function agyResult(stdout: string, model: string): Result {
@@ -378,7 +375,7 @@ export async function consultPinned(
   if (
     process.env.CC_SETTINGS_INDEPENDENT_REVIEW ||
     PRIVATE_KEY_HEADER.test(prompt) ||
-    prompt.split("\n").map(redactReviewEvidence).join("\n") !== prompt
+    redactReviewText(prompt) !== prompt
   ) {
     throw new Error("Unsafe request");
   }
@@ -446,19 +443,19 @@ async function main(): Promise<number> {
   }
   const { request } = parsed;
   const snapshot = request.kind === "review" ? await reviewSnapshot(request.scope) : undefined;
-  if (snapshot === "") {
+  if (snapshot?.text === "") {
     console.error("The selected Git scope has no diff.");
     return 1;
   }
   const rawPrompt =
     request.kind === "ask"
       ? `Provide independent advice based on the following question.\n\n${request.question}`
-      : buildReviewPrompt(request.scope, snapshot);
+      : buildReviewPrompt(request.scope, snapshot?.text);
   if (PRIVATE_KEY_HEADER.test(rawPrompt)) {
     console.error("The input contains a private key header. No provider was called.");
     return 1;
   }
-  const prompt = rawPrompt.split("\n").map(redactReviewEvidence).join("\n");
+  const prompt = redactReviewText(rawPrompt);
   if (prompt !== rawPrompt)
     console.error("Recognized secret patterns were redacted from the input.");
   let result: ReviewResult | null;
@@ -472,7 +469,8 @@ async function main(): Promise<number> {
         const choice = providerModel(family, "review");
         return { family, model: "model" in choice ? choice.model : `invalid:${choice.error}` };
       }),
-      prompt: rawPrompt,
+      prompt,
+      snapshotDigest: snapshot?.digest ?? "",
       policySources: [import.meta.path],
       claimTtlMs: parsed.providers.length * TIMEOUT_MS + 60_000,
       eligible: providerEligible,
