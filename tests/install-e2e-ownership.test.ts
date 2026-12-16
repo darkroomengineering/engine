@@ -795,6 +795,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/audit-account.ts",
             "src/lib/audit-routing.ts",
             "src/lib/autoresearch.ts",
+            "src/lib/blueprint-attempts.ts",
             "src/lib/blueprints.ts",
             "src/lib/cache-cold.ts",
             "src/lib/claude-bridge.ts",

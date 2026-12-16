@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { claimStageAttempt, settleStageAttempt } from "../src/lib/blueprint-attempts.ts";
 import {
   assertNoBypassFlags,
   createBlueprintRun,
   discoverBlueprints,
   evaluateBlueprintRun,
-  executeStageChecks,
   loadBlueprintFile,
   loadRunState,
   parseBlueprintText,
+  runStageChecks,
   saveRunState,
   selectBlueprint,
   transitionBlueprintRun,
@@ -27,6 +28,37 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// Claim, run and settle one attempt in memory, as run-checks does under its lock.
+async function runChecksInMemory(
+  blueprint: Blueprint,
+  state: ReturnType<typeof createBlueprintRun>,
+  stageId: string,
+): Promise<ReturnType<typeof createBlueprintRun>> {
+  const now = "2026-12-14T18:01:00Z";
+  const claim = {
+    id: "in-memory-claim",
+    owner: { pid: process.pid, host: hostname() },
+    revision: null,
+    claimedAt: now,
+  };
+  const claimed = claimStageAttempt(blueprint, state, stageId, claim, now);
+  if (claimed.kind !== "claimed") throw new Error(`claim ${claimed.kind}`);
+  const stage = blueprint.stages.find((item) => item.id === stageId);
+  if (!stage) throw new Error(`unknown stage ${stageId}`);
+  const results = await runStageChecks(blueprint, stage, { cwd: ROOT });
+  const settled = settleStageAttempt(
+    blueprint,
+    claimed.state,
+    claimed.state,
+    stageId,
+    claim.id,
+    results,
+    now,
+  );
+  if (settled.kind !== "settled") throw new Error(`settle ${settled.kind}`);
+  return settled.state;
 }
 
 async function runCli(
@@ -601,11 +633,9 @@ describe("Retry cap enforcement and hard verification gates", () => {
     if (!failingResult.ok) expect(failingResult.code).toBe("CHECK_FAILED");
 
     // Real check execution fails and hits maxRetries: 0 cap -> exhausted
-    const executed = await executeStageChecks(bp, run, "verify", { cwd: ROOT });
-    expect(executed.ok).toBe(true);
-    if (!executed.ok) return;
-    expect(executed.state.stages.verify?.status).toBe("exhausted");
-    expect(executed.state.lifecycle.phase).toBe("blocked");
+    const executed = await runChecksInMemory(bp, run, "verify");
+    expect(executed.stages.verify?.status).toBe("exhausted");
+    expect(executed.lifecycle.phase).toBe("blocked");
   });
 });
 
@@ -629,9 +659,7 @@ describe("Mandatory human approval gate non-bypassability", () => {
       state = c.state;
     }
 
-    const v = await executeStageChecks(blueprint, state, "verify", { cwd: ROOT });
-    if (!v.ok) throw new Error(v.message);
-    state = v.state;
+    state = await runChecksInMemory(blueprint, state, "verify");
 
     const entered = transitionBlueprintRun(
       blueprint,
@@ -928,10 +956,25 @@ describe("CLI end-to-end workflow and run-state persistence", () => {
           expect(saved.state.lifecycle.phase).toBe("blocked");
           expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(1);
         } else {
-          expect((await runCli(["run-checks", ...args, "--stage", "verify"], dir)).exitCode).toBe(
-            0,
+          // Contract: the check may have acted before the approval landed, so
+          // the attempt pauses instead of rerunning. Restarted runners refuse
+          // until a person records the outcome with `fail`, which spends the
+          // attempt from the budget (none left here, so verify is exhausted).
+          for (let restart = 0; restart < 2; restart++) {
+            const again = await runCli(["run-checks", ...args, "--stage", "verify"], dir);
+            expect(again.exitCode).toBe(1);
+            expect(JSON.parse(again.stderr).code).toBe("STATE_CONFLICT");
+            expect(await loadRunState(state)).toEqual(saved);
+          }
+          const reconciled = await runCli(
+            ["fail", ...args, "--stage", "verify", "--error", "check acted during approval"],
+            dir,
           );
-          expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(0);
+          expect(JSON.parse(reconciled.stdout).state.stages.verify.status).toBe("exhausted");
+          expect((await runCli(["run-checks", ...args, "--stage", "verify"], dir)).exitCode).toBe(
+            1,
+          );
+          expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(1);
         }
       });
     });

@@ -305,6 +305,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/review-reuse.ts"], removed: [] },
     light: { added: ["src/lib/review-reuse.ts"], removed: [] },
   },
+  {
+    version: 85,
+    full: { added: ["src/lib/blueprint-attempts.ts"], removed: [] },
+    light: { added: ["src/lib/blueprint-attempts.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -431,4 +436,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   },
   { version: 67, added: ["src/lib/run-ledger-replay.ts"], removed: [] },
   { version: 68, added: ["src/lib/review-reuse.ts"], removed: [] },
+  { version: 69, added: ["src/lib/blueprint-attempts.ts"], removed: [] },
 ];

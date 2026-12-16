@@ -310,6 +310,31 @@ export const RecordedHumanApprovalSchema = z.strictObject({
 });
 export type RecordedHumanApproval = z.infer<typeof RecordedHumanApprovalSchema>;
 
+// The process that owns a running attempt. Written under the state lock before
+// any check launches, so a second runner sees it and reports the owner instead
+// of executing the check again.
+export const AttemptClaimSchema = z.strictObject({
+  id: z.string().regex(/^[A-Za-z0-9-]{8,64}$/),
+  owner: z.strictObject({
+    pid: z.number().int().min(1),
+    host: NonEmptyLine,
+  }),
+  revision: NonEmptyLine.nullable(),
+  claimedAt: NonEmptyLine,
+  // The check process the owner launched last. It can outlive the owner.
+  checkPid: z.number().int().min(1).optional(),
+  // Set when the run changed while this attempt's checks ran. The checks may
+  // have acted, so the attempt stays claimed and nothing reruns it until a
+  // person records the outcome with `fail`.
+  conflict: z
+    .strictObject({
+      at: NonEmptyLine,
+      reason: NonEmptyLine,
+    })
+    .optional(),
+});
+export type AttemptClaim = z.infer<typeof AttemptClaimSchema>;
+
 export const StageStateSchema = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("pending"),
@@ -318,6 +343,8 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     status: z.literal("running"),
     attempt: z.number().int().min(1),
     startedAt: NonEmptyLine,
+    // Absent when a person started the stage with `start`.
+    claim: AttemptClaimSchema.optional(),
   }),
   z.strictObject({
     status: z.literal("retry_waiting"),
