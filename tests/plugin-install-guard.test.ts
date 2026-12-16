@@ -11,8 +11,8 @@ import {
   marketplaceCloneMatchesSource,
   type ParsedMarketplaceEntry,
   type ParsedPluginEntry,
+  PLUGIN_INSTALL_COMMANDS,
   pluginInstallAllowed,
-  UPSTREAM_PINNED_SHA,
 } from "../src/lib/claude-install-settings.ts";
 import { FAST_JEV_PLUGIN_ID } from "../src/lib/compaction-consent.ts";
 import { killProcessTree } from "../src/lib/process-tree.ts";
@@ -210,14 +210,11 @@ describe("pluginInstallAllowed", () => {
 //      differs from what the marketplace now offers must still run.
 //   3. disabled plugin skipped — an installed-but-disabled plugin must not
 //      be treated as "already current"; it must still run.
-//   4. key-bearing install skipped — fast-jev-compaction with storeKey=true
-//      (a freshly supplied API key riding the command) must never be
-//      skipped, even if it's already installed, enabled, and pinned.
+//   4. fast-jev-compaction installed by setup — `plugin install` enables it,
+//      so it must never be in the command list setup runs.
 //   5. list failure skips anything — if either `claude plugin ... list`
 //      call failed to parse (represented here as null), every command must
 //      run and nothing may be marked skipped.
-//   6. pinned-SHA mismatch skipped — fast-jev-compaction must not be
-//      skipped when the marketplace clone's HEAD isn't UPSTREAM_PINNED_SHA.
 //   7. stale plugin reinstalled instead of updated — `plugin install` is a
 //      no-op on an installed plugin, so a stale enabled one needs `update`.
 describe("decidePluginCommands", () => {
@@ -234,13 +231,6 @@ describe("decidePluginCommands", () => {
     "tamaratran/fast-jev-compaction",
   ] as const;
   const marketplaceUpdate = ["plugin", "marketplace", "update", "cc-settings"] as const;
-  const installFastJev = [
-    "plugin",
-    "install",
-    FAST_JEV_PLUGIN_ID,
-    "--config",
-    "compactAtPercent=100",
-  ] as const;
   const installCompactionTrigger = ["plugin", "install", "compaction-trigger@cc-settings"] as const;
 
   const registeredMarketplaces: ParsedMarketplaceEntry[] = [
@@ -262,28 +252,19 @@ describe("decidePluginCommands", () => {
       [],
       registeredMarketplaces,
       {},
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([]);
     expect(decision.skipped).toHaveLength(2);
   });
 
   test("an unregistered marketplace is still added", () => {
-    const decision = decidePluginCommands([marketplaceAddCcSettings], [], [], {}, false, false);
+    const decision = decidePluginCommands([marketplaceAddCcSettings], [], [], {});
     expect(decision.toRun).toEqual([marketplaceAddCcSettings]);
     expect(decision.skipped).toEqual([]);
   });
 
   test("marketplace update always runs regardless of registration state", () => {
-    const decision = decidePluginCommands(
-      [marketplaceUpdate],
-      [],
-      registeredMarketplaces,
-      {},
-      false,
-      false,
-    );
+    const decision = decidePluginCommands([marketplaceUpdate], [], registeredMarketplaces, {});
     expect(decision.toRun).toEqual([marketplaceUpdate]);
     expect(decision.skipped).toEqual([]);
   });
@@ -297,8 +278,6 @@ describe("decidePluginCommands", () => {
       installed,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([["plugin", "update", "compaction-trigger@cc-settings"]]);
     expect(decision.skipped).toEqual([]);
@@ -313,8 +292,6 @@ describe("decidePluginCommands", () => {
       installed,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([]);
     expect(decision.skipped).toHaveLength(1);
@@ -329,35 +306,27 @@ describe("decidePluginCommands", () => {
       installed,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toEqual([installCompactionTrigger]);
     expect(decision.skipped).toEqual([]);
   });
 
-  test("4. a key-bearing fast-jev install is never skipped", () => {
-    const installed: ParsedPluginEntry[] = [{ id: FAST_JEV_PLUGIN_ID, enabled: true }];
-    const decision = decidePluginCommands(
-      [installFastJev],
-      installed,
-      registeredMarketplaces,
-      {},
-      true, // pinnedShaMatch — even a matching pin must not save a key-bearing install
-      true, // storeKey
-    );
-    expect(decision.toRun).toEqual([installFastJev]);
-    expect(decision.skipped).toEqual([]);
+  test("4. setup never installs fast-jev-compaction", () => {
+    expect(PLUGIN_INSTALL_COMMANDS.some((args) => args.includes(FAST_JEV_PLUGIN_ID))).toBe(false);
+    expect(PLUGIN_INSTALL_COMMANDS.some((args) => args[1] === "enable")).toBe(false);
   });
 
   test("5. a failed plugin list skips nothing and runs every command", () => {
     const decision = decidePluginCommands(
-      [marketplaceAddCcSettings, marketplaceUpdate, installFastJev, installCompactionTrigger],
+      [
+        marketplaceAddCcSettings,
+        marketplaceUpdate,
+        marketplaceAddFastJev,
+        installCompactionTrigger,
+      ],
       null,
       registeredMarketplaces,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      true,
-      false,
     );
     expect(decision.toRun).toHaveLength(4);
     expect(decision.skipped).toEqual([]);
@@ -372,39 +341,9 @@ describe("decidePluginCommands", () => {
       installed,
       null,
       { "compaction-trigger@cc-settings": "0.3.0" },
-      false,
-      false,
     );
     expect(decision.toRun).toHaveLength(2);
     expect(decision.skipped).toEqual([]);
-  });
-
-  test("6. a pinned-SHA mismatch is not skipped", () => {
-    const installed: ParsedPluginEntry[] = [{ id: FAST_JEV_PLUGIN_ID, enabled: true }];
-    const decision = decidePluginCommands(
-      [installFastJev],
-      installed,
-      registeredMarketplaces,
-      {},
-      false, // pinnedShaMatch: clone HEAD !== UPSTREAM_PINNED_SHA
-      false,
-    );
-    expect(decision.toRun).toEqual([installFastJev]);
-    expect(decision.skipped).toEqual([]);
-  });
-
-  test("6. a matching pinned SHA skips an installed, enabled fast-jev", () => {
-    const installed: ParsedPluginEntry[] = [{ id: FAST_JEV_PLUGIN_ID, enabled: true }];
-    const decision = decidePluginCommands(
-      [installFastJev],
-      installed,
-      registeredMarketplaces,
-      {},
-      true,
-      false,
-    );
-    expect(decision.toRun).toEqual([]);
-    expect(decision.skipped[0]).toContain(UPSTREAM_PINNED_SHA.slice(0, 7));
   });
 });
 

@@ -12,7 +12,10 @@ import { gitBashPath, prependTestPath } from "./support/portable-process.ts";
 const REPO = resolve(import.meta.dir, "..");
 const KEY = "ts-test-key-4f1c";
 
-async function runPluginStep(configureExit: number): Promise<{ argv: string; stdin: string }> {
+async function runPluginStep(
+  configureExit: number,
+  installed = true,
+): Promise<{ argv: string; stdin: string }> {
   const root = await mkdtemp(join(tmpdir(), "cc-plugin-key-"));
   try {
     const bin = join(root, "bin");
@@ -26,7 +29,8 @@ async function runPluginStep(configureExit: number): Promise<{ argv: string; std
       `#!/bin/sh
 printf '%s\\n' "$*" >> "${gitBashPath(log)}"
 case "$1 $2" in
-  "plugin list"|"plugin marketplace") [ "$3" = "list" ] || [ "$2" = "list" ] && { echo '[]'; exit 0; } ;;
+  "plugin list") echo '${installed ? '[{"id":"fast-jev-compaction@fast-jev-compaction","enabled":false}]' : "[]"}'; exit 0 ;;
+  "plugin marketplace") [ "$3" = "list" ] && { echo '[]'; exit 0; } ;;
 esac
 if [ "$1 $2" = "plugin configure" ]; then cat >> "${gitBashPath(stdinLog)}"; exit ${configureExit}; fi
 exit 0
@@ -79,5 +83,15 @@ describe("TypeSafe key delivery to the plugin", () => {
     );
     expect(argv).not.toContain(KEY);
     expect(argv).not.toContain("--config apiKey=");
+  }, 60_000);
+
+  // Setup never installs fast-jev-compaction, so on a machine without it the
+  // key stays in the settings env and no plugin command carries it.
+  test("stores no key in a plugin that is not installed", async () => {
+    const { argv, stdin } = await runPluginStep(0, false);
+    expect(argv).not.toContain("plugin configure");
+    expect(argv).not.toContain("plugin install fast-jev-compaction");
+    expect(argv).not.toContain(KEY);
+    expect(stdin).toBe("");
   }, 60_000);
 });
