@@ -32,7 +32,7 @@ An event can carry an identity: the attempt it belongs to and its type, such as 
 - A different payload for the same identity fails with `RunEventConflictError` and is not recorded.
 - A legitimate retry is a new attempt with a new attempt ID, so it counts. Usage recorded by a cancelled attempt stays in the totals.
 
-Event lines store the attempt ID, event type and run ID beside the redacted patch, plus two SHA-256 digests. `digest` ignores the timestamp and is used to recognize a redelivery. `patchSha256` covers the whole patch and protects the committed line. Attempt IDs match `[A-Za-z0-9._:-]{1,160}` and are rejected if redaction would change them. Blueprint `run-checks` sets `ENGINE_RUN_ATTEMPT_ID` to `<stageId>:<attempt>:<claimId>` for each check it starts.
+Event lines store the attempt ID, event type and run ID beside the redacted patch, plus two SHA-256 digests. `digest` ignores the timestamp and is used to recognize a redelivery. `patchSha256` covers the whole patch and protects the committed line. Attempt IDs match `[A-Za-z0-9._:-]{1,160}` and are rejected if redaction would change them. Blueprint `run-checks` sets `ENGINE_RUN_ATTEMPT_ID` to `<stageId>:<attempt>:<claimId>` for each check it starts, shortening a very long stage id to a stable hashed form so the ID stays within the limit (see `docs/blueprints.md`).
 
 ```bash
 bun run run-ledger append --run-id oss-405-1 \

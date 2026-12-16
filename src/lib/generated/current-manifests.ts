@@ -302,6 +302,16 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 84,
+    full: { added: ["src/lib/review-reuse.ts"], removed: [] },
+    light: { added: ["src/lib/review-reuse.ts"], removed: [] },
+  },
+  {
+    version: 85,
+    full: { added: ["src/lib/blueprint-attempts.ts"], removed: [] },
+    light: { added: ["src/lib/blueprint-attempts.ts"], removed: [] },
+  },
+  {
+    version: 86,
     full: {
       added: [
         "skills/1password/SKILL.md",
@@ -438,8 +448,10 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     removed: [],
   },
   { version: 67, added: ["src/lib/run-ledger-replay.ts"], removed: [] },
+  { version: 68, added: ["src/lib/review-reuse.ts"], removed: [] },
+  { version: 69, added: ["src/lib/blueprint-attempts.ts"], removed: [] },
   {
-    version: 68,
+    version: 70,
     added: [
       "skills/1password/SKILL.md",
       "skills/1password/scripts/migrate-envs.ts",

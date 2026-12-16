@@ -1,5 +1,6 @@
 // Tiny process/git wrappers.
 //   runGit         — trimmed git stdout only, swallows errors. Common path.
+//   runGitBytes    — exact stdout bytes, throws on failure. For hashing.
 //   runProcessFull — full {exit, stdout, stderr} for any binary. Callers that
 //                    need the exit code or stderr use runProcessFull("git", …).
 //   getProjectName — repo toplevel basename, falling back to cwd basename
@@ -26,18 +27,31 @@ export async function runGit(
   args: string[],
   options?: { cwd?: string; trim?: boolean; throwOnFailure?: boolean },
 ): Promise<string> {
-  const prefix = options?.cwd ? ["-C", options.cwd] : [];
-  const proc = Bun.spawn(["git", ...prefix, ...args], {
+  const { stdout, exit } = await spawnGit(args, options?.cwd);
+  if (options?.throwOnFailure && exit !== 0) throw new Error(`git ${args[0]} exited ${exit}`);
+  const out = new TextDecoder().decode(stdout);
+  return options?.trim === false ? out : out.trim();
+}
+
+/** Run `git <args>` and return stdout as the exact bytes Git wrote, before
+ *  any text decoding, for callers that must hash what Git produced. Throws on
+ *  a non-zero exit. */
+export async function runGitBytes(args: string[]): Promise<Uint8Array> {
+  const { stdout, exit } = await spawnGit(args);
+  if (exit !== 0) throw new Error(`git ${args[0]} exited ${exit}`);
+  return stdout;
+}
+
+async function spawnGit(args: string[], cwd?: string) {
+  const proc = Bun.spawn(["git", ...(cwd ? ["-C", cwd] : []), ...args], {
     stdout: "pipe",
     stderr: "ignore",
     stdin: "ignore",
     timeout: GIT_TIMEOUT_MS,
     killSignal: "SIGKILL",
   });
-  const out = await new Response(proc.stdout).text();
-  const exit = await proc.exited;
-  if (options?.throwOnFailure && exit !== 0) throw new Error(`git ${args[0]} exited ${exit}`);
-  return options?.trim === false ? out : out.trim();
+  const stdout = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+  return { stdout, exit: await proc.exited };
 }
 
 /**
