@@ -89,7 +89,7 @@ The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the pa
    - Starting an `approve` stage transitions it to `awaiting_approval`, generates a run-bound `approvalToken`, and exits with code `2`.
    - `skip`, `complete`, and automated bypass flags (`--skip-approval`, `--skip-gate`, `--auto-approve`, `--bypass`, `--force`, `--yes`, `-y`) are unconditionally refused.
    - Recording an approval requires `--decision approved|rejected`, a non-empty human `--approver` (automated identifiers such as `auto`, `bot`, `agent`, `ci`, `system` are rejected, and `approvers` allow-lists are enforced when declared), the matching `--token`, and `--reason` when `requireReason: true`.
-5. **Blueprint drift protection:** the run state records a SHA-256 hash of the blueprint. Editing the blueprint mid-run fails subsequent evaluations with `BLUEPRINT_DRIFT`.
+6. **Revision-bound `requiredOutputs` evidence:** `requiredOutputs` accepts legacy descriptive strings (non-gating) and structured `proof_receipt` entries (`{ id, kind: "proof_receipt", gate, artifactKind?, path?, maxAgeSeconds?, description? }`). Before completing a stage with structured entries, Engine binds each proof receipt to the active `(runId, stageId, attempt, revision)` (and optional `claimId`), checks expiry, verifies every referenced artifact stays inside the authorized project root with a matching SHA-256 content digest, and stores a canonical `StageEvidenceManifest` with a `replayDigest`. Missing, changed, expired, inaccessible, out-of-project, or wrong-revision/wrong-attempt evidence fails completion with specific `unmetRequirements`. A successful shell exit on another revision never satisfies completion. Use `bun run blueprints replay --state <path> [--verify-disk]` to re-verify recorded manifests deterministically without rerunning external commands.
 
 ## CLI workflow
 
@@ -106,7 +106,8 @@ bun run blueprints start --state .engine/runs/feat-123.json --stage plan
 bun run blueprints complete --state .engine/runs/feat-123.json --stage plan --note "Plan approved"
 bun run blueprints start --state .engine/runs/feat-123.json --stage implement
 bun run blueprints complete --state .engine/runs/feat-123.json --stage implement
-bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify
+bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify --evidence .engine/evidence/verify.json
+bun run blueprints replay --state .engine/runs/feat-123.json --stage verify --verify-disk
 
 # 4. Enter a mandatory human approval gate (exits 2 and prints approval token)
 bun run blueprints start --state .engine/runs/feat-123.json --stage approve-pr
