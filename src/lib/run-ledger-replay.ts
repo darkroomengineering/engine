@@ -19,11 +19,18 @@ import {
   type RunLedgerEventPatch,
   RunLedgerEventSchema,
   type RunLedgerPatch,
+  RunLedgerSnapshotSchema,
   type RunUsage,
 } from "../schemas/run-ledger.ts";
 
 export type LedgerRecord =
-  | { readonly kind: "snapshot"; readonly line: number; readonly entry: RunLedgerEntry }
+  | {
+      readonly kind: "snapshot";
+      readonly line: number;
+      readonly entry: RunLedgerEntry;
+      /** Written before replay existed (a bare entry, not an envelope). */
+      readonly legacy: boolean;
+    }
   | { readonly kind: "event"; readonly line: number; readonly event: RunLedgerEvent };
 
 export interface ParsedLedger {
@@ -37,8 +44,8 @@ export interface ReplayState {
   readonly runs: Map<string, RunLedgerEntry>;
   /** eventId → payload digest of every event already applied. */
   readonly events: Map<string, string>;
-  /** runId → digests of every state the run has passed through. */
-  readonly history: Map<string, Set<string>>;
+  /** Runs with at least one line from a replay-aware writer. */
+  readonly migrated: Set<string>;
 }
 
 /** History that cannot be replayed without guessing. */
@@ -69,8 +76,12 @@ function parseRecord(line: string, lineNumber: number): LedgerRecord | null {
   }
   const event = RunLedgerEventSchema.safeParse(raw);
   if (event.success) return { kind: "event", line: lineNumber, event: event.data };
+  const snapshot = RunLedgerSnapshotSchema.safeParse(raw);
+  if (snapshot.success) {
+    return { kind: "snapshot", line: lineNumber, entry: snapshot.data.entry, legacy: false };
+  }
   const entry = RunLedgerEntrySchema.safeParse(raw);
-  if (entry.success) return { kind: "snapshot", line: lineNumber, entry: entry.data };
+  if (entry.success) return { kind: "snapshot", line: lineNumber, entry: entry.data, legacy: true };
   return null;
 }
 
@@ -110,6 +121,13 @@ export function patchDigest(patch: RunLedgerPatch): string {
   const { updatedAt: _ignored, ...content } = patch;
   return createHash("sha256")
     .update(JSON.stringify(canonical(content)))
+    .digest("hex");
+}
+
+/** Digest of a whole patch, timestamp included, for integrity. */
+export function patchSha256(patch: RunLedgerPatch): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonical(patch)))
     .digest("hex");
 }
 
@@ -203,23 +221,15 @@ export function applyRunPatch(
   });
 }
 
-/** Digest of a run's whole state, used to tell whether a cached copy is one
- *  the log has already passed through. */
-export function entryDigest(entry: RunLedgerEntry): string {
-  return createHash("sha256")
-    .update(JSON.stringify(canonical(entry)))
-    .digest("hex");
-}
-
-/** True when a cached copy matches no state the log reached for its run. Only
- *  a writer that updated the cache before the log (Engine before replay) can
- *  leave one, after stopping between its two writes. */
-export function cacheIsAheadOfLog(state: ReplayState, cached: RunLedgerEntry): boolean {
-  return !(state.history.get(cached.runId)?.has(entryDigest(cached)) ?? false);
+/** True when a run's cached copy may hold a newer state than the log. Only
+ *  Engine before replay wrote the cache before the log, so this holds only
+ *  while every log line for the run is a bare pre-replay snapshot. */
+export function cacheMayLead(state: ReplayState, runId: string): boolean {
+  return !state.migrated.has(runId);
 }
 
 function checkEvent(event: RunLedgerEvent, line: number): void {
-  if (patchDigest(event.patch) !== event.digest) {
+  if (patchDigest(event.patch) !== event.digest || patchSha256(event.patch) !== event.patchSha256) {
     throw new RunLedgerDamagedError(line, `event ${event.eventId} does not match its digest`);
   }
   const prefix = event.identity
@@ -240,16 +250,11 @@ function checkEvent(event: RunLedgerEvent, line: number): void {
 export function replayRecords(records: readonly LedgerRecord[]): ReplayState {
   const runs = new Map<string, RunLedgerEntry>();
   const events = new Map<string, string>();
-  const history = new Map<string, Set<string>>();
-  const reach = (entry: RunLedgerEntry) => {
-    runs.set(entry.runId, entry);
-    const seen = history.get(entry.runId) ?? new Set<string>();
-    seen.add(entryDigest(entry));
-    history.set(entry.runId, seen);
-  };
+  const migrated = new Set<string>();
   for (const record of records) {
     if (record.kind === "snapshot") {
-      reach(record.entry);
+      runs.set(record.entry.runId, record.entry);
+      if (!record.legacy) migrated.add(record.entry.runId);
       continue;
     }
     const { event } = record;
@@ -265,7 +270,8 @@ export function replayRecords(records: readonly LedgerRecord[]): ReplayState {
       continue;
     }
     events.set(event.eventId, event.digest);
-    reach(applyRunPatch(runs.get(event.runId) ?? null, event.runId, event.patch));
+    migrated.add(event.runId);
+    runs.set(event.runId, applyRunPatch(runs.get(event.runId) ?? null, event.runId, event.patch));
   }
-  return { runs, events, history };
+  return { runs, events, migrated };
 }

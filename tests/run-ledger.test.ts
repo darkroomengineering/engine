@@ -23,7 +23,11 @@ import {
   summarizeRuns,
 } from "../src/lib/run-ledger.ts";
 import { RunLedgerDamagedError } from "../src/lib/run-ledger-replay.ts";
-import { RunLedgerEntrySchema, RunLedgerEventSchema } from "../src/schemas/run-ledger.ts";
+import {
+  RunLedgerEntrySchema,
+  RunLedgerEventSchema,
+  RunLedgerSnapshotSchema,
+} from "../src/schemas/run-ledger.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const RUN_LEDGER_CLI = resolve(ROOT, "src/scripts/run-ledger.ts");
@@ -368,7 +372,7 @@ describe("atomic writes, incremental appends, and concurrency", () => {
 
     const rawLines = (await readFile(ledgerJsonlPath(dir), "utf8")).split("\n").filter(Boolean);
     expect(rawLines).toHaveLength(2);
-    expect(RunLedgerEntrySchema.safeParse(JSON.parse(rawLines[0] ?? "")).success).toBe(true);
+    expect(RunLedgerSnapshotSchema.safeParse(JSON.parse(rawLines[0] ?? "")).success).toBe(true);
     expect(RunLedgerEventSchema.safeParse(JSON.parse(rawLines[1] ?? "")).success).toBe(true);
     const state = await replayLedger(dir);
     expect(state.runs.size).toBe(1);

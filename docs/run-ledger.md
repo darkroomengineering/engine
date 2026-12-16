@@ -12,14 +12,14 @@ It complements the per-session file-touch hook ledger (`src/lib/session-ledger.t
 
 By default, entries live under `~/.claude/state/run-ledger` (respecting `CC_SETTINGS_HOME`). Override the directory with `ENGINE_RUN_LEDGER_DIR` or `--dir <path>`:
 
-- `ledger.jsonl` is the durable source. It is append-only and written under the ledger's cross-process SQLite writer lock (`withStateLock` in `src/lib/hook-runtime.ts`). `record` appends a full snapshot that replaces the run. `append` appends one event that applies a patch.
+- `ledger.jsonl` is the durable source. It is append-only and written under the ledger's cross-process SQLite writer lock (`withStateLock` in `src/lib/hook-runtime.ts`). `record` appends a snapshot that replaces the run. `append` appends one event that applies a patch. Both are wrapped in a v2 envelope (`record: "snapshot"` or `record: "event"`). A bare entry line is a snapshot written before replay existed.
 - `runs/<runId>.json` is a cached copy of one run's current state. It is rewritten atomically (`src/lib/json-io.ts`) after each write. If that refresh fails, the write still succeeds because the event is already in the log, and the next write repairs the cache.
 
 Every read replays `ledger.jsonl` (`src/lib/run-ledger-replay.ts`), so totals are rebuilt from the log after any interruption:
 
 - A line is committed once it ends in a newline. Text after the last newline is an interrupted write, even when it looks complete. Replay ignores it and the next write cuts it off.
-- These count as damaged history: an unreadable committed record, an event whose payload no longer matches its digest, an event ID that does not match its run and identity, or one event recorded twice with different payloads. Reads and writes fail with `RunLedgerDamagedError` and report the line instead of producing totals.
-- The cache wins only when it holds a state the log never reached. That happens when an Engine version from before replay wrote the cache first and stopped before its log append. Such a run is listed with its cached state, and the next append copies that state into the log.
+- These count as damaged history: an unreadable committed record, an event whose payload or timestamp no longer matches its digests, an event ID that does not match its run and identity, or one event recorded twice with different payloads. Reads and writes fail with `RunLedgerDamagedError` and report the line instead of producing totals.
+- The cache wins only for a run whose log lines are all bare pre-replay snapshots. The pre-replay writer updated the cache before the log, so after a crash between those writes the cache held the newest state. Such a run is listed with its cached state. Its next append copies that state into the log as a v2 snapshot, and from then on only the log decides.
 
 Snapshots and cached files validate against [`schemas/run-ledger.schema.json`](../schemas/run-ledger.schema.json) (generated from `src/schemas/run-ledger.ts`). Event lines use `RunLedgerEventSchema` from the same source.
 
@@ -31,7 +31,7 @@ An event can carry an identity: the attempt it belongs to and its type, such as 
 - A different payload for the same identity fails with `RunEventConflictError` and is not recorded.
 - A legitimate retry is a new attempt with a new attempt ID, so it counts. Usage recorded by a cancelled attempt stays in the totals.
 
-Event lines store the attempt ID, event type, run ID and a SHA-256 digest of the payload, beside the redacted patch. Attempt IDs match `[A-Za-z0-9._:-]{1,160}` and are rejected if redaction would change them. Blueprint `run-checks` sets `ENGINE_RUN_ATTEMPT_ID` to `<stageId>:<attempt>:<claimId>` for each check it starts.
+Event lines store the attempt ID, event type and run ID beside the redacted patch, plus two SHA-256 digests. `digest` ignores the timestamp and is used to recognize a redelivery. `patchSha256` covers the whole patch and protects the committed line. Attempt IDs match `[A-Za-z0-9._:-]{1,160}` and are rejected if redaction would change them. Blueprint `run-checks` sets `ENGINE_RUN_ATTEMPT_ID` to `<stageId>:<attempt>:<claimId>` for each check it starts.
 
 ```bash
 bun run run-ledger append --run-id oss-405-1 \

@@ -2,7 +2,7 @@
 // delivery pattern. Every fixture is synthetic.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -26,7 +26,7 @@ import type {
   RunLedgerEventPatch,
   RunLedgerPatchInput,
 } from "../src/schemas/run-ledger.ts";
-import { RunLedgerEventSchema } from "../src/schemas/run-ledger.ts";
+import { RunLedgerEntrySchema, RunLedgerEventSchema } from "../src/schemas/run-ledger.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const RUN_LEDGER_LIB = resolve(ROOT, "src/lib/run-ledger.ts");
@@ -235,6 +235,14 @@ describe("replay of attempt events", () => {
         ...lines,
         JSON.stringify({ ...second, patch: { ...second.patch, outcome: "failed" } }),
       ],
+      "timestamp changed after commit": [
+        lines[0] ?? "",
+        JSON.stringify({
+          ...second,
+          patch: { ...second.patch, updatedAt: "2026-12-16T23:59:00Z" },
+        }),
+        ...lines.slice(2),
+      ],
       "event id from another attempt": [
         lines[0] ?? "",
         JSON.stringify({ ...second, eventId: `${RUN_ID}/bp-9:other:1/proof` }),
@@ -345,19 +353,17 @@ describe("replay of attempt events", () => {
 
   test("a cache an older writer left ahead of the log wins and is adopted on the next append", async () => {
     const dir = await makeTempDir("replay-legacy-ahead-");
-    await recordRun(
-      {
-        runId: "legacy-2",
-        trigger: { kind: "manual" },
-        outcome: "in_progress",
-        updatedAt: "2026-12-01T00:00:00Z",
-        createdAt: "2026-12-01T00:00:00Z",
-      },
-      dir,
-    );
-    const logged = await getRun("legacy-2", dir);
-    if (!logged) throw new Error("run was not recorded");
-    // Engine before replay wrote this cache, then stopped before its log append.
+    const logged = RunLedgerEntrySchema.parse({
+      runId: "legacy-2",
+      trigger: { kind: "manual" },
+      outcome: "in_progress",
+      updatedAt: "2026-12-01T00:00:00Z",
+      createdAt: "2026-12-01T00:00:00Z",
+    });
+    // Engine before replay logged bare snapshots, wrote this cache first, then
+    // stopped before its log append.
+    await writeFile(ledgerJsonlPath(dir), `${JSON.stringify(logged)}\n`);
+    await mkdir(runEntriesDir(dir), { recursive: true });
     const ahead = {
       ...logged,
       updatedAt: "2026-12-01T00:05:00Z",
@@ -372,6 +378,32 @@ describe("replay of attempt events", () => {
     expect(await logLines(dir)).toHaveLength(3);
     await rm(runEntryPath("legacy-2", dir));
     expect((await getRun("legacy-2", dir))?.steps.map((s) => s.name)).toEqual(["old", "new"]);
+  });
+
+  test("once a run is written by this version, a cache the log never reached cannot override it", async () => {
+    const dir = await makeTempDir("replay-migrated-");
+    await recordRun(
+      { runId: "replaced", trigger: { kind: "manual" }, outcome: "succeeded", summary: "new" },
+      dir,
+    );
+    const committed = await getRun("replaced", dir);
+    if (!committed) throw new Error("run was not recorded");
+    // A stale cache, as if the refresh after the replacement had failed.
+    await writeFile(
+      runEntryPath("replaced", dir),
+      JSON.stringify({ ...committed, summary: "stale", outcome: "failed" }),
+    );
+
+    expect(await getRun("replaced", dir)).toEqual(committed);
+    expect((await listRuns(dir))[0]).toEqual(committed);
+    const next = await appendRun(
+      "replaced",
+      { steps: [{ name: "after", status: "succeeded" }] },
+      dir,
+    );
+    expect(next.summary).toBe("new");
+    expect(next.outcome).toBe("succeeded");
+    expect(await logLines(dir)).toHaveLength(2);
   });
 
   test("a run only an older writer cached is adopted into the log", async () => {
@@ -422,7 +454,16 @@ describe("replay of attempt events", () => {
     await deliver(dir, HISTORY.slice(0, 1));
     const event = JSON.parse((await logLines(dir))[0] ?? "");
     expect(Object.keys(event).sort()).toEqual(
-      ["digest", "eventId", "identity", "patch", "record", "runId", "schemaVersion"].sort(),
+      [
+        "digest",
+        "eventId",
+        "identity",
+        "patch",
+        "patchSha256",
+        "record",
+        "runId",
+        "schemaVersion",
+      ].sort(),
     );
     expect(event.eventId).toBe(`${RUN_ID}/bp-1:verify:1/usage`);
 

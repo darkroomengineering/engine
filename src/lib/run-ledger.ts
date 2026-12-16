@@ -32,6 +32,7 @@ import {
   type RunLedgerPatch,
   type RunLedgerPatchInput,
   RunLedgerPatchSchema,
+  type RunLedgerSnapshot,
   type RunMetadata,
   type RunMetadataValue,
   type RunOutcome,
@@ -48,9 +49,10 @@ import type { GateResult, ProbeName } from "./proof-of-work.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
 import {
   applyRunPatch,
-  cacheIsAheadOfLog,
+  cacheMayLead,
   parseLedgerText,
   patchDigest,
+  patchSha256,
   type ReplayState,
   RunEventConflictError,
   replayRecords,
@@ -332,16 +334,33 @@ async function prepareLedgerForAppend(dir: string): Promise<ReplayState> {
   return replayRecords(parsed.records);
 }
 
-/** The current state of one run. The log decides, except for a cached copy
- *  the log never reached: Engine before replay wrote the cache first, so a
- *  crash between its two writes left the newest state only there. */
+/** The current state of one run. The log decides, except for a run whose
+ *  every log line came from Engine before replay: that writer updated the
+ *  cache first, so a crash between its two writes left the newest state only
+ *  in the cache. */
 function currentRun(
   state: ReplayState,
   runId: string,
   cached: RunLedgerEntry | null,
 ): RunLedgerEntry | null {
-  if (cached !== null && cached.runId === runId && cacheIsAheadOfLog(state, cached)) return cached;
+  if (cached !== null && cached.runId === runId && cacheMayLead(state, runId)) return cached;
   return state.runs.get(runId) ?? null;
+}
+
+function snapshotLine(entry: RunLedgerEntry): string {
+  const snapshot: RunLedgerSnapshot = { record: "snapshot", schemaVersion: 2, entry };
+  return JSON.stringify(snapshot);
+}
+
+/** Refresh a run's cache after its log line is committed. A failure must not
+ *  fail the write, or a caller would retry a committed change; reads and the
+ *  next write rebuild the cache from the log. */
+async function refreshCache(path: string, entry: RunLedgerEntry): Promise<void> {
+  try {
+    await atomicWriteJson(path, entry);
+  } catch (err) {
+    console.error(`Warning: run ledger cache refresh failed: ${(err as Error).message}`);
+  }
 }
 
 function parseEventIdentity(identity: RunEventIdentity): RunEventIdentity {
@@ -376,8 +395,8 @@ export async function recordRun(input: RecordRunInput, dir?: string): Promise<Ru
     async () => {
       await mkdir(runEntriesDir(targetDir), { recursive: true });
       await prepareLedgerForAppend(targetDir);
-      await appendFile(ledgerJsonlPath(targetDir), `${JSON.stringify(entry)}\n`);
-      await atomicWriteJson(runEntryPath(entry.runId, targetDir), entry);
+      await appendFile(ledgerJsonlPath(targetDir), `${snapshotLine(entry)}\n`);
+      await refreshCache(runEntryPath(entry.runId, targetDir), entry);
     },
     targetDir,
   );
@@ -413,10 +432,10 @@ export async function appendRun(
       const path = runEntryPath(runId, targetDir);
       const pending: string[] = [];
 
-      // A cached state the log never reached is copied into the log first, so
-      // replay rebuilds it from now on.
+      // A pre-replay run whose newest state is only in its cache is copied
+      // into the log first; that line marks the run migrated.
       const base = currentRun(state, runId, await readCachedRun(path));
-      if (base !== null && base !== state.runs.get(runId)) pending.push(JSON.stringify(base));
+      if (base !== null && base !== state.runs.get(runId)) pending.push(snapshotLine(base));
 
       const eventId = runEventId(runId, eventIdentity);
       const stamped = { ...patch, updatedAt: patch.updatedAt ?? isoNow() };
@@ -436,6 +455,7 @@ export async function appendRun(
           runId,
           ...(eventIdentity ? { identity: eventIdentity } : {}),
           digest,
+          patchSha256: patchSha256(stamped),
           patch: stamped,
         };
         pending.push(JSON.stringify(event));
@@ -444,14 +464,7 @@ export async function appendRun(
       if (pending.length > 0) {
         await appendFile(ledgerJsonlPath(targetDir), `${pending.join("\n")}\n`);
       }
-      // The event is committed. A failed cache refresh must not reject the
-      // call, or a caller without an identity would retry and count it twice;
-      // the next append or read repairs the cache from the log.
-      try {
-        await atomicWriteJson(path, next);
-      } catch (err) {
-        console.error(`Warning: run ledger cache refresh failed: ${(err as Error).message}`);
-      }
+      await refreshCache(path, next);
       return next;
     },
     targetDir,
