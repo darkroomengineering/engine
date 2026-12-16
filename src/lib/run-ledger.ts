@@ -48,6 +48,7 @@ import type { GateResult, ProbeName } from "./proof-of-work.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
 import {
   applyRunPatch,
+  cacheIsAheadOfLog,
   parseLedgerText,
   patchDigest,
   type ReplayState,
@@ -299,7 +300,7 @@ async function readLedgerText(dir: string): Promise<string> {
 }
 
 /** Read a cached `runs/<runId>.json`. The cache is derived, so an unreadable
- *  file is skipped rather than trusted. */
+ *  file is skipped. */
 async function readCachedRun(path: string): Promise<RunLedgerEntry | null> {
   try {
     const raw = await readJsonOrNull(path);
@@ -320,17 +321,27 @@ export async function replayLedger(dir?: string): Promise<ReplayState> {
   return replayRecords(parseLedgerText(await readLedgerText(resolveLedgerDir(dir))).records);
 }
 
-/** Under the ledger lock: cut an interrupted final write, end the last
- *  committed line, and return the replayed state. Refuses damaged history. */
+/** Under the ledger lock: cut an interrupted final write and return the
+ *  replayed state. Refuses damaged history. */
 async function prepareLedgerForAppend(dir: string): Promise<ReplayState> {
   const text = await readLedgerText(dir);
   const parsed = parseLedgerText(text);
   if (parsed.committedLength < text.length) {
     await truncate(ledgerJsonlPath(dir), Buffer.byteLength(text.slice(0, parsed.committedLength)));
-  } else if (parsed.needsNewline) {
-    await appendFile(ledgerJsonlPath(dir), "\n");
   }
   return replayRecords(parsed.records);
+}
+
+/** The current state of one run. The log decides, except for a cached copy
+ *  the log never reached: Engine before replay wrote the cache first, so a
+ *  crash between its two writes left the newest state only there. */
+function currentRun(
+  state: ReplayState,
+  runId: string,
+  cached: RunLedgerEntry | null,
+): RunLedgerEntry | null {
+  if (cached !== null && cached.runId === runId && cacheIsAheadOfLog(state, cached)) return cached;
+  return state.runs.get(runId) ?? null;
 }
 
 function parseEventIdentity(identity: RunEventIdentity): RunEventIdentity {
@@ -402,13 +413,10 @@ export async function appendRun(
       const path = runEntryPath(runId, targetDir);
       const pending: string[] = [];
 
-      // A run cached before the log held it (an older writer stopped between
-      // its two writes) is adopted into the log so replay can rebuild it.
-      let base = state.runs.get(runId) ?? null;
-      if (base === null) {
-        base = await readCachedRun(path);
-        if (base !== null) pending.push(JSON.stringify(base));
-      }
+      // A cached state the log never reached is copied into the log first, so
+      // replay rebuilds it from now on.
+      const base = currentRun(state, runId, await readCachedRun(path));
+      if (base !== null && base !== state.runs.get(runId)) pending.push(JSON.stringify(base));
 
       const eventId = runEventId(runId, eventIdentity);
       const stamped = { ...patch, updatedAt: patch.updatedAt ?? isoNow() };
@@ -436,9 +444,14 @@ export async function appendRun(
       if (pending.length > 0) {
         await appendFile(ledgerJsonlPath(targetDir), `${pending.join("\n")}\n`);
       }
-      // The cache write also repairs a copy left stale by a crash after the
-      // log append above.
-      await atomicWriteJson(path, next);
+      // The event is committed. A failed cache refresh must not reject the
+      // call, or a caller without an identity would retry and count it twice;
+      // the next append or read repairs the cache from the log.
+      try {
+        await atomicWriteJson(path, next);
+      } catch (err) {
+        console.error(`Warning: run ledger cache refresh failed: ${(err as Error).message}`);
+      }
       return next;
     },
     targetDir,
@@ -450,7 +463,7 @@ export async function appendRun(
 export async function getRun(runId: string, dir?: string): Promise<RunLedgerEntry | null> {
   if (!isSafeRunId(runId)) return null;
   const state = await replayLedger(dir);
-  return state.runs.get(runId) ?? (await readCachedRun(runEntryPath(runId, dir)));
+  return currentRun(state, runId, await readCachedRun(runEntryPath(runId, dir)));
 }
 
 export interface ListRunsFilter {
@@ -507,29 +520,28 @@ export function filterRuns(
   return filtered;
 }
 
-/** List runs from the replayed log (newest first), plus any run that only
- *  an older writer's cache holds. */
+/** List runs from the replayed log (newest first), with the same cache rule
+ *  as getRun. */
 export async function listRuns(
   dir?: string,
   filter: ListRunsFilter = {},
 ): Promise<RunLedgerEntry[]> {
   const state = await replayLedger(dir);
-  const entries = [...state.runs.values()];
+  const byId = new Map(state.runs);
   const runsDir = runEntriesDir(dir);
-  let names: string[];
+  let names: string[] = [];
   try {
     names = await readdir(runsDir);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return filterRuns(entries, filter);
-    throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
-    if (state.runs.has(name.slice(0, -".json".length))) continue;
-    const cached = await readCachedRun(join(runsDir, name));
-    if (cached !== null && !state.runs.has(cached.runId)) entries.push(cached);
+    const runId = name.slice(0, -".json".length);
+    const current = currentRun(state, runId, await readCachedRun(join(runsDir, name)));
+    if (current !== null) byId.set(runId, current);
   }
-  return filterRuns(entries, filter);
+  return filterRuns([...byId.values()], filter);
 }
 
 export interface ProviderModelSummary {

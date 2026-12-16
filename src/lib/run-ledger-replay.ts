@@ -6,8 +6,8 @@
 // cache derived from this replay and is never read back as the truth.
 //
 // Commit rule: a line counts once it ends in "\n". A final fragment without
-// one is an interrupted write and is ignored; anything unreadable before the
-// last line is damage and fails loudly.
+// one is an interrupted write and is ignored; an unreadable committed line is
+// damage and fails loudly.
 
 import { createHash } from "node:crypto";
 import {
@@ -28,18 +28,17 @@ export type LedgerRecord =
 
 export interface ParsedLedger {
   readonly records: readonly LedgerRecord[];
-  /** Length of the committed prefix of the text. Anything after it is a torn
-   *  final write that must be cut before the next append. */
+  /** Length of the committed prefix of the text. Anything after it is an
+   *  interrupted final write that must be cut before the next append. */
   readonly committedLength: number;
-  /** True when the last committed record lacks its newline and the next
-   *  append must add one first. */
-  readonly needsNewline: boolean;
 }
 
 export interface ReplayState {
   readonly runs: Map<string, RunLedgerEntry>;
   /** eventId → payload digest of every event already applied. */
   readonly events: Map<string, string>;
+  /** runId → digests of every state the run has passed through. */
+  readonly history: Map<string, Set<string>>;
 }
 
 /** History that cannot be replayed without guessing. */
@@ -75,33 +74,21 @@ function parseRecord(line: string, lineNumber: number): LedgerRecord | null {
   return null;
 }
 
-/** Parse ledger text. Throws RunLedgerDamagedError for an unreadable line
- *  that is followed by more data. */
+/** Parse ledger text. The text after the last newline is uncommitted and
+ *  ignored, even when it looks complete. Throws RunLedgerDamagedError for an
+ *  unreadable committed line. */
 export function parseLedgerText(text: string): ParsedLedger {
+  const committedLength = text.lastIndexOf("\n") + 1;
+  const lines = text.slice(0, committedLength).split("\n");
   const records: LedgerRecord[] = [];
-  const lines = text.split("\n");
-  const last = lines.length - 1;
-  let offset = 0;
-  for (let i = 0; i <= last; i++) {
+  for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    const isTail = i === last;
-    if (line.trim() !== "") {
-      const record = parseRecord(line, i + 1);
-      if (record) {
-        records.push(record);
-      } else if (isTail) {
-        return { records, committedLength: offset, needsNewline: false };
-      } else {
-        throw new RunLedgerDamagedError(i + 1, "unreadable record before the end of the log");
-      }
-    }
-    offset += line.length + (isTail ? 0 : 1);
+    if (line.trim() === "") continue;
+    const record = parseRecord(line, i + 1);
+    if (!record) throw new RunLedgerDamagedError(i + 1, "unreadable record");
+    records.push(record);
   }
-  return {
-    records,
-    committedLength: text.length,
-    needsNewline: text.length > 0 && !text.endsWith("\n"),
-  };
+  return { records, committedLength };
 }
 
 function canonical(value: unknown): unknown {
@@ -216,18 +203,57 @@ export function applyRunPatch(
   });
 }
 
+/** Digest of a run's whole state, used to tell whether a cached copy is one
+ *  the log has already passed through. */
+export function entryDigest(entry: RunLedgerEntry): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonical(entry)))
+    .digest("hex");
+}
+
+/** True when a cached copy matches no state the log reached for its run. Only
+ *  a writer that updated the cache before the log (Engine before replay) can
+ *  leave one, after stopping between its two writes. */
+export function cacheIsAheadOfLog(state: ReplayState, cached: RunLedgerEntry): boolean {
+  return !(state.history.get(cached.runId)?.has(entryDigest(cached)) ?? false);
+}
+
+function checkEvent(event: RunLedgerEvent, line: number): void {
+  if (patchDigest(event.patch) !== event.digest) {
+    throw new RunLedgerDamagedError(line, `event ${event.eventId} does not match its digest`);
+  }
+  const prefix = event.identity
+    ? `${event.runId}/${event.identity.attemptId}/${event.identity.type}`
+    : `${event.runId}/once/`;
+  const matches = event.identity ? event.eventId === prefix : event.eventId.startsWith(prefix);
+  if (!matches) {
+    throw new RunLedgerDamagedError(
+      line,
+      `event ${event.eventId} does not match its run and identity`,
+    );
+  }
+}
+
 /** Fold parsed records into the current state of every run. A repeated event
  *  with the same payload is skipped; one with a different payload can only be
  *  written outside the ledger's lock, so replay refuses to guess. */
 export function replayRecords(records: readonly LedgerRecord[]): ReplayState {
   const runs = new Map<string, RunLedgerEntry>();
   const events = new Map<string, string>();
+  const history = new Map<string, Set<string>>();
+  const reach = (entry: RunLedgerEntry) => {
+    runs.set(entry.runId, entry);
+    const seen = history.get(entry.runId) ?? new Set<string>();
+    seen.add(entryDigest(entry));
+    history.set(entry.runId, seen);
+  };
   for (const record of records) {
     if (record.kind === "snapshot") {
-      runs.set(record.entry.runId, record.entry);
+      reach(record.entry);
       continue;
     }
     const { event } = record;
+    checkEvent(event, record.line);
     const seen = events.get(event.eventId);
     if (seen !== undefined) {
       if (seen !== event.digest) {
@@ -238,14 +264,8 @@ export function replayRecords(records: readonly LedgerRecord[]): ReplayState {
       }
       continue;
     }
-    if (patchDigest(event.patch) !== event.digest) {
-      throw new RunLedgerDamagedError(
-        record.line,
-        `event ${event.eventId} does not match its digest`,
-      );
-    }
     events.set(event.eventId, event.digest);
-    runs.set(event.runId, applyRunPatch(runs.get(event.runId) ?? null, event.runId, event.patch));
+    reach(applyRunPatch(runs.get(event.runId) ?? null, event.runId, event.patch));
   }
-  return { runs, events };
+  return { runs, events, history };
 }

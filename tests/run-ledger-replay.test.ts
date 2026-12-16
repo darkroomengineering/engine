@@ -193,20 +193,28 @@ describe("replay of attempt events", () => {
     await deliver(full);
     const lastLine = (await logLines(full)).at(-1) ?? "";
 
-    const dir = await makeTempDir("replay-torn-");
-    await deliver(dir, HISTORY.slice(0, -1));
-    const committed = await readFile(ledgerJsonlPath(dir), "utf8");
-    await writeFile(ledgerJsonlPath(dir), committed + lastLine.slice(0, lastLine.length / 2));
+    const tails = {
+      "half a record": lastLine.slice(0, lastLine.length / 2),
+      "no newline": lastLine,
+    };
+    for (const [name, tail] of Object.entries(tails)) {
+      const dir = await makeTempDir("replay-torn-");
+      await deliver(dir, HISTORY.slice(0, -1));
+      const committed = await readFile(ledgerJsonlPath(dir), "utf8");
+      await writeFile(ledgerJsonlPath(dir), committed + tail);
 
-    const partial = await getRun(RUN_ID, dir);
-    expect(partial?.proofReceipts).toHaveLength(1);
-    expect(partial?.usage?.inputTokens).toBe(300);
+      const partial = await getRun(RUN_ID, dir);
+      expect(partial?.proofReceipts, name).toHaveLength(1);
+      expect(partial?.usage?.inputTokens, name).toBe(300);
 
-    await deliver(dir);
-    const lines = await logLines(dir);
-    expect(lines).toHaveLength(HISTORY.length);
-    for (const line of lines) expect(() => JSON.parse(line)).not.toThrow();
-    expect(summarizeRuns(await listRuns(dir))).toEqual(await cleanSummary());
+      await deliver(dir);
+      const text = await readFile(ledgerJsonlPath(dir), "utf8");
+      expect(text.endsWith("\n"), name).toBe(true);
+      const lines = await logLines(dir);
+      expect(lines, name).toHaveLength(HISTORY.length);
+      for (const line of lines) expect(() => JSON.parse(line), name).not.toThrow();
+      expect(summarizeRuns(await listRuns(dir)), name).toEqual(await cleanSummary());
+    }
   });
 
   test("damaged interior history fails explicitly instead of producing totals", async () => {
@@ -221,6 +229,15 @@ describe("replay of attempt events", () => {
       "payload changed after digest": [
         lines[0] ?? "",
         JSON.stringify({ ...second, patch: { ...second.patch, outcome: "failed" } }),
+        ...lines.slice(2),
+      ],
+      "duplicate changed after digest": [
+        ...lines,
+        JSON.stringify({ ...second, patch: { ...second.patch, outcome: "failed" } }),
+      ],
+      "event id from another attempt": [
+        lines[0] ?? "",
+        JSON.stringify({ ...second, eventId: `${RUN_ID}/bp-9:other:1/proof` }),
         ...lines.slice(2),
       ],
       "same event, two payloads": [
@@ -262,20 +279,23 @@ describe("replay of attempt events", () => {
   });
 
   test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "a failed cache write after the log append is recovered without repeating the event",
+    "a failed cache write after the log append still returns the committed run, and is repaired later",
     async () => {
       const dir = await makeTempDir("replay-cache-fault-");
       await deliver(dir, HISTORY.slice(0, 1));
       const last = HISTORY[1];
       if (!last) throw new Error("fixture has no events");
 
+      const staleCache = await readFile(runEntryPath(RUN_ID, dir), "utf8");
       await chmod(runEntriesDir(dir), 0o500);
       try {
-        await expect(appendRun(RUN_ID, last.patch, dir, last.identity)).rejects.toThrow();
+        const committed = await appendRun(RUN_ID, last.patch, dir, last.identity);
+        expect(committed.proofReceipts).toHaveLength(1);
       } finally {
         await chmod(runEntriesDir(dir), 0o700);
       }
       expect(await logLines(dir)).toHaveLength(2);
+      expect(await readFile(runEntryPath(RUN_ID, dir), "utf8")).toBe(staleCache);
       expect((await getRun(RUN_ID, dir))?.proofReceipts).toHaveLength(1);
 
       const repaired = await appendRun(RUN_ID, last.patch, dir, last.identity);
@@ -322,6 +342,37 @@ describe("replay of attempt events", () => {
     expect(run?.usage?.inputTokens).toBe(total);
     expect(run?.usage?.outputTokens).toBe(total);
   }, 60_000);
+
+  test("a cache an older writer left ahead of the log wins and is adopted on the next append", async () => {
+    const dir = await makeTempDir("replay-legacy-ahead-");
+    await recordRun(
+      {
+        runId: "legacy-2",
+        trigger: { kind: "manual" },
+        outcome: "in_progress",
+        updatedAt: "2026-12-01T00:00:00Z",
+        createdAt: "2026-12-01T00:00:00Z",
+      },
+      dir,
+    );
+    const logged = await getRun("legacy-2", dir);
+    if (!logged) throw new Error("run was not recorded");
+    // Engine before replay wrote this cache, then stopped before its log append.
+    const ahead = {
+      ...logged,
+      updatedAt: "2026-12-01T00:05:00Z",
+      steps: [{ name: "old", status: "succeeded" as const }],
+    };
+    await writeFile(runEntryPath("legacy-2", dir), JSON.stringify(ahead));
+
+    expect(await getRun("legacy-2", dir)).toEqual(ahead);
+    expect((await listRuns(dir)).find((r) => r.runId === "legacy-2")).toEqual(ahead);
+
+    await appendRun("legacy-2", { steps: [{ name: "new", status: "succeeded" }] }, dir);
+    expect(await logLines(dir)).toHaveLength(3);
+    await rm(runEntryPath("legacy-2", dir));
+    expect((await getRun("legacy-2", dir))?.steps.map((s) => s.name)).toEqual(["old", "new"]);
+  });
 
   test("a run only an older writer cached is adopted into the log", async () => {
     const dir = await makeTempDir("replay-legacy-");

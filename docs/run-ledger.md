@@ -13,13 +13,13 @@ It complements the per-session file-touch hook ledger (`src/lib/session-ledger.t
 By default, entries live under `~/.claude/state/run-ledger` (respecting `CC_SETTINGS_HOME`). Override the directory with `ENGINE_RUN_LEDGER_DIR` or `--dir <path>`:
 
 - `ledger.jsonl` is the durable source. It is append-only and written under the ledger's cross-process SQLite writer lock (`withStateLock` in `src/lib/hook-runtime.ts`). `record` appends a full snapshot that replaces the run. `append` appends one event that applies a patch.
-- `runs/<runId>.json` is a cached copy of one run's current state. It is rewritten atomically (`src/lib/json-io.ts`) after each write and is never read back as the truth.
+- `runs/<runId>.json` is a cached copy of one run's current state. It is rewritten atomically (`src/lib/json-io.ts`) after each write. If that refresh fails, the write still succeeds because the event is already in the log, and the next write repairs the cache.
 
 Every read replays `ledger.jsonl` (`src/lib/run-ledger-replay.ts`), so totals are rebuilt from the log after any interruption:
 
-- A line is committed once it ends in a newline. A final fragment without one is an interrupted write. Replay ignores it and the next write cuts it off.
-- An unreadable record before the last line, an event whose payload no longer matches its digest, or one event recorded twice with different payloads is damaged history. Reads and writes fail with `RunLedgerDamagedError` and report the line instead of producing totals.
-- A run that only an older writer's cache holds (it stopped between its two writes) is still listed and is copied into the log on its next append.
+- A line is committed once it ends in a newline. Text after the last newline is an interrupted write, even when it looks complete. Replay ignores it and the next write cuts it off.
+- These count as damaged history: an unreadable committed record, an event whose payload no longer matches its digest, an event ID that does not match its run and identity, or one event recorded twice with different payloads. Reads and writes fail with `RunLedgerDamagedError` and report the line instead of producing totals.
+- The cache wins only when it holds a state the log never reached. That happens when an Engine version from before replay wrote the cache first and stopped before its log append. Such a run is listed with its cached state, and the next append copies that state into the log.
 
 Snapshots and cached files validate against [`schemas/run-ledger.schema.json`](../schemas/run-ledger.schema.json) (generated from `src/schemas/run-ledger.ts`). Event lines use `RunLedgerEventSchema` from the same source.
 
