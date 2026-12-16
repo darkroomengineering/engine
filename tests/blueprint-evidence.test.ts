@@ -420,12 +420,17 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         now: "2026-12-16T12:00:10Z",
       });
       expect(implVerified.ok).toBe(true);
-      const doneImpl = transitionBlueprintRun(bp, startImpl.state, {
-        type: "complete_stage",
-        stageId: "implement",
-        revision: commitB,
-        evidenceManifest: implVerified.manifest,
-      });
+      const doneImpl = transitionBlueprintRun(
+        bp,
+        startImpl.state,
+        {
+          type: "complete_stage",
+          stageId: "implement",
+          revision: commitB,
+          evidenceManifest: implVerified.manifest,
+        },
+        "2026-12-16T12:00:11Z",
+      );
       if (!doneImpl.ok) throw new Error(doneImpl.message);
       state = doneImpl.state;
 
@@ -577,12 +582,17 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         now: "2026-12-16T12:00:30Z",
       });
       expect(validManifestAttempt1.ok).toBe(true);
-      const staleComplete = transitionBlueprintRun(bp, state, {
-        type: "complete_stage",
-        stageId: "implement",
-        revision: head,
-        evidenceManifest: validManifestAttempt1.manifest,
-      });
+      const staleComplete = transitionBlueprintRun(
+        bp,
+        state,
+        {
+          type: "complete_stage",
+          stageId: "implement",
+          revision: head,
+          evidenceManifest: validManifestAttempt1.manifest,
+        },
+        "2026-12-16T12:00:35Z",
+      );
       expect(staleComplete.ok).toBe(false);
       if (!staleComplete.ok) {
         expect(staleComplete.code).toBe("EVIDENCE_UNMET");
@@ -631,12 +641,17 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         now: "2026-12-16T12:02:30Z",
       });
       expect(accepted.ok).toBe(true);
-      const completed = transitionBlueprintRun(bp, state, {
-        type: "complete_stage",
-        stageId: "implement",
-        revision: head,
-        evidenceManifest: accepted.manifest,
-      });
+      const completed = transitionBlueprintRun(
+        bp,
+        state,
+        {
+          type: "complete_stage",
+          stageId: "implement",
+          revision: head,
+          evidenceManifest: accepted.manifest,
+        },
+        "2026-12-16T12:02:35Z",
+      );
       expect(completed.ok).toBe(true);
     } finally {
       await rm(repo, { recursive: true, force: true });
@@ -658,10 +673,20 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       });
       if (!started.ok) throw new Error(started.message);
 
-      // (a) Direct complete_stage without evidenceManifest fails with missing.
+      // (a) Direct complete_stage without evidenceManifest or revision fails.
+      const noRevision = transitionBlueprintRun(bp, started.state, {
+        type: "complete_stage",
+        stageId: "implement",
+      });
+      expect(noRevision.ok).toBe(false);
+      if (!noRevision.ok) {
+        expect(noRevision.code).toBe("REVISION_MISMATCH");
+      }
+
       const noManifest = transitionBlueprintRun(bp, started.state, {
         type: "complete_stage",
         stageId: "implement",
+        revision: head,
       });
       expect(noManifest.ok).toBe(false);
       if (!noManifest.ok) {
@@ -1182,6 +1207,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         "artifacts/test-report.json",
         "report",
       );
+      const nowMinus10s = new Date(Date.now() - 10_000).toISOString();
       const implReceipt = createStageEvidenceReceipt({
         runId: "replay-run",
         stageId: "implement",
@@ -1189,7 +1215,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         revision: head,
         gate: "test",
         verdict: "pass",
-        recordedAt: "2026-12-16T12:00:00Z",
+        recordedAt: nowMinus10s,
         artifacts: [artifactRef],
       });
       const implReceiptPath = join(repo, ".engine", "evidence", "impl.json");
@@ -1220,7 +1246,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         revision: head,
         gate: "test",
         verdict: "pass",
-        recordedAt: "2026-12-16T12:01:00Z",
+        recordedAt: new Date(Date.now() - 5_000).toISOString(),
         artifacts: [artifactRef],
       });
       const verifyReceiptPath = join(repo, ".engine", "evidence", "verify.json");
@@ -1400,24 +1426,29 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         now: "2026-12-16T12:05:00Z",
       });
       expect(verified.ok).toBe(true);
-      const done = transitionBlueprintRun(bp, started.state, {
-        type: "complete_stage",
-        stageId: "verify",
-        checkResults: [
-          {
-            id: "ok",
-            command: "true",
-            exitCode: 0,
-            durationMs: 1,
-            timedOut: false,
-            stdout: "",
-            stderr: "",
-            revision: head,
-          },
-        ],
-        revision: head,
-        evidenceManifest: verified.manifest,
-      });
+      const done = transitionBlueprintRun(
+        bp,
+        started.state,
+        {
+          type: "complete_stage",
+          stageId: "verify",
+          checkResults: [
+            {
+              id: "ok",
+              command: "true",
+              exitCode: 0,
+              durationMs: 1,
+              timedOut: false,
+              stdout: "",
+              stderr: "",
+              revision: head,
+            },
+          ],
+          revision: head,
+          evidenceManifest: verified.manifest,
+        },
+        "2026-12-16T12:05:01Z",
+      );
       if (!done.ok) throw new Error(done.message);
 
       const retained = await collectRetainedEvidencePaths([done.state], repo, {
@@ -1513,7 +1544,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         revision: commitA,
         gate: "test",
         verdict: "pass",
-        recordedAt: "2026-12-16T12:00:00Z",
+        recordedAt: new Date(Date.now() - 10_000).toISOString(),
         artifacts: [refA],
       });
       const receiptPath = join(repo, ".engine", "evidence", "receipt-a.json");
@@ -1708,6 +1739,84 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       if (!vanishedHead.ok) {
         expect(vanishedHead.code).toBe("REVISION_MISMATCH");
       }
+
+      // (e) complete_stage rejects a previously verified manifest once its receipt expires by completion time.
+      const expBp = makeEvidenceBlueprint({ maxAgeSeconds: 60 });
+      const expHash = computeBlueprintHash(expBp);
+      const expState0 = createBlueprintRun(expBp, {
+        runId: "run-exp-complete",
+        now: "2026-12-16T12:00:00Z",
+      });
+      const expStarted = transitionBlueprintRun(
+        expBp,
+        expState0,
+        { type: "start_stage", stageId: "implement" },
+        "2026-12-16T12:00:01Z",
+      );
+      if (!expStarted.ok) throw new Error(expStarted.message);
+      await writeFile(join(repo, "artifacts", "test-report.json"), '{"exp":1}\n');
+      const expRef = await createEvidenceArtifactRef(repo, "artifacts/test-report.json", "report");
+      const expReceipt = createStageEvidenceReceipt({
+        runId: "run-exp-complete",
+        stageId: "implement",
+        attempt: 1,
+        revision: head,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: "2026-12-16T12:00:00Z",
+        artifacts: [expRef],
+      });
+      const verifiedEarly = await verifyStageEvidence({
+        blueprint: expBp,
+        blueprintHash: expHash,
+        runId: "run-exp-complete",
+        stage: firstStage(expBp),
+        attempt: 1,
+        projectRoot: repo,
+        expectedRevision: head,
+        receipts: [expReceipt],
+        now: "2026-12-16T12:00:10Z",
+      });
+      expect(verifiedEarly.ok).toBe(true);
+      const expiredComplete = transitionBlueprintRun(
+        expBp,
+        expStarted.state,
+        {
+          type: "complete_stage",
+          stageId: "implement",
+          revision: head,
+          evidenceManifest: verifiedEarly.manifest,
+        },
+        "2026-12-16T12:05:00Z",
+      );
+      expect(expiredComplete.ok).toBe(false);
+      if (!expiredComplete.ok) {
+        expect(expiredComplete.code).toBe("EVIDENCE_UNMET");
+        expect(expiredComplete.unmetRequirements?.[0]?.code).toBe("expired");
+      }
+
+      // (f) collectRetainedEvidencePaths stops retaining artifacts after requirement maxAgeSeconds elapses.
+      const completedEarly = transitionBlueprintRun(
+        expBp,
+        expStarted.state,
+        {
+          type: "complete_stage",
+          stageId: "implement",
+          revision: head,
+          evidenceManifest: verifiedEarly.manifest,
+        },
+        "2026-12-16T12:00:20Z",
+      );
+      expect(completedEarly.ok).toBe(true);
+      if (!completedEarly.ok) return;
+      const retainedBeforeAge = await collectRetainedEvidencePaths([completedEarly.state], repo, {
+        now: "2026-12-16T12:00:50Z",
+      });
+      const retainedAfterAge = await collectRetainedEvidencePaths([completedEarly.state], repo, {
+        now: "2026-12-16T12:02:00Z",
+      });
+      expect(retainedBeforeAge.size).toBe(1);
+      expect(retainedAfterAge.size).toBe(0);
     } finally {
       await rm(repo, { recursive: true, force: true });
     }

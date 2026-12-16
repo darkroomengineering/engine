@@ -78,6 +78,8 @@ export interface ReplayExpectation {
   readonly expectedAttempt?: number;
   readonly expectedClaimId?: string;
   readonly expectedRevision?: string;
+  /** Optional live clock timestamp (e.g. completion time) to recheck receipt expiry against. */
+  readonly checkExpiryAt?: string;
 }
 
 export interface StageReplayResult {
@@ -458,7 +460,27 @@ export async function loadEvidenceReceipts(
     for (const filePath of filesToRead) {
       let bytes: Uint8Array;
       try {
-        bytes = await fs.readFile(filePath);
+        if (!options.fs) {
+          const openFlags =
+            fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+          const handle = await open(filePath, openFlags);
+          try {
+            const fileStat = await handle.stat();
+            if (!fileStat.isFile()) {
+              return {
+                ok: false,
+                code: "inaccessible",
+                detail: `evidence receipt is not a regular file: ${filePath}`,
+                path: filePath,
+              };
+            }
+            bytes = await handle.readFile();
+          } finally {
+            await handle.close();
+          }
+        } else {
+          bytes = await fs.readFile(filePath);
+        }
       } catch (err) {
         const code = errnoCode(err);
         return {
@@ -1330,6 +1352,27 @@ export function replayStageEvidence(
     });
   }
 
+  let expiryCheckMs = evaluatedAtMs;
+  if (expected.checkExpiryAt !== undefined) {
+    const parsedCheck = Date.parse(expected.checkExpiryAt);
+    if (Number.isNaN(parsedCheck)) {
+      unmet.push({
+        requirementId: "manifest",
+        code: "invalid_receipt",
+        detail: `invalid checkExpiryAt timestamp "${expected.checkExpiryAt}"`,
+      });
+    } else {
+      if (!Number.isNaN(evaluatedAtMs) && evaluatedAtMs > parsedCheck) {
+        unmet.push({
+          requirementId: "manifest",
+          code: "invalid_receipt",
+          detail: `evidence manifest evaluatedAt ${manifest.evaluatedAt} is in the future relative to ${expected.checkExpiryAt}`,
+        });
+      }
+      expiryCheckMs = parsedCheck;
+    }
+  }
+
   // Re-evaluate recorded requirements, receipts, and observations purely in memory.
   const obsByKey = new Map<string, EvidenceObservation>();
   for (const obs of manifest.observations) {
@@ -1370,7 +1413,7 @@ export function replayStageEvidence(
         attempt: manifest.attempt,
         claimId: manifest.claimId,
         expectedRevision: manifest.revision,
-        evaluatedAtMs,
+        evaluatedAtMs: expiryCheckMs,
       });
 
       const obsErrors: UnmetEvidenceRequirement[] = [];
@@ -1454,7 +1497,12 @@ export function replayStageEvidence(
   }
 
   const recomputedVerdict: "pass" | "fail" = recomputedUnmet.length === 0 ? "pass" : "fail";
-  if (recomputedVerdict !== manifest.verdict) {
+  const expiredAtCheckTimeOnly =
+    expected.checkExpiryAt !== undefined &&
+    manifest.verdict === "pass" &&
+    recomputedUnmet.length > 0 &&
+    recomputedUnmet.every((item) => item.code === "expired");
+  if (recomputedVerdict !== manifest.verdict && !expiredAtCheckTimeOnly) {
     unmet.push({
       requirementId: "manifest",
       code: "invalid_receipt",
@@ -1747,19 +1795,43 @@ export async function collectRetainedEvidencePaths(
     return retained;
   }
 
-  const allReceipts: StageEvidenceReceipt[] = [...(options.receipts ?? [])];
+  const receiptWithLimits: Array<{ receipt: StageEvidenceReceipt; maxAgeSeconds?: number }> = (
+    options.receipts ?? []
+  ).map((receipt) => ({ receipt }));
+
   for (const state of states) {
     for (const stageState of Object.values(state.stages)) {
       if (stageState.status === "completed" && stageState.evidence) {
-        allReceipts.push(...stageState.evidence.receipts);
+        const reqs = stageState.evidence.requirements;
+        for (const receipt of stageState.evidence.receipts) {
+          const matchingReqs = reqs.filter(
+            (req) =>
+              (receipt.requirementId
+                ? receipt.requirementId === req.id
+                : receipt.gate === req.gate) && receiptMatchesRequirementConstraints(req, receipt),
+          );
+          const limits = matchingReqs
+            .map((req) => req.maxAgeSeconds)
+            .filter((n): n is number => n !== undefined);
+          // Retain while at least one governing requirement still considers the receipt valid.
+          const hasUnbounded = matchingReqs.length === 0 || limits.length < matchingReqs.length;
+          const maxAgeSeconds = hasUnbounded ? undefined : Math.max(...limits);
+          receiptWithLimits.push({ receipt, maxAgeSeconds });
+        }
       }
     }
   }
 
-  for (const receipt of allReceipts) {
+  for (const { receipt, maxAgeSeconds } of receiptWithLimits) {
     if (receipt.expiresAt !== undefined) {
       const expiresMs = Date.parse(receipt.expiresAt);
       if (!Number.isNaN(expiresMs) && !Number.isNaN(nowMs) && nowMs >= expiresMs) {
+        continue;
+      }
+    }
+    if (maxAgeSeconds !== undefined && !Number.isNaN(nowMs)) {
+      const recordedMs = Date.parse(receipt.recordedAt);
+      if (Number.isNaN(recordedMs) || nowMs - recordedMs > maxAgeSeconds * 1000) {
         continue;
       }
     }

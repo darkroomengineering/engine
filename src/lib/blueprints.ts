@@ -1016,6 +1016,20 @@ export function transitionBlueprintRun(
 
       const checkableOutputs = getCheckableRequiredOutputs(stage);
       if (checkableOutputs.length > 0) {
+        if (event.revision === undefined) {
+          const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
+            requirementId: req.id,
+            gate: req.gate,
+            code: "revision_mismatch",
+            detail: `stage "${stage.id}" requires active git revision binding for required output "${req.id}"`,
+          }));
+          return {
+            ok: false,
+            code: "REVISION_MISMATCH",
+            message: `stage "${stage.id}" cannot complete without active revision binding: ${formatUnmetRequirements(unmet)}`,
+            unmetRequirements: unmet,
+          };
+        }
         if (!event.evidenceManifest) {
           const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
             requirementId: req.id,
@@ -1037,6 +1051,7 @@ export function transitionBlueprintRun(
           stage,
           expectedAttempt: current.attempt,
           expectedRevision: event.revision,
+          checkExpiryAt: now,
         });
         if (!replayed.ok || replayed.verdict !== "pass") {
           const code = classifyEvidenceErrorCode(replayed.unmetRequirements);
@@ -1054,6 +1069,7 @@ export function transitionBlueprintRun(
           stage,
           expectedAttempt: current.attempt,
           expectedRevision: event.revision,
+          checkExpiryAt: now,
         });
         if (!replayed.ok || replayed.verdict !== "pass") {
           const code = classifyEvidenceErrorCode(replayed.unmetRequirements);
@@ -1431,6 +1447,32 @@ export async function executeStageChecks(
     }
   }
 
+  // Ensure any check using a custom cwd targets the same repository revision.
+  if (headBefore !== null) {
+    for (const check of stage.checks) {
+      if (!check.cwd) continue;
+      const checkCwd = resolve(baseCwd, check.cwd);
+      const checkHead = await resolveHeadFn(checkCwd);
+      if (checkHead !== headBefore) {
+        const unmet: UnmetEvidenceRequirement[] = [
+          {
+            requirementId: check.id,
+            code: "revision_mismatch",
+            detail: `check "${check.id}" cwd "${check.cwd}" is at revision ${checkHead ? checkHead.slice(0, 12) : "unavailable"}, not stage revision ${headBefore.slice(0, 12)}`,
+            expectedRevision: headBefore,
+            ...(checkHead ? { actualRevision: checkHead } : {}),
+          },
+        ];
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot run checks: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
+        };
+      }
+    }
+  }
+
   let working = state;
   const current = working.stages[stageId];
   if (current?.status === "pending" || current?.status === "retry_waiting") {
@@ -1508,6 +1550,26 @@ export async function executeStageChecks(
           code,
           message: `stage "${stage.id}" evidence verification failed: ${formatUnmetRequirements(verified.unmetRequirements)}`,
           unmetRequirements: verified.unmetRequirements,
+          evidenceManifest: verified.manifest,
+          checkResults,
+        };
+      }
+      const headAfterEvidence = await resolveHeadFn(baseCwd);
+      if (effectiveRevision !== null && headAfterEvidence !== effectiveRevision) {
+        const unmet: UnmetEvidenceRequirement[] = [
+          {
+            requirementId: stage.id,
+            code: "revision_mismatch",
+            detail: `git HEAD changed during stage "${stage.id}" evidence verification from ${effectiveRevision.slice(0, 12)} to ${headAfterEvidence ? headAfterEvidence.slice(0, 12) : "unavailable"}`,
+            ...(headAfterEvidence ? { expectedRevision: headAfterEvidence } : {}),
+            actualRevision: effectiveRevision,
+          },
+        ];
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
           evidenceManifest: verified.manifest,
           checkResults,
         };
