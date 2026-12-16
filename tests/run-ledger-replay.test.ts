@@ -510,5 +510,10 @@ describe("proof.ts attempt identity", () => {
     const run = await getRun("proof-attempts", ledgerDir);
     expect(run?.proofReceipts).toHaveLength(2);
     expect(run?.steps).toHaveLength(2);
+
+    const malformed = await proof("not valid/attempt");
+    expect(malformed.code).toBe(0);
+    expect(malformed.stderr).toContain("ignoring ENGINE_RUN_ATTEMPT_ID");
+    expect((await getRun("proof-attempts", ledgerDir))?.proofReceipts).toHaveLength(3);
   });
 });

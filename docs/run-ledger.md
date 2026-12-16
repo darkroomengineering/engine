@@ -103,6 +103,6 @@ bun run proof -- --ledger --run-id oss-397-1 --trigger issue --trigger-ref OSS-3
 ENGINE_RUN_LEDGER=1 ENGINE_RUN_LEDGER_RUN_ID=oss-397-1 bun run proof
 ```
 
-With a named run, `proof` records its receipts as one `proof` event for the attempt in `--attempt-id <id>` or `ENGINE_RUN_ATTEMPT_ID`. Running proof again for the same attempt produces new timings, so the ledger keeps the first result and prints a conflict warning. With a generated run ID, the attempt is ignored.
+With a named run, `proof` records its receipts as one `proof` event for the attempt in `--attempt-id <id>` or `ENGINE_RUN_ATTEMPT_ID`. Running proof again for the same attempt produces new timings, so the ledger keeps the first result and prints a conflict warning. With a generated run ID, the attempt is ignored. An `--attempt-id` that doesn't match the format stops proof before its gates run. An inherited `ENGINE_RUN_ATTEMPT_ID` that doesn't match is ignored with a warning, and that proof counts as its own event.
 
 When enabled, `src/scripts/proof.ts` maps each gate result (`pass` → `pass`, `fail` → `fail`, `skip` → `cannot_tell`) into `proofReceipts`, records a `proof-of-work` step with duration, and logs any ledger I/O failure as a stderr warning so the proof gate verdict stays authoritative.
