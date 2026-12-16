@@ -47,13 +47,19 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
 
 **Authorizing Jev in a project** takes both of these, in the project's own files. This is the state `setup --status` reports as consented. Check the project's confidentiality terms first: the same variable also turns on drift scoring, which sends its own data (see the table above).
 
-1. Install the plugin at project scope, from the project directory. That records the enable in the project's `.claude/settings.json`; `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone.
+1. Record consent first, in `.claude/settings.json` or `.claude/settings.local.json`. Nothing sends yet: the plugin is not enabled.
+
+   ```json
+   { "env": { "CC_TYPESAFE_PROJECT": "1" } }
+   ```
+
+2. Install the plugin at project scope, from the project directory, as the last step. This enables it, and from then on it can send. The install records the enable in the project's `.claude/settings.json`; `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator records consent and runs the install once per clone.
 
    ```sh
    claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
    ```
 
-2. Set the consent variable in `.claude/settings.json` or `.claude/settings.local.json`:
+   The project's files then hold both:
 
    ```json
    {
