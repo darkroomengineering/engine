@@ -66,6 +66,31 @@ const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
 // caller can register the pid first. If the caller dies, stdin closes and the
 // command never runs.
 const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
+// cmd has no exec, so on Windows a Bun gate holds the same line, then spawns
+// the check argv unchanged and owns its timeout. The gate's pid is the one
+// registered; it lives until the check exits.
+const RUNTIME_CHECK_GATE = `
+const [argvJson, timeoutMs] = process.argv.slice(1);
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let line = "";
+while (!line.includes("\\n")) {
+  const { value, done } = await reader.read();
+  if (done) process.exit(1);
+  line += decoder.decode(value, { stream: true });
+}
+const check = Bun.spawn(JSON.parse(argvJson), {
+  stdin: "ignore",
+  stdout: "inherit",
+  stderr: "inherit",
+  timeout: Number(timeoutMs),
+  killSignal: "SIGKILL",
+});
+const code = await check.exited;
+process.exit(typeof code === "number" ? code : 1);
+`;
+// Backstop for a gate that outlives its own timeout handling.
+const RUNTIME_GATE_GRACE_MS = 10_000;
 const MAX_CAPTURE_CHARS = 16_384;
 
 export type BlueprintLoadResult =
@@ -1128,6 +1153,23 @@ function tailText(text: string, limit: number = MAX_CAPTURE_CHARS): string {
   return `...[truncated ${text.length - limit} chars]\n${text.slice(text.length - limit)}`;
 }
 
+/**
+ * Argv that runs `inner` only after one line arrives on stdin. The flags keep
+ * the check project's .env and bunfig preload out of the gate, so no project
+ * code runs before the line. Exported for tests.
+ */
+export function runtimeGatedArgv(inner: readonly string[], timeoutMs: number): string[] {
+  return [
+    process.execPath,
+    "--no-env-file",
+    `--config=${join(import.meta.dir, "..", "bunfig.toml")}`,
+    "-e",
+    RUNTIME_CHECK_GATE,
+    JSON.stringify(inner),
+    String(timeoutMs),
+  ];
+}
+
 export async function runStageChecks(
   blueprint: Blueprint,
   stage: BlueprintStage,
@@ -1147,20 +1189,24 @@ export async function runStageChecks(
   for (const check of stage.checks) {
     const checkCwd = check.cwd ? resolve(baseCwd, check.cwd) : baseCwd;
     const timeoutSeconds = check.timeoutSeconds ?? defaultTimeout;
-    // SHORTCUT: Windows checks start ungated.
-    // ceiling: a runner that dies before registering the check pid can hide a live check.
-    // upgrade: gate cmd the same way once run-checks drives side-effecting checks on Windows.
-    const argv = isWindows()
-      ? ["cmd", "/c", check.command]
-      : ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command];
+    const timeoutMs = timeoutSeconds * 1000;
+    const gated = isWindows()
+      ? {
+          argv: runtimeGatedArgv(["cmd", "/c", check.command], timeoutMs),
+          timeout: timeoutMs + RUNTIME_GATE_GRACE_MS,
+        }
+      : {
+          argv: ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command],
+          timeout: timeoutMs,
+        };
     const started = Date.now();
-    const proc = Bun.spawn(argv, {
+    const proc = Bun.spawn(gated.argv, {
       cwd: checkCwd,
       env: { ...scrubProjectSubprocessEnv(), ...options.env },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: timeoutSeconds * 1000,
+      timeout: gated.timeout,
       killSignal: "SIGKILL",
     });
     try {
@@ -1178,7 +1224,9 @@ export async function runStageChecks(
       proc.exited,
     ]);
     const durationMs = Math.max(0, Date.now() - started);
-    const timedOut = proc.killed && exitCode !== 0;
+    // The Windows gate kills its check at the limit itself, so a failure that
+    // ends at or past the limit counts as a timeout too.
+    const timedOut = exitCode !== 0 && (proc.killed || durationMs >= timeoutMs);
     results.push({
       id: check.id,
       command: check.command,
