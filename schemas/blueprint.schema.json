@@ -94,9 +94,62 @@
                 "minItems": 1,
                 "type": "array",
                 "items": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\r\\n]+$"
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^[^\\r\\n]+$"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "const": "proof_receipt"
+                        },
+                        "gate": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[^\\r\\n]+$"
+                        },
+                        "artifactKind": {
+                          "type": "string",
+                          "enum": [
+                            "report",
+                            "diff",
+                            "screenshot",
+                            "log",
+                            "other"
+                          ]
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[^\\r\\n]+$"
+                        },
+                        "maxAgeSeconds": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 31536000
+                        },
+                        "description": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "kind",
+                        "gate"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
                 }
               },
               "kind": {
@@ -187,9 +240,62 @@
                 "minItems": 1,
                 "type": "array",
                 "items": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\r\\n]+$"
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^[^\\r\\n]+$"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "const": "proof_receipt"
+                        },
+                        "gate": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[^\\r\\n]+$"
+                        },
+                        "artifactKind": {
+                          "type": "string",
+                          "enum": [
+                            "report",
+                            "diff",
+                            "screenshot",
+                            "log",
+                            "other"
+                          ]
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "^[^\\r\\n]+$"
+                        },
+                        "maxAgeSeconds": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 31536000
+                        },
+                        "description": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "kind",
+                        "gate"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
                 }
               },
               "kind": {
