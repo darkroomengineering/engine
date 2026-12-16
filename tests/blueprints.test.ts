@@ -1057,10 +1057,25 @@ describe("CLI end-to-end workflow and run-state persistence", () => {
           expect(saved.state.lifecycle.phase).toBe("blocked");
           expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(1);
         } else {
-          expect((await runCli(["run-checks", ...args, "--stage", "verify"], dir)).exitCode).toBe(
-            0,
+          // Contract: the check may have acted before the approval landed, so
+          // the attempt pauses instead of rerunning. Restarted runners refuse
+          // until a person records the outcome with `fail`, which spends the
+          // attempt from the budget (none left here, so verify is exhausted).
+          for (let restart = 0; restart < 2; restart++) {
+            const again = await runCli(["run-checks", ...args, "--stage", "verify"], dir);
+            expect(again.exitCode).toBe(1);
+            expect(JSON.parse(again.stderr).code).toBe("STATE_CONFLICT");
+            expect(await loadRunState(state)).toEqual(saved);
+          }
+          const reconciled = await runCli(
+            ["fail", ...args, "--stage", "verify", "--error", "check acted during approval"],
+            dir,
           );
-          expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(0);
+          expect(JSON.parse(reconciled.stdout).state.stages.verify.status).toBe("exhausted");
+          expect((await runCli(["run-checks", ...args, "--stage", "verify"], dir)).exitCode).toBe(
+            1,
+          );
+          expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(1);
         }
       });
     });

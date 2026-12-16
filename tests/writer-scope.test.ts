@@ -1953,4 +1953,350 @@ describe("Combined integration: writer scopes + attempt ownership + revision evi
       if (!expiredLockCheck.ok) expect(expiredLockCheck.code).toBe("CLAIM_EXPIRED");
     });
   }, 30000);
+
+  test("preserves explicit conflict reconciliation across restart alongside required evidence and writer scope", async () => {
+    await withTempDir(async (dir) => {
+      const { wt1 } = await createSyntheticRepoWithTwoWorktrees(dir);
+      const bpPath = join(wt1, ".engine", "blueprints", "conflict-evidence-scope.json");
+      const counterFile = join(dir, "check-runs.txt");
+      const helperScript = join(dir, "check-with-conflict.ts");
+      const statePath = join(dir, "conflict-state.json");
+      const receiptPath = join(dir, "conflict-proof.json");
+
+      await mkdir(join(wt1, ".engine", "blueprints"), { recursive: true });
+      await writeFile(
+        bpPath,
+        JSON.stringify({
+          version: 1,
+          name: "conflict-evidence-scope",
+          description:
+            "Verify conflict pause across restart with writer scope and required evidence",
+          stages: [
+            {
+              id: "impl-lib",
+              kind: "implement",
+              needs: [],
+              role: "writer",
+              paths: ["src/lib"],
+              maxRetries: 1,
+              checks: [{ id: "unit", command: `bun ${JSON.stringify(helperScript)}` }],
+              requiredOutputs: [
+                {
+                  id: "core-proof",
+                  kind: "proof_receipt",
+                  gate: "unit",
+                  path: "src/lib/core.ts",
+                  maxAgeSeconds: 300,
+                },
+              ],
+            },
+            {
+              id: "review",
+              kind: "approve",
+              needs: [],
+              prompt: "Approve parallel gate?",
+              approvers: ["alice"],
+            },
+          ],
+        }),
+      );
+      await git(wt1, ["add", ".engine/blueprints/conflict-evidence-scope.json"]);
+      await git(wt1, [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "chore: add conflict-evidence-scope blueprint",
+      ]);
+
+      const commonArgs = [
+        "--repo",
+        wt1,
+        "--blueprint",
+        "conflict-evidence-scope",
+        "--state",
+        statePath,
+        "--json",
+      ];
+      const init = await runBlueprintsCli(["init", ...commonArgs], wt1);
+      expect(init.exitCode, init.stderr).toBe(0);
+      const runId = JSON.parse(init.stdout).state.runId as string;
+
+      // Start impl-lib before opening the parallel approval gate so impl-lib is already
+      // running when a human approval decision lands mid-check.
+      const startImpl = await runBlueprintsCli(
+        ["start", ...commonArgs, "--stage", "impl-lib"],
+        wt1,
+      );
+      expect(startImpl.exitCode, startImpl.stderr).toBe(0);
+      const gate = await runBlueprintsCli(["start", ...commonArgs, "--stage", "review"], wt1);
+      expect(gate.exitCode).toBe(2);
+      const approvalToken = JSON.parse(gate.stdout).state.stages.review.approvalToken as string;
+      const approveCmd = [
+        "approve",
+        ...commonArgs,
+        "--stage",
+        "review",
+        "--decision",
+        "approved",
+        "--approver",
+        "alice",
+        "--token",
+        approvalToken,
+        "--reason",
+        "parallel approval during check",
+      ];
+
+      // Worker-1 claims writer scope on src/lib and makes an in-scope commit.
+      const claim1 = await claimWriterScope({
+        repoRoot: wt1,
+        owner: "worker-1",
+        role: "writer",
+        paths: ["src/lib"],
+        runId,
+        stageId: "impl-lib",
+      });
+      expect(claim1.ok).toBe(true);
+      if (!claim1.ok) return;
+
+      const updatedCore = "export const core = 'conflict-reconciled-v1';\n";
+      await writeFile(join(wt1, "src", "lib", "core.ts"), updatedCore);
+      await git(wt1, ["add", "src/lib/core.ts"]);
+      await git(wt1, [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "feat: update core before conflict check",
+      ]);
+      const rev = await git(wt1, ["rev-parse", "HEAD"]);
+      const coreSha = createHash("sha256").update(updatedCore).digest("hex");
+
+      const writeReceipt = async (attempt: number) => {
+        await writeFile(
+          receiptPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            requirementId: "core-proof",
+            runId,
+            stageId: "impl-lib",
+            attempt,
+            revision: rev,
+            gate: "unit",
+            verdict: "pass",
+            recordedAt: new Date(Date.now() - 5_000).toISOString(),
+            artifacts: [
+              {
+                kind: "log",
+                path: "src/lib/core.ts",
+                sha256: coreSha,
+                sizeBytes: Buffer.byteLength(updatedCore),
+              },
+            ],
+          }),
+        );
+      };
+      await writeReceipt(1);
+
+      // Attempt 1 check script records execution, lands the concurrent approval decision,
+      // AND creates an out-of-scope edit so we verify conflict pause still wins over scope failure.
+      await writeFile(
+        helperScript,
+        [
+          `import { appendFileSync, writeFileSync } from "node:fs";`,
+          `appendFileSync(${JSON.stringify(counterFile)}, "run\\n");`,
+          `Bun.spawnSync(${JSON.stringify(["bun", BLUEPRINTS_SCRIPT, ...approveCmd])});`,
+          `writeFileSync(${JSON.stringify(join(wt1, "src", "a.ts"))}, "stray-during-conflict\\n");`,
+        ].join("\n"),
+      );
+
+      const attempt1 = await runBlueprintsCli(
+        [
+          "run-checks",
+          ...commonArgs,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-1",
+          "--scope-token",
+          claim1.claim.claimToken,
+          "--evidence",
+          receiptPath,
+        ],
+        wt1,
+      );
+      expect(attempt1.exitCode).toBe(1);
+      expect(JSON.parse(attempt1.stderr).code).toBe("STATE_CONFLICT");
+      // Uncommitted stray file was preserved untouched.
+      expect(await readFile(join(wt1, "src", "a.ts"), "utf8")).toBe("stray-during-conflict\n");
+
+      const pausedState = await loadRunState(statePath);
+      expect(pausedState.ok).toBe(true);
+      if (!pausedState.ok) return;
+      expect(pausedState.state.stages.review?.status).toBe("approved");
+      const pausedStage = pausedState.state.stages["impl-lib"];
+      expect(pausedStage?.status).toBe("running");
+      if (pausedStage?.status === "running") {
+        expect(pausedStage.claim?.conflict).toBeDefined();
+      }
+
+      // Across restarts (with valid token, without token, or after reassignment), run-checks
+      // refuses with STATE_CONFLICT and NEVER re-executes the check, and complete refuses.
+      const reassigned = await reassignWriterScope({
+        repoRoot: wt1,
+        owner: "worker-2",
+        claimId: claim1.claim.id,
+        runId,
+        stageId: "impl-lib",
+      });
+      expect(reassigned.ok).toBe(true);
+      if (!reassigned.ok) return;
+
+      for (const extraArgs of [
+        [],
+        ["--owner", "worker-1", "--scope-token", claim1.claim.claimToken],
+        ["--owner", "worker-2", "--scope-token", reassigned.claim.claimToken],
+      ]) {
+        const restartChecks = await runBlueprintsCli(
+          [
+            "run-checks",
+            ...commonArgs,
+            "--stage",
+            "impl-lib",
+            "--evidence",
+            receiptPath,
+            ...extraArgs,
+          ],
+          wt1,
+        );
+        expect(restartChecks.exitCode).toBe(1);
+        expect(JSON.parse(restartChecks.stderr).code).toBe("STATE_CONFLICT");
+      }
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      const completeWhilePaused = await runBlueprintsCli(
+        [
+          "complete",
+          ...commonArgs,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-2",
+          "--scope-token",
+          reassigned.claim.claimToken,
+          "--evidence",
+          receiptPath,
+        ],
+        wt1,
+      );
+      expect(completeWhilePaused.exitCode).toBe(1);
+      expect(JSON.parse(completeWhilePaused.stderr).code).toBe("CHECKS_INCOMPLETE");
+      const stillPaused = await loadRunState(statePath);
+      expect(stillPaused.ok).toBe(true);
+      if (stillPaused.ok) {
+        const st = stillPaused.state.stages["impl-lib"];
+        expect(st?.status).toBe("running");
+        if (st?.status === "running") expect(st.claim?.conflict).toBeDefined();
+      }
+
+      // Human explicitly reconciles the paused attempt with `fail`.
+      const reconciled = await runBlueprintsCli(
+        [
+          "fail",
+          ...commonArgs,
+          "--stage",
+          "impl-lib",
+          "--error",
+          "inspected partial effect after conflict",
+        ],
+        wt1,
+      );
+      expect(reconciled.exitCode, reconciled.stderr).toBe(0);
+      expect(JSON.parse(reconciled.stdout).state.stages["impl-lib"]?.status).toBe("retry_waiting");
+
+      // Clean up the stray file and update check script for clean attempt 2.
+      await git(wt1, ["checkout", "--", "src/a.ts"]);
+      await writeFile(
+        helperScript,
+        `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(counterFile)}, "run\\n");`,
+      );
+      await writeReceipt(2);
+
+      // After explicit reconciliation, attempt 2 still enforces writer scope + fencing + revision evidence.
+      const tokenlessRetry = await runBlueprintsCli(
+        ["run-checks", ...commonArgs, "--stage", "impl-lib", "--evidence", receiptPath],
+        wt1,
+      );
+      expect(tokenlessRetry.exitCode).toBe(1);
+      expect(JSON.parse(tokenlessRetry.stderr).code).toBe("SCOPE_TOKEN_REQUIRED");
+
+      const staleOwnerRetry = await runBlueprintsCli(
+        [
+          "run-checks",
+          ...commonArgs,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-1",
+          "--scope-token",
+          claim1.claim.claimToken,
+          "--evidence",
+          receiptPath,
+        ],
+        wt1,
+      );
+      expect(staleOwnerRetry.exitCode).toBe(1);
+      expect(JSON.parse(staleOwnerRetry.stderr).code).toBe("OWNERSHIP_CHANGED");
+
+      const badRevRetry = await runBlueprintsCli(
+        [
+          "run-checks",
+          ...commonArgs,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-2",
+          "--scope-token",
+          reassigned.claim.claimToken,
+          "--revision",
+          "0".repeat(40),
+          "--evidence",
+          receiptPath,
+        ],
+        wt1,
+      );
+      expect(badRevRetry.exitCode).toBe(1);
+      expect(JSON.parse(badRevRetry.stderr).code).toBe("REVISION_MISMATCH");
+
+      // Current owner worker-2 passes attempt 2 with valid scope + fresh revision-bound receipt.
+      const retryOk = await runBlueprintsCli(
+        [
+          "run-checks",
+          ...commonArgs,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-2",
+          "--scope-token",
+          reassigned.claim.claimToken,
+          "--evidence",
+          receiptPath,
+        ],
+        wt1,
+      );
+      expect(retryOk.exitCode, retryOk.stderr).toBe(0);
+      expect(JSON.parse(retryOk.stdout).state.stages["impl-lib"]?.status).toBe("completed");
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(2);
+
+      // Deterministic replay verifies attempt 2's recorded evidence manifest on disk.
+      const replayed = await runBlueprintsCli(
+        ["replay", ...commonArgs, "--stage", "impl-lib", "--verify-disk"],
+        wt1,
+      );
+      expect(replayed.exitCode, replayed.stderr).toBe(0);
+      expect(JSON.parse(replayed.stdout).ok).toBe(true);
+    });
+  }, 30000);
 });

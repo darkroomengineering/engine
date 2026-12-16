@@ -2192,4 +2192,519 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       await rm(repo, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("16. concurrent approval pauses checked stage with requiredOutputs across restart without rerun or auto-completion, then reconciles and enforces attempt-bound evidence on retry", async () => {
+    const repo = await makeRepo("oss-406-pause-reconcile-");
+    try {
+      const head = await resolveGitHead(repo);
+      if (!head) throw new Error("expected git HEAD");
+
+      const counterFile = join(repo, "counter.log");
+      const startedFile = join(repo, "started");
+      const releaseFile = join(repo, "release");
+      await mkdir(join(repo, ".engine", "blueprints"), { recursive: true });
+      await mkdir(join(repo, ".engine", "evidence"), { recursive: true });
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "report.json"), '{"pausedIntegration":true}\n');
+
+      const artifactRef = await createEvidenceArtifactRef(repo, "artifacts/report.json", "report");
+      const barrierScript = join(repo, "barrier-check.js");
+      await writeFile(
+        barrierScript,
+        [
+          'const fs = require("node:fs");',
+          `fs.appendFileSync(${JSON.stringify(counterFile)}, "1\\n");`,
+          `fs.writeFileSync(${JSON.stringify(startedFile)}, "1");`,
+          "const deadline = Date.now() + 8000;",
+          `while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < deadline) {`,
+          "  Bun.sleepSync(15);",
+          "}",
+        ].join("\n"),
+      );
+
+      const bp = BlueprintSchema.parse({
+        version: 1,
+        name: "pause-evidence",
+        description: "Reconciliation pause combined with revision-bound requiredOutputs",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            needs: [],
+            maxRetries: 2,
+            checks: [
+              {
+                id: "barrier",
+                command: `${JSON.stringify(process.execPath)} ${JSON.stringify(barrierScript)}`,
+              },
+            ],
+            requiredOutputs: [
+              { id: "proof", kind: "proof_receipt", gate: "test", path: "artifacts/report.json" },
+            ],
+          },
+          {
+            id: "review",
+            kind: "approve",
+            needs: [],
+            prompt: "Approve release",
+            requireReason: true,
+          },
+        ],
+      });
+      const bpHash = computeBlueprintHash(bp);
+      await writeFile(
+        join(repo, ".engine", "blueprints", "pause-evidence.json"),
+        JSON.stringify(bp, null, 2),
+      );
+
+      const statePath = join(repo, ".engine", "runs", "pause-ev.json");
+      const baseArgs = ["--repo", repo, "--state", statePath, "--json"];
+      expect(
+        (await runCli(["init", "--repo", repo, "--run", "pause-ev", "--state", statePath], repo))
+          .exitCode,
+      ).toBe(0);
+
+      const receipt1 = createStageEvidenceReceipt({
+        runId: "pause-ev",
+        stageId: "verify",
+        attempt: 1,
+        revision: head,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: new Date(Date.now() - 5_000).toISOString(),
+        artifacts: [artifactRef],
+      });
+      const receipt1Path = join(repo, ".engine", "evidence", "attempt-1.json");
+      await writeFile(receipt1Path, JSON.stringify(receipt1, null, 2));
+
+      const verifyAttempt1Args = [
+        "run-checks",
+        ...baseArgs,
+        "--stage",
+        "verify",
+        "--evidence",
+        receipt1Path,
+      ];
+
+      const runnerPromise = runCli(verifyAttempt1Args, repo);
+      const waitDeadline = Date.now() + 8_000;
+      while (!existsSync(startedFile) && Date.now() < waitDeadline) {
+        await Bun.sleep(15);
+      }
+      expect(existsSync(startedFile)).toBe(true);
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      // Concurrently approve the parallel approval gate while verify is running.
+      const gate = await runCli(["start", ...baseArgs, "--stage", "review"], repo);
+      expect(gate.exitCode, gate.stderr).toBe(2);
+      const token = (
+        JSON.parse(gate.stdout) as { state: { stages: { review: { approvalToken: string } } } }
+      ).state.stages.review.approvalToken;
+      const approval = await runCli(
+        [
+          "approve",
+          ...baseArgs,
+          "--stage",
+          "review",
+          "--decision",
+          "approved",
+          "--approver",
+          "alice",
+          "--token",
+          token,
+          "--reason",
+          "reviewed concurrently",
+        ],
+        repo,
+      );
+      expect(approval.exitCode, approval.stderr).toBe(0);
+
+      // Release verify: even with valid attempt-1 evidence, approval conflict must pause, not complete.
+      await writeFile(releaseFile, "go");
+      const first = await runnerPromise;
+      expect(first.exitCode).toBe(1);
+      expect((JSON.parse(first.stderr) as { code: string }).code).toBe("STATE_CONFLICT");
+
+      const paused = await loadRunState(statePath);
+      expect(paused.ok).toBe(true);
+      if (!paused.ok) throw new Error(paused.errors.join("\n"));
+      expect(paused.state.stages.review?.status).toBe("approved");
+      expect(paused.state.stages.verify).toMatchObject({
+        status: "running",
+        attempt: 1,
+        claim: { conflict: { reason: expect.stringContaining("effects may have happened") } },
+      });
+
+      // Across restart: run-checks refuses without rerunning or mutating paused state.
+      for (let restart = 0; restart < 2; restart++) {
+        const again = await runCli(verifyAttempt1Args, repo);
+        expect(again.exitCode).toBe(1);
+        expect((JSON.parse(again.stderr) as { code: string }).code).toBe("STATE_CONFLICT");
+        expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+        expect(await loadRunState(statePath)).toEqual(paused);
+      }
+
+      // CLI `complete` with valid evidence refuses without completing or mutating paused state.
+      const cliComplete = await runCli(
+        ["complete", ...baseArgs, "--stage", "verify", "--evidence", receipt1Path],
+        repo,
+      );
+      expect(cliComplete.exitCode).toBe(1);
+      expect((JSON.parse(cliComplete.stderr) as { code: string }).code).toBe("CHECKS_INCOMPLETE");
+      expect(await loadRunState(statePath)).toEqual(paused);
+
+      // Direct transition API cannot auto-complete a paused attempt even with passing checks + valid manifest.
+      const verifyStage = firstStage(bp);
+      const pausedStage = paused.state.stages.verify;
+      const pausedClaimId = pausedStage?.status === "running" ? pausedStage.claim?.id : undefined;
+      const verifiedForPaused = await verifyStageEvidence({
+        blueprint: bp,
+        blueprintHash: bpHash,
+        runId: "pause-ev",
+        stage: verifyStage,
+        attempt: 1,
+        ...(pausedClaimId ? { claimId: pausedClaimId } : {}),
+        projectRoot: repo,
+        expectedRevision: head,
+        receipts: [receipt1],
+        now: new Date().toISOString(),
+      });
+      expect(verifiedForPaused.ok).toBe(true);
+      const directComplete = transitionBlueprintRun(bp, paused.state, {
+        type: "complete_stage",
+        stageId: "verify",
+        checkResults: [
+          {
+            id: "barrier",
+            command: "true",
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 1,
+            stdout: "",
+            stderr: "",
+            revision: head,
+          },
+        ],
+        revision: head,
+        evidenceManifest: verifiedForPaused.manifest,
+      });
+      expect(directComplete.ok).toBe(false);
+      if (!directComplete.ok) {
+        expect(directComplete.code).toBe("INVALID_TRANSITION");
+      }
+
+      // Explicit reconciliation via `fail` spends attempt 1 and transitions to retry_waiting.
+      const reconciled = await runCli(
+        ["fail", ...baseArgs, "--stage", "verify", "--error", "reconciled after conflict"],
+        repo,
+      );
+      expect(reconciled.exitCode, reconciled.stderr).toBe(0);
+      expect(
+        (JSON.parse(reconciled.stdout) as { state: { stages: { verify: unknown } } }).state.stages
+          .verify,
+      ).toMatchObject({ status: "retry_waiting", attempts: 1 });
+
+      // Attempt 2 reusing attempt-1 receipt is rejected (attempt_mismatch) and spends attempt 2.
+      const staleRetry = await runCli(verifyAttempt1Args, repo);
+      expect(staleRetry.exitCode).toBe(1);
+      const staleRetryJson = JSON.parse(staleRetry.stderr) as {
+        code: string;
+        unmetRequirements: Array<{ code: string }>;
+      };
+      expect(staleRetryJson.code).toBe("EVIDENCE_UNMET");
+      expect(staleRetryJson.unmetRequirements[0]?.code).toBe("attempt_mismatch");
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(2);
+
+      // Attempt 3 with fresh attempt-3 receipt bound to current HEAD completes cleanly.
+      const receipt3 = createStageEvidenceReceipt({
+        runId: "pause-ev",
+        stageId: "verify",
+        attempt: 3,
+        revision: head,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: new Date(Date.now() - 2_000).toISOString(),
+        artifacts: [artifactRef],
+      });
+      const receipt3Path = join(repo, ".engine", "evidence", "attempt-3.json");
+      await writeFile(receipt3Path, JSON.stringify(receipt3, null, 2));
+
+      const finalTry = await runCli(
+        ["run-checks", ...baseArgs, "--stage", "verify", "--evidence", receipt3Path],
+        repo,
+      );
+      expect(finalTry.exitCode, finalTry.stderr).toBe(0);
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(3);
+
+      const finalState = await loadRunState(statePath);
+      expect(finalState.ok).toBe(true);
+      if (finalState.ok) {
+        expect(finalState.state.lifecycle.phase).toBe("completed");
+        expect(finalState.state.stages.verify).toMatchObject({ status: "completed", attempts: 3 });
+        expect(finalState.state.stages.review?.status).toBe("approved");
+      }
+
+      const replay = await runCli(
+        ["replay", "--repo", repo, "--state", statePath, "--verify-disk", "--json"],
+        repo,
+        { PATH: "" },
+      );
+      expect(replay.exitCode, replay.stderr).toBe(0);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("17. concurrent approval pauses instead of auto-failing even when requiredOutputs evidence is missing", async () => {
+    const repo = await makeRepo("oss-406-pause-missing-ev-");
+    try {
+      const counterFile = join(repo, "counter.log");
+      const startedFile = join(repo, "started");
+      const releaseFile = join(repo, "release");
+      await mkdir(join(repo, ".engine", "blueprints"), { recursive: true });
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "report.json"), '{"missingReceipt":true}\n');
+
+      const barrierScript = join(repo, "barrier-check.js");
+      await writeFile(
+        barrierScript,
+        [
+          'const fs = require("node:fs");',
+          `fs.appendFileSync(${JSON.stringify(counterFile)}, "1\\n");`,
+          `fs.writeFileSync(${JSON.stringify(startedFile)}, "1");`,
+          "const deadline = Date.now() + 8000;",
+          `while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < deadline) {`,
+          "  Bun.sleepSync(15);",
+          "}",
+        ].join("\n"),
+      );
+
+      const bp = BlueprintSchema.parse({
+        version: 1,
+        name: "pause-missing-evidence",
+        description: "Approval conflict takes precedence over evidence failure during settlement",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            needs: [],
+            maxRetries: 1,
+            checks: [
+              {
+                id: "barrier",
+                command: `${JSON.stringify(process.execPath)} ${JSON.stringify(barrierScript)}`,
+              },
+            ],
+            requiredOutputs: [
+              { id: "proof", kind: "proof_receipt", gate: "test", path: "artifacts/report.json" },
+            ],
+          },
+          {
+            id: "review",
+            kind: "approve",
+            needs: [],
+            prompt: "Approve release",
+            requireReason: true,
+          },
+        ],
+      });
+      await writeFile(
+        join(repo, ".engine", "blueprints", "pause-missing-evidence.json"),
+        JSON.stringify(bp, null, 2),
+      );
+
+      const statePath = join(repo, ".engine", "runs", "pause-missing.json");
+      const baseArgs = ["--repo", repo, "--state", statePath, "--json"];
+      expect(
+        (
+          await runCli(
+            ["init", "--repo", repo, "--run", "pause-missing", "--state", statePath],
+            repo,
+          )
+        ).exitCode,
+      ).toBe(0);
+
+      // Run verify WITHOUT --evidence so evidence verification fails at settlement time.
+      const runnerPromise = runCli(["run-checks", ...baseArgs, "--stage", "verify"], repo);
+      const waitDeadline = Date.now() + 8_000;
+      while (!existsSync(startedFile) && Date.now() < waitDeadline) {
+        await Bun.sleep(15);
+      }
+      expect(existsSync(startedFile)).toBe(true);
+
+      const gate = await runCli(["start", ...baseArgs, "--stage", "review"], repo);
+      expect(gate.exitCode, gate.stderr).toBe(2);
+      const token = (
+        JSON.parse(gate.stdout) as { state: { stages: { review: { approvalToken: string } } } }
+      ).state.stages.review.approvalToken;
+      expect(
+        (
+          await runCli(
+            [
+              "approve",
+              ...baseArgs,
+              "--stage",
+              "review",
+              "--decision",
+              "approved",
+              "--approver",
+              "alice",
+              "--token",
+              token,
+              "--reason",
+              "approved while verify running",
+            ],
+            repo,
+          )
+        ).exitCode,
+      ).toBe(0);
+
+      await writeFile(releaseFile, "go");
+      const first = await runnerPromise;
+      expect(first.exitCode).toBe(1);
+      expect((JSON.parse(first.stderr) as { code: string }).code).toBe("STATE_CONFLICT");
+
+      const paused = await loadRunState(statePath);
+      expect(paused.ok).toBe(true);
+      if (!paused.ok) throw new Error(paused.errors.join("\n"));
+      expect(paused.state.stages.review?.status).toBe("approved");
+      expect(paused.state.stages.verify).toMatchObject({
+        status: "running",
+        attempt: 1,
+        claim: { conflict: { reason: expect.stringContaining("effects may have happened") } },
+      });
+
+      const restart = await runCli(["run-checks", ...baseArgs, "--stage", "verify"], repo);
+      expect(restart.exitCode).toBe(1);
+      expect((JSON.parse(restart.stderr) as { code: string }).code).toBe("STATE_CONFLICT");
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("18. structured stages reject untagged check results while legacy stages allow checks in a submodule cwd", async () => {
+    const repo = await makeRepo("oss-406-review-fixes-");
+    const subRepo = await makeRepo("oss-406-subrepo-");
+    try {
+      await writeFile(join(subRepo, "sub.txt"), "submodule commit\n");
+      await git(subRepo, ["add", "sub.txt"]);
+      await git(subRepo, ["commit", "-m", "subrepo commit"]);
+      const head = await resolveGitHead(repo);
+      const subHead = await resolveGitHead(subRepo);
+      if (!head || !subHead) throw new Error("expected git HEADs");
+      expect(subHead).not.toBe(head);
+
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "out.json"), '{"ok":true}\n');
+      const ref = await createEvidenceArtifactRef(repo, "artifacts/out.json", "report");
+
+      // (a) Structured evidence stage refuses untagged CheckRunResult (missing revision).
+      const structuredBp = BlueprintSchema.parse({
+        version: 1,
+        name: "require-check-rev",
+        description: "Structured stage requires check result revision tag",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            checks: [{ id: "ok", command: "true" }],
+            requiredOutputs: [
+              { id: "proof", kind: "proof_receipt", gate: "test", path: "artifacts/out.json" },
+            ],
+          },
+        ],
+      });
+      const structuredHash = computeBlueprintHash(structuredBp);
+      const init = createBlueprintRun(structuredBp, {
+        runId: "untagged-check",
+        now: "2026-12-16T12:00:00Z",
+      });
+      const started = transitionBlueprintRun(
+        structuredBp,
+        init,
+        { type: "start_stage", stageId: "verify" },
+        "2026-12-16T12:00:01Z",
+      );
+      if (!started.ok) throw new Error(started.message);
+      const receipt = createStageEvidenceReceipt({
+        runId: "untagged-check",
+        stageId: "verify",
+        attempt: 1,
+        revision: head,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: "2026-12-16T12:00:00Z",
+        artifacts: [ref],
+      });
+      const verified = await verifyStageEvidence({
+        blueprint: structuredBp,
+        blueprintHash: structuredHash,
+        runId: "untagged-check",
+        stage: firstStage(structuredBp),
+        attempt: 1,
+        projectRoot: repo,
+        expectedRevision: head,
+        receipts: [receipt],
+        now: "2026-12-16T12:00:02Z",
+      });
+      expect(verified.ok).toBe(true);
+      const untagged = transitionBlueprintRun(
+        structuredBp,
+        started.state,
+        {
+          type: "complete_stage",
+          stageId: "verify",
+          revision: head,
+          evidenceManifest: verified.manifest,
+          checkResults: [
+            {
+              id: "ok",
+              command: "true",
+              exitCode: 0,
+              timedOut: false,
+              durationMs: 1,
+              stdout: "",
+              stderr: "",
+            },
+          ],
+        },
+        "2026-12-16T12:00:03Z",
+      );
+      expect(untagged.ok).toBe(false);
+      if (!untagged.ok) {
+        expect(untagged.code).toBe("REVISION_MISMATCH");
+        expect(untagged.unmetRequirements?.[0]?.detail).toContain("no recorded revision");
+      }
+
+      // (b) Legacy stage (no structured outputs or --revision) allows check.cwd in a separate repo.
+      const legacyBp = BlueprintSchema.parse({
+        version: 1,
+        name: "legacy-subrepo",
+        description: "Legacy verify stage running a check in another repo",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            checks: [{ id: "sub", command: "true", cwd: subRepo }],
+          },
+        ],
+      });
+      const statePath = join(repo, ".engine", "runs", "legacy-sub.json");
+      await saveRunState(
+        statePath,
+        createBlueprintRun(legacyBp, {
+          runId: "legacy-sub",
+        }),
+      );
+      const legacyRun = await runClaimedStageChecks(legacyBp, statePath, "verify", repo);
+      expect(legacyRun.kind).toBe("settled");
+      if (legacyRun.kind === "settled") {
+        expect(legacyRun.state.stages.verify?.status).toBe("completed");
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      await rm(subRepo, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

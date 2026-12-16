@@ -1020,6 +1020,14 @@ export function transitionBlueprintRun(
         }
       }
 
+      if (current.claim?.conflict) {
+        return {
+          ok: false,
+          code: "INVALID_TRANSITION",
+          message: `stage "${stage.id}" attempt ${current.attempt} is paused after a state conflict (${current.claim.conflict.reason}); reconcile with fail_stage before completing or retrying`,
+        };
+      }
+
       if (event.revision !== undefined && !GitRevisionSchema.safeParse(event.revision).success) {
         const unmet: UnmetEvidenceRequirement[] = [
           {
@@ -1064,9 +1072,11 @@ export function transitionBlueprintRun(
       const boundRevision = claimRevision ?? event.revision;
       const boundClaimId = current.claim?.id;
 
+      const checkableOutputs = getCheckableRequiredOutputs(stage);
       const checkRevisionMismatches = findCheckRevisionMismatches(
         results,
         boundRevision ?? event.evidenceManifest?.revision ?? undefined,
+        checkableOutputs.length > 0,
       );
       if (checkRevisionMismatches.length > 0) {
         return {
@@ -1077,7 +1087,6 @@ export function transitionBlueprintRun(
         };
       }
 
-      const checkableOutputs = getCheckableRequiredOutputs(stage);
       if (checkableOutputs.length > 0) {
         if (boundRevision === undefined) {
           const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
@@ -1319,11 +1328,23 @@ export function formatUnmetRequirements(unmet: readonly UnmetEvidenceRequirement
 function findCheckRevisionMismatches(
   results: readonly CheckRunResult[],
   expectedRevision?: string,
+  requireTaggedRevision = false,
 ): UnmetEvidenceRequirement[] {
   const mismatches: UnmetEvidenceRequirement[] = [];
   if (expectedRevision !== undefined) {
     for (const res of results) {
-      if (res.revision !== undefined && res.revision !== expectedRevision) {
+      if (res.revision === undefined) {
+        if (requireTaggedRevision) {
+          mismatches.push({
+            requirementId: res.id,
+            code: "revision_mismatch",
+            detail: `check "${res.id}" has no recorded revision, expected ${expectedRevision.slice(0, 12)}`,
+            ...(GitRevisionSchema.safeParse(expectedRevision).success ? { expectedRevision } : {}),
+          });
+        }
+        continue;
+      }
+      if (res.revision !== expectedRevision) {
         mismatches.push({
           requirementId: res.id,
           code: "revision_mismatch",
