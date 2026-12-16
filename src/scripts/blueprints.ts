@@ -718,77 +718,141 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         const stageDef = selected.blueprint.stages.find((item) => item.id === stageId);
         const stageState = loadedState.state.stages[stageId];
         const checkableOutputs = stageDef ? getCheckableRequiredOutputs(stageDef) : [];
-        let revision = flags.get("--revision");
+        const suppliedRevision = flags.get("--revision");
+        let revision: string | undefined;
         let evidenceManifest: StageEvidenceManifest | undefined;
 
         if (
           stageDef &&
           stageState?.status === "running" &&
-          (checkableOutputs.length > 0 || evidencePaths.length > 0)
+          (checkableOutputs.length > 0 ||
+            evidencePaths.length > 0 ||
+            suppliedRevision !== undefined)
         ) {
-          let receipts: readonly unknown[] = [];
-          if (evidencePaths.length > 0) {
-            const loaded = await loadEvidenceReceipts(
-              evidencePaths.map((p) => resolve(repoRoot, p)),
+          const actualHead = await resolveGitHead(repoRoot);
+          if (actualHead === null) {
+            const detail =
+              suppliedRevision !== undefined
+                ? `cannot verify supplied --revision ${suppliedRevision.slice(0, 12)} because repository HEAD is unavailable`
+                : `cannot verify evidence for stage "${stageId}" because repository HEAD is unavailable`;
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: "revision_mismatch" as const,
+                detail,
+                ...(suppliedRevision ? { actualRevision: suppliedRevision } : {}),
+              },
+            ];
+            printError(
+              jsonMode,
+              { ok: false, code: "REVISION_MISMATCH", message: detail, unmetRequirements: unmet },
+              `REVISION_MISMATCH: ${detail}`,
             );
-            if (!loaded.ok) {
-              const unmet = [
-                {
-                  requirementId: stageId,
-                  code: loaded.code,
-                  detail: loaded.detail,
-                  path: loaded.path,
-                },
-              ];
+            return 1;
+          }
+          if (suppliedRevision !== undefined && suppliedRevision !== actualHead) {
+            const detail = `supplied --revision ${suppliedRevision.slice(0, 12)} does not match repository HEAD ${actualHead.slice(0, 12)}`;
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: "revision_mismatch" as const,
+                detail,
+                expectedRevision: actualHead,
+                actualRevision: suppliedRevision,
+              },
+            ];
+            printError(
+              jsonMode,
+              { ok: false, code: "REVISION_MISMATCH", message: detail, unmetRequirements: unmet },
+              `REVISION_MISMATCH: ${detail}`,
+            );
+            return 1;
+          }
+          revision = actualHead;
+
+          if (checkableOutputs.length > 0 || evidencePaths.length > 0) {
+            let receipts: readonly unknown[] = [];
+            if (evidencePaths.length > 0) {
+              const loaded = await loadEvidenceReceipts(
+                evidencePaths.map((p) => resolve(repoRoot, p)),
+              );
+              if (!loaded.ok) {
+                const unmet = [
+                  {
+                    requirementId: stageId,
+                    code: loaded.code,
+                    detail: loaded.detail,
+                    path: loaded.path,
+                  },
+                ];
+                printError(
+                  jsonMode,
+                  {
+                    ok: false,
+                    code: "EVIDENCE_UNMET",
+                    message: loaded.detail,
+                    unmetRequirements: unmet,
+                  },
+                  `EVIDENCE_UNMET: ${loaded.detail}`,
+                );
+                return 1;
+              }
+              receipts = loaded.receipts;
+            }
+            const verified = await verifyStageEvidence({
+              blueprint: selected.blueprint,
+              blueprintHash: loadedState.state.blueprintHash,
+              runId: loadedState.state.runId,
+              stage: stageDef,
+              attempt: stageState.attempt,
+              projectRoot: repoRoot,
+              expectedRevision: actualHead,
+              receipts,
+            });
+            if (!verified.ok) {
+              const code =
+                verified.unmetRequirements.length > 0 &&
+                verified.unmetRequirements.every((item) => item.code === "revision_mismatch")
+                  ? "REVISION_MISMATCH"
+                  : "EVIDENCE_UNMET";
+              const summary = verified.unmetRequirements
+                .map((item) => `${item.requirementId} [${item.code}]: ${item.detail}`)
+                .join("; ");
               printError(
                 jsonMode,
                 {
                   ok: false,
-                  code: "EVIDENCE_UNMET",
-                  message: loaded.detail,
-                  unmetRequirements: unmet,
+                  code,
+                  message: `stage "${stageId}" evidence verification failed: ${summary}`,
+                  unmetRequirements: verified.unmetRequirements,
+                  evidenceManifest: verified.manifest,
                 },
-                `EVIDENCE_UNMET: ${loaded.detail}`,
+                `${code}: stage "${stageId}" evidence verification failed: ${summary}`,
               );
               return 1;
             }
-            receipts = loaded.receipts;
+            evidenceManifest = verified.manifest;
           }
-          const expectedRevision = revision ?? (await resolveGitHead(repoRoot));
-          const verified = await verifyStageEvidence({
-            blueprint: selected.blueprint,
-            blueprintHash: loadedState.state.blueprintHash,
-            runId: loadedState.state.runId,
-            stage: stageDef,
-            attempt: stageState.attempt,
-            projectRoot: repoRoot,
-            expectedRevision,
-            receipts,
-          });
-          if (!verified.ok) {
-            const code =
-              verified.unmetRequirements.length > 0 &&
-              verified.unmetRequirements.every((item) => item.code === "revision_mismatch")
-                ? "REVISION_MISMATCH"
-                : "EVIDENCE_UNMET";
-            const summary = verified.unmetRequirements
-              .map((item) => `${item.requirementId} [${item.code}]: ${item.detail}`)
-              .join("; ");
+
+          const headAfter = await resolveGitHead(repoRoot);
+          if (headAfter !== actualHead) {
+            const detail = `repository HEAD changed during stage "${stageId}" verification from ${actualHead.slice(0, 12)} to ${headAfter ? headAfter.slice(0, 12) : "unavailable"}`;
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: "revision_mismatch" as const,
+                detail,
+                ...(headAfter ? { expectedRevision: headAfter } : {}),
+                actualRevision: actualHead,
+              },
+            ];
             printError(
               jsonMode,
-              {
-                ok: false,
-                code,
-                message: `stage "${stageId}" evidence verification failed: ${summary}`,
-                unmetRequirements: verified.unmetRequirements,
-                evidenceManifest: verified.manifest,
-              },
-              `${code}: stage "${stageId}" evidence verification failed: ${summary}`,
+              { ok: false, code: "REVISION_MISMATCH", message: detail, unmetRequirements: unmet },
+              `REVISION_MISMATCH: ${detail}`,
             );
             return 1;
           }
-          evidenceManifest = verified.manifest;
-          revision = verified.manifest.revision ?? revision;
         }
 
         transition = transitionBlueprintRun(selected.blueprint, loadedState.state, {

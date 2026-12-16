@@ -5,8 +5,8 @@
 // resolution, artifact-store retention filtering, and pure in-memory replay
 // from the core blueprint state machine in `src/lib/blueprints.ts`.
 
-import { existsSync, type Stats } from "node:fs";
-import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { existsSync, constants as fsConstants, type Stats } from "node:fs";
+import { lstat, open, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   type Blueprint,
@@ -264,6 +264,95 @@ export async function resolveGitHead(projectRoot: string): Promise<string | null
   }
 }
 
+/** Open a regular file strictly inside `canonicalRoot` without following symlinks
+ *  or blocking on FIFOs, then stat and read through the opened file descriptor. */
+async function readConfinedRegularFile(
+  canonicalRoot: string,
+  relativePath: string,
+): Promise<{ bytes: Uint8Array; stats: Stats }> {
+  const normalized = normalizeRelativePath(relativePath);
+  const segments = normalized.split("/").filter((s) => s.length > 0 && s !== ".");
+  if (segments.length === 0) {
+    const err = new Error("path resolves to directory") as NodeJS.ErrnoException;
+    err.code = "EISDIR";
+    throw err;
+  }
+
+  // SHORTCUT: verify ancestor inodes before and after O_NOFOLLOW|O_NONBLOCK open instead of openat2.
+  // ceiling: concurrent local writer renaming a parent directory inside the project root during open
+  // upgrade: switch to native openat2(RESOLVE_BENEATH) once Bun exposes descriptor-relative no-follow opens
+  const ancestors: Array<{ path: string; dev: number; ino: number }> = [];
+  let current = canonicalRoot;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i];
+    if (!seg) continue;
+    current = join(current, seg);
+    const lst = await lstat(current);
+    if (lst.isSymbolicLink()) {
+      const err = new Error("symlink traversal forbidden") as NodeJS.ErrnoException;
+      err.code = "ELOOP";
+      throw err;
+    }
+    if (!lst.isDirectory()) {
+      const err = new Error("not a directory") as NodeJS.ErrnoException;
+      err.code = "ENOTDIR";
+      throw err;
+    }
+    ancestors.push({ path: current, dev: lst.dev, ino: lst.ino });
+  }
+
+  const leaf = segments[segments.length - 1];
+  if (!leaf) {
+    const err = new Error("missing leaf path segment") as NodeJS.ErrnoException;
+    err.code = "ENOENT";
+    throw err;
+  }
+  const target = join(current, leaf);
+  if (!isInsideRoot(canonicalRoot, target)) {
+    const err = new Error("path escapes project root") as NodeJS.ErrnoException;
+    err.code = "ELOOP";
+    throw err;
+  }
+
+  const openFlags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const handle = await open(target, openFlags);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      const err = new Error("target is not a regular file") as NodeJS.ErrnoException;
+      err.code = "EISDIR";
+      throw err;
+    }
+    for (const anc of ancestors) {
+      const postAnc = await lstat(anc.path);
+      if (postAnc.isSymbolicLink() || postAnc.dev !== anc.dev || postAnc.ino !== anc.ino) {
+        const err = new Error(
+          "ancestor directory changed during confined open",
+        ) as NodeJS.ErrnoException;
+        err.code = "ELOOP";
+        throw err;
+      }
+    }
+    const postLeaf = await lstat(target);
+    if (postLeaf.isSymbolicLink() || postLeaf.dev !== st.dev || postLeaf.ino !== st.ino) {
+      const err = new Error("target changed during confined open") as NodeJS.ErrnoException;
+      err.code = "ELOOP";
+      throw err;
+    }
+    const realTarget = await realpath(target);
+    if (!isInsideRoot(canonicalRoot, realTarget)) {
+      const err = new Error("target resolved outside project root") as NodeJS.ErrnoException;
+      err.code = "ELOOP";
+      throw err;
+    }
+    const bytes = await handle.readFile();
+    return { bytes, stats: st };
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Hash an existing in-project regular file into an EvidenceArtifactRef. */
 export async function createEvidenceArtifactRef(
   projectRoot: string,
@@ -279,6 +368,15 @@ export async function createEvidenceArtifactRef(
   const candidate = resolve(canonicalRoot, relativePath);
   if (!isInsideRoot(canonicalRoot, candidate)) {
     throw new Error(`artifact path "${relativePath}" escapes authorized project root`);
+  }
+  if (!fsOverride) {
+    const { bytes } = await readConfinedRegularFile(canonicalRoot, relativePath);
+    return {
+      kind,
+      path: normalizeRelativePath(relativePath),
+      sha256: sha256(bytes),
+      sizeBytes: bytes.byteLength,
+    };
   }
   const realTarget = await fs.realpath(candidate);
   if (!isInsideRoot(canonicalRoot, realTarget)) {
@@ -402,7 +500,7 @@ async function inspectProjectArtifact(
   requirementId: string,
   gate: string,
   ref: EvidenceArtifactRef,
-  options: { nowMs: number; maxAgeDays?: number; fs: EvidenceFsDeps },
+  options: { nowMs: number; maxAgeDays?: number; fs: EvidenceFsDeps; useFdConfinement: boolean },
 ): Promise<ArtifactInspection> {
   const { fs } = options;
   const baseObs = {
@@ -507,59 +605,103 @@ async function inspectProjectArtifact(
   }
 
   let st: Stats;
-  try {
-    st = await fs.stat(realTarget);
-  } catch (err) {
-    const code = errnoCode(err);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return {
-        observation: { ...baseObs, contained: true, status: "missing" },
-        error: {
-          code: "missing",
-          detail: `required artifact "${ref.path}" vanished before verification`,
-        },
-      };
-    }
-    return {
-      observation: { ...baseObs, contained: true, status: "inaccessible" },
-      error: {
-        code: "inaccessible",
-        detail: `cannot access artifact "${ref.path}": ${errorMessage(err)}`,
-      },
-    };
-  }
-
-  if (!st.isFile()) {
-    return {
-      observation: { ...baseObs, contained: true, status: "inaccessible" },
-      error: {
-        code: "inaccessible",
-        detail: `artifact "${ref.path}" is not a regular file`,
-      },
-    };
-  }
-
   let bytes: Uint8Array;
-  try {
-    bytes = await fs.readFile(realTarget);
-  } catch (err) {
-    const code = errnoCode(err);
-    if (code === "ENOENT") {
+  if (options.useFdConfinement) {
+    try {
+      const opened = await readConfinedRegularFile(canonicalRoot, ref.path);
+      st = opened.stats;
+      bytes = opened.bytes;
+    } catch (err) {
+      const code = errnoCode(err);
+      if (code === "ELOOP") {
+        return {
+          observation: { ...baseObs, contained: false, status: "outside_project" },
+          error: {
+            code: "outside_project",
+            detail: `artifact "${ref.path}" traverses a symlink outside root-confined open`,
+          },
+        };
+      }
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return {
+          observation: { ...baseObs, contained: true, status: "missing" },
+          error: {
+            code: "missing",
+            detail: `required artifact "${ref.path}" vanished before verification`,
+          },
+        };
+      }
+      if (code === "EISDIR") {
+        return {
+          observation: { ...baseObs, contained: true, status: "inaccessible" },
+          error: {
+            code: "inaccessible",
+            detail: `artifact "${ref.path}" is not a regular file`,
+          },
+        };
+      }
       return {
-        observation: { ...baseObs, contained: true, status: "missing" },
+        observation: { ...baseObs, contained: true, status: "inaccessible" },
         error: {
-          code: "missing",
-          detail: `required artifact "${ref.path}" vanished before hashing`,
+          code: "inaccessible",
+          detail: `permission denied or unreadable artifact "${ref.path}": ${errorMessage(err)}`,
         },
       };
     }
-    return {
-      observation: { ...baseObs, contained: true, status: "inaccessible" },
-      error: {
-        code: "inaccessible",
-        detail: `permission denied or unreadable artifact "${ref.path}": ${errorMessage(err)}`,
-      },
-    };
+  } else {
+    try {
+      st = await fs.stat(realTarget);
+    } catch (err) {
+      const code = errnoCode(err);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return {
+          observation: { ...baseObs, contained: true, status: "missing" },
+          error: {
+            code: "missing",
+            detail: `required artifact "${ref.path}" vanished before verification`,
+          },
+        };
+      }
+      return {
+        observation: { ...baseObs, contained: true, status: "inaccessible" },
+        error: {
+          code: "inaccessible",
+          detail: `cannot access artifact "${ref.path}": ${errorMessage(err)}`,
+        },
+      };
+    }
+
+    if (!st.isFile()) {
+      return {
+        observation: { ...baseObs, contained: true, status: "inaccessible" },
+        error: {
+          code: "inaccessible",
+          detail: `artifact "${ref.path}" is not a regular file`,
+        },
+      };
+    }
+
+    try {
+      bytes = await fs.readFile(realTarget);
+    } catch (err) {
+      const code = errnoCode(err);
+      if (code === "ENOENT") {
+        return {
+          observation: { ...baseObs, contained: true, status: "missing" },
+          error: {
+            code: "missing",
+            detail: `required artifact "${ref.path}" vanished before hashing`,
+          },
+        };
+      }
+      return {
+        observation: { ...baseObs, contained: true, status: "inaccessible" },
+        error: {
+          code: "inaccessible",
+          detail: `permission denied or unreadable artifact "${ref.path}": ${errorMessage(err)}`,
+        },
+      };
+    }
   }
 
   const observedSha256 = sha256(bytes);
@@ -733,6 +875,14 @@ function validateReceiptMetadata(
       detail: `proof receipt for "${req.id}" has invalid recordedAt timestamp`,
     });
   } else {
+    if (recordedMs > context.evaluatedAtMs) {
+      unmet.push({
+        requirementId: req.id,
+        gate: req.gate,
+        code: "invalid_receipt",
+        detail: `proof receipt for "${req.id}" has future recordedAt timestamp ${receipt.recordedAt}`,
+      });
+    }
     if (receipt.expiresAt !== undefined) {
       const expiresMs = Date.parse(receipt.expiresAt);
       if (Number.isNaN(expiresMs)) {
@@ -992,6 +1142,7 @@ export async function verifyStageEvidence(
               nowMs: evaluatedAtMs,
               maxAgeDays: input.artifactMaxAgeDays,
               fs,
+              useFdConfinement: input.fs === undefined,
             },
           );
           candidateObservations.push(inspected.observation);
@@ -1360,21 +1511,36 @@ export async function verifyStageManifestArtifacts(
     };
   }
 
-  for (const req of manifest.requirements) {
-    const receipt = manifest.receipts.find((r) =>
-      r.requirementId ? r.requirementId === req.id : r.gate === req.gate,
+  // Re-verify every artifact referenced by every recorded receipt so no receipt or
+  // shared-gate output can ever be skipped during offline disk replay.
+  const seenArtifactKeys = new Set<string>();
+  for (const receipt of manifest.receipts) {
+    const matchedReq = manifest.requirements.find(
+      (req) =>
+        (receipt.requirementId ? receipt.requirementId === req.id : receipt.gate === req.gate) &&
+        receiptMatchesRequirementConstraints(req, receipt),
     );
-    if (!receipt) continue;
+    const requirementId = receipt.requirementId ?? matchedReq?.id ?? receipt.gate;
     for (const artifact of receipt.artifacts) {
-      const inspected = await inspectProjectArtifact(canonicalRoot, req.id, req.gate, artifact, {
-        nowMs: Number.isNaN(nowMs) ? Date.now() : nowMs,
-        maxAgeDays: options.artifactMaxAgeDays,
-        fs,
-      });
+      const key = `${requirementId}\0${receipt.gate}\0${normalizeRelativePath(artifact.path)}\0${artifact.sha256}`;
+      if (seenArtifactKeys.has(key)) continue;
+      seenArtifactKeys.add(key);
+      const inspected = await inspectProjectArtifact(
+        canonicalRoot,
+        requirementId,
+        receipt.gate,
+        artifact,
+        {
+          nowMs: Number.isNaN(nowMs) ? Date.now() : nowMs,
+          maxAgeDays: options.artifactMaxAgeDays,
+          fs,
+          useFdConfinement: options.fs === undefined,
+        },
+      );
       if (inspected.error) {
         diskErrors.push({
-          requirementId: req.id,
-          gate: req.gate,
+          requirementId,
+          gate: receipt.gate,
           code: inspected.error.code,
           detail: inspected.error.detail,
           path: artifact.path,

@@ -1396,7 +1396,23 @@ export async function executeStageChecks(
         unmetRequirements: unmet,
       };
     }
-    if (headBefore !== null && headBefore !== options.expectedRevision) {
+    if (headBefore === null) {
+      const unmet: UnmetEvidenceRequirement[] = [
+        {
+          requirementId: stage.id,
+          code: "revision_mismatch",
+          detail: `cannot verify expected revision ${options.expectedRevision.slice(0, 12)} because repository HEAD is unavailable`,
+          expectedRevision: options.expectedRevision,
+        },
+      ];
+      return {
+        ok: false,
+        code: "REVISION_MISMATCH",
+        message: `stage "${stage.id}" cannot run checks: ${formatUnmetRequirements(unmet)}`,
+        unmetRequirements: unmet,
+      };
+    }
+    if (headBefore !== options.expectedRevision) {
       const unmet: UnmetEvidenceRequirement[] = [
         {
           requirementId: stage.id,
@@ -1442,16 +1458,16 @@ export async function executeStageChecks(
 
   const checkResults = await runStageChecks(blueprint, stage, {
     cwd: options.cwd,
-    revision: headBefore ?? options.expectedRevision,
+    ...(headBefore ? { revision: headBefore } : {}),
   });
   const headAfter = await resolveHeadFn(baseCwd);
-  if (headBefore !== null && headAfter !== null && headBefore !== headAfter) {
+  if (headBefore !== null && headAfter !== headBefore) {
     const unmet: UnmetEvidenceRequirement[] = [
       {
         requirementId: stage.id,
         code: "revision_mismatch",
-        detail: `git HEAD changed during stage "${stage.id}" checks from ${headBefore.slice(0, 12)} to ${headAfter.slice(0, 12)}; shell exit 0 from another revision cannot satisfy completion`,
-        expectedRevision: headAfter,
+        detail: `git HEAD changed during stage "${stage.id}" checks from ${headBefore.slice(0, 12)} to ${headAfter ? headAfter.slice(0, 12) : "unavailable"}; shell exit 0 from another revision cannot satisfy completion`,
+        ...(headAfter ? { expectedRevision: headAfter } : {}),
         actualRevision: headBefore,
       },
     ];
@@ -1466,7 +1482,7 @@ export async function executeStageChecks(
 
   const failed = checkResults.filter((res) => res.exitCode !== 0 || res.timedOut);
   if (failed.length === 0) {
-    const effectiveRevision = options.expectedRevision ?? headAfter ?? headBefore;
+    const effectiveRevision = headAfter;
     const checkableOutputs = getCheckableRequiredOutputs(stage);
     if (checkableOutputs.length > 0 || options.evidenceReceipts !== undefined) {
       const verified = await verifyStageEvidence({
