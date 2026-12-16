@@ -48,3 +48,25 @@ export function redactSecrets(text: string): string {
       "$1=[redacted]",
     );
 }
+
+/** Review evidence screen: `redactSecrets` plus the assignment and JSON-field
+ *  forms a patch commonly carries, applied line by line. The independent review
+ *  sends only screened input, and stores only output this leaves unchanged. */
+export function redactReviewText(text: string): string {
+  return text
+    .split("\n")
+    .map((line) =>
+      redactSecrets(
+        line
+          .replace(
+            /\b((?:AWS_SECRET_ACCESS_KEY|DATABASE_URL)\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi,
+            "$1[redacted]",
+          )
+          .replace(
+            /("(?:password|api[_-]?key|access[_-]?token|secret|AWS_SECRET_ACCESS_KEY|DATABASE_URL)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
+            '$1"[redacted]"',
+          ),
+      ),
+    )
+    .join("\n");
+}

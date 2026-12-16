@@ -300,6 +300,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/run-ledger-replay.ts"], removed: [] },
     light: { added: ["src/lib/run-ledger-replay.ts"], removed: [] },
   },
+  {
+    version: 84,
+    full: { added: ["src/lib/review-reuse.ts"], removed: [] },
+    light: { added: ["src/lib/review-reuse.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -425,4 +430,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     removed: [],
   },
   { version: 67, added: ["src/lib/run-ledger-replay.ts"], removed: [] },
+  { version: 68, added: ["src/lib/review-reuse.ts"], removed: [] },
 ];
