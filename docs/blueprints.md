@@ -64,12 +64,12 @@ Every stage uses a strict schema (unknown fields fail validation) with a unique 
 
 | `kind` | Purpose | Required fields | Structural guarantees |
 |---|---|---|---|
-| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
-| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
-| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. |
-| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. Accepts optional `role` and `paths`. |
+| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
 | `approve` | Mandatory human-in-the-loop gate | `id`, `kind`, `prompt` | Accepts optional `approvers` and `requireReason`. Structurally forbids `checks`, `maxRetries`, and any skip or auto-approve fields. |
-| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
 
 ## Deterministic state machine
 
@@ -139,13 +139,20 @@ Supply an integer from 0 through 100. If capacity is unknown, obtain a fresh rea
 bun run blueprints mission --state .engine/runs/feat-123.json --slots 3 --json
 ```
 
-The version 1 result contains only `version`, `phase`, `total`, `completed`, `running`,
-`ready`, `slots` and `recommended`. Completed stages include approved gates. The preview
-reads the same evaluator as `status`. It never starts workers, changes run state, calls a
+The version 1 result contains `version`, `phase`, `total`, `completed`, `running`,
+`ready`, `slots` and `recommended`. When ready writer stages are blocked by an overlapping
+scope or a missing scope while another writer is active, it also includes `blocked` with
+each blocked stage's `stageId`, `reason`, current `owner` and overlapping `paths`. Completed
+stages include approved gates. The preview reads the same evaluator as `status` and reads
+active writer scope leases read-only. It never starts workers, changes run state, calls a
 provider or grants permission to share project data.
 
-* `ready` recommends at most one worker per eligible stage, bounded by free slots.
-  Planning or landing limits the whole group to one. Check for conflicting writes before delegating.
+* `ready` recommends at most one worker per admitted stage, bounded by free slots.
+  Read-only stages (`review`, `verify`, `plan` by default, or explicit `role: "read-only"`)
+  and writers (`implement`, `land` by default, or explicit `role: "writer"`) with disjoint
+  normalized `paths` stay parallel. Overlapping writers or writers missing `paths` while
+  another writer is active are listed in `blocked` with the current owner. Planning or
+  landing still limits the whole group to one.
 * `capacity` means work is ready but no slots are free.
 * `running` waits for the current group. `retry` requires a decision about a failed attempt.
 * `approval` exits 2 when a gate is next or already open. Use `status` locally to distinguish
@@ -153,6 +160,31 @@ provider or grants permission to share project data.
 * `blocked` exits 1. `completed` exits 0. Neither recommends new work.
 
 Invalid inputs exit 1 without a snapshot. When piping the result, preserve the producer's exit code.
+
+## Writer scopes and pre-integration reconciliation
+
+Parallel workers can claim, renew, reassign, reconcile, and release repository-normalized
+write scopes without modifying uncommitted files:
+
+```bash
+# Claim disjoint writer scopes across worktrees
+bun run blueprints scope claim --owner worker-a --role writer --path src/lib/a.ts --json
+bun run blueprints scope claim --owner worker-b --role writer --path src/lib/b.ts --json
+
+# Reconcile actual uncommitted/committed edits against the assigned paths before integration
+bun run blueprints scope reconcile --owner worker-a --token <claim-token> --worktree <dir> --json
+
+# Fenced release (requires the current owner and claim token; stale former owners are refused)
+bun run blueprints scope release --owner worker-a --token <claim-token> --json
+```
+
+Active claims default to `<git-common-dir>/engine-scopes.json` (shared across linked git
+worktrees, or pass `--scopes <path>`) and record the worktree's baseline `HEAD` commit.
+Paths normalize across worktrees and in-repo symlinks while rejecting traversal outside the
+repository. Claim-bound reconciliation checks both uncommitted edits and commits since the
+recorded baseline (`--base <ref>` is reserved for standalone checks), compares Git-reported
+paths literally, rechecks ownership after scanning, stays strictly read-only, and preserves
+uncommitted work on disagreement, expiry, or ownership reassignment.
 
 ## Reference templates
 
