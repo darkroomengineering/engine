@@ -632,9 +632,14 @@ describe("the runtime check gate", () => {
       const gate = spawnGate(dir);
       gate.stdin.write("\n");
       await gate.stdin.end();
-      const [stdout, exitCode] = await Promise.all([new Response(gate.stdout).text(), gate.exited]);
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(gate.stdout).text(),
+        new Response(gate.stderr).text(),
+        gate.exited,
+      ]);
       expect(exitCode).toBe(7);
       expect(stdout).toContain("checked");
+      expect(stderr).not.toContain("time limit");
       expect(await counterLines(dir)).toBe(1);
     });
   }, 30_000);
@@ -653,9 +658,59 @@ describe("the runtime check gate", () => {
       const gate = spawnGate(dir, 1_000);
       gate.stdin.write("\n");
       await gate.stdin.end();
-      expect(await gate.exited).not.toBe(0);
+      const [stderr, exitCode] = await Promise.all([new Response(gate.stderr).text(), gate.exited]);
+      expect(exitCode).not.toBe(0);
+      expect(stderr.trimEnd().endsWith("[engine] check killed at its time limit")).toBe(true);
       const checkPid = Number(await readFile(join(dir, "check.pid"), "utf8"));
       expect(ownerActivity(claimFor("check", { pid: checkPid, host: hostname() }))).toBe("gone");
+      expect(await counterLines(dir)).toBe(0);
+    });
+  }, 30_000);
+});
+
+describe("check time limits", () => {
+  function limitedBlueprint(script: string): Blueprint {
+    return BlueprintSchema.parse({
+      version: 1,
+      name: "limited",
+      description: "One synthetic check with a one-second limit.",
+      stages: [
+        {
+          id: "verify",
+          kind: "verify",
+          needs: [],
+          checks: [{ id: "limited", command: `bun ${script}`, timeoutSeconds: 1 }],
+        },
+      ],
+    });
+  }
+
+  async function runLimited(dir: string, body: string): Promise<CheckRunResult> {
+    await writeFile(join(dir, "limited.ts"), body);
+    const blueprint = limitedBlueprint("limited.ts");
+    const stage = blueprint.stages[0];
+    if (!stage) throw new Error("no stage");
+    const [result] = await runStageChecks(blueprint, stage, { cwd: dir });
+    if (!result) throw new Error("no result");
+    return result;
+  }
+
+  test("a check that fails on its own is not reported as timed out", async () => {
+    await withTempDir(async (dir) => {
+      const result = await runLimited(dir, "process.exit(7);");
+      expect(result.exitCode).toBe(7);
+      expect(result.timedOut).toBe(false);
+    });
+  }, 30_000);
+
+  test("a check past its limit is killed before it acts and reported as timed out", async () => {
+    await withTempDir(async (dir) => {
+      const result = await runLimited(
+        dir,
+        'import { appendFileSync } from "node:fs";\nawait Bun.sleep(30_000);\nappendFileSync("counter", "x\\n");',
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.timedOut).toBe(true);
       expect(await counterLines(dir)).toBe(0);
     });
   }, 30_000);
