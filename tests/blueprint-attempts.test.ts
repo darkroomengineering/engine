@@ -595,8 +595,12 @@ describe("run-checks claims an attempt before executing", () => {
 
 // The Windows check gate. Its inner argv is portable here, so every OS runs it.
 describe("the runtime check gate", () => {
-  function spawnGate(dir: string, timeoutMs = 30_000) {
-    return Bun.spawn(runtimeGatedArgv([process.execPath, join(dir, "check.ts")], timeoutMs), {
+  function spawnGate(
+    dir: string,
+    timeoutMs = 30_000,
+    inner: readonly string[] = [process.execPath, join(dir, "check.ts")],
+  ) {
+    return Bun.spawn(runtimeGatedArgv(inner, timeoutMs), {
       cwd: dir,
       stdin: "pipe",
       stdout: "pipe",
@@ -666,10 +670,40 @@ describe("the runtime check gate", () => {
       expect(await counterLines(dir)).toBe(0);
     });
   }, 30_000);
+
+  test("kills a check its shell forked, with the shell, at the time limit", async () => {
+    await withTempDir(async (dir) => {
+      await writeFile(
+        join(dir, "check.ts"),
+        [
+          'import { appendFileSync, writeFileSync } from "node:fs";',
+          'writeFileSync("check.pid", String(process.pid));',
+          "await Bun.sleep(30_000);",
+          'appendFileSync("counter", "x\\n");',
+        ].join("\n"),
+      );
+      // cmd never execs its command; `&& exit` keeps sh from doing so either.
+      const inner =
+        process.platform === "win32"
+          ? ["cmd", "/c", "bun check.ts"]
+          : ["sh", "-c", "bun check.ts && exit 0"];
+      const started = Date.now();
+      const gate = spawnGate(dir, 1_000, inner);
+      gate.stdin.write("\n");
+      await gate.stdin.end();
+      const [stderr, exitCode] = await Promise.all([new Response(gate.stderr).text(), gate.exited]);
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(exitCode).not.toBe(0);
+      expect(stderr.trimEnd().endsWith("[engine] check killed at its time limit")).toBe(true);
+      const checkPid = Number(await readFile(join(dir, "check.pid"), "utf8"));
+      expect(ownerActivity(claimFor("check", { pid: checkPid, host: hostname() }))).toBe("gone");
+      expect(await counterLines(dir)).toBe(0);
+    });
+  }, 30_000);
 });
 
 describe("check time limits", () => {
-  function limitedBlueprint(script: string): Blueprint {
+  function limitedBlueprint(command: string): Blueprint {
     return BlueprintSchema.parse({
       version: 1,
       name: "limited",
@@ -679,15 +713,19 @@ describe("check time limits", () => {
           id: "verify",
           kind: "verify",
           needs: [],
-          checks: [{ id: "limited", command: `bun ${script}`, timeoutSeconds: 1 }],
+          checks: [{ id: "limited", command, timeoutSeconds: 1 }],
         },
       ],
     });
   }
 
-  async function runLimited(dir: string, body: string): Promise<CheckRunResult> {
+  async function runLimited(
+    dir: string,
+    body: string,
+    command = "bun limited.ts",
+  ): Promise<CheckRunResult> {
     await writeFile(join(dir, "limited.ts"), body);
-    const blueprint = limitedBlueprint("limited.ts");
+    const blueprint = limitedBlueprint(command);
     const stage = blueprint.stages[0];
     if (!stage) throw new Error("no stage");
     const [result] = await runStageChecks(blueprint, stage, { cwd: dir });
@@ -711,6 +749,24 @@ describe("check time limits", () => {
       );
       expect(result.exitCode).not.toBe(0);
       expect(result.timedOut).toBe(true);
+      expect(await counterLines(dir)).toBe(0);
+    });
+  }, 30_000);
+
+  // `&& exit` keeps every shell (bash, dash, cmd) from exec'ing the command in
+  // place, so the check runs as a child of the registered pid, as dash does
+  // for plain commands on Linux CI.
+  test("a check its shell forked is killed with the shell at the limit", async () => {
+    await withTempDir(async (dir) => {
+      const started = Date.now();
+      const result = await runLimited(
+        dir,
+        'import { appendFileSync } from "node:fs";\nawait Bun.sleep(30_000);\nappendFileSync("counter", "x\\n");',
+        "bun limited.ts && exit 0",
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.timedOut).toBe(true);
+      expect(Date.now() - started).toBeLessThan(10_000);
       expect(await counterLines(dir)).toBe(0);
     });
   }, 30_000);
