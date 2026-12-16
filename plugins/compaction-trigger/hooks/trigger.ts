@@ -3,8 +3,8 @@
 // cc-settings' ~150K working-context ceiling rather than upstream verbatim
 // compaction plugins' percentage-of-window trigger (which fires far too often
 // on a 200K+ window model). Before requesting, it copies a rotated
-// TYPESAFE_API_KEY from settings into the process env so the verbatim plugin
-// does not 401 for the rest of the session. See docs/hooks-reference.md
+// TYPESAFE_API_KEY from settings into the process env for a project that set
+// CC_TYPESAFE_PROJECT=1, and takes it out for one that did not. See docs/hooks-reference.md
 // "Function hooks (early access)".
 //
 // Deliberately has NO runtime imports: `import type` erases at compile time,
@@ -68,23 +68,44 @@ export function settingsTypesafeKey(settings: Readonly<Record<string, unknown>>)
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-/**
- * Copies a rotated TypeSafe key from settings into the process env before a
- * compaction. The verbatim plugin reads `$.env.get("TYPESAFE_API_KEY")` before
- * it reads settings, so a session started before a key rotation kept sending
- * the stale key and fell back to the built-in summary on every 401.
- * Returns true when the env was updated.
- */
-export async function syncTypesafeKey($: {
+type KeyEngine = {
   env: { get: (name: string) => Promise<string | undefined>; set: (name: string, value: string | undefined) => Promise<void> };
   settings: { read: () => Promise<Readonly<Record<string, unknown>>> };
-}): Promise<boolean> {
+};
+
+/** True when CC_TYPESAFE_PROJECT=1 in the process env or the merged settings
+ *  `env` block. Mirrors drift-fuse's projectOptedIn; plugins cannot import
+ *  one another. */
+export async function projectOptedIn($: KeyEngine): Promise<boolean> {
+  if ((await $.env.get("CC_TYPESAFE_PROJECT")) === "1") return true;
+  const env = (await $.settings.read()).env;
+  return !!env && typeof env === "object" && (env as Record<string, unknown>).CC_TYPESAFE_PROJECT === "1";
+}
+
+export type KeySync = "refreshed" | "withheld" | "unchanged";
+
+/**
+ * Before a compaction, puts the TypeSafe key in the process env only for a
+ * project that opted in. The verbatim plugin reads `$.env.get("TYPESAFE_API_KEY")`
+ * before it reads settings, so an opted-in session started before a key
+ * rotation kept sending the stale key and fell back to the built-in summary
+ * on every 401: copy the rotated key in. Without opt-in, take any key out of
+ * the env ("withheld"), so a consent withdrawn mid-session stops the env
+ * route. The plugin's own `apiKey` option is out of reach here; setup keeps
+ * the plugin off at user scope for that.
+ */
+export async function syncTypesafeKey($: KeyEngine): Promise<KeySync> {
+  if (!(await projectOptedIn($))) {
+    if ((await $.env.get("TYPESAFE_API_KEY")) === undefined) return "unchanged";
+    await $.env.set("TYPESAFE_API_KEY", undefined);
+    return "withheld";
+  }
   const fromSettings = settingsTypesafeKey(await $.settings.read());
-  if (!fromSettings) return false;
+  if (!fromSettings) return "unchanged";
   const fromEnv = await $.env.get("TYPESAFE_API_KEY");
-  if (fromEnv === fromSettings) return false;
+  if (fromEnv === fromSettings) return "unchanged";
   await $.env.set("TYPESAFE_API_KEY", fromSettings);
-  return true;
+  return "refreshed";
 }
 
 /**
@@ -127,7 +148,11 @@ export const register: Register = (on: On, options: PluginOptions) => {
         state = { kind: "compacting" };
         try {
           try {
-            if (await syncTypesafeKey($)) $.ui.log("compaction-trigger: refreshed TYPESAFE_API_KEY from settings");
+            const sync = await syncTypesafeKey($);
+            if (sync === "refreshed") $.ui.log("compaction-trigger: refreshed TYPESAFE_API_KEY from settings");
+            if (sync === "withheld") {
+              $.ui.log("compaction-trigger: TYPESAFE_API_KEY withheld; this project has not set CC_TYPESAFE_PROJECT=1");
+            }
           } catch (error) {
             $.ui.log(
               `compaction-trigger: key sync skipped (${error instanceof Error ? error.message : String(error)})`,
