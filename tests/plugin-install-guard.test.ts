@@ -647,8 +647,7 @@ console.log("COMMANDS " + JSON.stringify(commands));
         result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
       const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
       const at = (prefix: string) => commands.findIndex((c) => c.startsWith(prefix));
-      const lastAt = (prefix: string) => commands.findLastIndex((c) => c.startsWith(prefix));
-      return { commands, at, lastAt, output: result.stdout };
+      return { commands, at, output: result.stdout };
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -672,10 +671,12 @@ console.log("COMMANDS " + JSON.stringify(commands));
     expect(output).not.toContain("Compaction stays native");
   });
 
-  test("a configure fallback that reinstalls is followed by another disable", async () => {
-    const { lastAt } = await run({ configure: true });
-    const reinstall = lastAt(`plugin install ${FAST_JEV_PLUGIN_ID} --config`);
-    expect(reinstall).toBeGreaterThanOrEqual(0);
-    expect(lastAt(`plugin disable ${FAST_JEV_PLUGIN_ID}`)).toBeGreaterThan(reinstall);
+  test("a failed configure stores no key and runs no keyed install", async () => {
+    const { commands, output } = await run({ configure: true });
+    expect(commands.some((c) => c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`))).toBe(true);
+    expect(commands.some((c) => c.includes("apiKey="))).toBe(false);
+    expect(commands.some((c) => c.includes(DUMMY))).toBe(false);
+    expect(output).toContain("Did not store the TypeSafe key");
+    expect(output).not.toContain(DUMMY);
   });
 });

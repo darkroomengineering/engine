@@ -316,7 +316,7 @@ export async function cmdDryRun(
     console.log("");
     console.log(
       terminalText(
-        "A key supplied at the prompt or with --typesafe-key=<key> also goes to --config apiKey=<redacted> and TYPESAFE_API_KEY in settings.json env.",
+        "A key supplied at the prompt or with --typesafe-key=<key> also goes to the plugin's apiKey option on stdin (claude plugin configure --values-stdin, after the plugin is held off at user scope) and to TYPESAFE_API_KEY in settings.json env.",
       ),
     );
     console.log(

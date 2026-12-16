@@ -401,7 +401,7 @@ function canonical(path: string): string {
   return abs.replace(/[\\/]+$/, "");
 }
 
-const LATER_KEY_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --config apiKey=<key>`;
+const LATER_KEY_COMMAND = `printf '{"apiKey":"<key>"}' | claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin`;
 
 /** Replace every occurrence of a secret in text with a redaction marker, so
  *  warnings and dry-run lines can never leak it. */
@@ -881,8 +881,9 @@ const PLUGIN_CONFIGURE_ARGS = [
 /** Stores the key in the plugin's sensitive option. The key goes on stdin so
  *  it never appears in process arguments, which other users can read (`ps`,
  *  /proc/<pid>/cmdline). `plugin configure --values-stdin` needs Claude Code
- *  2.1.285+; on an older CLI the call fails and the key falls back to
- *  `plugin install --config apiKey=<key>`. */
+ *  2.1.285+. On an older CLI the key is not stored in the plugin: the only
+ *  other route, `plugin install --config apiKey=<key>`, enables the plugin at
+ *  user scope with the key before setup could disable it again. */
 /** `claude plugin install` enables at user scope, where the plugin would send
  *  every project's conversations. Disable it there through Claude Code, which
  *  owns settings.json; a project enables it in its own .claude/settings.json. */
@@ -907,27 +908,17 @@ export const PLUGIN_HOLD_OFF_ARGS = [
   "user",
 ] as const;
 
-/** Returns true when it fell back to `plugin install`, which enables the plugin. */
-async function storePluginKey(key: string): Promise<boolean> {
+async function storePluginKey(key: string): Promise<void> {
   const configured = await runClaudeCommand(PLUGIN_CONFIGURE_ARGS, JSON.stringify({ apiKey: key }));
-  if (claudeCommandSucceeded(configured)) return false;
+  if (claudeCommandSucceeded(configured)) return;
+  const detail = (
+    configured.kind === "timed-out" ? "timed out" : configured.stderr || configured.stdout
+  )
+    .trim()
+    .slice(0, 300);
   warn(
-    "claude plugin configure --values-stdin failed (Claude Code before 2.1.285?); passing the key as an argument instead",
+    `Did not store the TypeSafe key in fast-jev-compaction: claude ${PLUGIN_CONFIGURE_ARGS.join(" ")} failed (needs Claude Code 2.1.285+): ${redactKey(detail, key)}`,
   );
-  const legacy = await runClaudeCommand([
-    "plugin",
-    "install",
-    FAST_JEV_PLUGIN_ID,
-    "--config",
-    `apiKey=${key}`,
-  ]);
-  if (!claudeCommandSucceeded(legacy)) {
-    const detail = (legacy.kind === "timed-out" ? "timed out" : legacy.stderr || legacy.stdout)
-      .trim()
-      .slice(0, 300);
-    warn(`Storing the TypeSafe key in the plugin failed: ${redactKey(detail, key)}`);
-  }
-  return true;
 }
 
 /**
@@ -1140,10 +1131,9 @@ export async function installPlugins(
     installedPlugins === null ||
     installedPlugins.some((p) => p.id === FAST_JEV_PLUGIN_ID && p.enabled) ||
     installDecision.toRun.some((args) => args[1] === "install" && args[2] === FAST_JEV_PLUGIN_ID);
-  let heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
+  const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
   if (storeKey && heldOff) {
-    // The legacy fallback reinstalls the plugin, which enables it again.
-    if (await storePluginKey(resolved.key)) heldOff = await holdThirdPartyCompactionOff();
+    await storePluginKey(resolved.key);
   } else if (storeKey) {
     warn("Did not store the TypeSafe key in fast-jev-compaction while it may be on everywhere");
   }

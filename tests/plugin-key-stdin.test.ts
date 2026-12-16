@@ -70,10 +70,14 @@ describe("TypeSafe key delivery to the plugin", () => {
     expect(JSON.parse(stdin)).toEqual({ apiKey: KEY });
   }, 60_000);
 
-  test("falls back to the install argument when configure is unavailable", async () => {
+  // A keyed `plugin install` would enable the plugin at user scope with the
+  // key, so an older CLI gets no key in the plugin rather than that window.
+  test("stores no key when configure is unavailable, and never puts it in argv", async () => {
     const { argv } = await runPluginStep(1);
     expect(argv).toContain(
-      `plugin install fast-jev-compaction@fast-jev-compaction --config apiKey=${KEY}`,
+      "plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin",
     );
+    expect(argv).not.toContain(KEY);
+    expect(argv).not.toContain("--config apiKey=");
   }, 60_000);
 });
