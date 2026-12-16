@@ -409,11 +409,17 @@ describe("syncTypesafeKey", () => {
     envKey: string | undefined,
     /** null: no CC_TYPESAFE_PROJECT entry (undefined would take the default). */
     consent: string | null = "1",
+    sessionConsent?: string,
   ) => {
     const sets: Array<[string, string | undefined]> = [];
     const $ = {
       env: {
-        get: async (name: string) => (name === "TYPESAFE_API_KEY" ? envKey : undefined),
+        get: async (name: string) =>
+          name === "TYPESAFE_API_KEY"
+            ? envKey
+            : name === "CC_TYPESAFE_PROJECT"
+              ? sessionConsent
+              : undefined,
         set: async (name: string, value: string | undefined) => {
           sets.push([name, value]);
         },
@@ -466,6 +472,18 @@ describe("syncTypesafeKey", () => {
     const { $, sets } = fake("settings-key", "settings-key", null);
     expect(await syncTypesafeKey($)).toBe("withheld");
     expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a settings value withdrawing consent beats a stale session env 1", async () => {
+    const { $, sets } = fake("settings-key", "settings-key", "0", "1");
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("the session env consents when settings carry no value", async () => {
+    const { $, sets } = fake("settings-key", undefined, null, "1");
+    expect(await syncTypesafeKey($)).toBe("refreshed");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", "settings-key"]]);
   });
 
   test("settingsTypesafeKey ignores non-string and empty values", () => {

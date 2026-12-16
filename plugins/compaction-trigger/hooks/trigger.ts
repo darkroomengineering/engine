@@ -73,13 +73,17 @@ type KeyEngine = {
   settings: { read: () => Promise<Readonly<Record<string, unknown>>> };
 };
 
-/** True when CC_TYPESAFE_PROJECT=1 in the process env or the merged settings
- *  `env` block. Mirrors drift-fuse's projectOptedIn; plugins cannot import
- *  one another. */
+/** True when CC_TYPESAFE_PROJECT is exactly "1" as the session sees it: an
+ *  explicit value in the merged settings `env` block wins over the process
+ *  env, which can hold a value from before a mid-session withdrawal. Same
+ *  precedence as Engine's resolveCompactionConsent (plugins cannot import
+ *  it). */
 export async function projectOptedIn($: KeyEngine): Promise<boolean> {
-  if ((await $.env.get("CC_TYPESAFE_PROJECT")) === "1") return true;
   const env = (await $.settings.read()).env;
-  return !!env && typeof env === "object" && (env as Record<string, unknown>).CC_TYPESAFE_PROJECT === "1";
+  const fromSettings =
+    env && typeof env === "object" ? (env as Record<string, unknown>).CC_TYPESAFE_PROJECT : undefined;
+  if (typeof fromSettings === "string") return fromSettings === "1";
+  return (await $.env.get("CC_TYPESAFE_PROJECT")) === "1";
 }
 
 export type KeySync = "refreshed" | "withheld" | "unchanged";
