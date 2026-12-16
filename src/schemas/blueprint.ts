@@ -23,6 +23,53 @@ export const BlueprintStageKind = z.enum([
 ]);
 export type BlueprintStageKind = z.infer<typeof BlueprintStageKind>;
 
+export const BlueprintStageRole = z.enum(["read-only", "writer"]);
+export type BlueprintStageRole = z.infer<typeof BlueprintStageRole>;
+
+// Portable repository-relative scope path pattern (shared with emitted JSON Schema):
+// rejects empty/whitespace-only, NUL/newlines, leading / or \, Windows drive prefixes,
+// and any exact `..` parent traversal segment.
+const SCOPE_FIRST_SEG =
+  "(?:[^A-Za-z.\\r\\n\\0/\\\\\\s][^\\r\\n\\0/\\\\]*|[A-Za-z](?:[^:\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*)?|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)";
+const SCOPE_NEXT_SEG =
+  "(?:[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)";
+export const DECLARED_SCOPE_PATH_RE = new RegExp(
+  `^${SCOPE_FIRST_SEG}(?:[/\\\\]+${SCOPE_NEXT_SEG})*[/\\\\]*$`,
+);
+
+export const DeclaredScopePathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .regex(
+    DECLARED_SCOPE_PATH_RE,
+    "scope path must be a normalized repository-relative path without parent (..) traversal",
+  );
+
+/**
+ * Validate a static repository-relative scope path declared in a blueprint file.
+ * Returns null when valid, or an error message describing why it is invalid.
+ */
+export function validateDeclaredScopePath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "scope path must not be empty";
+  if (trimmed.includes("\0")) return "scope path must not contain NUL bytes";
+  const posix = trimmed.replaceAll("\\", "/");
+  if (posix.startsWith("/") || /^[A-Za-z]:/.test(posix)) {
+    return `scope path "${raw}" must be repository-relative`;
+  }
+  const segments = posix.split("/");
+  for (const segment of segments) {
+    if (segment === "..") {
+      return `scope path "${raw}" must not contain parent traversal (..)`;
+    }
+  }
+  if (!DECLARED_SCOPE_PATH_RE.test(trimmed)) {
+    return `scope path "${raw}" must be a single-line repository-relative path`;
+  }
+  return null;
+}
+
 export const StageIdSchema = z
   .string()
   .min(1)
@@ -56,6 +103,8 @@ const WorkStageBaseFields = {
   maxRetries: z.number().int().min(0).max(20).optional(),
   skill: NonEmptyLine.optional(),
   requiredOutputs: z.array(NonEmptyLine).min(1).optional(),
+  role: BlueprintStageRole.optional(),
+  paths: z.array(DeclaredScopePathSchema).min(1).optional(),
 };
 
 // `verify` stages are hard verification gates and MUST declare at least one
@@ -186,6 +235,21 @@ export const BlueprintSchema = BlueprintBaseSchema.superRefine((bp, ctx) => {
       });
     } else {
       seenStageIds.set(stage.id, i);
+    }
+
+    if ("paths" in stage && stage.paths) {
+      for (let p = 0; p < stage.paths.length; p++) {
+        const entry = stage.paths[p];
+        if (entry === undefined) continue;
+        const pathError = validateDeclaredScopePath(entry);
+        if (pathError) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["stages", i, "paths", p],
+            message: pathError,
+          });
+        }
+      }
     }
 
     if ("checks" in stage && stage.checks) {
