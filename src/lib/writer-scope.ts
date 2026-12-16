@@ -142,7 +142,12 @@ export type ClaimScopeResult =
     };
 
 export type RenewScopeResult =
-  | { readonly ok: true; readonly claim: ScopeClaim; readonly storePath: string }
+  | {
+      readonly ok: true;
+      readonly claim: ScopeClaim;
+      readonly previousClaim?: ScopeClaim;
+      readonly storePath: string;
+    }
   | {
       readonly ok: false;
       readonly code:
@@ -1137,7 +1142,12 @@ export async function renewWriterScope(options: {
         claim.claimToken === options.claimToken ? renewed : claim,
       );
       await atomicWriteJson(storePath, { ...store, claims: nextClaims });
-      return { ok: true, claim: renewed, storePath } satisfies RenewScopeResult;
+      return {
+        ok: true,
+        claim: renewed,
+        previousClaim: exact,
+        storePath,
+      } satisfies RenewScopeResult;
     },
     dirname(storePath),
   );

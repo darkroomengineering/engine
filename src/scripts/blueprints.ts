@@ -933,8 +933,20 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       }
 
       const worktreeArg = flags.get("--worktree");
-      const rawWorktree = worktreeArg ? resolve(repoRoot, worktreeArg) : repoRoot;
-      const effectiveWorktree = (await resolveRepoContext(rawWorktree)).worktreeRoot;
+      const repoCtx = await resolveRepoContext(repoRoot);
+      const worktreeCtx = worktreeArg
+        ? await resolveRepoContext(resolve(repoRoot, worktreeArg))
+        : repoCtx;
+      if (worktreeArg !== undefined && worktreeCtx.repoId !== repoCtx.repoId) {
+        const message = `worktree "${worktreeCtx.worktreeRoot}" does not belong to the same repository as "${repoCtx.worktreeRoot}"`;
+        printError(
+          jsonMode,
+          { ok: false, code: "INVALID_INPUT", message },
+          `INVALID_INPUT: ${message}`,
+        );
+        return 1;
+      }
+      const effectiveWorktree = worktreeCtx.worktreeRoot;
       const scopeToken = flags.get("--scope-token");
       const targetStageDef = selected.blueprint.stages.find((item) => item.id === stageId);
       const stageDeclaresScope =

@@ -651,14 +651,18 @@ function scopeBindingsFile(directory: string, id: string): string {
 }
 
 function readScopeBindings(directory: string, id: string): Record<string, LeaseScopeBinding> {
+  const dict = Object.create(null) as Record<string, LeaseScopeBinding>;
   try {
     const parsed = JSON.parse(readFileSync(scopeBindingsFile(directory, id), "utf8"));
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, LeaseScopeBinding>)
-      : {};
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed as Record<string, LeaseScopeBinding>)) {
+        dict[key] = value;
+      }
+    }
+    return dict;
   } catch (error) {
     if (!hasCode(error, "ENOENT")) throw error;
-    return {};
+    return dict;
   }
 }
 
@@ -1045,7 +1049,6 @@ async function main([action, ...args]: string[]): Promise<void> {
               action: "status",
             })) as Status;
             if (liveStatus.stopping) throw new Error("The lease is stopping");
-            priorScopeBinding = existingBinding;
             const renewed = await renewWriterScope({
               repoRoot: existingBinding.claim.worktreePath,
               storePath: existingBinding.storePath,
@@ -1054,6 +1057,12 @@ async function main([action, ...args]: string[]): Promise<void> {
               ttlMs: claimOpts.ttlMs,
             });
             if (!renewed.ok) throw new Error(`${renewed.code}: ${renewed.message}`);
+            // Capture the pre-renewal timestamps from the scope store (not the possibly stale
+            // process-lease cache) so rollback never undoes an earlier standalone scope renewal.
+            priorScopeBinding = {
+              claim: renewed.previousClaim ?? existingBinding.claim,
+              storePath: renewed.storePath,
+            };
             scopeBinding = { claim: renewed.claim, storePath: renewed.storePath };
             try {
               bindings[claimOpts.owner] = scopeBinding;
