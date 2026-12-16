@@ -21,20 +21,30 @@ Regenerate the shared plugin types with `/plugin-types` after a Claude Code upgr
 
 A TypeSafe key enables sending session content to `api.typesafe.ai`, a third party. Check the project's confidentiality terms before enabling it.
 
-| Sender | What leaves the machine | Gated by `CC_TYPESAFE_PROJECT` |
+| Sender | What leaves the machine | What turns it on |
 |---|---|---|
-| `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | Yes |
-| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | No: off unless the project enables the plugin |
+| `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | `CC_TYPESAFE_PROJECT=1` from any source, including the shell and `~/.claude/settings.json` (OSS-413) |
+| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | The plugin being enabled. Engine's checks add project consent, but the plugin itself does not check it (OSS-412) |
 
-Opt a project in through its `.claude/settings.json` or `.claude/settings.local.json`:
+Approve a project in its own `.claude/settings.json` or `.claude/settings.local.json`:
 
 ```json
 { "env": { "CC_TYPESAFE_PROJECT": "1" } }
 ```
 
-Claude Code exposes the merged settings to plugins and passes these variables to hook processes. The value must be exactly `1`. Setting it in the shell or `~/.claude/settings.json` opts every project in. Drift scoring stays off without project opt-in.
+The value must be exactly `1`. Claude Code exposes the merged settings to plugins and passes these variables to hook processes.
 
-The upstream compaction plugin cannot read that variable: it sends wherever Claude Code enables it. Setup therefore keeps it off in `~/.claude/settings.json` (through `claude plugin disable --scope user`), and Claude Code compacts natively everywhere by default. A project that authorizes it turns on both, in the same project-level files:
+**Compaction consent is project-specific.** Engine's compaction checks (compaction-trigger, `setup --status` and the SessionStart banner) count only the value in the project's `.claude/settings.local.json`, then its `.claude/settings.json`. A value in `settings.local.json` decides, so a local `"0"` overrides a project `"1"`. A value in the shell or in `~/.claude/settings.json` applies to every project, so these checks ignore it. A file, `env` block or value that does not parse as expected withholds consent.
+
+**Drift scoring is not project-specific yet.** drift-fuse also accepts the shell and `~/.claude/settings.json`, so a value there turns drift scoring on in every project (OSS-413).
+
+The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: it sends wherever Claude Code enables it, with a key from the session env or the key setup stored in its own `apiKey` option. Engine cannot stop that from inside the plugin. What Engine does:
+
+- Setup keeps the plugin off in `~/.claude/settings.json` (through `claude plugin disable --scope user`), so Claude Code compacts natively by default.
+- Without the project's own consent, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before it requests a compaction. That closes the env route only; the plugin's stored `apiKey` still works.
+- `bun src/setup.ts --status`, run in a project, reports its compaction state. Status and the SessionStart banner warn when the plugin is enabled at user scope, or enabled in the project without the project's own consent.
+
+A project that authorizes Jev compaction sets both, in its own project-level files:
 
 ```json
 {
@@ -43,7 +53,7 @@ The upstream compaction plugin cannot read that variable: it sends wherever Clau
 }
 ```
 
-To withdraw, remove the `enabledPlugins` entry (or set it to `false`). Clearing CC_TYPESAFE_PROJECT alone is not enough: compaction-trigger then takes `TYPESAFE_API_KEY` out of the session env, but the plugin still holds the key setup stored in its own `apiKey` option, so an enabled plugin can still send. `bun src/setup.ts --status`, run in a project, reports its compaction state, and the SessionStart banner warns when the plugin is enabled at user scope or enabled in the project without consent.
+To withdraw, remove the `enabledPlugins` entry or set it to `false`. Clearing `CC_TYPESAFE_PROJECT` alone is not enough: an enabled plugin can still send with its stored key (OSS-412).
 
 ### Verbatim compaction with Jev
 

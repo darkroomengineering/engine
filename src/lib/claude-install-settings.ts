@@ -419,12 +419,13 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "TypeSafe sends session content to api.typesafe.ai, a third party. With a key:",
   "  - drift-fuse sends the task prompt, edited file paths, Bash command heads and the start of the answer, each scored turn",
   "  - fast-jev-compaction sends the conversation (messages, tool calls and results) when a session compacts",
-  "That can be client material. Both stay off in a project until it authorizes them in its own",
-  "  .claude/settings.json or settings.local.json:",
+  "That can be client material. A project approves them in its own .claude/settings.json or settings.local.json:",
   '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring, and with it',
   '  "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } turns on Jev compaction.',
+  "  Drift scoring also accepts that variable from the shell or ~/.claude/settings.json, for every project.",
   "Setup keeps fast-jev-compaction off in ~/.claude/settings.json: the plugin cannot read that variable,",
   "  so a user-scope enable would send from every project. Elsewhere Claude Code compacts natively.",
+  "  Once a project enables it, the plugin sends with its stored key even if that project's variable is cleared.",
 ];
 
 /** Find a TypeSafe key: the flag, the environment, the installed settings'
