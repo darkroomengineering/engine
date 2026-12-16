@@ -405,7 +405,7 @@ function canonical(path: string): string {
 export const FAST_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --scope project`;
 
 /** The one opt-in setup describes, matching what setup --status reports as consented. */
-export const NATIVE_DEFAULT_SUMMARY = `Compaction stays native unless a project authorizes Jev with ${FAST_JEV_PROJECT_INSTALL_COMMAND} plus CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring`;
+export const NATIVE_DEFAULT_SUMMARY = `Compaction stays native unless a project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step`;
 
 const LATER_KEY_COMMAND = `printf '{"apiKey":"<key>"}' | claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin`;
 
@@ -427,8 +427,8 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "  - fast-jev-compaction sends the conversation (messages, tool calls and results) when a session compacts",
   "That can be client material. A project authorizes them only in its own .claude/settings.json or settings.local.json:",
   '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring.',
-  `  Jev compaction needs that same variable and ${FAST_JEV_PROJECT_INSTALL_COMMAND}, run in the project,`,
-  '  which writes "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } there.',
+  `  Jev compaction needs that variable first, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} run in the project`,
+  '  as the last step, which writes "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } there.',
   "  Authorizing Jev this way also turns on drift scoring.",
   "Setup never installs fast-jev-compaction and keeps fast-jev-compaction off in ~/.claude/settings.json.",
   "  Without a project's authorization, Claude Code compacts natively.",
