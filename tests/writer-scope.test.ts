@@ -26,6 +26,7 @@ import {
   renewWriterScope,
   resolveRepoContext,
   restoreWriterScopeExpiry,
+  withActiveScopeLock,
 } from "../src/lib/writer-scope.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -1254,7 +1255,8 @@ describe("process-lease optional writer scope and fenced release integration", (
         expect(start2Blocked.stderr).toContain("SCOPE_CONFLICT");
         expect(start2Blocked.stderr).toContain("worker-1");
 
-        // Read-only reviewer can claim the same lease in parallel on the same path.
+        // Read-only reviewer can claim the same lease in parallel on the same path, and its claim
+        // anchors to the supervised process's launch worktree (wt1) rather than the caller's cwd (wt2).
         const claimReader = await runProcessLeaseCli(
           [
             "claim",
@@ -1275,6 +1277,7 @@ describe("process-lease optional writer scope and fenced release integration", (
         expect(claimReader.exitCode, claimReader.stderr).toBe(0);
         const r1 = JSON.parse(claimReader.stdout);
         expect(r1.scopeClaim.role).toBe("read-only");
+        expect(r1.scopeClaim.worktreePath).toBe(await realpath(wt1));
 
         // Reassign worker-1's scope to worker-2, then verify delayed worker-1 cannot release via process-lease.
         const reassigned = await reassignWriterScope({
@@ -1736,7 +1739,44 @@ describe("Combined integration: writer scopes + attempt ownership + revision evi
       expect(tokenlessChecks.exitCode).toBe(1);
       expect(JSON.parse(tokenlessChecks.stderr).code).toBe("SCOPE_TOKEN_REQUIRED");
 
-      // 3. Token claimed in sibling wt2 cannot run-checks or complete against wt1.
+      // 3. Generic unbound scope token (missing runId/stageId) is rejected on scoped stage.
+      const unboundClaim = await claimWriterScope({
+        repoRoot: wt1,
+        owner: "worker-unbound",
+        role: "writer",
+        paths: ["src/lib"],
+      });
+      expect(unboundClaim.ok).toBe(true);
+      if (!unboundClaim.ok) return;
+
+      const unboundComplete = await runBlueprintsCli(
+        [
+          "complete",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-unbound",
+          "--scope-token",
+          unboundClaim.claim.claimToken,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(unboundComplete.exitCode).toBe(1);
+      expect(JSON.parse(unboundComplete.stderr).code).toBe("INVALID_INPUT");
+
+      const relUnbound = await releaseWriterScope({
+        repoRoot: wt1,
+        owner: "worker-unbound",
+        claimToken: unboundClaim.claim.claimToken,
+      });
+      expect(relUnbound.ok).toBe(true);
+
+      // 4. Token claimed in sibling wt2 cannot run-checks or complete against wt1.
       const claimWt2 = await claimWriterScope({
         repoRoot: wt2,
         owner: "worker-wt2",
@@ -1856,12 +1896,61 @@ describe("Combined integration: writer scopes + attempt ownership + revision evi
         fencingToken: claimWt1.claim.fencingToken,
         expiresAt: priorExpiresAt,
         updatedAt: priorUpdatedAt,
+        expectedUpdatedAt: renewed.claim.updatedAt,
+        expectedExpiresAt: renewed.claim.expiresAt,
       });
       expect(restored.ok).toBe(true);
       if (restored.ok) {
         expect(restored.claim.expiresAt).toBe(priorExpiresAt);
         expect(restored.claim.updatedAt).toBe(priorUpdatedAt);
       }
+
+      // 6. Concurrent standalone renewal cannot be overwritten by an older renewal rollback.
+      const renewA = await renewWriterScope({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        claimToken: claimWt1.claim.claimToken,
+        ttlMs: 90_000,
+      });
+      expect(renewA.ok).toBe(true);
+      if (!renewA.ok) return;
+      const renewB = await renewWriterScope({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        claimToken: claimWt1.claim.claimToken,
+        ttlMs: 180_000,
+      });
+      expect(renewB.ok).toBe(true);
+      if (!renewB.ok) return;
+      const staleRollback = await restoreWriterScopeExpiry({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        claimToken: claimWt1.claim.claimToken,
+        fencingToken: claimWt1.claim.fencingToken,
+        expiresAt: priorExpiresAt,
+        updatedAt: priorUpdatedAt,
+        expectedUpdatedAt: renewA.claim.updatedAt,
+        expectedExpiresAt: renewA.claim.expiresAt,
+      });
+      expect(staleRollback.ok).toBe(false);
+      if (!staleRollback.ok) expect(staleRollback.code).toBe("OWNERSHIP_CHANGED");
+
+      // 7. withActiveScopeLock refuses settlement write when claim expires before lock entry.
+      const expiredLockCheck = await withActiveScopeLock(
+        {
+          repoRoot: wt1,
+          owner: "worker-wt1",
+          claimToken: claimWt1.claim.claimToken,
+          expectedFencingToken: claimWt1.claim.fencingToken,
+          expectedRunId: runId,
+          expectedStageId: "impl-lib",
+          requireIdentityBinding: true,
+          nowMs: Date.parse(renewB.claim.expiresAt) + 1_000,
+        },
+        async () => "should-not-run",
+      );
+      expect(expiredLockCheck.ok).toBe(false);
+      if (!expiredLockCheck.ok) expect(expiredLockCheck.code).toBe("CLAIM_EXPIRED");
     });
   }, 30000);
 });

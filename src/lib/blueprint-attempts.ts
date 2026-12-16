@@ -425,11 +425,32 @@ export interface RunClaimedStageChecksOptions {
   readonly artifactMaxAgeDays?: number;
   readonly resolveHead?: (cwd: string) => Promise<string | null>;
   readonly fs?: Partial<EvidenceFsDeps>;
+  readonly onAttemptClaimed?: (context: {
+    readonly attempt: number;
+    readonly claimId: string;
+  }) => Promise<BeforeSettleDecision>;
   readonly beforeSettle?: (context: {
     readonly attempt: number;
     readonly claimId: string;
     readonly checksPassed: boolean;
   }) => Promise<BeforeSettleDecision>;
+  /**
+   * Optional lock-wrapper invoked INSIDE `withRunStateLock` around settlement and
+   * `saveRunState`. Enforces consistent lock ordering (`run-state lock -> external lock`)
+   * so external ownership/fencing cannot change before persistence finishes.
+   */
+  readonly withSettlementLock?: <T>(
+    context: { readonly attempt: number; readonly claimId: string },
+    settleAndSave: () => Promise<T>,
+  ) => Promise<
+    | { readonly ok: true; readonly value: T }
+    | {
+        readonly ok: false;
+        readonly code: string;
+        readonly message: string;
+        readonly details?: unknown;
+      }
+  >;
 }
 
 export type AttemptRunResult =
@@ -602,6 +623,43 @@ export async function runClaimedStageChecks(
 
   if (!stage) return { kind: "refused", code: "UNKNOWN_STAGE", message: stageId };
   let claimed = acquired.state;
+  const releaseOwnClaimUnlocked = async (note: string): Promise<void> => {
+    const current = await loadOrThrow(statePath);
+    const stageState = current.stages[stageId];
+    if (stageState?.status !== "running" || stageState.claim?.id !== claim.id) return;
+    const { claim: _released, ...released } = stageState;
+    await saveRunState(
+      statePath,
+      withStageUpdate(blueprint, current, stageId, released, "release_claim", nowFn(), note),
+    );
+  };
+  const releaseOwnClaim = async (note: string): Promise<void> => {
+    await withRunStateLock(statePath, () => releaseOwnClaimUnlocked(note));
+  };
+
+  if (options.onAttemptClaimed) {
+    let bound: BeforeSettleDecision;
+    try {
+      bound = await options.onAttemptClaimed({
+        attempt: acquired.attempt,
+        claimId: claim.id,
+      });
+    } catch (error) {
+      await releaseOwnClaim("attempt claim released because attempt binding failed");
+      throw error;
+    }
+    if (!bound.ok) {
+      await releaseOwnClaim(`attempt claim released (${bound.code})`);
+      return {
+        kind: "precondition_failed",
+        code: bound.code,
+        message: bound.message,
+        ...(bound.details !== undefined ? { details: bound.details } : {}),
+        checkResults: [],
+      };
+    }
+  }
+
   const checkResults = await runStageChecks(blueprint, stage, {
     cwd: repoRoot,
     ...(headBefore ? { revision: headBefore } : {}),
@@ -775,19 +833,6 @@ export async function runClaimedStageChecks(
   }
 
   if (options.beforeSettle) {
-    const releaseOwnClaim = async (note: string): Promise<void> => {
-      await withRunStateLock(statePath, async () => {
-        const current = await loadOrThrow(statePath);
-        const stageState = current.stages[stageId];
-        if (stageState?.status !== "running" || stageState.claim?.id !== claim.id) return;
-        const { claim: _released, ...released } = stageState;
-        await saveRunState(
-          statePath,
-          withStageUpdate(blueprint, current, stageId, released, "release_claim", nowFn(), note),
-        );
-      });
-    };
-
     let precheck: BeforeSettleDecision;
     try {
       precheck = await options.beforeSettle({
@@ -812,39 +857,61 @@ export async function runClaimedStageChecks(
   }
 
   return withRunStateLock(statePath, async () => {
-    const current = await loadOrThrow(statePath);
-    const settled = settleStageAttempt(
-      blueprint,
-      current,
-      claimed,
-      stageId,
-      claim.id,
-      checkResults,
-      nowFn(),
-      settleOptions,
-    );
-    if (settled.kind === "refused") return settled;
-    if (settled.kind === "stale") return { kind: "stale", checkResults };
-    await saveRunState(statePath, settled.state);
-    if (settled.kind === "conflict") return { kind: "conflict", checkResults };
-    if (settled.kind === "evidence_failed") {
+    const settleAndSave = async (): Promise<AttemptRunResult> => {
+      const current = await loadOrThrow(statePath);
+      const settled = settleStageAttempt(
+        blueprint,
+        current,
+        claimed,
+        stageId,
+        claim.id,
+        checkResults,
+        nowFn(),
+        settleOptions,
+      );
+      if (settled.kind === "refused") return settled;
+      if (settled.kind === "stale") return { kind: "stale", checkResults };
+      await saveRunState(statePath, settled.state);
+      if (settled.kind === "conflict") return { kind: "conflict", checkResults };
+      if (settled.kind === "evidence_failed") {
+        return {
+          kind: "evidence_failed",
+          code: settled.code,
+          message: settled.message,
+          unmetRequirements: settled.unmetRequirements,
+          state: settled.state,
+          checkResults,
+          ...(settled.manifest ? { evidenceManifest: settled.manifest } : {}),
+        };
+      }
       return {
-        kind: "evidence_failed",
-        code: settled.code,
-        message: settled.message,
-        unmetRequirements: settled.unmetRequirements,
+        kind: "settled",
         state: settled.state,
         checkResults,
-        ...(settled.manifest ? { evidenceManifest: settled.manifest } : {}),
+        ...(settleOptions.evidenceManifest
+          ? { evidenceManifest: settleOptions.evidenceManifest }
+          : {}),
       };
-    }
-    return {
-      kind: "settled",
-      state: settled.state,
-      checkResults,
-      ...(settleOptions.evidenceManifest
-        ? { evidenceManifest: settleOptions.evidenceManifest }
-        : {}),
     };
+
+    if (options.withSettlementLock) {
+      const locked = await options.withSettlementLock(
+        { attempt: acquired.attempt, claimId: claim.id },
+        settleAndSave,
+      );
+      if (!locked.ok) {
+        await releaseOwnClaimUnlocked(`check results not settled (${locked.code})`);
+        return {
+          kind: "precondition_failed",
+          code: locked.code,
+          message: locked.message,
+          ...(locked.details !== undefined ? { details: locked.details } : {}),
+          checkResults,
+        };
+      }
+      return locked.value;
+    }
+
+    return settleAndSave();
   });
 }

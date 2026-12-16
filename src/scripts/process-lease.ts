@@ -1010,7 +1010,7 @@ async function main([action, ...args]: string[]): Promise<void> {
           if (existingBinding && !claimOpts.scopeToken) {
             // Recover confirmed expired/pruned bindings under lock while rejecting active ones.
             const checkExisting = await verifyScopeOwnership({
-              repoRoot: process.cwd(),
+              repoRoot: existingBinding.claim.worktreePath,
               storePath: existingBinding.storePath,
               owner: claimOpts.owner,
               claimToken: existingBinding.claim.claimToken,
@@ -1044,7 +1044,7 @@ async function main([action, ...args]: string[]): Promise<void> {
             if (liveStatus.stopping) throw new Error("The lease is stopping");
             priorScopeBinding = existingBinding;
             const renewed = await renewWriterScope({
-              repoRoot: process.cwd(),
+              repoRoot: existingBinding.claim.worktreePath,
               storePath: existingBinding.storePath,
               owner: claimOpts.owner,
               claimToken: claimOpts.scopeToken,
@@ -1056,21 +1056,41 @@ async function main([action, ...args]: string[]): Promise<void> {
               bindings[claimOpts.owner] = scopeBinding;
               writeScopeBindings(directory, claimOpts.id, bindings);
             } catch (error) {
-              await restoreWriterScopeExpiry({
-                repoRoot: process.cwd(),
+              const rollback = await restoreWriterScopeExpiry({
+                repoRoot: scopeBinding.claim.worktreePath,
                 storePath: scopeBinding.storePath,
                 owner: claimOpts.owner,
                 claimToken: scopeBinding.claim.claimToken,
                 fencingToken: scopeBinding.claim.fencingToken,
                 expiresAt: priorScopeBinding.claim.expiresAt,
                 updatedAt: priorScopeBinding.claim.updatedAt,
-              }).catch(() => {});
+                expectedUpdatedAt: scopeBinding.claim.updatedAt,
+                expectedExpiresAt: scopeBinding.claim.expiresAt,
+              }).catch((rollbackError) => ({
+                ok: false as const,
+                code: "STORE_UNAVAILABLE" as const,
+                message: errMessage(rollbackError),
+              }));
+              if (!rollback.ok) {
+                console.error(
+                  `Skipped scope renewal rollback for ${claimOpts.id}: ${rollback.code}: ${rollback.message}`,
+                );
+              }
               throw error;
             }
           } else if (wantsScope) {
+            const liveStatus = (await send(directory, claimOpts.id, {
+              action: "status",
+            })) as Status;
+            if (liveStatus.stopping) throw new Error("The lease is stopping");
+            const launchCwd = liveStatus.cwd;
+            const resolvedScopesPath = claimOpts.scopesPath
+              ? resolve(process.cwd(), claimOpts.scopesPath)
+              : undefined;
             const claimed = await claimWriterScope({
-              repoRoot: process.cwd(),
-              storePath: claimOpts.scopesPath,
+              repoRoot: launchCwd,
+              worktreeDir: launchCwd,
+              storePath: resolvedScopesPath,
               owner: claimOpts.owner,
               role: claimOpts.role,
               paths: claimOpts.paths,
@@ -1086,7 +1106,7 @@ async function main([action, ...args]: string[]): Promise<void> {
               writeScopeBindings(directory, claimOpts.id, bindings);
             } catch (error) {
               await releaseWriterScope({
-                repoRoot: process.cwd(),
+                repoRoot: scopeBinding.claim.worktreePath,
                 storePath: scopeBinding.storePath,
                 owner: claimOpts.owner,
                 claimToken: scopeBinding.claim.claimToken,
@@ -1116,7 +1136,7 @@ async function main([action, ...args]: string[]): Promise<void> {
                 );
               } finally {
                 await releaseWriterScope({
-                  repoRoot: process.cwd(),
+                  repoRoot: scopeBinding.claim.worktreePath,
                   storePath: scopeBinding.storePath,
                   owner: claimOpts.owner,
                   claimToken: scopeBinding.claim.claimToken,
@@ -1127,29 +1147,38 @@ async function main([action, ...args]: string[]): Promise<void> {
                 });
               }
             } else if (priorScopeBinding && scopeBinding) {
-              try {
-                if (bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken) {
-                  bindings[claimOpts.owner] = priorScopeBinding;
-                  writeScopeBindings(directory, claimOpts.id, bindings);
-                }
-              } catch (cleanupError) {
-                console.error(
-                  `Failed to restore scope binding for ${claimOpts.id}: ${errMessage(cleanupError)}`,
-                );
-              } finally {
-                await restoreWriterScopeExpiry({
-                  repoRoot: process.cwd(),
-                  storePath: scopeBinding.storePath,
-                  owner: claimOpts.owner,
-                  claimToken: scopeBinding.claim.claimToken,
-                  fencingToken: scopeBinding.claim.fencingToken,
-                  expiresAt: priorScopeBinding.claim.expiresAt,
-                  updatedAt: priorScopeBinding.claim.updatedAt,
-                }).catch((cleanupError) => {
+              const rollback = await restoreWriterScopeExpiry({
+                repoRoot: scopeBinding.claim.worktreePath,
+                storePath: scopeBinding.storePath,
+                owner: claimOpts.owner,
+                claimToken: scopeBinding.claim.claimToken,
+                fencingToken: scopeBinding.claim.fencingToken,
+                expiresAt: priorScopeBinding.claim.expiresAt,
+                updatedAt: priorScopeBinding.claim.updatedAt,
+                expectedUpdatedAt: scopeBinding.claim.updatedAt,
+                expectedExpiresAt: scopeBinding.claim.expiresAt,
+              }).catch((cleanupError) => ({
+                ok: false as const,
+                code: "STORE_UNAVAILABLE" as const,
+                message: errMessage(cleanupError),
+              }));
+              if (rollback.ok) {
+                try {
+                  if (
+                    bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken
+                  ) {
+                    bindings[claimOpts.owner] = priorScopeBinding;
+                    writeScopeBindings(directory, claimOpts.id, bindings);
+                  }
+                } catch (cleanupError) {
                   console.error(
-                    `Failed to restore scope claim expiry for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                    `Failed to restore scope binding for ${claimOpts.id}: ${errMessage(cleanupError)}`,
                   );
-                });
+                }
+              } else {
+                console.error(
+                  `Skipped scope renewal rollback for ${claimOpts.id}: ${rollback.code}: ${rollback.message}`,
+                );
               }
             }
             throw error;
@@ -1178,6 +1207,7 @@ async function main([action, ...args]: string[]): Promise<void> {
             );
           }
           const resolvedStorePath = existingBinding?.storePath ?? releaseOpts.scopesPath;
+          const scopeRepoRoot = existingBinding?.claim.worktreePath ?? process.cwd();
           if (releaseOpts.scopeToken !== undefined) {
             if (!existingBinding || existingBinding.claim.claimToken !== releaseOpts.scopeToken) {
               throw new Error(
@@ -1185,7 +1215,7 @@ async function main([action, ...args]: string[]): Promise<void> {
               );
             }
             const verified = await verifyScopeOwnership({
-              repoRoot: process.cwd(),
+              repoRoot: scopeRepoRoot,
               storePath: resolvedStorePath,
               owner: releaseOpts.owner,
               claimToken: releaseOpts.scopeToken,
@@ -1200,7 +1230,7 @@ async function main([action, ...args]: string[]): Promise<void> {
           let releasedScope: ScopeClaim | undefined;
           if (releaseOpts.scopeToken !== undefined) {
             const released = await releaseWriterScope({
-              repoRoot: process.cwd(),
+              repoRoot: scopeRepoRoot,
               storePath: resolvedStorePath,
               owner: releaseOpts.owner,
               claimToken: releaseOpts.scopeToken,

@@ -1145,7 +1145,8 @@ export async function renewWriterScope(options: {
 
 /**
  * Fenced rollback for a failed lease renewal: restores `expiresAt` (and `updatedAt`)
- * only when `claimToken`, `fencingToken`, and `owner` still match the stored claim.
+ * only when `claimToken`, `fencingToken`, `owner`, and optional expected timestamps
+ * (`expectedUpdatedAt` / `expectedExpiresAt`) still match the stored claim.
  */
 export async function restoreWriterScopeExpiry(options: {
   readonly repoRoot: string;
@@ -1155,6 +1156,8 @@ export async function restoreWriterScopeExpiry(options: {
   readonly fencingToken: number;
   readonly expiresAt: string;
   readonly updatedAt?: string;
+  readonly expectedUpdatedAt?: string;
+  readonly expectedExpiresAt?: string;
 }): Promise<RenewScopeResult> {
   const owner = validateOwner(options.owner);
   if (
@@ -1208,6 +1211,18 @@ export async function restoreWriterScopeExpiry(options: {
           message: `claim ownership or fencing changed; refusing expiry rollback for "${owner}"`,
         } satisfies RenewScopeResult;
       }
+      if (
+        (options.expectedUpdatedAt !== undefined &&
+          exact.updatedAt !== options.expectedUpdatedAt) ||
+        (options.expectedExpiresAt !== undefined && exact.expiresAt !== options.expectedExpiresAt)
+      ) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_CHANGED",
+          currentOwner: exact.owner,
+          message: `scope claim was updated concurrently; refusing renewal rollback for "${owner}"`,
+        } satisfies RenewScopeResult;
+      }
 
       const restored: ScopeClaim = {
         ...exact,
@@ -1219,6 +1234,266 @@ export async function restoreWriterScopeExpiry(options: {
       );
       await atomicWriteJson(storePath, { ...store, claims: nextClaims });
       return { ok: true, claim: restored, storePath } satisfies RenewScopeResult;
+    },
+    dirname(storePath),
+  );
+}
+
+/**
+ * Bind an active scope claim to a newly acquired blueprint stage attempt claim ID.
+ * Requires exact `claimToken`, `fencingToken`, and optional `owner`/`runId`/`stageId`.
+ */
+export async function bindWriterScopeAttempt(options: {
+  readonly repoRoot: string;
+  readonly storePath?: string;
+  readonly owner?: string;
+  readonly claimToken: string;
+  readonly fencingToken: number;
+  readonly attemptClaimId: string;
+  readonly expectedRunId?: string;
+  readonly expectedStageId?: string;
+  readonly nowMs?: number;
+}): Promise<RenewScopeResult> {
+  const attemptClaimId = validateOwner(options.attemptClaimId);
+  if (
+    !options.claimToken.trim() ||
+    !Number.isSafeInteger(options.fencingToken) ||
+    options.fencingToken < 1 ||
+    !attemptClaimId
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message:
+        "claimToken, fencingToken, and attemptClaimId are required to bind attempt ownership",
+    };
+  }
+  const expectedOwner = options.owner !== undefined ? validateOwner(options.owner) : undefined;
+  if (options.owner !== undefined && !expectedOwner) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "owner must be a single non-empty line",
+    };
+  }
+
+  const ctx = await resolveRepoContext(options.repoRoot);
+  const storePath = await resolveStorePath(ctx, options.storePath);
+  if (!storePath) {
+    return {
+      ok: false,
+      code: "STORE_UNAVAILABLE",
+      message: "cannot resolve scope store outside a git repository without --scopes <path>",
+    };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  return withStateLock(
+    basename(storePath),
+    async () => {
+      const store = await loadScopeStoreUnlocked(storePath, ctx.repoId);
+      const exact = store.claims.find((claim) => claim.claimToken === options.claimToken);
+      const activeClaims = store.claims.filter((claim) => isClaimActive(claim, nowMs));
+      if (!exact) {
+        const activeReplacement = activeClaims.find(
+          (claim) => claim.repoId === ctx.repoId && claim.role === "writer",
+        );
+        if (activeReplacement) {
+          return {
+            ok: false,
+            code: "OWNERSHIP_CHANGED",
+            currentOwner: activeReplacement.owner,
+            message: `claim token is no longer active; current owner is "${activeReplacement.owner}"`,
+          } satisfies RenewScopeResult;
+        }
+        return {
+          ok: false,
+          code: "CLAIM_NOT_FOUND",
+          message: "no matching scope claim found to bind attempt ownership",
+        } satisfies RenewScopeResult;
+      }
+      if (expectedOwner !== undefined && exact.owner !== expectedOwner) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_CHANGED",
+          currentOwner: exact.owner,
+          message: `claim is owned by "${exact.owner}", not "${expectedOwner}"`,
+        } satisfies RenewScopeResult;
+      }
+      if (exact.fencingToken !== options.fencingToken) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_CHANGED",
+          currentOwner: exact.owner,
+          message: `claim fencing token changed from ${options.fencingToken} to ${exact.fencingToken}`,
+        } satisfies RenewScopeResult;
+      }
+      if (!isClaimActive(exact, nowMs)) {
+        return {
+          ok: false,
+          code: "CLAIM_EXPIRED",
+          message: `claim ${exact.id} for "${exact.owner}" has expired`,
+        } satisfies RenewScopeResult;
+      }
+      if (
+        (options.expectedRunId !== undefined && exact.runId !== options.expectedRunId) ||
+        (options.expectedStageId !== undefined && exact.stageId !== options.expectedStageId)
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `scope claim ${exact.id} is not bound to the expected run/stage identity`,
+        } satisfies RenewScopeResult;
+      }
+
+      const bound: ScopeClaim = {
+        ...exact,
+        attemptClaimId,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+      const nextClaims = store.claims.map((claim) =>
+        claim.claimToken === options.claimToken ? bound : claim,
+      );
+      await atomicWriteJson(storePath, { ...store, claims: nextClaims });
+      return { ok: true, claim: bound, storePath } satisfies RenewScopeResult;
+    },
+    dirname(storePath),
+  );
+}
+
+/**
+ * Hold the scope-store lock while verifying active ownership, fencing token, and
+ * run/stage/attempt identity, then run `onVerified` before releasing the lock.
+ * Callers holding a run-state lock MUST acquire it before calling this helper so
+ * lock order is always `run-state lock -> scope-store lock`.
+ */
+export async function withActiveScopeLock<T>(
+  options: {
+    readonly repoRoot: string;
+    readonly storePath?: string;
+    readonly owner?: string;
+    readonly claimToken: string;
+    readonly expectedFencingToken: number;
+    readonly expectedRunId?: string;
+    readonly expectedStageId?: string;
+    readonly expectedAttemptClaimId?: string;
+    readonly requireIdentityBinding?: boolean;
+    readonly nowMs?: number;
+  },
+  onVerified: (claim: ScopeClaim) => Promise<T>,
+): Promise<
+  | { readonly ok: true; readonly value: T; readonly claim: ScopeClaim }
+  | Extract<VerifyOwnershipResult, { ok: false }>
+> {
+  if (
+    !options.claimToken.trim() ||
+    !Number.isSafeInteger(options.expectedFencingToken) ||
+    options.expectedFencingToken < 1
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "claimToken and expectedFencingToken are required",
+    };
+  }
+  const expectedOwner = options.owner !== undefined ? validateOwner(options.owner) : undefined;
+  if (options.owner !== undefined && !expectedOwner) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "owner must be a single non-empty line",
+    };
+  }
+
+  const ctx = await resolveRepoContext(options.repoRoot);
+  const storePath = await resolveStorePath(ctx, options.storePath);
+  if (!storePath) {
+    return {
+      ok: false,
+      code: "STORE_UNAVAILABLE",
+      message: "cannot resolve scope store outside a git repository without --scopes <path>",
+    };
+  }
+
+  return withStateLock(
+    basename(storePath),
+    async () => {
+      const nowMs = options.nowMs ?? Date.now();
+      const store = await loadScopeStoreUnlocked(storePath, ctx.repoId);
+      const exact = store.claims.find((claim) => claim.claimToken === options.claimToken);
+      const activeClaims = store.claims.filter(
+        (claim) => claim.repoId === ctx.repoId && isClaimActive(claim, nowMs),
+      );
+      if (!exact) {
+        const replacement =
+          (options.expectedStageId !== undefined
+            ? activeClaims.find(
+                (claim) => claim.role === "writer" && claim.stageId === options.expectedStageId,
+              )
+            : undefined) ?? activeClaims.find((claim) => claim.role === "writer");
+        if (replacement) {
+          return {
+            ok: false,
+            code: "OWNERSHIP_CHANGED",
+            currentOwner: replacement.owner,
+            message: `claim token is no longer active; current owner is "${replacement.owner}"`,
+          } as const;
+        }
+        return {
+          ok: false,
+          code: "CLAIM_NOT_FOUND",
+          message: "no active scope claim matches the provided token",
+        } as const;
+      }
+      if (expectedOwner !== undefined && exact.owner !== expectedOwner) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_MISMATCH",
+          currentOwner: exact.owner,
+          message: `claim is owned by "${exact.owner}", not "${expectedOwner}"`,
+        } as const;
+      }
+      if (exact.fencingToken !== options.expectedFencingToken) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_CHANGED",
+          currentOwner: exact.owner,
+          message: `claim fencing token changed from ${options.expectedFencingToken} to ${exact.fencingToken}`,
+        } as const;
+      }
+      if (!isClaimActive(exact, nowMs)) {
+        return {
+          ok: false,
+          code: "CLAIM_EXPIRED",
+          message: `claim ${exact.id} for "${exact.owner}" has expired`,
+        } as const;
+      }
+      const runMismatch =
+        options.expectedRunId !== undefined &&
+        (options.requireIdentityBinding
+          ? exact.runId !== options.expectedRunId
+          : exact.runId !== undefined && exact.runId !== options.expectedRunId);
+      const stageMismatch =
+        options.expectedStageId !== undefined &&
+        (options.requireIdentityBinding
+          ? exact.stageId !== options.expectedStageId
+          : exact.stageId !== undefined && exact.stageId !== options.expectedStageId);
+      const attemptMismatch =
+        options.expectedAttemptClaimId !== undefined &&
+        (options.requireIdentityBinding
+          ? exact.attemptClaimId !== options.expectedAttemptClaimId
+          : exact.attemptClaimId !== undefined &&
+            exact.attemptClaimId !== options.expectedAttemptClaimId);
+      if (runMismatch || stageMismatch || attemptMismatch) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `scope claim ${exact.id} does not match expected run/stage/attempt identity`,
+        } as const;
+      }
+
+      const value = await onVerified(exact);
+      return { ok: true, value, claim: exact } as const;
     },
     dirname(storePath),
   );
@@ -1718,6 +1993,7 @@ export async function reconcileScopeEdits(options: {
   readonly expectedRunId?: string;
   readonly expectedStageId?: string;
   readonly expectedAttemptClaimId?: string;
+  readonly requireIdentityBinding?: boolean;
   readonly expectedStageRole?: BlueprintStageRole;
   readonly expectedStagePaths?: readonly string[];
   readonly role?: BlueprintStageRole;
@@ -1919,17 +2195,23 @@ export async function reconcileScopeEdits(options: {
       };
     }
 
-    if (
-      (options.expectedRunId !== undefined &&
-        matchingClaim.runId !== undefined &&
-        matchingClaim.runId !== options.expectedRunId) ||
-      (options.expectedStageId !== undefined &&
-        matchingClaim.stageId !== undefined &&
-        matchingClaim.stageId !== options.expectedStageId) ||
-      (options.expectedAttemptClaimId !== undefined &&
-        matchingClaim.attemptClaimId !== undefined &&
-        matchingClaim.attemptClaimId !== options.expectedAttemptClaimId)
-    ) {
+    const runIdentityMismatch =
+      options.expectedRunId !== undefined &&
+      (options.requireIdentityBinding
+        ? matchingClaim.runId !== options.expectedRunId
+        : matchingClaim.runId !== undefined && matchingClaim.runId !== options.expectedRunId);
+    const stageIdentityMismatch =
+      options.expectedStageId !== undefined &&
+      (options.requireIdentityBinding
+        ? matchingClaim.stageId !== options.expectedStageId
+        : matchingClaim.stageId !== undefined && matchingClaim.stageId !== options.expectedStageId);
+    const attemptIdentityMismatch =
+      options.expectedAttemptClaimId !== undefined &&
+      (options.requireIdentityBinding
+        ? matchingClaim.attemptClaimId !== options.expectedAttemptClaimId
+        : matchingClaim.attemptClaimId !== undefined &&
+          matchingClaim.attemptClaimId !== options.expectedAttemptClaimId);
+    if (runIdentityMismatch || stageIdentityMismatch || attemptIdentityMismatch) {
       return {
         ok: false,
         code: "INVALID_INPUT",

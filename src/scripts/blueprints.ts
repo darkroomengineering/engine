@@ -49,6 +49,7 @@ import {
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
 import {
+  bindWriterScopeAttempt,
   claimWriterScope,
   effectiveStageRole,
   inspectScopeStore,
@@ -57,6 +58,7 @@ import {
   releaseWriterScope,
   renewWriterScope,
   sizeBlueprintMission,
+  withActiveScopeLock,
 } from "../lib/writer-scope.ts";
 import {
   type Blueprint,
@@ -300,6 +302,9 @@ async function persistTransition(
   expected: BlueprintRunState | null,
   next: BlueprintRunState,
   jsonMode: boolean,
+  withWriteLock?: (
+    write: () => Promise<void>,
+  ) => Promise<{ ok: true } | { ok: false; payload: unknown; text: string }>,
 ): Promise<boolean> {
   try {
     return await withRunStateLock(path, async () => {
@@ -322,6 +327,14 @@ async function persistTransition(
           printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
           return false;
         }
+      }
+      if (withWriteLock) {
+        const guarded = await withWriteLock(() => saveRunState(path, next));
+        if (!guarded.ok) {
+          printError(jsonMode, guarded.payload, guarded.text);
+          return false;
+        }
+        return true;
       }
       await saveRunState(path, next);
       return true;
@@ -943,6 +956,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           claimToken: scopeToken,
           expectedRunId: loadedState.state.runId,
           expectedStageId: stageId,
+          requireIdentityBinding: true,
           ...targetStageScopeExpectations,
           ...(expectedAttemptClaimId ? { expectedAttemptClaimId } : {}),
         });
@@ -957,6 +971,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           return 1;
         }
         const preStageState = loadedState.state.stages[stageId];
+        let verifiedFencingToken: number | undefined;
         if (scopeToken !== undefined) {
           const preScope = await reconcileStageScope(
             preStageState?.status === "running" ? preStageState.claim?.id : undefined,
@@ -965,6 +980,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             printError(jsonMode, preScope, `${preScope.code}: ${preScope.message}`);
             return 1;
           }
+          verifiedFencingToken = preScope.claim?.fencingToken;
         }
         let outcome: AttemptRunResult;
         try {
@@ -976,8 +992,29 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             {
               ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
               ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
-              ...(scopeToken !== undefined
+              ...(scopeToken !== undefined && verifiedFencingToken !== undefined
                 ? {
+                    onAttemptClaimed: async ({ claimId }) => {
+                      const bound = await bindWriterScopeAttempt({
+                        repoRoot: effectiveWorktree,
+                        storePath: flags.get("--scopes"),
+                        owner: flags.get("--owner"),
+                        claimToken: scopeToken,
+                        fencingToken: verifiedFencingToken,
+                        attemptClaimId: claimId,
+                        expectedRunId: loadedState.state.runId,
+                        expectedStageId: stageId,
+                      });
+                      if (!bound.ok) {
+                        return {
+                          ok: false,
+                          code: bound.code,
+                          message: bound.message,
+                          details: bound,
+                        };
+                      }
+                      return { ok: true };
+                    },
                     beforeSettle: async ({ claimId }) => {
                       const postScope = await reconcileStageScope(claimId);
                       if (!postScope.ok) {
@@ -989,6 +1026,31 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
                         };
                       }
                       return { ok: true };
+                    },
+                    withSettlementLock: async ({ claimId }, settleAndSave) => {
+                      const guarded = await withActiveScopeLock(
+                        {
+                          repoRoot: effectiveWorktree,
+                          storePath: flags.get("--scopes"),
+                          owner: flags.get("--owner"),
+                          claimToken: scopeToken,
+                          expectedFencingToken: verifiedFencingToken,
+                          expectedRunId: loadedState.state.runId,
+                          expectedStageId: stageId,
+                          expectedAttemptClaimId: claimId,
+                          requireIdentityBinding: true,
+                        },
+                        async () => settleAndSave(),
+                      );
+                      if (!guarded.ok) {
+                        return {
+                          ok: false,
+                          code: guarded.code,
+                          message: guarded.message,
+                          details: guarded,
+                        };
+                      }
+                      return { ok: true, value: guarded.value };
                     },
                   }
                 : {}),
@@ -1110,6 +1172,11 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       }
 
       let transition: TransitionResult;
+      let completeScopeWriteGuard:
+        | ((
+            write: () => Promise<void>,
+          ) => Promise<{ ok: true } | { ok: false; payload: unknown; text: string }>)
+        | undefined;
       if (command === "start") {
         transition = transitionBlueprintRun(selected.blueprint, loadedState.state, {
           type: "start_stage",
@@ -1276,14 +1343,43 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         }
 
         if (scopeToken !== undefined) {
-          // Recheck active writer scope after evidence verification so a concurrent expiry or
-          // reassignment during evidence checks cannot complete under a stale owner.
-          const postScope = await reconcileStageScope(
-            stageState?.status === "running" ? stageState.claim?.id : undefined,
-          );
+          // Recheck active writer scope after evidence verification and revalidate the exact
+          // fencing token under the scope lock inside persistTransition's run-state lock.
+          const expectedAttemptId =
+            stageState?.status === "running" ? stageState.claim?.id : undefined;
+          const postScope = await reconcileStageScope(expectedAttemptId);
           if (!postScope.ok) {
             printError(jsonMode, postScope, `${postScope.code}: ${postScope.message}`);
             return 1;
+          }
+          const expectedFencingToken = postScope.claim?.fencingToken;
+          if (expectedFencingToken !== undefined) {
+            completeScopeWriteGuard = async (write) => {
+              const guarded = await withActiveScopeLock(
+                {
+                  repoRoot: effectiveWorktree,
+                  storePath: flags.get("--scopes"),
+                  owner: flags.get("--owner"),
+                  claimToken: scopeToken,
+                  expectedFencingToken,
+                  expectedRunId: loadedState.state.runId,
+                  expectedStageId: stageId,
+                  ...(expectedAttemptId ? { expectedAttemptClaimId: expectedAttemptId } : {}),
+                  requireIdentityBinding: true,
+                },
+                async () => {
+                  await write();
+                },
+              );
+              if (!guarded.ok) {
+                return {
+                  ok: false,
+                  payload: guarded,
+                  text: `${guarded.code}: ${guarded.message}`,
+                };
+              }
+              return { ok: true };
+            };
           }
         }
 
@@ -1356,7 +1452,15 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         return 1;
       }
 
-      if (!(await persistTransition(statePath, loadedState.state, transition.state, jsonMode)))
+      if (
+        !(await persistTransition(
+          statePath,
+          loadedState.state,
+          transition.state,
+          jsonMode,
+          completeScopeWriteGuard,
+        ))
+      )
         return 1;
       const evalAfter = evaluateBlueprintRun(selected.blueprint, transition.state);
       const lines = summarizeRun(selected.blueprint, transition.state);
