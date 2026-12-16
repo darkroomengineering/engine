@@ -567,3 +567,40 @@ console.log(JSON.stringify({ commands, settingsWritten: existsSync(CLAUDE_DIR + 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("a failed user-scope disable is reported, never summarized as native compaction", async () => {
+  const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+Bun.spawn = ([, ...args]) => {
+  const failed = args[1] === "disable";
+  const out = args[1] === "list" && args[2] !== "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  return {
+    exitCode: failed ? 1 : 0,
+    exited: Promise.resolve(failed ? 1 : 0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob([failed ? "boom" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: null });
+`;
+  const home = await mkdtemp(join(tmpdir(), "cc-plugin-hold-fail-home-"));
+  try {
+    const result = await spawnCapture([process.execPath, "-e", script], {
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+        CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+      },
+    });
+    expect(result.exit).toBe(0);
+    const output = `${result.stdout}\n${result.stderr}`;
+    expect(output).toContain("disabling it at user scope failed");
+    expect(output).not.toContain("Compaction stays native");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

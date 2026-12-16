@@ -885,13 +885,17 @@ const PLUGIN_CONFIGURE_ARGS = [
 /** `claude plugin install` enables at user scope, where the plugin would send
  *  every project's conversations. Disable it there through Claude Code, which
  *  owns settings.json; a project enables it in its own .claude/settings.json. */
-async function holdThirdPartyCompactionOff(): Promise<void> {
+/** Returns false when the disable failed and the plugin may be on at user scope. */
+async function holdThirdPartyCompactionOff(): Promise<boolean> {
   const result = await runClaudeCommand(PLUGIN_HOLD_OFF_ARGS);
   if (claudeCommandSucceeded(result)) {
     progressArrow("fast-jev-compaction held off at user scope; projects enable it themselves");
-    return;
+    return true;
   }
-  warn(`Could not hold fast-jev-compaction off. Run: claude ${PLUGIN_HOLD_OFF_ARGS.join(" ")}`);
+  warn(
+    `fast-jev-compaction may be on in every project: disabling it at user scope failed. Run: claude ${PLUGIN_HOLD_OFF_ARGS.join(" ")}`,
+  );
+  return false;
 }
 
 export const PLUGIN_HOLD_OFF_ARGS = [
@@ -1136,7 +1140,7 @@ export async function installPlugins(
     installedPlugins.some((p) => p.id === FAST_JEV_PLUGIN_ID && p.enabled) ||
     installDecision.toRun.some((args) => args[1] === "install" && args[2] === FAST_JEV_PLUGIN_ID) ||
     reinstalledWithKey;
-  if (fastJevMayBeEnabled) await holdThirdPartyCompactionOff();
+  const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
 
   const allSkipped = [
     ...marketplaceDecision.skipped,
@@ -1146,7 +1150,11 @@ export async function installPlugins(
   if (allSkipped.length > 0) progressArrow(`Already current, skipped: ${allSkipped.join("; ")}`);
 
   if (installed.length > 0) progressOk(`Plugins: ${installed.join(", ")}`);
-  if (resolved) {
+  if (!heldOff) {
+    // Fail-open like the rest of this phase, but never report native
+    // compaction when the user-scope disable did not land.
+    warn("Compaction may send to api.typesafe.ai from every project until that command succeeds");
+  } else if (resolved) {
     progressOk(
       `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Compaction stays native until a project enables fast-jev-compaction and sets CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json`,
     );
