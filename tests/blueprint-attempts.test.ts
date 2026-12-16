@@ -769,6 +769,12 @@ describe("run-checks claims an attempt before executing", () => {
         expect(await loadRunState(statePath)).toEqual(paused);
       }
 
+      // `complete` cannot close it: the paused checks' results were discarded.
+      const completed = await runCli(["complete", ...json, "--stage", "verify"], dir);
+      expect(completed.exitCode).toBe(1);
+      expect(JSON.parse(completed.stderr).code).toBe("CHECKS_INCOMPLETE");
+      expect(await loadRunState(statePath)).toEqual(paused);
+
       // A person records what the paused attempt did; that spends attempt 1.
       const reconciled = await runCli(
         ["fail", ...json, "--stage", "verify", "--error", "counter written once; retrying"],
