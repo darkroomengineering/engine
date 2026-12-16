@@ -24,7 +24,6 @@ import { sweepStaleWorktreeTmp } from "../hooks/session-worktrees.ts";
 import { pruneArtifacts, pruneStaleFiles } from "../lib/artifact-store.ts";
 import { type EngineDescriptor, resolveEngine } from "../lib/code-intel-engine.ts";
 import {
-  CONSENT_ENV_KEY,
   describeCompactionConsent,
   readConsentLayers,
   resolveCompactionConsent,
@@ -483,7 +482,6 @@ try {
 try {
   const consent = resolveCompactionConsent(
     await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
-    process.env[CONSENT_ENV_KEY],
   );
   const { line, warn } = describeCompactionConsent(consent);
   if (warn) console.log(`Compaction: ${line}`);

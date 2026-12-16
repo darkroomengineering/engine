@@ -16,6 +16,7 @@ import {
   type CompactionConsent,
   describeCompactionConsent,
   FAST_JEV_PLUGIN_ID,
+  MALFORMED,
   readConsentLayers,
   resolveCompactionConsent,
 } from "../src/lib/compaction-consent.ts";
@@ -24,6 +25,9 @@ import { gatherStatus } from "../src/lib/status.ts";
 import { cleanup, sandbox } from "./support/tmp.ts";
 
 const DUMMY_KEY = "tsk-dummy-0000-not-a-real-key";
+// The key setup stores in the plugin's own apiKey option. Distinct from
+// DUMMY_KEY (Engine's settings route) so a request shows which route sent it.
+const PLUGIN_OPTION_KEY = "tsk-dummy-1111-plugin-option";
 const on = (value: boolean) => ({ enabledPlugins: { [FAST_JEV_PLUGIN_ID]: value } });
 const consent = (value: string) => ({ env: { CC_TYPESAFE_PROJECT: value } });
 const both = (enabled: boolean, value: string) => ({ ...on(enabled), ...consent(value) });
@@ -31,8 +35,8 @@ const both = (enabled: boolean, value: string) => ({ ...on(enabled), ...consent(
 const USER_AFTER_SETUP = { ...on(false), env: { TYPESAFE_API_KEY: DUMMY_KEY } };
 
 describe("resolveCompactionConsent", () => {
-  const resolve = (user: unknown, project: unknown, local: unknown = null, shell?: string) =>
-    resolveCompactionConsent({ user, project, local }, shell);
+  const resolve = (user: unknown, project: unknown, local: unknown = null) =>
+    resolveCompactionConsent({ user, project, local });
 
   test("absent: no entry at any scope is native", () => {
     expect(resolve(null, null)).toEqual({ kind: "native", offAt: null });
@@ -81,9 +85,41 @@ describe("resolveCompactionConsent", () => {
     expect(resolve(USER_AFTER_SETUP, { ...on(false), ...consent("1") }).kind).toBe("native");
   });
 
-  test("a settings env value overrides the shell, as in a session", () => {
-    expect(resolve(USER_AFTER_SETUP, on(true), null, "1").kind).toBe("consented");
-    expect(resolve(USER_AFTER_SETUP, both(true, "0"), null, "1").kind).toBe("unconsented");
+  test("a stale user-scope 1 is not this project's approval", () => {
+    const staleUser = { ...USER_AFTER_SETUP, ...consent("1") };
+    expect(resolve(staleUser, on(true)).kind).toBe("unconsented");
+    expect(resolve(staleUser, null, on(true)).kind).toBe("unconsented");
+    expect(resolve({ ...on(true), ...consent("1") }, null)).toEqual({
+      kind: "global",
+      consented: false,
+    });
+  });
+
+  test("settings.local.json decides first: a local 0 beats a project 1, a local 1 approves", () => {
+    expect(resolve(USER_AFTER_SETUP, both(true, "1"), consent("0")).kind).toBe("unconsented");
+    expect(resolve(USER_AFTER_SETUP, both(true, "0"), consent("1"))).toEqual({
+      kind: "consented",
+      enabledAt: "project",
+    });
+  });
+
+  test("malformed consent input withholds", () => {
+    const enabledWith = (env: unknown) => ({ ...on(true), env });
+    for (const project of [
+      enabledWith({ CC_TYPESAFE_PROJECT: 1 }),
+      enabledWith({ CC_TYPESAFE_PROJECT: true }),
+      enabledWith(["CC_TYPESAFE_PROJECT=1"]),
+      enabledWith("CC_TYPESAFE_PROJECT=1"),
+      enabledWith(null),
+    ]) {
+      expect(resolve(USER_AFTER_SETUP, project).kind).toBe("unconsented");
+    }
+    // A local file that does not parse could hold a denial: it withholds
+    // rather than letting the project's approval through.
+    expect(resolve(USER_AFTER_SETUP, both(true, "1"), MALFORMED).kind).toBe("unconsented");
+    expect(resolve(USER_AFTER_SETUP, MALFORMED, both(true, "1")).kind).toBe("consented");
+    expect(resolve(USER_AFTER_SETUP, [1, 2], both(true, "1")).kind).toBe("consented");
+    expect(resolve(USER_AFTER_SETUP, both(true, "1"), [1, 2]).kind).toBe("unconsented");
   });
 
   test("global: a user-scope true reports every project, consenting or not", () => {
@@ -154,16 +190,29 @@ async function writeProject(project: string, settings: unknown, file = "settings
   await writeFile(join(project, ".claude", file), JSON.stringify(settings));
 }
 
-/** Merged settings as a session in `project` sees them (local over project
- *  over user), for the fake `$.settings.read()`. */
-async function mergedSettings(m: Machine, project: string): Promise<Record<string, unknown>> {
+/** Settings as a session in `project` sees them, for the fake
+ *  `$.settings.read()`: one source with `{ source }`, which throws for a file
+ *  that does not parse, or the merge (local over project over user). */
+async function sessionSettings(
+  m: Machine,
+  project: string,
+  args?: { source?: "project" | "local" },
+): Promise<Record<string, unknown>> {
   const layers = await readConsentLayers(m.claudeDir, project);
+  if (args?.source) {
+    const layer = layers[args.source];
+    if (layer === MALFORMED) throw new Error(`malformed ${args.source} settings`);
+    return (layer ?? {}) as Record<string, unknown>;
+  }
   const out: { env: Record<string, unknown>; enabledPlugins: Record<string, unknown> } = {
     env: {},
     enabledPlugins: {},
   };
   for (const layer of [layers.user, layers.project, layers.local]) {
-    const l = (layer ?? {}) as { env?: object; enabledPlugins?: object };
+    const l = (layer === MALFORMED ? {} : (layer ?? {})) as {
+      env?: object;
+      enabledPlugins?: object;
+    };
     Object.assign(out.env, l.env ?? {});
     Object.assign(out.enabledPlugins, l.enabledPlugins ?? {});
   }
@@ -196,9 +245,12 @@ afterAll(() => server.stop(true));
 async function runSession(
   m: Machine,
   project: string,
-  opts: { shellKey?: string; turns?: number } = {},
+  opts: { shellKey?: string; shellConsent?: string; turns?: number } = {},
 ) {
-  const env = new Map<string, string | undefined>([["TYPESAFE_API_KEY", opts.shellKey]]);
+  const env = new Map<string, string | undefined>([
+    ["TYPESAFE_API_KEY", opts.shellKey],
+    ["CC_TYPESAFE_PROJECT", opts.shellConsent],
+  ]);
   const logs: string[] = [];
   const outcomes: string[] = [];
   const conversation = [
@@ -206,13 +258,10 @@ async function runSession(
   ];
 
   const thirdPartyLoads = async () => {
-    const state = resolveCompactionConsent(
-      await readConsentLayers(m.claudeDir, project),
-      undefined,
-    );
+    const state = resolveCompactionConsent(await readConsentLayers(m.claudeDir, project));
     return state.kind === "consented" || state.kind === "unconsented" || state.kind === "global";
   };
-  const pluginApiKey = DUMMY_KEY; // stored by setup in the plugin's own option
+  const pluginApiKey = PLUGIN_OPTION_KEY; // stored by setup in the plugin's own option
 
   const $ = {
     env: {
@@ -221,7 +270,9 @@ async function runSession(
         env.set(name, value);
       },
     },
-    settings: { read: async () => mergedSettings(m, project) },
+    settings: {
+      read: async (args?: { source?: "project" | "local" }) => sessionSettings(m, project, args),
+    },
     session: {
       usage: async () => ({ context: { tokens: 200_000, window: 1_000_000 } }),
       compact: async () => {
@@ -316,7 +367,7 @@ describe("session against a local fake transport", () => {
   test("withdrawn consent but plugin left enabled is reported, not silently allowed", async () => {
     await writeProject(m.projectA, on(true));
     const layers = await readConsentLayers(m.claudeDir, m.projectA);
-    const state = resolveCompactionConsent(layers, undefined);
+    const state = resolveCompactionConsent(layers);
     expect(state).toEqual({ kind: "unconsented", enabledAt: "project" });
     expect(describeCompactionConsent(state).warn).toBe(true);
     // The env route is closed even here; the plugin's own option is what the
@@ -357,7 +408,86 @@ describe("session against a local fake transport", () => {
     const withdrawn = await runSession(m, m.projectA, { shellKey: DUMMY_KEY });
     const lines = [...approved.logs, ...withdrawn.logs];
     expect(lines.some((l) => l.includes("withheld"))).toBe(true);
-    for (const line of lines) expect(line).not.toContain(DUMMY_KEY);
+    for (const line of lines) {
+      expect(line).not.toContain(DUMMY_KEY);
+      expect(line).not.toContain(PLUGIN_OPTION_KEY);
+    }
+  });
+
+  // Requests that carry Engine's key (settings env, copied in by
+  // compaction-trigger). A request with PLUGIN_OPTION_KEY is the upstream
+  // plugin using its own stored option, which Engine cannot gate (OSS-412).
+  const viaEngine = (sent: Array<{ auth: string | null }>) =>
+    sent.filter((r) => r.auth === `Bearer ${DUMMY_KEY}`);
+
+  test("stale global: a user-scope 1 approves no project", async () => {
+    const userSettings = join(m.claudeDir, "settings.json");
+    await writeFile(userSettings, JSON.stringify({ ...USER_AFTER_SETUP, ...consent("1") }));
+    try {
+      await writeProject(m.projectA, on(true));
+      await writeProject(m.projectB, {});
+      const a = await runSession(m, m.projectA, { shellKey: DUMMY_KEY });
+      expect(a.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+      const state = resolveCompactionConsent(await readConsentLayers(m.claudeDir, m.projectA));
+      expect(state).toEqual({ kind: "unconsented", enabledAt: "project" });
+      const sent = await requestsDuring(async () => {
+        await a.$.session.compact();
+        expect((await runSession(m, m.projectB, { shellKey: DUMMY_KEY })).outcomes).toEqual([
+          "native",
+        ]);
+      });
+      expect(viaEngine(sent)).toHaveLength(0);
+      // The upstream limit, stated rather than hidden: the enabled plugin
+      // still sends with its own option key. Status warns on this state.
+      expect(sent.map((r) => r.auth)).toEqual([`Bearer ${PLUGIN_OPTION_KEY}`]);
+    } finally {
+      await writeFile(userSettings, JSON.stringify(USER_AFTER_SETUP), { mode: 0o600 });
+    }
+  });
+
+  test("stale shell: an inherited CC_TYPESAFE_PROJECT=1 approves no project", async () => {
+    await writeProject(m.projectA, on(true));
+    const sent = await requestsDuring(async () => {
+      const s = await runSession(m, m.projectA, { shellKey: DUMMY_KEY, shellConsent: "1" });
+      expect(s.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+      expect(s.logs.some((l) => l.includes("withheld"))).toBe(true);
+    });
+    expect(viaEngine(sent)).toHaveLength(0);
+    await writeProject(m.projectA, {});
+    const none = await requestsDuring(() =>
+      runSession(m, m.projectA, { shellKey: DUMMY_KEY, shellConsent: "1" }),
+    );
+    expect(none).toHaveLength(0);
+  });
+
+  test("switching projects with a stale shell 1: only the approving project gets Engine's key", async () => {
+    await writeProject(m.projectA, both(true, "1"));
+    await writeProject(m.projectB, on(true));
+    await writeProject(m.projectB, {}, "settings.local.json");
+    const sent = await requestsDuring(async () => {
+      const a = await runSession(m, m.projectA, { shellConsent: "1" });
+      expect(a.env.get("TYPESAFE_API_KEY")).toBe(DUMMY_KEY);
+      const b = await runSession(m, m.projectB, { shellKey: DUMMY_KEY, shellConsent: "1" });
+      expect(b.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+    });
+    expect(viaEngine(sent)).toHaveLength(1);
+  });
+
+  test("a local settings file that does not parse withholds the project's approval", async () => {
+    await writeProject(m.projectA, both(true, "1"));
+    await writeFile(join(m.projectA, ".claude", "settings.local.json"), "{ not json");
+    try {
+      const layers = await readConsentLayers(m.claudeDir, m.projectA);
+      expect(layers.local).toBe(MALFORMED);
+      expect(resolveCompactionConsent(layers).kind).toBe("unconsented");
+      const sent = await requestsDuring(async () => {
+        const s = await runSession(m, m.projectA, { shellKey: DUMMY_KEY });
+        expect(s.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+      });
+      expect(viaEngine(sent)).toHaveLength(0);
+    } finally {
+      await writeProject(m.projectA, {}, "settings.local.json");
+    }
   });
 });
 
@@ -369,8 +499,7 @@ describe("setup --status (doctor) reports the project's compaction state", () =>
   afterAll(() => cleanup(m.home));
 
   const status = (project: string) =>
-    // "" not undefined: undefined falls back to the real shell's CC_TYPESAFE_PROJECT.
-    gatherStatus(m.home, installPaths(m.claudeDir, m.home), "0.0.0", project, "");
+    gatherStatus(m.home, installPaths(m.claudeDir, m.home), "0.0.0", project);
 
   test("native after setup, without a warning", async () => {
     const data = await status(m.projectA);
