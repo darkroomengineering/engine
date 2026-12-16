@@ -76,7 +76,7 @@ Store a key in the plugin with `printf '{"apiKey":"<key>"}' | claude plugin conf
 
 **Drift scoring outside a project's authorization.** drift-fuse is Engine's plugin, but it still reads `CC_TYPESAFE_PROJECT` from the shell and `~/.claude/settings.json` as well as the project (OSS-413). Keep the variable out of both so drift scoring stays off in projects that have not authorized it.
 
-**Withdrawing.** Set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. Remove `CC_TYPESAFE_PROJECT` from the project's files to stop drift scoring. Then run `/reload-plugins` or start a new session, since a running session keeps the plugins it loaded. Clearing the variable alone does not stop the plugin (OSS-412).
+**Withdrawing.** Set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. To stop drift scoring for yourself, set `"CC_TYPESAFE_PROJECT": "0"` in the project's `.claude/settings.local.json`: a local value decides, and only `"1"` counts. Remove the committed value from `.claude/settings.json` only to withdraw for the whole team. Then run `/reload-plugins` or start a new session, since a running session keeps the plugins it loaded. Clearing the variable alone does not stop the plugin (OSS-412).
 
 ### Verbatim compaction with Jev
 
