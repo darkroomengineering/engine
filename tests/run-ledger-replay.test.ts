@@ -25,6 +25,7 @@ import {
   runEntriesDir,
   runEntryPath,
   summarizeRuns,
+  syncDirectoryChain,
 } from "../src/lib/run-ledger.ts";
 import {
   patchDigest,
@@ -313,6 +314,31 @@ describe("replay of attempt events", () => {
       }
     },
   );
+
+  test("a directory that refuses to open, the log's own included, is skipped", async () => {
+    const dir = join(await realpath(await makeTempDir("replay-denied-")), "ledger");
+    await mkdir(dir);
+    const chain = await ledgerSyncChain(dir);
+    const synced: string[] = [];
+    const denied = new Set([chain[0], chain[1]]);
+    await syncDirectoryChain(dir, async (path) => {
+      if (denied.has(path)) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${path}'`), {
+          code: "EACCES",
+        });
+      }
+      return { sync: async () => void synced.push(path), close: async () => {} };
+    });
+    expect(synced).toEqual(chain.slice(2));
+  });
+
+  test("any other directory open failure still fails the write", async () => {
+    const dir = await makeTempDir("replay-open-fails-");
+    const failing = async (): Promise<never> => {
+      throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    };
+    await expect(syncDirectoryChain(dir, failing)).rejects.toThrow("EIO");
+  });
 
   test.skipIf(process.platform === "win32")(
     "a symlinked ledger directory syncs its physical parents",

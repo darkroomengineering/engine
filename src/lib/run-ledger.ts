@@ -481,15 +481,16 @@ async function appendDurable(path: string, text: string): Promise<void> {
   } finally {
     await handle.close();
   }
-  await syncDirectoryChain(dirname(path));
+  if (process.platform !== "win32") await syncDirectoryChain(dirname(path));
 }
 
 /** Directory fsync codes from filesystems that cannot sync a directory; there
  *  is nothing further to flush on them. */
 const DIR_SYNC_UNSUPPORTED = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
 
-/** Open codes for a parent the user may enter but not read. Such a parent
- *  cannot be flushed, and the event is already committed, so the write goes on. */
+/** Open codes for a directory the user may enter but not read. Such a
+ *  directory cannot be flushed, and the event is already committed, so the
+ *  write goes on without that flush. */
 const DIR_OPEN_DENIED = new Set(["EACCES", "EPERM"]);
 
 function errorCode(error: unknown): string | undefined {
@@ -510,24 +511,32 @@ export async function ledgerSyncChain(logDir: string): Promise<string[]> {
   }
 }
 
-/** Flush a directory and every physical ancestor (POSIX only). Every append
- *  does this, not only the one that created the log: directories the first
- *  write created need their entries flushed in their parents, and a sync that
- *  failed before is retried instead of skipped. The log's own directory must
- *  open; a parent that refuses to open is skipped. */
-async function syncDirectoryChain(start: string): Promise<void> {
-  if (process.platform === "win32") return;
-  const [own, ...parents] = await ledgerSyncChain(start);
-  if (own) await syncDirectory(own, false);
-  for (const parent of parents) await syncDirectory(parent, true);
+/** Opens a directory for fsync; a parameter so tests can simulate denial. */
+export type OpenDirectory = (path: string) => Promise<{
+  sync(): Promise<void>;
+  close(): Promise<void>;
+}>;
+
+const openForSync: OpenDirectory = (path) => open(path, "r");
+
+/** Flush the log's directory and every physical ancestor (POSIX callers only).
+ *  Every append does this, not only the one that created the log: directories
+ *  the first write created need their entries flushed in their parents, and a
+ *  sync that failed before is retried instead of skipped. A directory that
+ *  refuses to open, the log's own included, is skipped. */
+export async function syncDirectoryChain(
+  start: string,
+  openDirectory: OpenDirectory = openForSync,
+): Promise<void> {
+  for (const dir of await ledgerSyncChain(start)) await syncDirectory(dir, openDirectory);
 }
 
-async function syncDirectory(path: string, isParent: boolean): Promise<void> {
-  let dir: Awaited<ReturnType<typeof open>>;
+async function syncDirectory(path: string, openDirectory: OpenDirectory): Promise<void> {
+  let dir: Awaited<ReturnType<OpenDirectory>>;
   try {
-    dir = await open(path, "r");
+    dir = await openDirectory(path);
   } catch (error) {
-    if (isParent && DIR_OPEN_DENIED.has(errorCode(error) ?? "")) return;
+    if (DIR_OPEN_DENIED.has(errorCode(error) ?? "")) return;
     throw error;
   }
   try {
