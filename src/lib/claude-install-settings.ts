@@ -407,7 +407,9 @@ export const FAST_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${FAST_JE
 /** The one opt-in setup describes, matching what setup --status reports as consented. */
 export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step. Exceptions setup --status flags: a project that enables the plugin without that variable still sends (OSS-412), and drift scoring also reads the variable from the shell and ~/.claude/settings.json (OSS-413)`;
 
-const LATER_KEY_COMMAND = `printf '{"apiKey":"<key>"}' | claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin`;
+/** How to store a key later without typing it: the credential manager writes
+ *  the JSON to stdin, so the key never lands in shell history or argv. */
+const LATER_KEY_COMMAND = `claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin, with your credential manager piping {"apiKey": <your key>} on stdin (never type the key into the command, where shell history and argv keep it)`;
 
 /** Replace every occurrence of a secret in text with a redaction marker, so
  *  warnings and dry-run lines can never leak it. */

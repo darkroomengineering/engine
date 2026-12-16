@@ -70,7 +70,7 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
    }
    ```
 
-Store a key in the plugin with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`.
+Store a key in the plugin with `claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`, which reads `{"apiKey": "<your key>"}` as JSON on stdin. Have your existing credential manager write that JSON into the command's stdin. Never type the key into the command line itself: shell history keeps it, and other users can read process arguments.
 
 **What the upstream plugin does regardless.** The plugin does not read `CC_TYPESAFE_PROJECT`. Wherever Claude Code enables it, it sends that project's conversations on each compaction with any key it holds. A project with the plugin enabled but no consent variable is not a supported setup: `setup --status` and the SessionStart banner flag it as unconsented, and the plugin still sends there (OSS-412). Engine's only control in that state is compaction-trigger stripping `TYPESAFE_API_KEY` from the compactions it requests; a manual `/compact`, Claude Code's own auto-compaction and the plugin's stored `apiKey` are not covered.
 
