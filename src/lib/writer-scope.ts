@@ -1586,6 +1586,100 @@ export async function releaseWriterScope(options: {
 }
 
 /**
+ * Hold the scope-store lock across ownership verification, an external release action
+ * (such as releasing a supervised process lease), and removal of the verified scope claim.
+ * Prevents a concurrent reassignment from invalidating the token before the external action runs.
+ */
+export async function releaseWriterScopeWithAction<T>(
+  options: {
+    readonly repoRoot: string;
+    readonly storePath?: string;
+    readonly owner: string;
+    readonly claimToken: string;
+    readonly allowMissing?: boolean;
+    readonly nowMs?: number;
+  },
+  action: () => Promise<T>,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly released?: ScopeClaim;
+      readonly value: T;
+      readonly storePath: string;
+    }
+  | Extract<ReleaseScopeResult, { ok: false }>
+> {
+  const owner = validateOwner(options.owner);
+  if (!owner || !options.claimToken.trim()) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "owner and claimToken are required to release a scope claim",
+    };
+  }
+
+  const ctx = await resolveRepoContext(options.repoRoot);
+  const storePath = await resolveStorePath(ctx, options.storePath);
+  if (!storePath) {
+    return {
+      ok: false,
+      code: "STORE_UNAVAILABLE",
+      message: "cannot resolve scope store outside a git repository without --scopes <path>",
+    };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  return withStateLock(
+    basename(storePath),
+    async () => {
+      const store = await loadScopeStoreUnlocked(storePath, ctx.repoId);
+      const exact = store.claims.find((claim) => claim.claimToken === options.claimToken);
+      const activeClaims = store.claims.filter((claim) => isClaimActive(claim, nowMs));
+
+      if (!exact) {
+        if (options.allowMissing) {
+          const value = await action();
+          return { ok: true, value, storePath } as const;
+        }
+        const activeReplacement =
+          activeClaims.find(
+            (claim) =>
+              claim.repoId === ctx.repoId && claim.role === "writer" && claim.owner !== owner,
+          ) ?? activeClaims.find((claim) => claim.repoId === ctx.repoId && claim.role === "writer");
+        if (activeReplacement) {
+          return {
+            ok: false,
+            code: "OWNERSHIP_CHANGED",
+            currentOwner: activeReplacement.owner,
+            message: `refused stale release for "${owner}": active claim is held by "${activeReplacement.owner}" under a newer token`,
+          } as const;
+        }
+        return {
+          ok: false,
+          code: "CLAIM_NOT_FOUND",
+          message: `refused release for "${owner}": no active claim matches the provided token`,
+        } as const;
+      }
+
+      if (exact.owner !== owner) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_MISMATCH",
+          currentOwner: exact.owner,
+          message: `refused release by "${owner}": claim is owned by "${exact.owner}"`,
+        } as const;
+      }
+
+      const value = await action();
+      const remaining = activeClaims.filter((claim) => claim.claimToken !== options.claimToken);
+      await atomicWriteJson(storePath, { ...store, claims: remaining });
+      return { ok: true, released: exact, value, storePath } as const;
+    },
+    dirname(storePath),
+  );
+}
+
+/**
  * Explicitly reassign an existing claim (or overlapping active claims) to a new owner.
  * Mints a new claimToken and incremented fencingToken so the prior owner's token is fenced off.
  * Strictly leaves all uncommitted work in every worktree untouched.
