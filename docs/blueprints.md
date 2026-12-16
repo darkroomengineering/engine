@@ -80,7 +80,15 @@ Each blueprint run is persisted as a validated JSON state file (default `.engine
 
 ### Structural invariants
 
-The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the path is taken. Writers share a SQLite lock beside the state file during the final comparison and save. Checks run outside that lock. If a reviewer or another command changes the run in the meantime, the stale command exits with code `1` and `STATE_CONFLICT`, leaving the latest decision and history intact. Inspect `status` before retrying because a check may already have produced external effects.
+The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the path is taken. Writers share a SQLite lock beside the state file during each comparison and save. If a reviewer or another command changes the run in the meantime, the stale command exits with code `1` and `STATE_CONFLICT`, leaving the latest decision and history intact.
+
+`run-checks` takes that lock twice and releases it while the checks run, so approvals and rejections stay available:
+
+1. **Claim.** Before launching anything it saves a `claim` on the stage's `running` attempt: a fresh `id`, the owner's `pid` and `host`, the `--repo` Git `revision` (or `null`), and `claimedAt`. Once a check starts, its `checkPid` joins the claim. Checks see the attempt as `ENGINE_RUN_ATTEMPT_ID=<stage>:<attempt>:<claim id>`.
+2. **Contenders.** A second `run-checks` on a claimed stage executes nothing. It exits `1` with `STAGE_CLAIMED` while the owner or its check process is alive, or when they run on another host, and with `ATTEMPT_ABANDONED` once both have exited. Activity is those processes, never elapsed time, so a slow check is not reclaimed.
+3. **Settle.** Results count only for the current claim, and they are applied to the latest state, so independent check stages can run at once and both results persist. If anything other than another non-approval stage's attempt changed (an approval or rejection, or a run that became blocked), the command reports `STATE_CONFLICT` and releases the claim so a person can rerun the stage. If the claim was reconciled meanwhile, it reports `STALE_CLAIM`. Neither records the results.
+
+An abandoned attempt may have produced its effect. Inspect it, then record the outcome with `fail --error <what you found>`. That consumes the attempt, so the retry cap still bounds reruns. `complete` and `fail` refuse a claimed attempt whose runner or check is still alive. A claim from another host cannot be checked, so `run-checks` never reruns it, but a person who has confirmed that host can no longer act may reconcile it with `fail`. On every OS the check waits until its pid is saved on the claim before running, so a runner that dies first, or fails to save the pid, leaves nothing running. On Windows a small Bun process holds the check, then runs the same `cmd /c` command and enforces its time limit; its pid is the one saved. It ignores the project's env file and `bunfig.toml`, so no project code runs before the check is released. At its time limit a check is stopped together with the processes it started, including the command a shell forked. A process that has already detached from the check, for example by daemonizing, can keep running.
 
 1. **Preconditions:** a stage cannot start until every stage in its resolved `needs` is satisfied (`completed` for work/check stages, `approved` for `approve` stages).
 2. **Hard verification gates:** a stage with `checks` cannot be marked `completed` unless every declared check ID has a passing result (`exitCode === 0`, `timedOut === false`).
@@ -90,6 +98,7 @@ The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the pa
    - `skip`, `complete`, and automated bypass flags (`--skip-approval`, `--skip-gate`, `--auto-approve`, `--bypass`, `--force`, `--yes`, `-y`) are unconditionally refused.
    - Recording an approval requires `--decision approved|rejected`, a non-empty human `--approver` (automated identifiers such as `auto`, `bot`, `agent`, `ci`, `system` are rejected, and `approvers` allow-lists are enforced when declared), the matching `--token`, and `--reason` when `requireReason: true`.
 5. **Blueprint drift protection:** the run state records a SHA-256 hash of the blueprint. Editing the blueprint mid-run fails subsequent evaluations with `BLUEPRINT_DRIFT`.
+6. **Revision-bound `requiredOutputs` evidence:** `requiredOutputs` accepts legacy descriptive strings (non-gating) and structured `proof_receipt` entries (`{ id, kind: "proof_receipt", gate, artifactKind?, path?, maxAgeSeconds?, description? }`). Before completing a stage with structured entries, Engine binds each proof receipt to the active `(runId, stageId, attempt, revision)` (and optional `claimId`), checks expiry, verifies every referenced artifact stays inside the authorized project root with a matching SHA-256 content digest, and stores a canonical `StageEvidenceManifest` with a `replayDigest`. Missing, changed, expired, inaccessible, out-of-project, or wrong-revision/wrong-attempt evidence fails completion with specific `unmetRequirements`. A successful shell exit on another revision never satisfies completion. Use `bun run blueprints replay --state <path> [--verify-disk]` to re-verify recorded manifests deterministically without rerunning external commands.
 
 ## CLI workflow
 
@@ -106,7 +115,8 @@ bun run blueprints start --state .engine/runs/feat-123.json --stage plan
 bun run blueprints complete --state .engine/runs/feat-123.json --stage plan --note "Plan approved"
 bun run blueprints start --state .engine/runs/feat-123.json --stage implement
 bun run blueprints complete --state .engine/runs/feat-123.json --stage implement
-bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify
+bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify --evidence .engine/evidence/verify.json
+bun run blueprints replay --state .engine/runs/feat-123.json --stage verify --verify-disk
 
 # 4. Enter a mandatory human approval gate (exits 2 and prints approval token)
 bun run blueprints start --state .engine/runs/feat-123.json --stage approve-pr

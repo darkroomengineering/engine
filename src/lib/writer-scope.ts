@@ -60,6 +60,8 @@ export const ScopeClaimSchema = z.discriminatedUnion("role", [
     role: z.literal("writer"),
     scope: WriterScopeClaimSpecSchema,
     stageId: NonEmptyLine.optional(),
+    runId: NonEmptyLine.optional(),
+    attemptClaimId: NonEmptyLine.optional(),
     baseCommit: NonEmptyLine.optional(),
     worktreePath: NonEmptyLine,
     claimedAt: NonEmptyLine,
@@ -75,6 +77,8 @@ export const ScopeClaimSchema = z.discriminatedUnion("role", [
     role: z.literal("read-only"),
     paths: z.array(NonEmptyLine).min(1).optional(),
     stageId: NonEmptyLine.optional(),
+    runId: NonEmptyLine.optional(),
+    attemptClaimId: NonEmptyLine.optional(),
     baseCommit: NonEmptyLine.optional(),
     worktreePath: NonEmptyLine,
     claimedAt: NonEmptyLine,
@@ -878,6 +882,8 @@ export async function claimWriterScope(options: {
   readonly role?: BlueprintStageRole;
   readonly paths?: readonly string[];
   readonly stageId?: string;
+  readonly runId?: string;
+  readonly attemptClaimId?: string;
   readonly worktreeDir?: string;
   readonly ttlMs?: number;
   readonly nowMs?: number;
@@ -892,6 +898,23 @@ export async function claimWriterScope(options: {
       ok: false,
       code: "INVALID_INPUT",
       message: "stageId must be a single non-empty line",
+    };
+  }
+  const runId = options.runId !== undefined ? validateOwner(options.runId) : undefined;
+  if (options.runId !== undefined && !runId) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "runId must be a single non-empty line",
+    };
+  }
+  const attemptClaimId =
+    options.attemptClaimId !== undefined ? validateOwner(options.attemptClaimId) : undefined;
+  if (options.attemptClaimId !== undefined && !attemptClaimId) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "attemptClaimId must be a single non-empty line",
     };
   }
   const roleParsed = BlueprintStageRole.safeParse(options.role ?? "writer");
@@ -977,6 +1000,8 @@ export async function claimWriterScope(options: {
         repoId: ctx.repoId,
         owner,
         ...(stageId ? { stageId } : {}),
+        ...(runId ? { runId } : {}),
+        ...(attemptClaimId ? { attemptClaimId } : {}),
         ...(baseCommit ? { baseCommit } : {}),
         worktreePath: ctx.worktreeRoot,
         claimedAt: isoNow,
@@ -1207,6 +1232,8 @@ export async function reassignWriterScope(options: {
   readonly paths?: readonly string[];
   readonly claimId?: string;
   readonly stageId?: string;
+  readonly runId?: string;
+  readonly attemptClaimId?: string;
   readonly worktreeDir?: string;
   readonly ttlMs?: number;
   readonly nowMs?: number;
@@ -1226,6 +1253,25 @@ export async function reassignWriterScope(options: {
       ok: false,
       code: "INVALID_INPUT",
       message: "stageId must be a single non-empty line",
+      preservedUncommittedWork: true,
+    };
+  }
+  const runId = options.runId !== undefined ? validateOwner(options.runId) : undefined;
+  if (options.runId !== undefined && !runId) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "runId must be a single non-empty line",
+      preservedUncommittedWork: true,
+    };
+  }
+  const attemptClaimId =
+    options.attemptClaimId !== undefined ? validateOwner(options.attemptClaimId) : undefined;
+  if (options.attemptClaimId !== undefined && !attemptClaimId) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "attemptClaimId must be a single non-empty line",
       preservedUncommittedWork: true,
     };
   }
@@ -1382,6 +1428,8 @@ export async function reassignWriterScope(options: {
         repoId: ctx.repoId,
         owner,
         ...(stageId ? { stageId } : {}),
+        ...(runId ? { runId } : {}),
+        ...(attemptClaimId ? { attemptClaimId } : {}),
         ...(baseCommit ? { baseCommit } : {}),
         worktreePath: ctx.worktreeRoot,
         claimedAt: isoNow,
@@ -1586,6 +1634,11 @@ export async function reconcileScopeEdits(options: {
   readonly storePath?: string;
   readonly owner?: string;
   readonly claimToken?: string;
+  readonly expectedRunId?: string;
+  readonly expectedStageId?: string;
+  readonly expectedAttemptClaimId?: string;
+  readonly expectedStageRole?: BlueprintStageRole;
+  readonly expectedStagePaths?: readonly string[];
   readonly role?: BlueprintStageRole;
   readonly paths?: readonly string[];
   readonly baseRef?: string;
@@ -1722,7 +1775,32 @@ export async function reconcileScopeEdits(options: {
 
     if (!matchingClaim) {
       const conflicts = findConflictingActiveOwners(editedPaths, activeWriters, ctx.ignoreCase);
-      const currentOwner = conflicts[0]?.owner ?? activeWriters[0]?.owner;
+      let stagePathOwner: string | undefined;
+      if (options.expectedStagePaths && options.expectedStagePaths.length > 0) {
+        const normStage = normalizeRepoPaths(options.expectedStagePaths, ctx);
+        if (normStage.ok) {
+          stagePathOwner = findConflictingActiveOwners(
+            normStage.paths,
+            activeWriters,
+            ctx.ignoreCase,
+          )[0]?.owner;
+        }
+      }
+      const stageIdOwner =
+        options.expectedStageId !== undefined
+          ? activeWriters.find((claim) => claim.stageId === options.expectedStageId)?.owner
+          : undefined;
+      const worktreeOwner = activeWriters.find(
+        (claim) =>
+          foldCase(realpathExistingPrefix(claim.worktreePath), ctx.ignoreCase) ===
+          foldCase(ctx.worktreeRoot, ctx.ignoreCase),
+      )?.owner;
+      const currentOwner =
+        conflicts[0]?.owner ??
+        stageIdOwner ??
+        stagePathOwner ??
+        worktreeOwner ??
+        activeWriters[0]?.owner;
       return {
         ok: false,
         code: currentOwner ? "OWNERSHIP_CHANGED" : "CLAIM_NOT_FOUND",
@@ -1745,6 +1823,36 @@ export async function reconcileScopeEdits(options: {
         code: "OWNERSHIP_CHANGED",
         currentOwner: matchingClaim.owner,
         message: `claim is owned by "${matchingClaim.owner}", not "${options.owner}". Uncommitted work was preserved.`,
+        assignedPaths:
+          matchingClaim.role === "writer" && matchingClaim.scope.kind === "declared"
+            ? matchingClaim.scope.paths
+            : matchingClaim.role === "read-only"
+              ? (matchingClaim.paths ?? [])
+              : [],
+        editedPaths,
+        inScope: [],
+        outOfScope: editedPaths,
+        conflictingOwners: findConflictingActiveOwners(editedPaths, activeWriters, ctx.ignoreCase),
+        preservedUncommittedWork: true,
+        claim: matchingClaim,
+      };
+    }
+
+    if (
+      (options.expectedRunId !== undefined &&
+        matchingClaim.runId !== undefined &&
+        matchingClaim.runId !== options.expectedRunId) ||
+      (options.expectedStageId !== undefined &&
+        matchingClaim.stageId !== undefined &&
+        matchingClaim.stageId !== options.expectedStageId) ||
+      (options.expectedAttemptClaimId !== undefined &&
+        matchingClaim.attemptClaimId !== undefined &&
+        matchingClaim.attemptClaimId !== options.expectedAttemptClaimId)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: `scope claim ${matchingClaim.id} does not match expected run/stage/attempt identity. Uncommitted work was preserved.`,
         assignedPaths:
           matchingClaim.role === "writer" && matchingClaim.scope.kind === "declared"
             ? matchingClaim.scope.paths
@@ -1785,7 +1893,54 @@ export async function reconcileScopeEdits(options: {
       };
     }
 
-    return evaluateEditsAgainstScope({
+    if (
+      options.expectedStageRole !== undefined &&
+      matchingClaim.role !== options.expectedStageRole
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: `scope claim role "${matchingClaim.role}" does not match stage role "${options.expectedStageRole}". Uncommitted work was preserved.`,
+        assignedPaths:
+          matchingClaim.role === "writer" && matchingClaim.scope.kind === "declared"
+            ? matchingClaim.scope.paths
+            : matchingClaim.role === "read-only"
+              ? (matchingClaim.paths ?? [])
+              : [],
+        editedPaths,
+        inScope: [],
+        outOfScope: editedPaths,
+        conflictingOwners: findConflictingActiveOwners(editedPaths, activeWriters, ctx.ignoreCase),
+        preservedUncommittedWork: true,
+        claim: matchingClaim,
+      };
+    }
+
+    let stageDeclaredPaths: readonly string[] | undefined;
+    if (options.expectedStagePaths && options.expectedStagePaths.length > 0) {
+      const normStage = normalizeRepoPaths(options.expectedStagePaths, ctx);
+      if (!normStage.ok) {
+        return {
+          ok: false,
+          code: normStage.code,
+          message: normStage.message,
+          assignedPaths: [],
+          editedPaths,
+          inScope: [],
+          outOfScope: editedPaths,
+          conflictingOwners: findConflictingActiveOwners(
+            editedPaths,
+            activeWriters,
+            ctx.ignoreCase,
+          ),
+          preservedUncommittedWork: true,
+          claim: matchingClaim,
+        };
+      }
+      stageDeclaredPaths = normStage.paths;
+    }
+
+    const baseVerdict = evaluateEditsAgainstScope({
       role: matchingClaim.role,
       assignedPaths:
         matchingClaim.role === "writer"
@@ -1799,6 +1954,27 @@ export async function reconcileScopeEdits(options: {
       excludeClaimToken: matchingClaim.claimToken,
       claim: matchingClaim,
     });
+    if (!baseVerdict.ok) return baseVerdict;
+    if (stageDeclaredPaths && matchingClaim.role === "writer" && editedPaths.length > 0) {
+      const outsideStage = editedPaths.filter(
+        (editedPath) => !isPathCovered(editedPath, stageDeclaredPaths, ctx.ignoreCase),
+      );
+      if (outsideStage.length > 0) {
+        return {
+          ok: false,
+          code: "SCOPE_DISAGREEMENT",
+          message: `edits outside stage declared paths (${stageDeclaredPaths.join(", ")}): ${outsideStage.join(", ")}. Uncommitted work was preserved.`,
+          assignedPaths: stageDeclaredPaths,
+          editedPaths,
+          inScope: editedPaths.filter((p) => !outsideStage.includes(p)),
+          outOfScope: outsideStage,
+          conflictingOwners: [],
+          preservedUncommittedWork: true,
+          claim: matchingClaim,
+        };
+      }
+    }
+    return baseVerdict;
   }
 
   // Mode 2: Direct standalone reconciliation against explicit role + paths.

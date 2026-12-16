@@ -8,8 +8,9 @@
 //   bun run blueprints status --blueprint <name|path> --state <path> [--repo <dir>] [--json]
 //   bun run blueprints mission --state <path> --slots <0..100> [--repo <dir>] [--json]
 //   bun run blueprints start --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
-//   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
-//   bun run blueprints complete --blueprint <name|path> --state <path> --stage <id> [--note <text>] [--repo <dir>] [--json]
+//   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
+//   bun run blueprints complete --blueprint <name|path> --state <path> --stage <id> [--note <text>] [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
+//   bun run blueprints replay --blueprint <name|path> --state <path> [--stage <id>] [--verify-disk] [--revision <sha>] [--repo <dir>] [--json]
 //   bun run blueprints fail --blueprint <name|path> --state <path> --stage <id> --error <text> [--repo <dir>] [--json]
 //   bun run blueprints approve --blueprint <name|path> --state <path> --stage <id> --decision <approved|rejected> --approver <name> --token <token> [--reason <text>] [--repo <dir>] [--json]
 //
@@ -19,14 +20,27 @@
 //   1 — validation error, check failure, blocked run, or refused transition/bypass
 
 import { lstat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  type AttemptRunResult,
+  ownerActivity,
+  runClaimedStageChecks,
+  withRunStateLock,
+} from "../lib/blueprint-attempts.ts";
+import {
+  getCheckableRequiredOutputs,
+  loadEvidenceReceipts,
+  replayBlueprintRunEvidence,
+  resolveGitHead,
+  verifyStageEvidence,
+} from "../lib/blueprint-evidence.ts";
+import {
   assertNoBypassFlags,
+  computeBlueprintHash,
   createBlueprintRun,
   discoverBlueprints,
   evaluateBlueprintRun,
-  executeStageChecks,
   loadBlueprintDocument,
   loadRunState,
   saveRunState,
@@ -34,9 +48,9 @@ import {
   type TransitionResult,
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
-import { withStateLock } from "../lib/hook-runtime.ts";
 import {
   claimWriterScope,
+  effectiveStageRole,
   inspectScopeStore,
   reassignWriterScope,
   reconcileScopeEdits,
@@ -49,11 +63,13 @@ import {
   type BlueprintRunState,
   BlueprintSkill,
   BlueprintStageRole,
+  type StageEvidenceManifest,
 } from "../schemas/blueprint.ts";
 
 interface ParsedFlags {
   readonly flags: ReadonlyMap<string, string>;
   readonly multiFlags: ReadonlyMap<string, readonly string[]>;
+  readonly evidencePaths: readonly string[];
   readonly booleans: ReadonlySet<string>;
   readonly positionals: readonly string[];
 }
@@ -77,13 +93,17 @@ const VALUE_FLAGS = new Set([
   "--role",
   "--ttl-ms",
   "--claim-id",
+  "--attempt-claim",
+  "--scope-token",
   "--base",
   "--worktree",
+  "--evidence",
+  "--revision",
 ]);
 
 const MULTI_VALUE_FLAGS = new Set(["--path"]);
 
-const BOOLEAN_FLAGS = new Set(["--json", "--help", "-h"]);
+const BOOLEAN_FLAGS = new Set(["--json", "--verify-disk", "--help", "-h"]);
 
 function parseArgs(
   argv: readonly string[],
@@ -93,6 +113,7 @@ function parseArgs(
 
   const flags = new Map<string, string>();
   const multiFlags = new Map<string, string[]>();
+  const evidencePaths: string[] = [];
   const booleans = new Set<string>();
   const positionals: string[] = [];
 
@@ -119,7 +140,11 @@ function parseArgs(
       if (value === undefined || value.startsWith("--")) {
         return { ok: false, error: `flag "${arg}" requires a value` };
       }
-      flags.set(arg, value);
+      if (arg === "--evidence") {
+        evidencePaths.push(value);
+      } else {
+        flags.set(arg, value);
+      }
       i++;
       continue;
     }
@@ -129,7 +154,7 @@ function parseArgs(
     positionals.push(arg);
   }
 
-  return { ok: true, parsed: { flags, multiFlags, booleans, positionals } };
+  return { ok: true, parsed: { flags, multiFlags, evidencePaths, booleans, positionals } };
 }
 
 function usage(): string {
@@ -145,7 +170,8 @@ function usage(): string {
     "  scope       Manage writer/read-only scope leases (claim|renew|release|reassign|status|reconcile)",
     "  start       Start a ready stage or enter a mandatory human approval gate",
     "  run-checks  Execute required check commands for a stage and record pass/fail",
-    "  complete    Complete a running check-free stage",
+    "  complete    Complete a running check-free stage (verifying checkable requiredOutputs)",
+    "  replay      Deterministically replay recorded stage evidence without running checks",
     "  fail        Record a stage failure and consume one retry attempt",
     "  approve     Record an explicit human decision (approved|rejected) with its approval token",
   ].join("\n");
@@ -205,8 +231,10 @@ function summarizeRun(blueprint: Blueprint, state: BlueprintRunState): string[] 
     const st = state.stages[stage.id];
     const status = st?.status ?? "missing";
     let extra = "";
-    if (st?.status === "running") extra = ` (attempt ${st.attempt})`;
-    else if (st?.status === "retry_waiting")
+    if (st?.status === "running") {
+      const owner = st.claim ? `, pid ${st.claim.owner.pid} on ${st.claim.owner.host}` : "";
+      extra = ` (attempt ${st.attempt}${owner})`;
+    } else if (st?.status === "retry_waiting")
       extra = ` (attempt ${st.attempts}/${st.maxAttempts}: ${st.error})`;
     else if (st?.status === "exhausted")
       extra = ` (exhausted ${st.attempts}/${st.maxAttempts}: ${st.error})`;
@@ -243,6 +271,28 @@ async function resolveSelectedBlueprint(
   return { ok: true, blueprint: loaded.blueprint, path: loaded.path };
 }
 
+function heldAttemptError(
+  stageId: string,
+  held: Extract<AttemptRunResult, { kind: "held" }>,
+): { code: string; message: string } {
+  const { owner, claimedAt } = held.claim;
+  const who = `pid ${owner.pid} on ${owner.host}`;
+  if (held.activity === "gone") {
+    return {
+      code: "ATTEMPT_ABANDONED",
+      message: `Attempt ${held.attempt} of "${stageId}" was claimed by ${who} at ${claimedAt}, and that process has exited. Its checks may have run partly or fully, so nothing was executed. Inspect their effects, then record the outcome with "fail --stage ${stageId} --error <what you found>"; that consumes the attempt and allows a bounded retry.`,
+    };
+  }
+  const reach =
+    held.activity === "alive"
+      ? "still running"
+      : `on another host, so it cannot be checked. Once that host can no longer act, record the outcome with "fail --stage ${stageId} --error <what you found>"`;
+  return {
+    code: "STAGE_CLAIMED",
+    message: `Attempt ${held.attempt} of "${stageId}" is owned by ${who} (claimed ${claimedAt}), which is ${reach}. Nothing was executed.`,
+  };
+}
+
 // Checks can take minutes. Lock only the comparison and write so a reviewer can
 // still record a decision while the checks run.
 async function persistTransition(
@@ -252,34 +302,30 @@ async function persistTransition(
   jsonMode: boolean,
 ): Promise<boolean> {
   try {
-    return await withStateLock(
-      basename(path),
-      async () => {
-        if (expected === null) {
-          const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== "ENOENT") throw error;
-            return null;
-          });
-          if (existing) {
-            const message = "Run state already exists. Resume it or choose a new state path.";
-            printError(jsonMode, { ok: false, code: "STATE_EXISTS", message }, message);
-            return false;
-          }
-        } else {
-          const current = await loadRunState(path);
-          if (!current.ok) throw new Error(current.errors.join("\n"));
-          if (!isDeepStrictEqual(current.state, expected)) {
-            const message =
-              "Run state changed. Review the latest status before retrying this command.";
-            printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
-            return false;
-          }
+    return await withRunStateLock(path, async () => {
+      if (expected === null) {
+        const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+        if (existing) {
+          const message = "Run state already exists. Resume it or choose a new state path.";
+          printError(jsonMode, { ok: false, code: "STATE_EXISTS", message }, message);
+          return false;
         }
-        await saveRunState(path, next);
-        return true;
-      },
-      dirname(path),
-    );
+      } else {
+        const current = await loadRunState(path);
+        if (!current.ok) throw new Error(current.errors.join("\n"));
+        if (!isDeepStrictEqual(current.state, expected)) {
+          const message =
+            "Run state changed. Review the latest status before retrying this command.";
+          printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
+          return false;
+        }
+      }
+      await saveRunState(path, next);
+      return true;
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
@@ -305,7 +351,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
     console.error(`blueprints: ${parsedArgs.error}`);
     return 1;
   }
-  const { flags, multiFlags, booleans, positionals } = parsedArgs.parsed;
+  const { flags, multiFlags, evidencePaths, booleans, positionals } = parsedArgs.parsed;
   const jsonMode = booleans.has("--json");
 
   if (booleans.has("--help") || booleans.has("-h")) {
@@ -619,6 +665,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           role: role.value,
           paths: declaredPaths,
           stageId: flags.get("--stage"),
+          runId: flags.get("--run"),
+          attemptClaimId: flags.get("--attempt-claim"),
           ttlMs: ttl.value,
         });
         if (!result.ok) {
@@ -715,6 +763,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           paths: declaredPaths,
           claimId: flags.get("--claim-id"),
           stageId: flags.get("--stage"),
+          runId: flags.get("--run"),
+          attemptClaimId: flags.get("--attempt-claim"),
           ttlMs: ttl.value,
         });
         if (!result.ok) {
@@ -740,6 +790,9 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           storePath,
           owner: flags.get("--owner"),
           claimToken: flags.get("--token"),
+          expectedRunId: flags.get("--run"),
+          expectedStageId: flags.get("--stage"),
+          expectedAttemptClaimId: flags.get("--attempt-claim"),
           role: role.value,
           paths: declaredPaths,
           baseRef: flags.get("--base"),
@@ -758,6 +811,68 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         'unknown scope action (expected "claim", "renew", "release", "reassign", "status", or "reconcile")';
       printError(jsonMode, { ok: false, error }, error);
       return 1;
+    }
+
+    case "replay": {
+      const stateArg = flags.get("--state");
+      if (!stateArg) {
+        printError(
+          jsonMode,
+          { ok: false, error: "missing --state <path>" },
+          "missing --state <path>",
+        );
+        return 1;
+      }
+      const loadedState = await loadRunState(resolve(repoRoot, stateArg));
+      if (!loadedState.ok) {
+        printError(
+          jsonMode,
+          { ok: false, errors: loadedState.errors },
+          loadedState.errors.join("\n"),
+        );
+        return 1;
+      }
+      const selected = await resolveSelectedBlueprint(
+        repoRoot,
+        flags,
+        loadedState.state.blueprintPath ?? loadedState.state.blueprintName,
+      );
+      if (!selected.ok) {
+        printError(jsonMode, { ok: false, errors: selected.errors }, selected.errors.join("\n"));
+        return 1;
+      }
+
+      const report = await replayBlueprintRunEvidence(selected.blueprint, loadedState.state, {
+        blueprintHash: computeBlueprintHash(selected.blueprint),
+        stageId: flags.get("--stage"),
+        verifyDisk: booleans.has("--verify-disk"),
+        projectRoot: repoRoot,
+        currentRevision: flags.get("--revision"),
+      });
+
+      if (!report.ok) {
+        const detail =
+          report.error ??
+          report.stages
+            .filter((s) => !s.ok)
+            .map(
+              (s) =>
+                `${s.stageId}: ${s.unmetRequirements.map((u) => `${u.requirementId} [${u.code}] ${u.detail}`).join("; ")}`,
+            )
+            .join("\n");
+        printError(jsonMode, report, `replay failed:\n${detail}`);
+        return 1;
+      }
+
+      const lines = [
+        `Replay OK: ${report.blueprintName} (run ${report.runId})`,
+        ...report.stages.map(
+          (s) =>
+            `  - ${s.stageId}: ${s.verdict}${s.replayDigest ? ` (digest ${s.replayDigest.slice(0, 12)})` : ""}`,
+        ),
+      ];
+      printOutput(jsonMode, report, lines);
+      return 0;
     }
 
     case "start":
@@ -799,28 +914,136 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         return 1;
       }
 
+      const scopeToken = flags.get("--scope-token");
+      const targetStageDef = selected.blueprint.stages.find((item) => item.id === stageId);
+      const targetStageScopeExpectations = targetStageDef
+        ? {
+            expectedStageRole: effectiveStageRole(targetStageDef),
+            ...("paths" in targetStageDef && targetStageDef.paths
+              ? { expectedStagePaths: targetStageDef.paths }
+              : {}),
+          }
+        : {};
       if (command === "run-checks") {
-        const outcome = await executeStageChecks(selected.blueprint, loadedState.state, stageId, {
-          cwd: repoRoot,
-        });
-        if (!outcome.ok) {
-          printError(jsonMode, outcome, `${outcome.code}: ${outcome.message}`);
+        if (scopeToken !== undefined) {
+          const preScope = await reconcileScopeEdits({
+            repoRoot,
+            worktreeDir: flags.get("--worktree"),
+            storePath: flags.get("--scopes"),
+            owner: flags.get("--owner"),
+            claimToken: scopeToken,
+            expectedRunId: loadedState.state.runId,
+            expectedStageId: stageId,
+            ...targetStageScopeExpectations,
+          });
+          if (!preScope.ok) {
+            printError(jsonMode, preScope, `${preScope.code}: ${preScope.message}`);
+            return 1;
+          }
+        }
+        let outcome: AttemptRunResult;
+        try {
+          outcome = await runClaimedStageChecks(selected.blueprint, statePath, stageId, repoRoot, {
+            ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
+            ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
           return 1;
         }
-        if (!(await persistTransition(statePath, loadedState.state, outcome.state, jsonMode)))
+        if (outcome.kind === "refused") {
+          printError(
+            jsonMode,
+            {
+              ok: false,
+              code: outcome.code,
+              message: outcome.message,
+              ...(outcome.unmetRequirements
+                ? { unmetRequirements: outcome.unmetRequirements }
+                : {}),
+            },
+            `${outcome.code}: ${outcome.message}`,
+          );
           return 1;
+        }
+        if (outcome.kind === "held") {
+          const { code, message } = heldAttemptError(stageId, outcome);
+          printError(
+            jsonMode,
+            { ok: false, code, message, attempt: outcome.attempt, claim: outcome.claim },
+            message,
+          );
+          return 1;
+        }
+        if (outcome.kind === "conflict" || outcome.kind === "stale") {
+          const [code, message] =
+            outcome.kind === "conflict"
+              ? [
+                  "STATE_CONFLICT",
+                  "Run state changed while the checks ran. Their results were not recorded; review the latest status before retrying.",
+                ]
+              : [
+                  "STALE_CLAIM",
+                  "This attempt was reconciled while the checks ran. Their results were not recorded.",
+                ];
+          printError(
+            jsonMode,
+            { ok: false, code, message, checkResults: outcome.checkResults },
+            message,
+          );
+          return 1;
+        }
+        if (outcome.kind === "evidence_failed") {
+          printError(
+            jsonMode,
+            {
+              ok: false,
+              code: outcome.code,
+              message: outcome.message,
+              unmetRequirements: outcome.unmetRequirements,
+              state: outcome.state,
+              checkResults: outcome.checkResults,
+              ...(outcome.evidenceManifest ? { evidenceManifest: outcome.evidenceManifest } : {}),
+            },
+            `${outcome.code}: ${outcome.message}`,
+          );
+          return 1;
+        }
         const stageState = outcome.state.stages[stageId];
         const passed = stageState?.status === "completed";
-        const checkLines = (outcome.checkResults ?? []).map(
+        const checkLines = outcome.checkResults.map(
           (c) =>
             `  [${c.exitCode === 0 && !c.timedOut ? "PASS" : "FAIL"}] ${c.id}: ${c.command} (${c.durationMs}ms)`,
         );
         printOutput(
           jsonMode,
-          { ok: passed, state: outcome.state, checkResults: outcome.checkResults ?? [] },
+          {
+            ok: passed,
+            state: outcome.state,
+            checkResults: outcome.checkResults,
+            ...(outcome.evidenceManifest ? { evidenceManifest: outcome.evidenceManifest } : {}),
+          },
           [`Stage "${stageId}" -> ${stageState?.status ?? "unknown"}`, ...checkLines],
         );
         return passed ? 0 : 1;
+      }
+
+      // A live runner owns its attempt. A person may complete or fail it by hand
+      // once its processes have exited, or when they ran on another host.
+      const claimed = loadedState.state.stages[stageId];
+      if ((command === "complete" || command === "fail") && claimed?.status === "running") {
+        const activity = claimed.claim ? ownerActivity(claimed.claim) : "gone";
+        if (claimed.claim && activity === "alive") {
+          const { code, message } = heldAttemptError(stageId, {
+            kind: "held",
+            claim: claimed.claim,
+            attempt: claimed.attempt,
+            activity,
+          });
+          printError(jsonMode, { ok: false, code, message }, message);
+          return 1;
+        }
       }
 
       let transition: TransitionResult;
@@ -830,10 +1053,194 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           stageId,
         });
       } else if (command === "complete") {
+        const stageDef = selected.blueprint.stages.find((item) => item.id === stageId);
+        const stageState = loadedState.state.stages[stageId];
+        if (scopeToken !== undefined) {
+          const scopeRec = await reconcileScopeEdits({
+            repoRoot,
+            worktreeDir: flags.get("--worktree"),
+            storePath: flags.get("--scopes"),
+            owner: flags.get("--owner"),
+            claimToken: scopeToken,
+            expectedRunId: loadedState.state.runId,
+            expectedStageId: stageId,
+            ...targetStageScopeExpectations,
+            ...(stageState?.status === "running" && stageState.claim
+              ? { expectedAttemptClaimId: stageState.claim.id }
+              : {}),
+          });
+          if (!scopeRec.ok) {
+            printError(jsonMode, scopeRec, `${scopeRec.code}: ${scopeRec.message}`);
+            return 1;
+          }
+        }
+        const checkableOutputs = stageDef ? getCheckableRequiredOutputs(stageDef) : [];
+        const suppliedRevision = flags.get("--revision");
+        let revision: string | undefined;
+        let evidenceManifest: StageEvidenceManifest | undefined;
+
+        if (
+          stageDef &&
+          stageState?.status === "running" &&
+          (checkableOutputs.length > 0 ||
+            evidencePaths.length > 0 ||
+            suppliedRevision !== undefined)
+        ) {
+          const actualHead = await resolveGitHead(repoRoot);
+          if (actualHead === null) {
+            const detail =
+              suppliedRevision !== undefined
+                ? `cannot verify supplied --revision ${suppliedRevision.slice(0, 12)} because repository HEAD is unavailable`
+                : `cannot verify evidence for stage "${stageId}" because repository HEAD is unavailable`;
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: "revision_mismatch" as const,
+                detail,
+                ...(suppliedRevision ? { actualRevision: suppliedRevision } : {}),
+              },
+            ];
+            printError(
+              jsonMode,
+              { ok: false, code: "REVISION_MISMATCH", message: detail, unmetRequirements: unmet },
+              `REVISION_MISMATCH: ${detail}`,
+            );
+            return 1;
+          }
+          if (suppliedRevision !== undefined && suppliedRevision !== actualHead) {
+            const detail = `supplied --revision ${suppliedRevision.slice(0, 12)} does not match repository HEAD ${actualHead.slice(0, 12)}`;
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: "revision_mismatch" as const,
+                detail,
+                expectedRevision: actualHead,
+                actualRevision: suppliedRevision,
+              },
+            ];
+            printError(
+              jsonMode,
+              { ok: false, code: "REVISION_MISMATCH", message: detail, unmetRequirements: unmet },
+              `REVISION_MISMATCH: ${detail}`,
+            );
+            return 1;
+          }
+          revision = actualHead;
+
+          if (checkableOutputs.length > 0 || evidencePaths.length > 0) {
+            let receipts: readonly unknown[] = [];
+            if (evidencePaths.length > 0) {
+              const loaded = await loadEvidenceReceipts(
+                evidencePaths.map((p) => resolve(repoRoot, p)),
+              );
+              if (!loaded.ok) {
+                const unmet = [
+                  {
+                    requirementId: stageId,
+                    code: loaded.code,
+                    detail: loaded.detail,
+                    path: loaded.path,
+                  },
+                ];
+                printError(
+                  jsonMode,
+                  {
+                    ok: false,
+                    code: "EVIDENCE_UNMET",
+                    message: loaded.detail,
+                    unmetRequirements: unmet,
+                  },
+                  `EVIDENCE_UNMET: ${loaded.detail}`,
+                );
+                return 1;
+              }
+              receipts = loaded.receipts;
+            }
+            const verified = await verifyStageEvidence({
+              blueprint: selected.blueprint,
+              blueprintHash: loadedState.state.blueprintHash,
+              runId: loadedState.state.runId,
+              stage: stageDef,
+              attempt: stageState.attempt,
+              ...(stageState.claim ? { claimId: stageState.claim.id } : {}),
+              projectRoot: repoRoot,
+              expectedRevision: actualHead,
+              receipts,
+            });
+            if (!verified.ok) {
+              const code =
+                verified.unmetRequirements.length > 0 &&
+                verified.unmetRequirements.every((item) => item.code === "revision_mismatch")
+                  ? "REVISION_MISMATCH"
+                  : "EVIDENCE_UNMET";
+              const summary = verified.unmetRequirements
+                .map((item) => `${item.requirementId} [${item.code}]: ${item.detail}`)
+                .join("; ");
+              printError(
+                jsonMode,
+                {
+                  ok: false,
+                  code,
+                  message: `stage "${stageId}" evidence verification failed: ${summary}`,
+                  unmetRequirements: verified.unmetRequirements,
+                  evidenceManifest: verified.manifest,
+                },
+                `${code}: stage "${stageId}" evidence verification failed: ${summary}`,
+              );
+              return 1;
+            }
+            evidenceManifest = verified.manifest;
+          }
+
+          const headAfter = await resolveGitHead(repoRoot);
+          if (headAfter !== actualHead) {
+            const detail = `repository HEAD changed during stage "${stageId}" verification from ${actualHead.slice(0, 12)} to ${headAfter ? headAfter.slice(0, 12) : "unavailable"}`;
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: "revision_mismatch" as const,
+                detail,
+                ...(headAfter ? { expectedRevision: headAfter } : {}),
+                actualRevision: actualHead,
+              },
+            ];
+            printError(
+              jsonMode,
+              { ok: false, code: "REVISION_MISMATCH", message: detail, unmetRequirements: unmet },
+              `REVISION_MISMATCH: ${detail}`,
+            );
+            return 1;
+          }
+        }
+
+        if (scopeToken !== undefined) {
+          // Recheck active writer scope after evidence verification so a concurrent expiry or
+          // reassignment during evidence checks cannot complete under a stale owner.
+          const postScope = await reconcileScopeEdits({
+            repoRoot,
+            worktreeDir: flags.get("--worktree"),
+            storePath: flags.get("--scopes"),
+            owner: flags.get("--owner"),
+            claimToken: scopeToken,
+            expectedRunId: loadedState.state.runId,
+            expectedStageId: stageId,
+            ...targetStageScopeExpectations,
+            ...(stageState?.status === "running" && stageState.claim
+              ? { expectedAttemptClaimId: stageState.claim.id }
+              : {}),
+          });
+          if (!postScope.ok) {
+            printError(jsonMode, postScope, `${postScope.code}: ${postScope.message}`);
+            return 1;
+          }
+        }
+
         transition = transitionBlueprintRun(selected.blueprint, loadedState.state, {
           type: "complete_stage",
           stageId,
           note: flags.get("--note"),
+          ...(revision ? { revision } : {}),
+          ...(evidenceManifest ? { evidenceManifest } : {}),
         });
       } else if (command === "fail") {
         const errorMsg = flags.get("--error");

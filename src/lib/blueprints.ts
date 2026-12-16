@@ -12,13 +12,18 @@ import {
   type BlueprintSkill,
   type BlueprintStage,
   type CheckRunResult,
+  GitRevisionSchema,
   type RunLifecycle,
   resolveStageDependencies,
+  type StageEvidenceManifest,
   type StageState,
   type TransitionRecord,
+  type UnmetEvidenceRequirement,
 } from "../schemas/blueprint.ts";
+import { getCheckableRequiredOutputs, replayStageEvidence } from "./blueprint-evidence.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { isWindows, sha256 } from "./platform.ts";
+import { killProcessTree } from "./process-tree.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
 export type BlueprintFormat = "json" | "yaml";
@@ -62,6 +67,47 @@ export const RESERVED_AUTOMATED_APPROVERS = new Set([
 ]);
 
 const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
+// The check shell waits for one line on stdin before it runs the command, so a
+// caller can register the pid first. If the caller dies, stdin closes and the
+// command never runs.
+const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
+// cmd has no exec, so on Windows a Bun gate holds the same line, then spawns
+// the check argv unchanged and owns its timeout. The gate's pid is the one
+// registered; it lives until the check exits. When its timeout kills the
+// check, it ends stderr with this marker so the caller can report it exactly.
+// Both time limits stop the whole tree: a shell that forks its command (cmd
+// always, dash on Linux) would otherwise leave the command running, acting
+// after the limit and holding the output pipes open.
+const RUNTIME_GATE_TIMEOUT_MARKER = "[engine] check killed at its time limit";
+const PROCESS_TREE_MODULE = join(import.meta.dir, "process-tree.ts");
+const RUNTIME_CHECK_GATE = `
+const [argvJson, timeoutMs, processTreeModule] = process.argv.slice(1);
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let line = "";
+while (!line.includes("\\n")) {
+  const { value, done } = await reader.read();
+  if (done) process.exit(1);
+  line += decoder.decode(value, { stream: true });
+}
+const { killProcessTree } = await import(processTreeModule);
+const check = Bun.spawn(JSON.parse(argvJson), {
+  stdin: "ignore",
+  stdout: "inherit",
+  stderr: "inherit",
+});
+let timedOut = false;
+const timer = setTimeout(() => {
+  timedOut = true;
+  killProcessTree(check);
+}, Number(timeoutMs));
+const code = await check.exited;
+clearTimeout(timer);
+if (timedOut) await Bun.write(Bun.stderr, "\\n" + ${JSON.stringify(RUNTIME_GATE_TIMEOUT_MARKER)} + "\\n");
+process.exit(typeof code === "number" ? code : 1);
+`;
+// Backstop for a gate that outlives its own timeout handling.
+const RUNTIME_GATE_GRACE_MS = 10_000;
 const MAX_CAPTURE_CHARS = 16_384;
 
 export type BlueprintLoadResult =
@@ -111,7 +157,9 @@ export type TransitionErrorCode =
   | "APPROVAL_APPROVER_INVALID"
   | "APPROVAL_APPROVER_UNAUTHORIZED"
   | "APPROVAL_TOKEN_MISMATCH"
-  | "APPROVAL_REASON_REQUIRED";
+  | "APPROVAL_REASON_REQUIRED"
+  | "EVIDENCE_UNMET"
+  | "REVISION_MISMATCH";
 
 export type BlueprintEvent =
   | { readonly type: "start_stage"; readonly stageId: string }
@@ -120,6 +168,8 @@ export type BlueprintEvent =
       readonly stageId: string;
       readonly checkResults?: readonly CheckRunResult[];
       readonly note?: string;
+      readonly revision?: string;
+      readonly evidenceManifest?: StageEvidenceManifest;
     }
   | {
       readonly type: "fail_stage";
@@ -144,7 +194,12 @@ export type BlueprintEvent =
 
 export type TransitionResult =
   | { readonly ok: true; readonly state: BlueprintRunState }
-  | { readonly ok: false; readonly code: TransitionErrorCode; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: TransitionErrorCode;
+      readonly message: string;
+      readonly unmetRequirements?: readonly UnmetEvidenceRequirement[];
+    };
 
 export type NextAction =
   | { readonly kind: "run_stage"; readonly stageIds: readonly string[] }
@@ -706,7 +761,7 @@ export function evaluateBlueprintRun(
   return { ok: true, lifecycle, next: { kind: "run_stage", stageIds: readyIds } };
 }
 
-function withStageUpdate(
+export function withStageUpdate(
   blueprint: Blueprint,
   state: BlueprintRunState,
   stageId: string,
@@ -965,13 +1020,143 @@ export function transitionBlueprintRun(
         }
       }
 
+      if (event.revision !== undefined && !GitRevisionSchema.safeParse(event.revision).success) {
+        const unmet: UnmetEvidenceRequirement[] = [
+          {
+            requirementId: stage.id,
+            code: "revision_mismatch",
+            detail: `invalid git revision "${event.revision}" for stage "${stage.id}"`,
+            actualRevision: event.revision,
+          },
+        ];
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete with invalid revision: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
+        };
+      }
+
+      const claimRevision = current.claim?.revision ?? undefined;
+      if (
+        claimRevision !== undefined &&
+        event.revision !== undefined &&
+        event.revision !== claimRevision
+      ) {
+        const unmet: UnmetEvidenceRequirement[] = [
+          {
+            requirementId: stage.id,
+            code: "revision_mismatch",
+            detail: `completion revision ${event.revision.slice(0, 12)} disagrees with active claim revision ${claimRevision.slice(0, 12)}`,
+            ...(GitRevisionSchema.safeParse(claimRevision).success
+              ? { expectedRevision: claimRevision }
+              : {}),
+            actualRevision: event.revision,
+          },
+        ];
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete with mismatched claim revision: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
+        };
+      }
+      const boundRevision = claimRevision ?? event.revision;
+      const boundClaimId = current.claim?.id;
+
+      const checkRevisionMismatches = findCheckRevisionMismatches(
+        results,
+        boundRevision ?? event.evidenceManifest?.revision ?? undefined,
+      );
+      if (checkRevisionMismatches.length > 0) {
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete with checks from another revision: ${formatUnmetRequirements(checkRevisionMismatches)}`,
+          unmetRequirements: checkRevisionMismatches,
+        };
+      }
+
+      const checkableOutputs = getCheckableRequiredOutputs(stage);
+      if (checkableOutputs.length > 0) {
+        if (boundRevision === undefined) {
+          const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
+            requirementId: req.id,
+            gate: req.gate,
+            code: "revision_mismatch",
+            detail: `stage "${stage.id}" requires active git revision binding for required output "${req.id}"`,
+          }));
+          return {
+            ok: false,
+            code: "REVISION_MISMATCH",
+            message: `stage "${stage.id}" cannot complete without active revision binding: ${formatUnmetRequirements(unmet)}`,
+            unmetRequirements: unmet,
+          };
+        }
+        if (!event.evidenceManifest) {
+          const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
+            requirementId: req.id,
+            gate: req.gate,
+            code: "missing",
+            detail: `missing verified proof receipt for required output "${req.id}" (gate "${req.gate}")`,
+            ...(req.path ? { path: req.path } : {}),
+          }));
+          return {
+            ok: false,
+            code: "EVIDENCE_UNMET",
+            message: `stage "${stage.id}" cannot complete without verified requiredOutputs: ${formatUnmetRequirements(unmet)}`,
+            unmetRequirements: unmet,
+          };
+        }
+        const replayed = replayStageEvidence(event.evidenceManifest, {
+          blueprintHash: state.blueprintHash,
+          runId: state.runId,
+          stage,
+          expectedAttempt: current.attempt,
+          ...(boundClaimId ? { expectedClaimId: boundClaimId } : {}),
+          expectedRevision: boundRevision,
+          checkExpiryAt: now,
+        });
+        if (!replayed.ok || replayed.verdict !== "pass") {
+          const code = classifyEvidenceErrorCode(replayed.unmetRequirements);
+          return {
+            ok: false,
+            code,
+            message: `stage "${stage.id}" evidence verification failed: ${formatUnmetRequirements(replayed.unmetRequirements)}`,
+            unmetRequirements: replayed.unmetRequirements,
+          };
+        }
+      } else if (event.evidenceManifest !== undefined) {
+        const replayed = replayStageEvidence(event.evidenceManifest, {
+          blueprintHash: state.blueprintHash,
+          runId: state.runId,
+          stage,
+          expectedAttempt: current.attempt,
+          ...(boundClaimId ? { expectedClaimId: boundClaimId } : {}),
+          expectedRevision: boundRevision,
+          checkExpiryAt: now,
+        });
+        if (!replayed.ok || replayed.verdict !== "pass") {
+          const code = classifyEvidenceErrorCode(replayed.unmetRequirements);
+          return {
+            ok: false,
+            code,
+            message: `stage "${stage.id}" evidence manifest is invalid: ${formatUnmetRequirements(replayed.unmetRequirements)}`,
+            unmetRequirements: replayed.unmetRequirements,
+          };
+        }
+      }
+
       const trimmedNote = event.note?.trim();
+      const effectiveRevision = event.evidenceManifest?.revision ?? event.revision;
       const nextStage: StageState = {
         status: "completed",
         attempts: current.attempt,
         completedAt: now,
         checkResults: results,
         ...(trimmedNote ? { note: trimmedNote } : {}),
+        ...(effectiveRevision ? { revision: effectiveRevision } : {}),
+        ...(event.evidenceManifest ? { evidence: event.evidenceManifest } : {}),
       };
       return {
         ok: true,
@@ -1119,15 +1304,88 @@ export function transitionBlueprintRun(
   }
 }
 
+export function classifyEvidenceErrorCode(
+  unmet: readonly UnmetEvidenceRequirement[],
+): "REVISION_MISMATCH" | "EVIDENCE_UNMET" {
+  return unmet.length > 0 && unmet.every((item) => item.code === "revision_mismatch")
+    ? "REVISION_MISMATCH"
+    : "EVIDENCE_UNMET";
+}
+
+export function formatUnmetRequirements(unmet: readonly UnmetEvidenceRequirement[]): string {
+  return unmet.map((item) => `${item.requirementId} [${item.code}]: ${item.detail}`).join("; ");
+}
+
+function findCheckRevisionMismatches(
+  results: readonly CheckRunResult[],
+  expectedRevision?: string,
+): UnmetEvidenceRequirement[] {
+  const mismatches: UnmetEvidenceRequirement[] = [];
+  if (expectedRevision !== undefined) {
+    for (const res of results) {
+      if (res.revision !== undefined && res.revision !== expectedRevision) {
+        mismatches.push({
+          requirementId: res.id,
+          code: "revision_mismatch",
+          detail: `check "${res.id}" passed on revision ${res.revision.slice(0, 12)}, not current revision ${expectedRevision.slice(0, 12)}`,
+          ...(GitRevisionSchema.safeParse(expectedRevision).success ? { expectedRevision } : {}),
+          actualRevision: res.revision,
+        });
+      }
+    }
+    return mismatches;
+  }
+
+  let firstRevision: string | undefined;
+  for (const res of results) {
+    if (res.revision === undefined) continue;
+    if (firstRevision === undefined) {
+      firstRevision = res.revision;
+    } else if (res.revision !== firstRevision) {
+      mismatches.push({
+        requirementId: res.id,
+        code: "revision_mismatch",
+        detail: `check "${res.id}" ran on revision ${res.revision.slice(0, 12)}, which conflicts with earlier check revision ${firstRevision.slice(0, 12)}`,
+        expectedRevision: firstRevision,
+        actualRevision: res.revision,
+      });
+    }
+  }
+  return mismatches;
+}
+
 function tailText(text: string, limit: number = MAX_CAPTURE_CHARS): string {
   if (text.length <= limit) return text;
   return `...[truncated ${text.length - limit} chars]\n${text.slice(text.length - limit)}`;
 }
 
+/**
+ * Argv that runs `inner` only after one line arrives on stdin. The flags keep
+ * the check project's .env and bunfig preload out of the gate, so no project
+ * code runs before the line. Exported for tests.
+ */
+export function runtimeGatedArgv(inner: readonly string[], timeoutMs: number): string[] {
+  return [
+    process.execPath,
+    "--no-env-file",
+    `--config=${join(import.meta.dir, "..", "bunfig.toml")}`,
+    "-e",
+    RUNTIME_CHECK_GATE,
+    JSON.stringify(inner),
+    String(timeoutMs),
+    PROCESS_TREE_MODULE,
+  ];
+}
+
 export async function runStageChecks(
   blueprint: Blueprint,
   stage: BlueprintStage,
-  options: { cwd?: string } = {},
+  options: {
+    cwd?: string;
+    revision?: string;
+    env?: Readonly<Record<string, string>>;
+    onSpawn?: (pid: number) => Promise<void>;
+  } = {},
 ): Promise<CheckRunResult[]> {
   if (stage.kind === "approve" || !stage.checks || stage.checks.length === 0) {
     return [];
@@ -1135,27 +1393,65 @@ export async function runStageChecks(
   const baseCwd = resolve(options.cwd ?? process.cwd());
   const defaultTimeout = blueprint.defaults?.timeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS;
   const results: CheckRunResult[] = [];
+  const stampedRevision =
+    options.revision !== undefined && GitRevisionSchema.safeParse(options.revision).success
+      ? options.revision
+      : undefined;
 
   for (const check of stage.checks) {
     const checkCwd = check.cwd ? resolve(baseCwd, check.cwd) : baseCwd;
     const timeoutSeconds = check.timeoutSeconds ?? defaultTimeout;
-    const argv = isWindows() ? ["cmd", "/c", check.command] : ["sh", "-c", check.command];
+    const timeoutMs = timeoutSeconds * 1000;
+    const gated = isWindows()
+      ? {
+          argv: runtimeGatedArgv(["cmd", "/c", check.command], timeoutMs),
+          timeout: timeoutMs + RUNTIME_GATE_GRACE_MS,
+          reportsTimeout: true,
+        }
+      : {
+          argv: ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command],
+          timeout: timeoutMs,
+          reportsTimeout: false,
+        };
     const started = Date.now();
-    const proc = Bun.spawn(argv, {
+    const proc = Bun.spawn(gated.argv, {
       cwd: checkCwd,
-      env: scrubProjectSubprocessEnv(),
+      env: { ...scrubProjectSubprocessEnv(), ...options.env },
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: timeoutSeconds * 1000,
-      killSignal: "SIGKILL",
     });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    // Bun's `killed` turns true on every exit, so the limit keeps its own flag.
+    let killedAtLimit = false;
+    const limit = setTimeout(() => {
+      killedAtLimit = true;
+      killProcessTree(proc);
+    }, gated.timeout);
+    let output: [string, string, number];
+    try {
+      try {
+        await options.onSpawn?.(proc.pid);
+      } catch (error) {
+        await proc.stdin.end();
+        await proc.exited;
+        throw error;
+      }
+      proc.stdin.write("\n");
+      await proc.stdin.end();
+      output = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+    } finally {
+      clearTimeout(limit);
+    }
+    const [stdout, stderr, exitCode] = output;
     const durationMs = Math.max(0, Date.now() - started);
-    const timedOut = proc.killed && exitCode !== 0;
+    const timedOut =
+      exitCode !== 0 &&
+      (killedAtLimit ||
+        (gated.reportsTimeout && stderr.trimEnd().endsWith(RUNTIME_GATE_TIMEOUT_MARKER)));
     results.push({
       id: check.id,
       command: check.command,
@@ -1164,85 +1460,11 @@ export async function runStageChecks(
       timedOut,
       stdout: tailText(stdout),
       stderr: tailText(stderr),
+      ...(stampedRevision ? { revision: stampedRevision } : {}),
     });
   }
 
   return results;
-}
-
-export async function executeStageChecks(
-  blueprint: Blueprint,
-  state: BlueprintRunState,
-  stageId: string,
-  options: { cwd?: string; now?: string } = {},
-): Promise<TransitionResult & { checkResults?: readonly CheckRunResult[] }> {
-  const stage = blueprint.stages.find((item) => item.id === stageId);
-  if (!stage) {
-    return {
-      ok: false,
-      code: "UNKNOWN_STAGE",
-      message: `unknown stage "${stageId}" in blueprint "${blueprint.name}"`,
-    };
-  }
-  if (stage.kind === "approve") {
-    return {
-      ok: false,
-      code: "APPROVAL_GATE_NON_BYPASSABLE",
-      message: `human approval gate "${stage.id}" has no automated checks and cannot be executed automatically`,
-    };
-  }
-  if (!stage.checks || stage.checks.length === 0) {
-    return {
-      ok: false,
-      code: "CHECKS_INCOMPLETE",
-      message: `stage "${stage.id}" defines no checks; use complete_stage after work finishes`,
-    };
-  }
-
-  let working = state;
-  const current = working.stages[stageId];
-  if (current?.status === "pending" || current?.status === "retry_waiting") {
-    const started = transitionBlueprintRun(
-      blueprint,
-      working,
-      { type: "start_stage", stageId },
-      options.now,
-    );
-    if (!started.ok) return started;
-    working = started.state;
-  } else if (current?.status !== "running") {
-    const attempted = transitionBlueprintRun(
-      blueprint,
-      working,
-      { type: "start_stage", stageId },
-      options.now,
-    );
-    if (!attempted.ok) return attempted;
-    working = attempted.state;
-  }
-
-  const checkResults = await runStageChecks(blueprint, stage, { cwd: options.cwd });
-  const failed = checkResults.filter((res) => res.exitCode !== 0 || res.timedOut);
-  if (failed.length === 0) {
-    const completed = transitionBlueprintRun(
-      blueprint,
-      working,
-      { type: "complete_stage", stageId, checkResults },
-      options.now,
-    );
-    return { ...completed, checkResults };
-  }
-
-  const errorSummary = failed
-    .map((res) => `${res.id} exited ${res.exitCode}${res.timedOut ? " (timeout)" : ""}`)
-    .join("; ");
-  const failedResult = transitionBlueprintRun(
-    blueprint,
-    working,
-    { type: "fail_stage", stageId, error: errorSummary, checkResults },
-    options.now,
-  );
-  return { ...failedResult, checkResults };
 }
 
 export async function loadRunState(

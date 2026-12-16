@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -1319,4 +1320,316 @@ describe("process-lease optional writer scope and fenced release integration", (
       }
     });
   }, 20000);
+});
+
+describe("Combined integration: writer scopes + attempt ownership + revision evidence and retention", () => {
+  test("enforces writer scope, revision-bound requiredOutputs with retention, replay, and stale-owner rejection across two worktrees", async () => {
+    await withTempDir(async (dir) => {
+      const { wt1, wt2 } = await createSyntheticRepoWithTwoWorktrees(dir);
+      const bpPath = join(wt1, ".engine", "blueprints", "integrated.json");
+      await mkdir(join(wt1, ".engine", "blueprints"), { recursive: true });
+      await writeFile(
+        bpPath,
+        JSON.stringify({
+          version: 1,
+          name: "integrated",
+          description: "Combined writer scope, attempt ownership, and revision-bound evidence",
+          stages: [
+            {
+              id: "impl-lib",
+              kind: "implement",
+              needs: [],
+              role: "writer",
+              paths: ["src/lib"],
+              requiredOutputs: [
+                "human note preserved alongside proof receipt",
+                {
+                  id: "core-proof",
+                  kind: "proof_receipt",
+                  gate: "unit",
+                  path: "src/lib/core.ts",
+                  maxAgeSeconds: 300,
+                },
+              ],
+            },
+            {
+              id: "impl-ui",
+              kind: "implement",
+              needs: [],
+              role: "writer",
+              paths: ["src/ui"],
+            },
+            {
+              id: "verify-lib",
+              kind: "verify",
+              needs: ["impl-lib"],
+              role: "read-only",
+              paths: ["src/lib"],
+              checks: [{ id: "ok", command: "echo verified" }],
+            },
+          ],
+        }),
+      );
+      await git(wt1, ["add", ".engine/blueprints/integrated.json"]);
+      await git(wt1, [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "chore: add integrated blueprint",
+      ]);
+
+      const statePath = join(dir, "integrated-state.json");
+      const init = await runBlueprintsCli(
+        ["init", "--repo", wt1, "--blueprint", "integrated", "--state", statePath, "--json"],
+        wt1,
+      );
+      expect(init.exitCode, init.stderr).toBe(0);
+      const runId = JSON.parse(init.stdout).state.runId as string;
+
+      // Disjoint writers size in parallel (recommended: 2).
+      const missionBefore = await runBlueprintsCli(
+        ["mission", "--repo", wt1, "--state", statePath, "--slots", "4", "--json"],
+        wt1,
+      );
+      expect(missionBefore.exitCode, missionBefore.stderr).toBe(0);
+      expect(JSON.parse(missionBefore.stdout)).toMatchObject({
+        phase: "ready",
+        ready: 2,
+        recommended: 2,
+      });
+
+      // Worker 1 claims writer scope on src/lib bound to runId + stageId; Worker 2 claims disjoint src/ui.
+      const claim1 = await claimWriterScope({
+        repoRoot: wt1,
+        owner: "worker-1",
+        role: "writer",
+        paths: ["src/lib"],
+        runId,
+        stageId: "impl-lib",
+      });
+      expect(claim1.ok).toBe(true);
+      if (!claim1.ok) return;
+
+      const claim2 = await claimWriterScope({
+        repoRoot: wt2,
+        owner: "worker-2",
+        role: "writer",
+        paths: ["src/ui"],
+        runId,
+        stageId: "impl-ui",
+      });
+      expect(claim2.ok).toBe(true);
+      if (!claim2.ok) return;
+
+      // Start impl-lib.
+      const startStage = await runBlueprintsCli(
+        ["start", "--repo", wt1, "--state", statePath, "--stage", "impl-lib", "--json"],
+        wt1,
+      );
+      expect(startStage.exitCode, startStage.stderr).toBe(0);
+
+      // Edit in-scope file and commit it on wt1, plus stage an out-of-scope file to test scope rejection.
+      const updatedCore = "export const core = 'verified-v2';\n";
+      await writeFile(join(wt1, "src", "lib", "core.ts"), updatedCore);
+      await git(wt1, ["add", "src/lib/core.ts"]);
+      await git(wt1, ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: update core"]);
+      const rev = await git(wt1, ["rev-parse", "HEAD"]);
+      const coreSha = createHash("sha256").update(updatedCore).digest("hex");
+
+      const receiptPath = join(dir, "core-proof.json");
+      const writeReceipt = async (overrides: Record<string, unknown> = {}) => {
+        await writeFile(
+          receiptPath,
+          JSON.stringify({
+            schemaVersion: 1,
+            requirementId: "core-proof",
+            runId,
+            stageId: "impl-lib",
+            attempt: 1,
+            revision: rev,
+            gate: "unit",
+            verdict: "pass",
+            recordedAt: new Date(Date.now() - 5_000).toISOString(),
+            artifacts: [
+              {
+                kind: "log",
+                path: "src/lib/core.ts",
+                sha256: coreSha,
+                sizeBytes: Buffer.byteLength(updatedCore),
+              },
+            ],
+            ...overrides,
+          }),
+        );
+      };
+
+      // 1. Out-of-scope uncommitted edit fails complete --scope-token while preserving uncommitted file.
+      await writeReceipt();
+      await writeFile(join(wt1, "src", "a.ts"), "export const a = 'stray';\n");
+      const outOfScopeComplete = await runBlueprintsCli(
+        [
+          "complete",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-1",
+          "--scope-token",
+          claim1.claim.claimToken,
+          "--evidence",
+          receiptPath,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(outOfScopeComplete.exitCode).toBe(1);
+      expect(JSON.parse(outOfScopeComplete.stderr).code).toBe("SCOPE_DISAGREEMENT");
+      expect(await readFile(join(wt1, "src", "a.ts"), "utf8")).toBe("export const a = 'stray';\n");
+
+      // Clean up the stray file for remaining checks.
+      await git(wt1, ["checkout", "--", "src/a.ts"]);
+
+      // 2. Expired proof receipt (retention maxAgeSeconds: 300) fails evidence verification even when scope is valid.
+      await writeReceipt({
+        recordedAt: new Date(Date.now() - 600_000).toISOString(),
+      });
+      const expiredComplete = await runBlueprintsCli(
+        [
+          "complete",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-1",
+          "--scope-token",
+          claim1.claim.claimToken,
+          "--evidence",
+          receiptPath,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(expiredComplete.exitCode).toBe(1);
+      expect(JSON.parse(expiredComplete.stderr).code).toBe("EVIDENCE_UNMET");
+
+      // 3. Reassign scope to worker-3; delayed former owner worker-1 is rejected even with a fresh valid receipt.
+      await writeReceipt();
+      const reassigned = await reassignWriterScope({
+        repoRoot: wt1,
+        owner: "worker-3",
+        claimId: claim1.claim.id,
+        runId,
+        stageId: "impl-lib",
+      });
+      expect(reassigned.ok).toBe(true);
+      if (!reassigned.ok) return;
+
+      const staleOwnerComplete = await runBlueprintsCli(
+        [
+          "complete",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-1",
+          "--scope-token",
+          claim1.claim.claimToken,
+          "--evidence",
+          receiptPath,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(staleOwnerComplete.exitCode).toBe(1);
+      expect(JSON.parse(staleOwnerComplete.stderr)).toMatchObject({
+        ok: false,
+        code: "OWNERSHIP_CHANGED",
+        currentOwner: "worker-3",
+      });
+
+      // 4. Current owner worker-3 completes impl-lib with valid scope + valid revision-bound evidence.
+      const okComplete = await runBlueprintsCli(
+        [
+          "complete",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-3",
+          "--scope-token",
+          reassigned.claim.claimToken,
+          "--evidence",
+          receiptPath,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(okComplete.exitCode, okComplete.stderr).toBe(0);
+
+      // 5. Deterministic replay verifies recorded evidence manifest without rerunning commands.
+      const replayed = await runBlueprintsCli(
+        [
+          "replay",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--verify-disk",
+          "--json",
+        ],
+        wt1,
+      );
+      expect(replayed.exitCode, replayed.stderr).toBe(0);
+      expect(JSON.parse(replayed.stdout).ok).toBe(true);
+
+      // 6. Read-only verify stage runs under OSS-404 attempt ownership with a valid read-only scope token
+      // while worker-2 still holds disjoint writer scope on src/ui.
+      const reviewScope = await claimWriterScope({
+        repoRoot: wt1,
+        owner: "verifier-1",
+        role: "read-only",
+        paths: ["src/lib"],
+        runId,
+        stageId: "verify-lib",
+      });
+      expect(reviewScope.ok).toBe(true);
+      if (!reviewScope.ok) return;
+
+      const checksOk = await runBlueprintsCli(
+        [
+          "run-checks",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "verify-lib",
+          "--owner",
+          "verifier-1",
+          "--scope-token",
+          reviewScope.claim.claimToken,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(checksOk.exitCode, checksOk.stderr).toBe(0);
+      expect(JSON.parse(checksOk.stdout).ok).toBe(true);
+    });
+  }, 30000);
 });
