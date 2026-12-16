@@ -474,6 +474,20 @@ describe("session against a local fake transport", () => {
     expect(viaEngine(sent)).toHaveLength(1);
   });
 
+  test("a local settings file holding null or another non-object withholds, never reads as missing", async () => {
+    await writeProject(m.projectA, both(true, "1"));
+    try {
+      for (const contents of ["null", "[]", '"1"', "7"]) {
+        await writeFile(join(m.projectA, ".claude", "settings.local.json"), contents);
+        const layers = await readConsentLayers(m.claudeDir, m.projectA);
+        expect(layers.local).toBe(MALFORMED);
+        expect(resolveCompactionConsent(layers).kind).toBe("unconsented");
+      }
+    } finally {
+      await writeProject(m.projectA, {}, "settings.local.json");
+    }
+  });
+
   test("a local settings file that does not parse withholds the project's approval", async () => {
     await writeProject(m.projectA, both(true, "1"));
     await writeFile(join(m.projectA, ".claude", "settings.local.json"), "{ not json");

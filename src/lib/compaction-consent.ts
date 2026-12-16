@@ -12,8 +12,8 @@
 // its own key out of a session without consent (compaction-trigger), and
 // reports a project that enables it without consent.
 
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { readJsonOrNull } from "./json-io.ts";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
 export const CONSENT_ENV_KEY = "CC_TYPESAFE_PROJECT";
@@ -95,10 +95,19 @@ export async function readConsentLayers(
   claudeDir: string,
   projectDir: string,
 ): Promise<ConsentLayers> {
+  // Only ENOENT means missing: a file holding `null` or any other non-object
+  // JSON is present but malformed, and must not fall through to a lower layer.
   const read = (path: string) =>
-    readJsonOrNull(path).then(
-      (value) => (value === null || record(value) ? value : MALFORMED),
-      () => MALFORMED,
+    readFile(path, "utf8").then(
+      (raw) => {
+        try {
+          const value: unknown = JSON.parse(raw);
+          return record(value) ? value : MALFORMED;
+        } catch {
+          return MALFORMED;
+        }
+      },
+      (err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : MALFORMED),
     );
   const [user, project, local] = await Promise.all([
     read(join(claudeDir, "settings.json")),
