@@ -549,6 +549,19 @@ describe("syncTypesafeKey", () => {
     }
   });
 
+  test("an explicit local value decides even when the project file is unreadable", async () => {
+    const { $, sets } = fake("settings-key", undefined, null, undefined, {
+      local: { env: { CC_TYPESAFE_PROJECT: "1" } },
+    });
+    const read = $.settings.read;
+    $.settings.read = async (args?: { source?: "project" | "local" }) => {
+      if (args?.source === "project") throw new Error("unreadable");
+      return read(args);
+    };
+    expect(await syncTypesafeKey($)).toBe("refreshed");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", "settings-key"]]);
+  });
+
   test("an unreadable settings source withholds", async () => {
     const { $, sets } = fake("settings-key", "settings-key");
     const merged = $.settings.read;

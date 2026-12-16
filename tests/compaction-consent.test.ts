@@ -118,6 +118,7 @@ describe("resolveCompactionConsent", () => {
     // rather than letting the project's approval through.
     expect(resolve(USER_AFTER_SETUP, both(true, "1"), MALFORMED).kind).toBe("unconsented");
     expect(resolve(USER_AFTER_SETUP, MALFORMED, both(true, "1")).kind).toBe("consented");
+    // Same in a session: the hook never reads the unreadable project file.
     expect(resolve(USER_AFTER_SETUP, [1, 2], both(true, "1")).kind).toBe("consented");
     expect(resolve(USER_AFTER_SETUP, both(true, "1"), [1, 2]).kind).toBe("unconsented");
   });

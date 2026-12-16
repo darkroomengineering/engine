@@ -85,13 +85,15 @@ type KeyEngine = {
  * cannot import Engine code).
  */
 export async function projectOptedIn($: KeyEngine): Promise<boolean> {
-  let layers: SettingsLayer[];
-  try {
-    layers = await Promise.all([$.settings.read({ source: "local" }), $.settings.read({ source: "project" })]);
-  } catch {
-    return false;
-  }
-  for (const layer of layers) {
+  // Sequential: the project file is read only when local has no value, so an
+  // unreadable project file cannot override an explicit local decision.
+  for (const source of ["local", "project"] as const) {
+    let layer: SettingsLayer;
+    try {
+      layer = await $.settings.read({ source });
+    } catch {
+      return false;
+    }
     if (!layer || typeof layer !== "object" || Array.isArray(layer)) return false;
     const env = layer.env;
     if (env === undefined) continue;
