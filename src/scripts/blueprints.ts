@@ -20,8 +20,14 @@
 //   1 — validation error, check failure, blocked run, or refused transition/bypass
 
 import { lstat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import {
+  type AttemptRunResult,
+  ownerActivity,
+  runClaimedStageChecks,
+  withRunStateLock,
+} from "../lib/blueprint-attempts.ts";
 import {
   getCheckableRequiredOutputs,
   loadEvidenceReceipts,
@@ -35,7 +41,6 @@ import {
   createBlueprintRun,
   discoverBlueprints,
   evaluateBlueprintRun,
-  executeStageChecks,
   isStageSatisfied,
   loadBlueprintDocument,
   loadRunState,
@@ -45,7 +50,6 @@ import {
   type TransitionResult,
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
-import { withStateLock } from "../lib/hook-runtime.ts";
 import {
   type Blueprint,
   type BlueprintRunState,
@@ -208,8 +212,10 @@ function summarizeRun(blueprint: Blueprint, state: BlueprintRunState): string[] 
     const st = state.stages[stage.id];
     const status = st?.status ?? "missing";
     let extra = "";
-    if (st?.status === "running") extra = ` (attempt ${st.attempt})`;
-    else if (st?.status === "retry_waiting")
+    if (st?.status === "running") {
+      const owner = st.claim ? `, pid ${st.claim.owner.pid} on ${st.claim.owner.host}` : "";
+      extra = ` (attempt ${st.attempt}${owner})`;
+    } else if (st?.status === "retry_waiting")
       extra = ` (attempt ${st.attempts}/${st.maxAttempts}: ${st.error})`;
     else if (st?.status === "exhausted")
       extra = ` (exhausted ${st.attempts}/${st.maxAttempts}: ${st.error})`;
@@ -246,6 +252,28 @@ async function resolveSelectedBlueprint(
   return { ok: true, blueprint: loaded.blueprint, path: loaded.path };
 }
 
+function heldAttemptError(
+  stageId: string,
+  held: Extract<AttemptRunResult, { kind: "held" }>,
+): { code: string; message: string } {
+  const { owner, claimedAt } = held.claim;
+  const who = `pid ${owner.pid} on ${owner.host}`;
+  if (held.activity === "gone") {
+    return {
+      code: "ATTEMPT_ABANDONED",
+      message: `Attempt ${held.attempt} of "${stageId}" was claimed by ${who} at ${claimedAt}, and that process has exited. Its checks may have run partly or fully, so nothing was executed. Inspect their effects, then record the outcome with "fail --stage ${stageId} --error <what you found>"; that consumes the attempt and allows a bounded retry.`,
+    };
+  }
+  const reach =
+    held.activity === "alive"
+      ? "still running"
+      : `on another host, so it cannot be checked. Once that host can no longer act, record the outcome with "fail --stage ${stageId} --error <what you found>"`;
+  return {
+    code: "STAGE_CLAIMED",
+    message: `Attempt ${held.attempt} of "${stageId}" is owned by ${who} (claimed ${claimedAt}), which is ${reach}. Nothing was executed.`,
+  };
+}
+
 // Checks can take minutes. Lock only the comparison and write so a reviewer can
 // still record a decision while the checks run.
 async function persistTransition(
@@ -255,34 +283,30 @@ async function persistTransition(
   jsonMode: boolean,
 ): Promise<boolean> {
   try {
-    return await withStateLock(
-      basename(path),
-      async () => {
-        if (expected === null) {
-          const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== "ENOENT") throw error;
-            return null;
-          });
-          if (existing) {
-            const message = "Run state already exists. Resume it or choose a new state path.";
-            printError(jsonMode, { ok: false, code: "STATE_EXISTS", message }, message);
-            return false;
-          }
-        } else {
-          const current = await loadRunState(path);
-          if (!current.ok) throw new Error(current.errors.join("\n"));
-          if (!isDeepStrictEqual(current.state, expected)) {
-            const message =
-              "Run state changed. Review the latest status before retrying this command.";
-            printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
-            return false;
-          }
+    return await withRunStateLock(path, async () => {
+      if (expected === null) {
+        const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+        if (existing) {
+          const message = "Run state already exists. Resume it or choose a new state path.";
+          printError(jsonMode, { ok: false, code: "STATE_EXISTS", message }, message);
+          return false;
         }
-        await saveRunState(path, next);
-        return true;
-      },
-      dirname(path),
-    );
+      } else {
+        const current = await loadRunState(path);
+        if (!current.ok) throw new Error(current.errors.join("\n"));
+        if (!isDeepStrictEqual(current.state, expected)) {
+          const message =
+            "Run state changed. Review the latest status before retrying this command.";
+          printError(jsonMode, { ok: false, code: "STATE_CONFLICT", message }, message);
+          return false;
+        }
+      }
+      await saveRunState(path, next);
+      return true;
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
@@ -652,46 +676,78 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       }
 
       if (command === "run-checks") {
-        let evidenceReceipts: readonly unknown[] | undefined;
-        if (evidencePaths.length > 0) {
-          const loaded = await loadEvidenceReceipts(evidencePaths.map((p) => resolve(repoRoot, p)));
-          if (!loaded.ok) {
-            const unmet = [
-              {
-                requirementId: stageId,
-                code: loaded.code,
-                detail: loaded.detail,
-                path: loaded.path,
-              },
-            ];
-            printError(
-              jsonMode,
-              {
-                ok: false,
-                code: "EVIDENCE_UNMET",
-                message: loaded.detail,
-                unmetRequirements: unmet,
-              },
-              `EVIDENCE_UNMET: ${loaded.detail}`,
-            );
-            return 1;
-          }
-          evidenceReceipts = loaded.receipts;
-        }
-        const outcome = await executeStageChecks(selected.blueprint, loadedState.state, stageId, {
-          cwd: repoRoot,
-          ...(evidenceReceipts !== undefined ? { evidenceReceipts } : {}),
-          ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
-        });
-        if (!outcome.ok) {
-          printError(jsonMode, outcome, `${outcome.code}: ${outcome.message}`);
+        let outcome: AttemptRunResult;
+        try {
+          outcome = await runClaimedStageChecks(selected.blueprint, statePath, stageId, repoRoot, {
+            ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
+            ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
           return 1;
         }
-        if (!(await persistTransition(statePath, loadedState.state, outcome.state, jsonMode)))
+        if (outcome.kind === "refused") {
+          printError(
+            jsonMode,
+            {
+              ok: false,
+              code: outcome.code,
+              message: outcome.message,
+              ...(outcome.unmetRequirements
+                ? { unmetRequirements: outcome.unmetRequirements }
+                : {}),
+            },
+            `${outcome.code}: ${outcome.message}`,
+          );
           return 1;
+        }
+        if (outcome.kind === "held") {
+          const { code, message } = heldAttemptError(stageId, outcome);
+          printError(
+            jsonMode,
+            { ok: false, code, message, attempt: outcome.attempt, claim: outcome.claim },
+            message,
+          );
+          return 1;
+        }
+        if (outcome.kind === "conflict" || outcome.kind === "stale") {
+          const [code, message] =
+            outcome.kind === "conflict"
+              ? [
+                  "STATE_CONFLICT",
+                  "Run state changed while the checks ran. Their results were not recorded; review the latest status before retrying.",
+                ]
+              : [
+                  "STALE_CLAIM",
+                  "This attempt was reconciled while the checks ran. Their results were not recorded.",
+                ];
+          printError(
+            jsonMode,
+            { ok: false, code, message, checkResults: outcome.checkResults },
+            message,
+          );
+          return 1;
+        }
+        if (outcome.kind === "evidence_failed") {
+          printError(
+            jsonMode,
+            {
+              ok: false,
+              code: outcome.code,
+              message: outcome.message,
+              unmetRequirements: outcome.unmetRequirements,
+              state: outcome.state,
+              checkResults: outcome.checkResults,
+              ...(outcome.evidenceManifest ? { evidenceManifest: outcome.evidenceManifest } : {}),
+            },
+            `${outcome.code}: ${outcome.message}`,
+          );
+          return 1;
+        }
         const stageState = outcome.state.stages[stageId];
         const passed = stageState?.status === "completed";
-        const checkLines = (outcome.checkResults ?? []).map(
+        const checkLines = outcome.checkResults.map(
           (c) =>
             `  [${c.exitCode === 0 && !c.timedOut ? "PASS" : "FAIL"}] ${c.id}: ${c.command} (${c.durationMs}ms)`,
         );
@@ -700,12 +756,29 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           {
             ok: passed,
             state: outcome.state,
-            checkResults: outcome.checkResults ?? [],
+            checkResults: outcome.checkResults,
             ...(outcome.evidenceManifest ? { evidenceManifest: outcome.evidenceManifest } : {}),
           },
           [`Stage "${stageId}" -> ${stageState?.status ?? "unknown"}`, ...checkLines],
         );
         return passed ? 0 : 1;
+      }
+
+      // A live runner owns its attempt. A person may complete or fail it by hand
+      // once its processes have exited, or when they ran on another host.
+      const claimed = loadedState.state.stages[stageId];
+      if ((command === "complete" || command === "fail") && claimed?.status === "running") {
+        const activity = claimed.claim ? ownerActivity(claimed.claim) : "gone";
+        if (claimed.claim && activity === "alive") {
+          const { code, message } = heldAttemptError(stageId, {
+            kind: "held",
+            claim: claimed.claim,
+            attempt: claimed.attempt,
+            activity,
+          });
+          printError(jsonMode, { ok: false, code, message }, message);
+          return 1;
+        }
       }
 
       let transition: TransitionResult;
@@ -805,6 +878,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
               runId: loadedState.state.runId,
               stage: stageDef,
               attempt: stageState.attempt,
+              ...(stageState.claim ? { claimId: stageState.claim.id } : {}),
               projectRoot: repoRoot,
               expectedRevision: actualHead,
               receipts,

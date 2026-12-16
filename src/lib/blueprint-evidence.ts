@@ -877,12 +877,16 @@ function validateReceiptMetadata(
       expectedAttempt: context.attempt,
       actualAttempt: receipt.attempt,
     });
-  } else if (context.claimId !== undefined && receipt.claimId !== context.claimId) {
+  } else if (
+    context.claimId !== undefined &&
+    receipt.claimId !== undefined &&
+    receipt.claimId !== context.claimId
+  ) {
     unmet.push({
       requirementId: req.id,
       gate: req.gate,
       code: "attempt_mismatch",
-      detail: `proof receipt for "${req.id}" claimId "${receipt.claimId ?? "none"}" does not match active claim "${context.claimId}"`,
+      detail: `proof receipt for "${req.id}" claimId "${receipt.claimId}" does not match active claim "${context.claimId}"`,
       expectedAttempt: context.attempt,
       actualAttempt: receipt.attempt,
     });

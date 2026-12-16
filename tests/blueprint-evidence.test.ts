@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { runClaimedStageChecks } from "../src/lib/blueprint-attempts.ts";
 import {
   bindProofReceiptToStage,
   collectRetainedEvidencePaths,
@@ -21,9 +22,9 @@ import {
 import {
   computeBlueprintHash,
   createBlueprintRun,
-  executeStageChecks,
   loadRunState,
   parseBlueprintText,
+  saveRunState,
   transitionBlueprintRun,
 } from "../src/lib/blueprints.ts";
 import { proofReceiptsFromGateResults } from "../src/lib/run-ledger.ts";
@@ -435,6 +436,8 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       state = doneImpl.state;
 
       // (a) Verify stage has check command "true" (exits 0), but only commitA receipt exists.
+      const statePathA = join(repo, ".engine", "runs", "head-a.json");
+      await saveRunState(statePathA, state);
       const staleVerifyReceiptA = createStageEvidenceReceipt({
         runId: state.runId,
         stageId: "verify",
@@ -445,21 +448,20 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         recordedAt: "2026-12-16T12:00:15Z",
         artifacts: [artifactRef],
       });
-      const execOutcome = await executeStageChecks(bp, state, "verify", {
-        cwd: repo,
-        now: "2026-12-16T12:00:20Z",
+      const execOutcome = await runClaimedStageChecks(bp, statePathA, "verify", repo, {
+        now: () => "2026-12-16T12:00:20Z",
         evidenceReceipts: [staleVerifyReceiptA],
       });
-      expect(execOutcome.ok).toBe(false);
-      if (!execOutcome.ok) {
+      expect(execOutcome.kind).toBe("evidence_failed");
+      if (execOutcome.kind === "evidence_failed") {
         expect(execOutcome.code).toBe("REVISION_MISMATCH");
-        expect(execOutcome.unmetRequirements?.[0]?.code).toBe("revision_mismatch");
-        expect(execOutcome.unmetRequirements?.[0]?.expectedRevision).toBe(commitB);
-        expect(execOutcome.unmetRequirements?.[0]?.actualRevision).toBe(commitA);
+        expect(execOutcome.unmetRequirements[0]?.code).toBe("revision_mismatch");
+        expect(execOutcome.unmetRequirements[0]?.expectedRevision).toBe(commitB);
+        expect(execOutcome.unmetRequirements[0]?.actualRevision).toBe(commitA);
+        // Shell check exited 0, yet stage must NOT have completed (attempt consumed via retry_waiting).
+        expect(execOutcome.checkResults[0]?.exitCode).toBe(0);
+        expect(execOutcome.state.stages.verify?.status).toBe("retry_waiting");
       }
-      // Shell check exited 0, yet stage must NOT have completed.
-      expect(execOutcome.checkResults?.[0]?.exitCode).toBe(0);
-      expect(state.stages.verify?.status).toBe("pending");
 
       // (b) Direct complete_stage with a passing checkResult from commitA while targeting commitB.
       const startVerify = transitionBlueprintRun(bp, state, {
@@ -490,16 +492,18 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       }
 
       // (c) HEAD moves while checks are running -> exit 0 cannot complete the stage.
+      const statePathMoved = join(repo, ".engine", "runs", "head-moved.json");
+      await saveRunState(statePathMoved, state);
       let headCalls = 0;
-      const movedHead = await executeStageChecks(bp, state, "verify", {
-        cwd: repo,
-        now: "2026-12-16T12:00:30Z",
+      const movedHead = await runClaimedStageChecks(bp, statePathMoved, "verify", repo, {
+        now: () => "2026-12-16T12:00:30Z",
         resolveHead: async () => (++headCalls === 1 ? commitA : commitB),
       });
-      expect(movedHead.ok).toBe(false);
-      if (!movedHead.ok) {
+      expect(movedHead.kind).toBe("evidence_failed");
+      if (movedHead.kind === "evidence_failed") {
         expect(movedHead.code).toBe("REVISION_MISMATCH");
-        expect(movedHead.unmetRequirements?.[0]?.code).toBe("revision_mismatch");
+        expect(movedHead.unmetRequirements[0]?.code).toBe("revision_mismatch");
+        expect(movedHead.state.stages.verify?.status).not.toBe("completed");
       }
     } finally {
       await rm(repo, { recursive: true, force: true });
@@ -1717,27 +1721,42 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
         ),
       ).toBe(true);
 
-      // (c) executeStageChecks with expectedRevision fails closed when HEAD is unavailable.
+      // (c) runClaimedStageChecks with expectedRevision fails closed when HEAD is unavailable (zero effects).
       const state = createBlueprintRun(sharedGateBp, { runId: "run-hard" });
-      const unavailableHead = await executeStageChecks(sharedGateBp, state, "verify", {
-        cwd: repo,
-        expectedRevision: head,
-        resolveHead: async () => null,
-      });
-      expect(unavailableHead.ok).toBe(false);
-      if (!unavailableHead.ok) {
+      const statePathUnavail = join(repo, ".engine", "runs", "unavail.json");
+      await saveRunState(statePathUnavail, state);
+      const unavailableHead = await runClaimedStageChecks(
+        sharedGateBp,
+        statePathUnavail,
+        "verify",
+        repo,
+        {
+          expectedRevision: head,
+          resolveHead: async () => null,
+        },
+      );
+      expect(unavailableHead.kind).toBe("refused");
+      if (unavailableHead.kind === "refused") {
         expect(unavailableHead.code).toBe("REVISION_MISMATCH");
       }
 
-      // (d) executeStageChecks fails closed when known HEAD disappears during check execution.
+      // (d) runClaimedStageChecks fails closed when known HEAD disappears during check execution.
+      const statePathVanish = join(repo, ".engine", "runs", "vanish.json");
+      await saveRunState(statePathVanish, state);
       let calls = 0;
-      const vanishedHead = await executeStageChecks(sharedGateBp, state, "verify", {
-        cwd: repo,
-        resolveHead: async () => (++calls === 1 ? head : null),
-      });
-      expect(vanishedHead.ok).toBe(false);
-      if (!vanishedHead.ok) {
+      const vanishedHead = await runClaimedStageChecks(
+        sharedGateBp,
+        statePathVanish,
+        "verify",
+        repo,
+        {
+          resolveHead: async () => (++calls === 1 ? head : null),
+        },
+      );
+      expect(vanishedHead.kind).toBe("evidence_failed");
+      if (vanishedHead.kind === "evidence_failed") {
         expect(vanishedHead.code).toBe("REVISION_MISMATCH");
+        expect(vanishedHead.state.stages.verify?.status).not.toBe("completed");
       }
 
       // (e) complete_stage rejects a previously verified manifest once its receipt expires by completion time.
@@ -1821,4 +1840,356 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       await rm(repo, { recursive: true, force: true });
     }
   });
+
+  test("13. failed evidence and mismatched revisions never complete a stage or cause duplicate effects", async () => {
+    const repo = await makeRepo("oss-406-no-dup-");
+    try {
+      const commitA = await resolveGitHead(repo);
+      if (!commitA) throw new Error("expected commitA");
+
+      const counterFile = join(repo, "counter.log");
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "report.json"), '{"v":1}\n');
+      const refA = await createEvidenceArtifactRef(repo, "artifacts/report.json", "report");
+
+      await writeFile(join(repo, "README.md"), "# commit B\n");
+      await git(repo, ["add", "README.md"]);
+      await git(repo, ["commit", "-m", "commit B"]);
+      const commitB = await resolveGitHead(repo);
+      if (!commitB) throw new Error("expected commitB");
+
+      const counterCmd = `${JSON.stringify(process.execPath)} -e 'require("node:fs").appendFileSync("counter.log", "1\\n")'`;
+      const bp = BlueprintSchema.parse({
+        version: 1,
+        name: "single-effect-evidence",
+        description: "Verify single execution with no duplicate effects on failed evidence",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            maxRetries: 0,
+            checks: [{ id: "count", command: counterCmd }],
+            requiredOutputs: [
+              { id: "proof", kind: "proof_receipt", gate: "test", path: "artifacts/report.json" },
+            ],
+          },
+        ],
+      });
+
+      const statePath = join(repo, ".engine", "runs", "no-dup.json");
+      const initState = createBlueprintRun(bp, { runId: "run-no-dup" });
+      await saveRunState(statePath, initState);
+
+      // (a) Mismatched expectedRevision fails before claiming -> 0 effects executed.
+      const preMismatch = await runClaimedStageChecks(bp, statePath, "verify", repo, {
+        expectedRevision: commitA,
+      });
+      expect(preMismatch.kind).toBe("refused");
+      if (preMismatch.kind === "refused") {
+        expect(preMismatch.code).toBe("REVISION_MISMATCH");
+      }
+      expect(existsSync(counterFile)).toBe(false);
+
+      // (b) Check runs once (counter = 1), exits 0, but receipt is for commitA -> stage fails/exhausts, never completes.
+      const staleReceipt = createStageEvidenceReceipt({
+        runId: "run-no-dup",
+        stageId: "verify",
+        attempt: 1,
+        revision: commitA,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: "2026-12-16T12:00:00Z",
+        artifacts: [refA],
+      });
+      const firstRun = await runClaimedStageChecks(bp, statePath, "verify", repo, {
+        now: () => "2026-12-16T12:00:05Z",
+        evidenceReceipts: [staleReceipt],
+      });
+      expect(firstRun.kind).toBe("evidence_failed");
+      if (firstRun.kind === "evidence_failed") {
+        expect(firstRun.code).toBe("REVISION_MISMATCH");
+        expect(firstRun.state.stages.verify?.status).toBe("exhausted");
+      }
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      // (c) A second run-checks attempt is refused (RUN_BLOCKED) and cannot execute a second effect.
+      const freshReceiptB = createStageEvidenceReceipt({
+        runId: "run-no-dup",
+        stageId: "verify",
+        attempt: 1,
+        revision: commitB,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: "2026-12-16T12:00:10Z",
+        artifacts: [refA],
+      });
+      const secondRun = await runClaimedStageChecks(bp, statePath, "verify", repo, {
+        now: () => "2026-12-16T12:00:15Z",
+        evidenceReceipts: [freshReceiptB],
+      });
+      expect(secondRun.kind).toBe("refused");
+      if (secondRun.kind === "refused") {
+        expect(secondRun.code).toBe("RUN_BLOCKED");
+      }
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("14. same-stage contention under revision-bound requiredOutputs executes once and blocks contender", async () => {
+    const repo = await makeRepo("oss-406-contention-");
+    try {
+      const head = await resolveGitHead(repo);
+      if (!head) throw new Error("expected git HEAD");
+
+      const counterFile = join(repo, "counter.log");
+      const startedFile = join(repo, "started.flag");
+      const releaseFile = join(repo, "release.flag");
+      await mkdir(join(repo, ".engine", "blueprints"), { recursive: true });
+      await mkdir(join(repo, ".engine", "evidence"), { recursive: true });
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "report.json"), '{"contended":true}\n');
+
+      const artifactRef = await createEvidenceArtifactRef(repo, "artifacts/report.json", "report");
+      const barrierScript = join(repo, "barrier-check.js");
+      await writeFile(
+        barrierScript,
+        [
+          'const fs = require("node:fs");',
+          `fs.appendFileSync(${JSON.stringify(counterFile)}, "1\\n");`,
+          `fs.writeFileSync(${JSON.stringify(startedFile)}, "1");`,
+          "const deadline = Date.now() + 8000;",
+          `while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < deadline) {`,
+          "  Bun.sleepSync(15);",
+          "}",
+        ].join("\n"),
+      );
+
+      const bp = BlueprintSchema.parse({
+        version: 1,
+        name: "contended-evidence",
+        description: "Same-stage contention blueprint with revision-bound evidence",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            maxRetries: 1,
+            checks: [
+              {
+                id: "barrier",
+                command: `${JSON.stringify(process.execPath)} ${JSON.stringify(barrierScript)}`,
+              },
+            ],
+            requiredOutputs: [
+              { id: "proof", kind: "proof_receipt", gate: "test", path: "artifacts/report.json" },
+            ],
+          },
+        ],
+      });
+      await writeFile(
+        join(repo, ".engine", "blueprints", "contended-evidence.json"),
+        JSON.stringify(bp, null, 2),
+      );
+
+      const statePath = join(repo, ".engine", "runs", "contended.json");
+      expect(
+        (await runCli(["init", "--repo", repo, "--run", "contended", "--state", statePath], repo))
+          .exitCode,
+      ).toBe(0);
+
+      const receipt = createStageEvidenceReceipt({
+        runId: "contended",
+        stageId: "verify",
+        attempt: 1,
+        revision: head,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: new Date(Date.now() - 5_000).toISOString(),
+        artifacts: [artifactRef],
+      });
+      const receiptPath = join(repo, ".engine", "evidence", "verify.json");
+      await writeFile(receiptPath, JSON.stringify(receipt, null, 2));
+
+      const args = [
+        "run-checks",
+        "--repo",
+        repo,
+        "--state",
+        statePath,
+        "--stage",
+        "verify",
+        "--evidence",
+        receiptPath,
+        "--json",
+      ];
+
+      // Start winner, wait until it enters the barrier, then launch contender.
+      const winnerPromise = runCli(args, repo);
+      const waitDeadline = Date.now() + 8_000;
+      while (!existsSync(startedFile) && Date.now() < waitDeadline) {
+        await Bun.sleep(15);
+      }
+      expect(existsSync(startedFile)).toBe(true);
+
+      const contender = await runCli(args, repo);
+      expect(contender.exitCode).toBe(1);
+      const contenderJson = JSON.parse(contender.stderr) as { code: string };
+      expect(contenderJson.code).toBe("STAGE_CLAIMED");
+
+      // Release the winner and confirm single execution + completed verified manifest.
+      await writeFile(releaseFile, "go");
+      const winner = await winnerPromise;
+      expect(winner.exitCode).toBe(0);
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      const replay = await runCli(
+        ["replay", "--repo", repo, "--state", statePath, "--verify-disk", "--json"],
+        repo,
+        { PATH: "" },
+      );
+      expect(replay.exitCode).toBe(0);
+      expect((await readFile(counterFile, "utf8")).trim().split("\n")).toHaveLength(1);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("15. disjoint stages execute concurrently and both persist verified revision-bound evidence", async () => {
+    const repo = await makeRepo("oss-406-disjoint-");
+    try {
+      const head = await resolveGitHead(repo);
+      if (!head) throw new Error("expected git HEAD");
+
+      const counterA = join(repo, "counter-a.log");
+      const counterB = join(repo, "counter-b.log");
+      await mkdir(join(repo, ".engine", "blueprints"), { recursive: true });
+      await mkdir(join(repo, ".engine", "evidence"), { recursive: true });
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "a.json"), '{"stage":"a"}\n');
+      await writeFile(join(repo, "artifacts", "b.json"), '{"stage":"b"}\n');
+
+      const refA = await createEvidenceArtifactRef(repo, "artifacts/a.json", "report");
+      const refB = await createEvidenceArtifactRef(repo, "artifacts/b.json", "report");
+
+      const cmdA = `${JSON.stringify(process.execPath)} -e 'require("node:fs").appendFileSync(${JSON.stringify(counterA)}, "1\\n"); Bun.sleepSync(80);'`;
+      const cmdB = `${JSON.stringify(process.execPath)} -e 'require("node:fs").appendFileSync(${JSON.stringify(counterB)}, "1\\n"); Bun.sleepSync(80);'`;
+
+      const bp = BlueprintSchema.parse({
+        version: 1,
+        name: "disjoint-evidence",
+        description: "Parallel disjoint stages with independent revision-bound evidence",
+        stages: [
+          {
+            id: "verify-a",
+            kind: "verify",
+            needs: [],
+            checks: [{ id: "check-a", command: cmdA }],
+            requiredOutputs: [
+              { id: "proof-a", kind: "proof_receipt", gate: "test-a", path: "artifacts/a.json" },
+            ],
+          },
+          {
+            id: "verify-b",
+            kind: "verify",
+            needs: [],
+            checks: [{ id: "check-b", command: cmdB }],
+            requiredOutputs: [
+              { id: "proof-b", kind: "proof_receipt", gate: "test-b", path: "artifacts/b.json" },
+            ],
+          },
+        ],
+      });
+      await writeFile(
+        join(repo, ".engine", "blueprints", "disjoint-evidence.json"),
+        JSON.stringify(bp, null, 2),
+      );
+
+      const statePath = join(repo, ".engine", "runs", "disjoint.json");
+      expect(
+        (await runCli(["init", "--repo", repo, "--run", "disjoint", "--state", statePath], repo))
+          .exitCode,
+      ).toBe(0);
+
+      const ts = new Date(Date.now() - 5_000).toISOString();
+      const receiptA = createStageEvidenceReceipt({
+        runId: "disjoint",
+        stageId: "verify-a",
+        attempt: 1,
+        revision: head,
+        gate: "test-a",
+        verdict: "pass",
+        recordedAt: ts,
+        artifacts: [refA],
+      });
+      const receiptB = createStageEvidenceReceipt({
+        runId: "disjoint",
+        stageId: "verify-b",
+        attempt: 1,
+        revision: head,
+        gate: "test-b",
+        verdict: "pass",
+        recordedAt: ts,
+        artifacts: [refB],
+      });
+      const pathA = join(repo, ".engine", "evidence", "a.json");
+      const pathB = join(repo, ".engine", "evidence", "b.json");
+      await writeFile(pathA, JSON.stringify(receiptA, null, 2));
+      await writeFile(pathB, JSON.stringify(receiptB, null, 2));
+
+      const [resA, resB] = await Promise.all([
+        runCli(
+          [
+            "run-checks",
+            "--repo",
+            repo,
+            "--state",
+            statePath,
+            "--stage",
+            "verify-a",
+            "--evidence",
+            pathA,
+            "--json",
+          ],
+          repo,
+        ),
+        runCli(
+          [
+            "run-checks",
+            "--repo",
+            repo,
+            "--state",
+            statePath,
+            "--stage",
+            "verify-b",
+            "--evidence",
+            pathB,
+            "--json",
+          ],
+          repo,
+        ),
+      ]);
+      expect(resA.exitCode).toBe(0);
+      expect(resB.exitCode).toBe(0);
+      expect((await readFile(counterA, "utf8")).trim().split("\n")).toHaveLength(1);
+      expect((await readFile(counterB, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      const finalState = await loadRunState(statePath);
+      expect(finalState.ok).toBe(true);
+      if (finalState.ok) {
+        expect(finalState.state.lifecycle.phase).toBe("completed");
+        expect(finalState.state.stages["verify-a"]?.status).toBe("completed");
+        expect(finalState.state.stages["verify-b"]?.status).toBe("completed");
+      }
+
+      const replay = await runCli(
+        ["replay", "--repo", repo, "--state", statePath, "--verify-disk", "--json"],
+        repo,
+        { PATH: "" },
+      );
+      expect(replay.exitCode).toBe(0);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
