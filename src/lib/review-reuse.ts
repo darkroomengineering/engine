@@ -8,8 +8,8 @@
 // routing code. One process claims the key and calls the provider; an
 // identical concurrent request waits for that result instead of paying again.
 //
-// Only a complete successful result is stored, and only its findings and
-// attribution: never the prompt or patch. A stored result is served while it is
+// Only a complete successful result is stored: its findings and attribution.
+// The prompt and patch are not stored, though findings can quote them. A stored result is served while it is
 // fresh and only after the caller confirms its reviewer is still eligible.
 // A failed, interrupted or killed claimant leaves no result, so the next
 // request runs its own review.
@@ -32,6 +32,9 @@ export const REUSE_TTL_MS = 30 * 60_000;
 const POLL_MS = 200;
 const LOCK_NAME = "independent-review-reuse";
 const KEY_RE = /^[0-9a-f]{64}$/;
+// Libraries that build the prompt, run the provider, or read and redact its
+// reply. A change to any of them invalidates stored reviews.
+const ROUTING_LIBS = ["claude-bridge.ts", "codex.ts", "process-tree.ts", "redact.ts"];
 
 const EntrySchema = z.strictObject({
   version: z.literal(1),
@@ -104,7 +107,9 @@ export async function repositoryState(
  *  never serves a result produced under the old policy. */
 export async function policyDigest(sources: string[]): Promise<string> {
   const files = await Promise.all(
-    [import.meta.path, ...sources].map((path) => readFile(path, "utf8")),
+    [import.meta.path, ...ROUTING_LIBS.map((lib) => join(import.meta.dir, lib)), ...sources].map(
+      (path) => readFile(path, "utf8"),
+    ),
   );
   return sha256(files.join("\0"));
 }
@@ -176,6 +181,7 @@ export async function acquireReview(
   if (!KEY_RE.test(key)) throw new Error("Invalid review key.");
   await mkdir(storeDir(), { recursive: true, mode: 0o700 });
   const token = crypto.randomUUID();
+  const startedAt = Date.now();
   let rejected = options.fresh;
 
   for (;;) {
@@ -187,7 +193,7 @@ export async function acquireReview(
       if (claim && isAlive(claim.pid) && Date.now() - claim.startedAt < options.claimTtlMs) {
         return { kind: "wait" };
       }
-      const record: Claim = { pid: process.pid, token, startedAt: Date.now() };
+      const record: Claim = { pid: process.pid, token, startedAt };
       await atomicWriteJson(claimPath(key), record, 0o600);
       return { kind: "claimed" };
     });
@@ -201,11 +207,23 @@ export async function acquireReview(
       rejected = true;
       continue;
     }
-    return { kind: "claimed", settle: claimSettler(key, token, options.fresh) };
+    return { kind: "claimed", settle: claimSettler(key, token, startedAt, options.fresh) };
   }
 }
 
-function claimSettler(key: string, token: string, fresh: boolean) {
+/** Whether a finished review may publish. `--fresh` always replaces the stored
+ *  result. Any other claimant publishes only while it still holds its claim and
+ *  no result newer than its start exists, so a claimant that outlived its claim,
+ *  or one overtaken by `--fresh`, never overwrites a newer review. */
+async function mayPublish(key: string, token: string, startedAt: number, fresh: boolean) {
+  if (fresh) return true;
+  const claim = await readParsed(claimPath(key), ClaimSchema);
+  if (claim?.token !== token) return false;
+  const current = await readFreshEntry(key);
+  return !current || Date.parse(current.createdAt) < startedAt;
+}
+
+function claimSettler(key: string, token: string, startedAt: number, fresh: boolean) {
   // An interrupted claimant releases its claim so a waiting request runs its
   // own review instead of waiting out the claim lifetime.
   const onSignal = (signal: NodeJS.Signals) => {
@@ -223,7 +241,7 @@ function claimSettler(key: string, token: string, fresh: boolean) {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     await withStateLock(LOCK_NAME, async () => {
-      if (result) {
+      if (result && (await mayPublish(key, token, startedAt, fresh))) {
         const entry: ReviewEntry = {
           version: 1,
           key,
@@ -262,26 +280,36 @@ export async function reviewOnce(
   request: ReuseRequest,
 ): Promise<{ result: ReviewResult | null; reused?: ReviewEntry }> {
   const { reviewers } = request;
-  const key = reviewKey({
-    ...(await repositoryState(request.scope)),
-    scope: request.scope.kind,
-    author: request.author,
-    excluded: request.excluded,
-    reviewers,
-    prompt: request.prompt,
-    policy: await policyDigest(request.policySources),
-  });
-  const acquired = await acquireReview(key, {
-    fresh: request.fresh,
-    claimTtlMs: request.claimTtlMs,
-    // Reviewer independence and access are checked again at the moment of
-    // reuse; the key alone does not prove the reviewer may still be used.
-    usable: async (entry) =>
-      entry.provider !== request.author &&
-      !request.excluded.includes(entry.provider) &&
-      reviewers.some((r) => r.family === entry.provider && r.model === entry.model) &&
-      (await request.eligible(entry.provider)),
-  });
+  let acquired: Acquired;
+  // Reuse only saves a call; a store that cannot be read or written must never
+  // block a review or drop its result.
+  try {
+    const key = reviewKey({
+      ...(await repositoryState(request.scope)),
+      scope: request.scope.kind,
+      author: request.author,
+      excluded: request.excluded,
+      reviewers,
+      prompt: request.prompt,
+      policy: await policyDigest(request.policySources),
+    });
+    acquired = await acquireReview(key, {
+      fresh: request.fresh,
+      claimTtlMs: request.claimTtlMs,
+      // Reviewer independence and access are checked again at the moment of
+      // reuse; the key alone does not prove the reviewer may still be used.
+      usable: async (entry) =>
+        entry.provider !== request.author &&
+        !request.excluded.includes(entry.provider) &&
+        reviewers.some((r) => r.family === entry.provider && r.model === entry.model) &&
+        (await request.eligible(entry.provider)),
+    });
+  } catch (error) {
+    console.error(
+      `Review reuse is unavailable (${errorText(error)}); running the review directly.`,
+    );
+    return { result: await request.run() };
+  }
   if (acquired.kind === "reused") {
     const { provider, model, output } = acquired.entry;
     return { result: { provider, ...(model ? { model } : {}), output }, reused: acquired.entry };
@@ -290,10 +318,14 @@ export async function reviewOnce(
   try {
     result = await request.run();
   } finally {
-    await acquired.settle(result);
+    await acquired.settle(result).catch((error: unknown) => {
+      console.error(`The review result could not be stored for reuse (${errorText(error)}).`);
+    });
   }
   return { result };
 }
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** The CLI answer. A reused review keeps its original provider and model and
  *  says it is the same review, so it never counts as a second reviewer. */
