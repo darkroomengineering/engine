@@ -793,17 +793,24 @@ async function start(directory: string, argv: string[]): Promise<unknown> {
         return savedBinding ? { ...parsed, scopeClaim: savedBinding.claim } : parsed;
       }
       if (acquiredBinding) {
-        const current = readScopeBindings(directory, id);
-        if (current[options.owner]?.claim.claimToken === acquiredBinding.claim.claimToken) {
-          delete current[options.owner];
-          writeScopeBindings(directory, id, current);
+        try {
+          const current = readScopeBindings(directory, id);
+          if (current[options.owner]?.claim.claimToken === acquiredBinding.claim.claimToken) {
+            delete current[options.owner];
+            writeScopeBindings(directory, id, current);
+          }
+        } catch (cleanupError) {
+          console.error(`Failed to clean up scope binding for ${id}: ${errMessage(cleanupError)}`);
+        } finally {
+          await releaseWriterScope({
+            repoRoot: process.cwd(),
+            storePath: acquiredBinding.storePath,
+            owner: options.owner,
+            claimToken: acquiredBinding.claim.claimToken,
+          }).catch((cleanupError) => {
+            console.error(`Failed to release scope claim for ${id}: ${errMessage(cleanupError)}`);
+          });
         }
-        await releaseWriterScope({
-          repoRoot: process.cwd(),
-          storePath: acquiredBinding.storePath,
-          owner: options.owner,
-          claimToken: acquiredBinding.claim.claimToken,
-        }).catch(() => {});
       }
       throw error;
     }
@@ -1082,16 +1089,27 @@ async function main([action, ...args]: string[]): Promise<void> {
               : status;
           } catch (error) {
             if (newlyClaimed && scopeBinding) {
-              if (bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken) {
-                delete bindings[claimOpts.owner];
-                writeScopeBindings(directory, claimOpts.id, bindings);
+              try {
+                if (bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken) {
+                  delete bindings[claimOpts.owner];
+                  writeScopeBindings(directory, claimOpts.id, bindings);
+                }
+              } catch (cleanupError) {
+                console.error(
+                  `Failed to clean up scope binding for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                );
+              } finally {
+                await releaseWriterScope({
+                  repoRoot: process.cwd(),
+                  storePath: scopeBinding.storePath,
+                  owner: claimOpts.owner,
+                  claimToken: scopeBinding.claim.claimToken,
+                }).catch((cleanupError) => {
+                  console.error(
+                    `Failed to release scope claim for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                  );
+                });
               }
-              await releaseWriterScope({
-                repoRoot: process.cwd(),
-                storePath: scopeBinding.storePath,
-                owner: claimOpts.owner,
-                claimToken: scopeBinding.claim.claimToken,
-              }).catch(() => {});
             }
             throw error;
           }
