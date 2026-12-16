@@ -985,6 +985,32 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           ...targetStageScopeExpectations,
           ...(expectedAttemptClaimId ? { expectedAttemptClaimId } : {}),
         });
+      const stageIsLegacyWriter =
+        !stageDeclaresScope &&
+        targetStageDef !== undefined &&
+        effectiveStageRole(targetStageDef) === "writer";
+      const checkUnscopedWriterConflict = async (): Promise<boolean> => {
+        if (!stageIsLegacyWriter || scopeToken !== undefined) return true;
+        const inspected = await inspectScopeStore({
+          repoRoot: effectiveWorktree,
+          storePath: flags.get("--scopes"),
+        });
+        const activeWriter = inspected.activeClaims.find((claim) => claim.role === "writer");
+        if (!activeWriter) return true;
+        const message = `stage "${stageId}" is an unscoped writer and cannot run while "${activeWriter.owner}" holds an active writer scope; claim a disjoint scope and pass --scope-token`;
+        printError(
+          jsonMode,
+          {
+            ok: false,
+            code: "MISSING_SCOPE",
+            currentOwner: activeWriter.owner,
+            blockingClaimId: activeWriter.id,
+            message,
+          },
+          `MISSING_SCOPE: ${message}`,
+        );
+        return false;
+      };
       if (command === "run-checks") {
         const preStageState = loadedState.state.stages[stageId];
         if (preStageState?.status === "running" && preStageState.claim?.conflict) {
@@ -1011,6 +1037,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           );
           return 1;
         }
+        if (!(await checkUnscopedWriterConflict())) return 1;
         let verifiedFencingToken: number | undefined;
         if (scopeToken !== undefined) {
           const preScope = await reconcileStageScope(
@@ -1263,6 +1290,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           );
           return 1;
         }
+        if (!pausedOnConflict && !(await checkUnscopedWriterConflict())) return 1;
         if (!pausedOnConflict && scopeToken !== undefined) {
           const scopeRec = await reconcileStageScope(
             stageState?.status === "running" ? stageState.claim?.id : undefined,
@@ -1442,6 +1470,29 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
                   const lockedReconcile = await reconcileStageScope(expectedAttemptId);
                   if (!lockedReconcile.ok) {
                     return { ok: false as const, error: lockedReconcile };
+                  }
+                  if (revision !== undefined) {
+                    const lockedHead = await resolveGitHead(effectiveProjectRoot);
+                    if (lockedHead !== revision) {
+                      const detail = `repository HEAD changed before completing stage "${stageId}" from ${revision.slice(0, 12)} to ${lockedHead ? lockedHead.slice(0, 12) : "unavailable"}`;
+                      return {
+                        ok: false as const,
+                        error: {
+                          ok: false,
+                          code: "REVISION_MISMATCH",
+                          message: detail,
+                          unmetRequirements: [
+                            {
+                              requirementId: stageId,
+                              code: "revision_mismatch" as const,
+                              detail,
+                              ...(lockedHead ? { expectedRevision: lockedHead } : {}),
+                              actualRevision: revision,
+                            },
+                          ],
+                        },
+                      };
+                    }
                   }
                   await write();
                   return { ok: true as const };
