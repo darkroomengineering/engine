@@ -6,7 +6,6 @@ import {
   appendRun,
   createRunId,
   estimateModelCostUsd,
-  foldLatestRuns,
   formatRunDetail,
   formatRunList,
   formatRunSummary,
@@ -15,16 +14,20 @@ import {
   ledgerJsonlPath,
   listRuns,
   proofReceiptsFromGateResults,
-  readLedgerHistory,
-  readLedgerJsonl,
   recordRun,
   redactLedgerMetadata,
   redactLedgerString,
+  replayLedger,
   runEntriesDir,
   runEntryPath,
   summarizeRuns,
 } from "../src/lib/run-ledger.ts";
-import { RunLedgerEntrySchema } from "../src/schemas/run-ledger.ts";
+import { RunLedgerDamagedError } from "../src/lib/run-ledger-replay.ts";
+import {
+  RunLedgerEntrySchema,
+  RunLedgerEventSchema,
+  RunLedgerSnapshotSchema,
+} from "../src/schemas/run-ledger.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const RUN_LEDGER_CLI = resolve(ROOT, "src/scripts/run-ledger.ts");
@@ -367,10 +370,13 @@ describe("atomic writes, incremental appends, and concurrency", () => {
     expect(updated.usage?.models).toHaveLength(2);
     expect(updated.usage?.models[0]?.inputTokens).toBe(3000);
 
-    const history = await readLedgerHistory(dir);
-    expect(history).toHaveLength(2);
-    expect(foldLatestRuns(history)).toHaveLength(1);
-    expect(foldLatestRuns(history)[0]?.outcome).toBe("succeeded");
+    const rawLines = (await readFile(ledgerJsonlPath(dir), "utf8")).split("\n").filter(Boolean);
+    expect(rawLines).toHaveLength(2);
+    expect(RunLedgerSnapshotSchema.safeParse(JSON.parse(rawLines[0] ?? "")).success).toBe(true);
+    expect(RunLedgerEventSchema.safeParse(JSON.parse(rawLines[1] ?? "")).success).toBe(true);
+    const state = await replayLedger(dir);
+    expect(state.runs.size).toBe(1);
+    expect(state.runs.get("merge-1")).toEqual(updated);
   });
 
   test("handles 20 concurrent in-process appends to the same runId without corruption or lost updates", async () => {
@@ -403,7 +409,7 @@ describe("atomic writes, incremental appends, and concurrency", () => {
     const rawLines = (await readFile(ledgerJsonlPath(dir), "utf8")).split("\n").filter(Boolean);
     expect(rawLines).toHaveLength(20);
     for (const line of rawLines) {
-      expect(RunLedgerEntrySchema.safeParse(JSON.parse(line)).success).toBe(true);
+      expect(RunLedgerEventSchema.safeParse(JSON.parse(line)).success).toBe(true);
     }
   });
 
@@ -437,24 +443,36 @@ describe("atomic writes, incremental appends, and concurrency", () => {
     expect(final?.steps).toHaveLength(workers);
     expect(final?.proofReceipts).toHaveLength(workers);
 
-    const history = await readLedgerHistory(dir);
-    expect(history).toHaveLength(workers);
+    const state = await replayLedger(dir);
+    expect(state.events.size).toBe(workers);
   });
 
-  test("readLedgerJsonl and listRuns skip corrupt lines/files while keeping valid records", async () => {
+  test("listRuns skips an unreadable cache file and ignores an interrupted final write", async () => {
     const dir = await makeTempDir("run-ledger-corrupt-");
     await recordRun({ runId: "good-1", trigger: { kind: "manual" }, outcome: "succeeded" }, dir);
     await writeFile(join(runEntriesDir(dir), "broken.json"), "{truncated json");
     await writeFile(
       ledgerJsonlPath(dir),
-      `${await readFile(ledgerJsonlPath(dir), "utf8")}{not valid json\n{"runId":"bad"}\n`,
+      `${await readFile(ledgerJsonlPath(dir), "utf8")}{"record":"event","schemaVer`,
     );
 
     const listed = await listRuns(dir);
     expect(listed.map((r) => r.runId)).toEqual(["good-1"]);
+  });
 
-    const jsonl = await readLedgerJsonl(ledgerJsonlPath(dir));
-    expect(jsonl.map((r) => r.runId)).toEqual(["good-1"]);
+  test("listRuns and getRun fail loudly on an unreadable interior record", async () => {
+    const dir = await makeTempDir("run-ledger-damaged-");
+    await recordRun({ runId: "good-1", trigger: { kind: "manual" }, outcome: "succeeded" }, dir);
+    await writeFile(
+      ledgerJsonlPath(dir),
+      `${await readFile(ledgerJsonlPath(dir), "utf8")}{not valid json\n{"runId":"bad"}\n`,
+    );
+
+    await expect(listRuns(dir)).rejects.toBeInstanceOf(RunLedgerDamagedError);
+    await expect(getRun("good-1", dir)).rejects.toThrow(/damaged at line 2/);
+    await expect(appendRun("good-1", { outcome: "failed" }, dir)).rejects.toBeInstanceOf(
+      RunLedgerDamagedError,
+    );
   });
 });
 
