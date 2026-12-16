@@ -100,6 +100,7 @@ const check = Bun.spawn(JSON.parse(argvJson), {
   stdin: "ignore",
   stdout: "inherit",
   stderr: "inherit",
+  windowsVerbatimArguments: true,
 });
 let timedOut = false;
 const timer = setTimeout(() => {
@@ -1430,7 +1431,10 @@ export async function runStageChecks(
     const timeoutMs = timeoutSeconds * 1000;
     const gated = isWindows()
       ? {
-          argv: runtimeGatedArgv(["cmd", "/c", check.command], timeoutMs),
+          // cmd does not parse the escaped quotes Bun writes into an argument,
+          // so a command with quotes of its own reaches it verbatim. /s strips
+          // only the outer pair added here; /d skips the user's AutoRun hooks.
+          argv: runtimeGatedArgv(["cmd", "/d", "/s", "/c", `"${check.command}"`], timeoutMs),
           timeout: timeoutMs + RUNTIME_GATE_GRACE_MS,
           reportsTimeout: true,
           detached: true,

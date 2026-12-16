@@ -163,6 +163,19 @@ jobs:
           CC_SETTINGS_HOME: ${{ runner.temp }}/inherited-runtime
       - run: bun test tests/session-continuity.test.ts
       - run: bun test tests/safety-net.test.ts -t 'protects repo metadata'
+      # pwsh fails a step on its last exit code only, so each run is its own step.
+      - name: Run quoted blueprint evidence checks through cmd
+        env:
+          HOME: ${{ runner.temp }}/blueprint-checks-home
+          USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
+        run: |
+          New-Item -ItemType Directory -Force $env:HOME | Out-Null
+          bun test tests/blueprint-evidence.test.ts -t ' (9|1[3-7])\. '
+      - name: Run quoted writer-scope checks through cmd
+        env:
+          HOME: ${{ runner.temp }}/blueprint-checks-home
+          USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
+        run: bun test tests/writer-scope.test.ts -t 'requires --scope-token|preserves explicit conflict reconciliation'
 
   install-bash-bootstrap:
     # Smoke test setup.sh's bootstrap path (the bash wrapper that ensures
