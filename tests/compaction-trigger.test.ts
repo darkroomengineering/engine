@@ -131,7 +131,9 @@ describe("resolveTriggerConfig", () => {
 // --- register wiring -------------------------------------------------------
 //
 // A minimal fake `on`/`$` pair, just enough surface for the handler this
-// plugin registers: `$.session.usage()`, `$.session.compact()`, `$.ui.log()`.
+// plugin registers: `$.session.usage()`, `$.session.compact()`, `$.ui.log()`,
+// plus `noConsentHost()`'s env and settings, without which the handler
+// requests no compaction.
 
 type FakeHandler = ($: unknown, event: unknown, next: (e: unknown) => unknown) => Promise<unknown>;
 
@@ -148,6 +150,15 @@ function fakeOn(): { on: (event: string, handler: FakeHandler) => void; get: () 
   };
 }
 
+/** The env and settings of a host whose project has not opted in and holds
+ *  no key: the consent check succeeds and has nothing to withhold. */
+function noConsentHost() {
+  return {
+    env: { get: async () => undefined, set: async () => {} },
+    settings: { read: async () => ({}) },
+  };
+}
+
 describe("register", () => {
   test("calls $.session.compact() exactly once when over threshold and returns next(event)", async () => {
     const { on, get } = fakeOn();
@@ -160,6 +171,7 @@ describe("register", () => {
     let compactCalls = 0;
     const logs: string[] = [];
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200, window: 1_000_000 } }),
         compact: async () => {
@@ -189,6 +201,7 @@ describe("register", () => {
 
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 500, window: 1_000_000 } }),
         compact: async () => {
@@ -217,6 +230,7 @@ describe("register", () => {
 
     const logs: string[] = [];
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200, window: 1_000_000 } }),
         compact: async () => {
@@ -244,6 +258,7 @@ describe("register", () => {
 
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200, window: 1_000_000 } }),
         compact: async () => {
@@ -277,6 +292,7 @@ describe("register", () => {
     const finished = Promise.withResolvers<{ messages: never[] }>();
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200 } }),
         compact: () => {
@@ -310,6 +326,7 @@ describe("register", () => {
     let compactCalls = 0;
     let usageCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => {
           usageCalls += 1;
@@ -347,6 +364,7 @@ describe("register", () => {
     let usageCalls = 0;
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: () => (++usageCalls === 1 ? firstUsage.promise : secondUsage.promise),
         compact: () => {
@@ -382,6 +400,7 @@ describe("register", () => {
     const handler = get();
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200 } }),
         compact: async () => {
@@ -581,7 +600,7 @@ describe("syncTypesafeKey", () => {
     expect(settingsTypesafeKey({ env: { TYPESAFE_API_KEY: "k" } })).toBe("k");
   });
 
-  test("register: a $ without env/settings still compacts and logs the skipped sync", async () => {
+  test("register: a $ without env/settings requests no compaction, since consent cannot be checked", async () => {
     const { on, get } = fakeOn();
     register(on as unknown as Parameters<typeof register>[0], {
       compactAtTokens: 100,
@@ -601,9 +620,13 @@ describe("syncTypesafeKey", () => {
       ui: { log: (text: string) => logs.push(text) },
     };
     await handler($, { turnId: "t1" }, (e: unknown) => e);
-    expect(compactCalls).toBe(1);
-    expect(logs.some((l) => l.includes("key sync skipped"))).toBe(true);
-    expect(logs.some((l) => l.includes("requested at 200 tokens"))).toBe(true);
+    expect(compactCalls).toBe(0);
+    expect(logs.some((l) => l.includes("compaction not requested; key check failed"))).toBe(true);
+    expect(logs.some((l) => l.includes("requested at 200 tokens"))).toBe(false);
+    // The failed check resets the cycle instead of wedging it in "compacting".
+    await handler($, { turnId: "t2" }, (e: unknown) => e);
+    expect(compactCalls).toBe(0);
+    expect(logs.filter((l) => l.includes("key check failed")).length).toBe(2);
   });
 });
 

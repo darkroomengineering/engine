@@ -176,9 +176,13 @@ export const register: Register = (on: On, options: PluginOptions) => {
               $.ui.log("compaction-trigger: TYPESAFE_API_KEY withheld; this project has not set CC_TYPESAFE_PROJECT=1");
             }
           } catch (error) {
+            // Unknown whether Engine's key left the env: requesting now could
+            // send with it for a project that never consented.
             $.ui.log(
-              `compaction-trigger: key sync skipped (${error instanceof Error ? error.message : String(error)})`,
+              `compaction-trigger: compaction not requested; key check failed (${error instanceof Error ? error.message : String(error)})`,
             );
+            state = { kind: "idle", turnsSince: 0 };
+            return next(event);
           }
           const result = await $.session.compact();
           if (result.skip) {
