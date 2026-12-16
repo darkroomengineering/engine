@@ -770,3 +770,59 @@ await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
     }, 60_000);
   }
 });
+
+describe("any user-scope fast-jev-compaction entry not explicitly off is held off", () => {
+  const cases: [string, unknown[]][] = [
+    ["an enabled entry after a disabled one", [{ enabled: false }, { enabled: true }]],
+    ["an entry without an enabled field", [{}]],
+  ];
+  for (const [name, entries] of cases) {
+    test(name, async () => {
+      const list = JSON.stringify(
+        entries.map((e) => ({ id: FAST_JEV_PLUGIN_ID, ...(e as object) })),
+      );
+      const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args.join(" "));
+  const out = args[1] === "list" ? ${JSON.stringify(list)} : "[]";
+  return {
+    exitCode: 0,
+    exited: Promise.resolve(0),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob().stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: { key: "tsk-dummy-mask", source: "flag" } });
+console.log("COMMANDS " + JSON.stringify(commands));
+`;
+      const home = await mkdtemp(join(tmpdir(), "cc-plugin-mask-home-"));
+      try {
+        const result = await spawnCapture([process.execPath, "-e", script], {
+          env: {
+            HOME: home,
+            USERPROFILE: home,
+            CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+            CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          },
+        });
+        expect(result.exit).toBe(0);
+        const line =
+          result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
+        const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
+        const disable = commands.indexOf(`plugin disable ${FAST_JEV_PLUGIN_ID} --scope user`);
+        const configure = commands.findIndex((c) =>
+          c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`),
+        );
+        expect(disable).toBeGreaterThanOrEqual(0);
+        expect(configure).toBeGreaterThan(disable);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+  }
+});

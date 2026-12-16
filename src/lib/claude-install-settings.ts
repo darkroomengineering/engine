@@ -1109,11 +1109,14 @@ export async function installPlugins(
   // by an earlier setup, or by the user at user scope, is held off before a
   // key is stored in it, so a usable key never sits in a plugin enabled for
   // every project. An unreadable probe (null) counts as enabled.
-  const fastJevEntry = installedPlugins?.find((p) => p.id === FAST_JEV_PLUGIN_ID);
-  const fastJevMayBeEnabled = installedPlugins === null || fastJevEntry?.enabled === true;
+  // Every user-scope entry counts, and one without an `enabled` field counts as
+  // on: only an explicit false lets setup skip the disable.
+  const fastJevEntries = installedPlugins?.filter((p) => p.id === FAST_JEV_PLUGIN_ID) ?? [];
+  const fastJevMayBeEnabled =
+    installedPlugins === null || fastJevEntries.some((p) => p.enabled !== false);
   const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
   // A successful disable after an unreadable probe shows the plugin exists.
-  const fastJevInstalled = installedPlugins === null ? heldOff : fastJevEntry !== undefined;
+  const fastJevInstalled = installedPlugins === null ? heldOff : fastJevEntries.length > 0;
   if (fastJevInstalled && fastJevCloneHead && fastJevCloneHead !== UPSTREAM_PINNED_SHA) {
     warn(
       `The fast-jev-compaction marketplace clone is at ${fastJevCloneHead.slice(0, 7)}, not the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}`,
