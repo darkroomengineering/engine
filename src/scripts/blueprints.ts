@@ -27,20 +27,33 @@ import {
   discoverBlueprints,
   evaluateBlueprintRun,
   executeStageChecks,
-  isStageSatisfied,
   loadBlueprintDocument,
   loadRunState,
-  type NextAction,
   saveRunState,
   selectBlueprint,
   type TransitionResult,
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
 import { withStateLock } from "../lib/hook-runtime.ts";
-import { type Blueprint, type BlueprintRunState, BlueprintSkill } from "../schemas/blueprint.ts";
+import {
+  claimWriterScope,
+  inspectScopeStore,
+  reassignWriterScope,
+  reconcileScopeEdits,
+  releaseWriterScope,
+  renewWriterScope,
+  sizeBlueprintMission,
+} from "../lib/writer-scope.ts";
+import {
+  type Blueprint,
+  type BlueprintRunState,
+  BlueprintSkill,
+  BlueprintStageRole,
+} from "../schemas/blueprint.ts";
 
 interface ParsedFlags {
   readonly flags: ReadonlyMap<string, string>;
+  readonly multiFlags: ReadonlyMap<string, readonly string[]>;
   readonly booleans: ReadonlySet<string>;
   readonly positionals: readonly string[];
 }
@@ -59,7 +72,16 @@ const VALUE_FLAGS = new Set([
   "--approver",
   "--token",
   "--reason",
+  "--scopes",
+  "--owner",
+  "--role",
+  "--ttl-ms",
+  "--claim-id",
+  "--base",
+  "--worktree",
 ]);
+
+const MULTI_VALUE_FLAGS = new Set(["--path"]);
 
 const BOOLEAN_FLAGS = new Set(["--json", "--help", "-h"]);
 
@@ -70,6 +92,7 @@ function parseArgs(
   if (bypassError) return { ok: false, error: bypassError };
 
   const flags = new Map<string, string>();
+  const multiFlags = new Map<string, string[]>();
   const booleans = new Set<string>();
   const positionals: string[] = [];
 
@@ -78,6 +101,17 @@ function parseArgs(
     if (arg === undefined) continue;
     if (BOOLEAN_FLAGS.has(arg)) {
       booleans.add(arg);
+      continue;
+    }
+    if (MULTI_VALUE_FLAGS.has(arg)) {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) {
+        return { ok: false, error: `flag "${arg}" requires a value` };
+      }
+      const list = multiFlags.get(arg) ?? [];
+      list.push(value);
+      multiFlags.set(arg, list);
+      i++;
       continue;
     }
     if (VALUE_FLAGS.has(arg)) {
@@ -95,7 +129,7 @@ function parseArgs(
     positionals.push(arg);
   }
 
-  return { ok: true, parsed: { flags, booleans, positionals } };
+  return { ok: true, parsed: { flags, multiFlags, booleans, positionals } };
 }
 
 function usage(): string {
@@ -108,6 +142,7 @@ function usage(): string {
     "  init        Initialize a deterministic blueprint run state file",
     "  status      Evaluate run state and report the next required action (exit 2 when awaiting approval)",
     "  mission     Preview worker demand from --state and --slots <0..100> without starting work",
+    "  scope       Manage writer/read-only scope leases (claim|renew|release|reassign|status|reconcile)",
     "  start       Start a ready stage or enter a mandatory human approval gate",
     "  run-checks  Execute required check commands for a stage and record pass/fail",
     "  complete    Complete a running check-free stage",
@@ -132,47 +167,32 @@ function printError(jsonMode: boolean, payload: unknown, message: string): void 
   }
 }
 
-function missionSummary(
-  blueprint: Blueprint,
-  state: BlueprintRunState,
-  next: NextAction,
-  slots: number,
-) {
-  const readyIds = new Set(next.kind === "run_stage" ? next.stageIds : []);
-  const stages = blueprint.stages.filter((stage) => readyIds.has(stage.id));
-  const phase = () => {
-    switch (next.kind) {
-      case "run_stage":
-        if (stages.some((stage) => stage.kind === "approve")) return "approval";
-        return slots === 0 ? "capacity" : "ready";
-      case "await_approval":
-        return "approval";
-      case "retry_stage":
-        return "retry";
-      case "in_progress":
-        return "running";
-      case "blocked":
-      case "completed":
-        return next.kind;
-    }
-  };
-  const current = phase();
-  const ready = current === "approval" ? 0 : stages.length;
-  // Planning and landing each need one owner, even on a wide frontier.
-  const serial = stages.some((stage) => stage.kind === "plan" || stage.kind === "land");
-  return {
-    version: 1,
-    phase: current,
-    total: blueprint.stages.length,
-    completed: blueprint.stages.filter((stage) => {
-      const entry = state.stages[stage.id];
-      return entry && isStageSatisfied(stage, entry);
-    }).length,
-    running: Object.values(state.stages).filter((stage) => stage.status === "running").length,
-    ready,
-    slots,
-    recommended: Math.min(ready, slots, serial ? 1 : ready),
-  };
+function parseOptionalTtlMs(
+  raw: string | undefined,
+): { ok: true; value?: number } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true };
+  if (!/^[1-9]\d*$/.test(raw)) {
+    return {
+      ok: false,
+      error: `invalid --ttl-ms "${raw}" (expected positive integer milliseconds)`,
+    };
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    return { ok: false, error: `invalid --ttl-ms "${raw}" (out of safe integer range)` };
+  }
+  return { ok: true, value };
+}
+
+function parseOptionalRole(
+  raw: string | undefined,
+): { ok: true; value?: BlueprintStageRole } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true };
+  const parsed = BlueprintStageRole.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, error: `invalid --role "${raw}" (expected "writer" or "read-only")` };
+  }
+  return { ok: true, value: parsed.data };
 }
 
 function summarizeRun(blueprint: Blueprint, state: BlueprintRunState): string[] {
@@ -285,7 +305,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
     console.error(`blueprints: ${parsedArgs.error}`);
     return 1;
   }
-  const { flags, booleans, positionals } = parsedArgs.parsed;
+  const { flags, multiFlags, booleans, positionals } = parsedArgs.parsed;
   const jsonMode = booleans.has("--json");
 
   if (booleans.has("--help") || booleans.has("-h")) {
@@ -491,16 +511,28 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           printError(jsonMode, { ok: false, error }, error);
           return 1;
         }
-        const summary = missionSummary(
-          selected.blueprint,
-          loadedState.state,
-          evalResult.next,
-          Number(slots),
-        );
-        printOutput(jsonMode, summary, [
+        const summary = await sizeBlueprintMission({
+          blueprint: selected.blueprint,
+          state: loadedState.state,
+          next: evalResult.next,
+          slots: Number(slots),
+          repoRoot,
+          storePath: flags.get("--scopes"),
+        });
+        const lines = [
           `Mission: ${summary.phase} (${summary.completed}/${summary.total} completed, ${summary.running} running)`,
           `Ready: ${summary.ready}. Free slots: ${summary.slots}. Recommended workers: ${summary.recommended}.`,
-        ]);
+        ];
+        if (summary.blocked && summary.blocked.length > 0) {
+          for (const item of summary.blocked) {
+            const pathSuffix =
+              item.paths && item.paths.length > 0 ? ` [${item.paths.join(", ")}]` : "";
+            lines.push(
+              `Blocked: ${item.stageId} (${item.reason}; owner: ${item.owner})${pathSuffix}`,
+            );
+          }
+        }
+        printOutput(jsonMode, summary, lines);
         if (summary.phase === "approval") return 2;
         return summary.phase === "blocked" ? 1 : 0;
       }
@@ -525,6 +557,207 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       if (evalResult.next.kind === "await_approval") return 2;
       if (evalResult.next.kind === "blocked") return 1;
       return 0;
+    }
+
+    case "scope": {
+      const action = positionals[0];
+      const storePath = flags.get("--scopes");
+      const declaredPaths = multiFlags.get("--path");
+
+      if (action === "status") {
+        try {
+          const status = await inspectScopeStore({ repoRoot, storePath });
+          const lines =
+            status.activeClaims.length === 0
+              ? ["No active scope claims."]
+              : [
+                  `Active scope claims (${status.activeClaims.length}):`,
+                  ...status.activeClaims.map((claim) => {
+                    const desc =
+                      claim.role === "writer"
+                        ? claim.scope.kind === "declared"
+                          ? claim.scope.paths.join(", ")
+                          : "<undeclared>"
+                        : (claim.paths?.join(", ") ?? "<all>");
+                    return `  - ${claim.id} [${claim.role}] owner=${claim.owner} fencing=${claim.fencingToken} paths=${desc}`;
+                  }),
+                ];
+          printOutput(jsonMode, status, lines);
+          return 0;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          printError(jsonMode, { ok: false, error: message }, message);
+          return 1;
+        }
+      }
+
+      if (action === "claim") {
+        const owner = flags.get("--owner");
+        if (!owner) {
+          printError(
+            jsonMode,
+            { ok: false, error: "missing --owner <name>" },
+            "missing --owner <name>",
+          );
+          return 1;
+        }
+        const role = parseOptionalRole(flags.get("--role"));
+        if (!role.ok) {
+          printError(jsonMode, { ok: false, error: role.error }, role.error);
+          return 1;
+        }
+        const ttl = parseOptionalTtlMs(flags.get("--ttl-ms"));
+        if (!ttl.ok) {
+          printError(jsonMode, { ok: false, error: ttl.error }, ttl.error);
+          return 1;
+        }
+        const result = await claimWriterScope({
+          repoRoot,
+          worktreeDir: flags.get("--worktree") ?? repoRoot,
+          storePath,
+          owner,
+          role: role.value,
+          paths: declaredPaths,
+          stageId: flags.get("--stage"),
+          ttlMs: ttl.value,
+        });
+        if (!result.ok) {
+          printError(jsonMode, result, `${result.code}: ${result.message}`);
+          return 1;
+        }
+        printOutput(jsonMode, result, [
+          `Claimed scope ${result.claim.id} for "${result.claim.owner}" (role=${result.claim.role}, fencing=${result.claim.fencingToken})`,
+          `Token: ${result.claim.claimToken}`,
+        ]);
+        return 0;
+      }
+
+      if (action === "renew") {
+        const owner = flags.get("--owner");
+        const token = flags.get("--token");
+        if (!owner || !token) {
+          const error = "renew requires --owner <name> and --token <claim-token>";
+          printError(jsonMode, { ok: false, error }, error);
+          return 1;
+        }
+        const ttl = parseOptionalTtlMs(flags.get("--ttl-ms"));
+        if (!ttl.ok) {
+          printError(jsonMode, { ok: false, error: ttl.error }, ttl.error);
+          return 1;
+        }
+        const result = await renewWriterScope({
+          repoRoot,
+          storePath,
+          owner,
+          claimToken: token,
+          ttlMs: ttl.value,
+        });
+        if (!result.ok) {
+          printError(jsonMode, result, `${result.code}: ${result.message}`);
+          return 1;
+        }
+        printOutput(jsonMode, result, [
+          `Renewed scope ${result.claim.id} for "${result.claim.owner}" until ${result.claim.expiresAt}`,
+        ]);
+        return 0;
+      }
+
+      if (action === "release") {
+        const owner = flags.get("--owner");
+        const token = flags.get("--token");
+        if (!owner || !token) {
+          const error = "release requires --owner <name> and --token <claim-token>";
+          printError(jsonMode, { ok: false, error }, error);
+          return 1;
+        }
+        const result = await releaseWriterScope({
+          repoRoot,
+          storePath,
+          owner,
+          claimToken: token,
+        });
+        if (!result.ok) {
+          printError(jsonMode, result, `${result.code}: ${result.message}`);
+          return 1;
+        }
+        printOutput(jsonMode, result, [
+          `Released scope ${result.released.id} for "${result.released.owner}"`,
+        ]);
+        return 0;
+      }
+
+      if (action === "reassign") {
+        const owner = flags.get("--owner");
+        if (!owner) {
+          printError(
+            jsonMode,
+            { ok: false, error: "missing --owner <name>" },
+            "missing --owner <name>",
+          );
+          return 1;
+        }
+        const role = parseOptionalRole(flags.get("--role"));
+        if (!role.ok) {
+          printError(jsonMode, { ok: false, error: role.error }, role.error);
+          return 1;
+        }
+        const ttl = parseOptionalTtlMs(flags.get("--ttl-ms"));
+        if (!ttl.ok) {
+          printError(jsonMode, { ok: false, error: ttl.error }, ttl.error);
+          return 1;
+        }
+        const result = await reassignWriterScope({
+          repoRoot,
+          worktreeDir: flags.get("--worktree") ?? repoRoot,
+          storePath,
+          owner,
+          role: role.value,
+          paths: declaredPaths,
+          claimId: flags.get("--claim-id"),
+          stageId: flags.get("--stage"),
+          ttlMs: ttl.value,
+        });
+        if (!result.ok) {
+          printError(jsonMode, result, `${result.code}: ${result.message}`);
+          return 1;
+        }
+        printOutput(jsonMode, result, [
+          `Reassigned scope ${result.claim.id} to "${result.claim.owner}" (fencing=${result.claim.fencingToken}, replaced=${result.replacedClaims.length})`,
+          `Token: ${result.claim.claimToken}`,
+        ]);
+        return 0;
+      }
+
+      if (action === "reconcile") {
+        const role = parseOptionalRole(flags.get("--role"));
+        if (!role.ok) {
+          printError(jsonMode, { ok: false, error: role.error }, role.error);
+          return 1;
+        }
+        const result = await reconcileScopeEdits({
+          repoRoot,
+          worktreeDir: flags.get("--worktree"),
+          storePath,
+          owner: flags.get("--owner"),
+          claimToken: flags.get("--token"),
+          role: role.value,
+          paths: declaredPaths,
+          baseRef: flags.get("--base"),
+        });
+        if (!result.ok) {
+          printError(jsonMode, result, `${result.code}: ${result.message}`);
+          return 1;
+        }
+        printOutput(jsonMode, result, [
+          `Reconciliation OK (${result.role}): ${result.inScope.length} in-scope edit(s), 0 out-of-scope.`,
+        ]);
+        return 0;
+      }
+
+      const error =
+        'unknown scope action (expected "claim", "renew", "release", "reassign", "status", or "reconcile")';
+      printError(jsonMode, { ok: false, error }, error);
+      return 1;
     }
 
     case "start":
