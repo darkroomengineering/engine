@@ -2382,6 +2382,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
             durationMs: 1,
             stdout: "",
             stderr: "",
+            revision: head,
           },
         ],
         revision: head,
@@ -2581,4 +2582,129 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       await rm(repo, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("18. structured stages reject untagged check results while legacy stages allow checks in a submodule cwd", async () => {
+    const repo = await makeRepo("oss-406-review-fixes-");
+    const subRepo = await makeRepo("oss-406-subrepo-");
+    try {
+      await writeFile(join(subRepo, "sub.txt"), "submodule commit\n");
+      await git(subRepo, ["add", "sub.txt"]);
+      await git(subRepo, ["commit", "-m", "subrepo commit"]);
+      const head = await resolveGitHead(repo);
+      const subHead = await resolveGitHead(subRepo);
+      if (!head || !subHead) throw new Error("expected git HEADs");
+      expect(subHead).not.toBe(head);
+
+      await mkdir(join(repo, "artifacts"), { recursive: true });
+      await writeFile(join(repo, "artifacts", "out.json"), '{"ok":true}\n');
+      const ref = await createEvidenceArtifactRef(repo, "artifacts/out.json", "report");
+
+      // (a) Structured evidence stage refuses untagged CheckRunResult (missing revision).
+      const structuredBp = BlueprintSchema.parse({
+        version: 1,
+        name: "require-check-rev",
+        description: "Structured stage requires check result revision tag",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            checks: [{ id: "ok", command: "true" }],
+            requiredOutputs: [
+              { id: "proof", kind: "proof_receipt", gate: "test", path: "artifacts/out.json" },
+            ],
+          },
+        ],
+      });
+      const structuredHash = computeBlueprintHash(structuredBp);
+      const init = createBlueprintRun(structuredBp, {
+        runId: "untagged-check",
+        now: "2026-12-16T12:00:00Z",
+      });
+      const started = transitionBlueprintRun(
+        structuredBp,
+        init,
+        { type: "start_stage", stageId: "verify" },
+        "2026-12-16T12:00:01Z",
+      );
+      if (!started.ok) throw new Error(started.message);
+      const receipt = createStageEvidenceReceipt({
+        runId: "untagged-check",
+        stageId: "verify",
+        attempt: 1,
+        revision: head,
+        gate: "test",
+        verdict: "pass",
+        recordedAt: "2026-12-16T12:00:00Z",
+        artifacts: [ref],
+      });
+      const verified = await verifyStageEvidence({
+        blueprint: structuredBp,
+        blueprintHash: structuredHash,
+        runId: "untagged-check",
+        stage: firstStage(structuredBp),
+        attempt: 1,
+        projectRoot: repo,
+        expectedRevision: head,
+        receipts: [receipt],
+        now: "2026-12-16T12:00:02Z",
+      });
+      expect(verified.ok).toBe(true);
+      const untagged = transitionBlueprintRun(
+        structuredBp,
+        started.state,
+        {
+          type: "complete_stage",
+          stageId: "verify",
+          revision: head,
+          evidenceManifest: verified.manifest,
+          checkResults: [
+            {
+              id: "ok",
+              command: "true",
+              exitCode: 0,
+              timedOut: false,
+              durationMs: 1,
+              stdout: "",
+              stderr: "",
+            },
+          ],
+        },
+        "2026-12-16T12:00:03Z",
+      );
+      expect(untagged.ok).toBe(false);
+      if (!untagged.ok) {
+        expect(untagged.code).toBe("REVISION_MISMATCH");
+        expect(untagged.unmetRequirements?.[0]?.detail).toContain("no recorded revision");
+      }
+
+      // (b) Legacy stage (no structured outputs or --revision) allows check.cwd in a separate repo.
+      const legacyBp = BlueprintSchema.parse({
+        version: 1,
+        name: "legacy-subrepo",
+        description: "Legacy verify stage running a check in another repo",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            checks: [{ id: "sub", command: "true", cwd: subRepo }],
+          },
+        ],
+      });
+      const statePath = join(repo, ".engine", "runs", "legacy-sub.json");
+      await saveRunState(
+        statePath,
+        createBlueprintRun(legacyBp, {
+          runId: "legacy-sub",
+        }),
+      );
+      const legacyRun = await runClaimedStageChecks(legacyBp, statePath, "verify", repo);
+      expect(legacyRun.kind).toBe("settled");
+      if (legacyRun.kind === "settled") {
+        expect(legacyRun.state.stages.verify?.status).toBe("completed");
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      await rm(subRepo, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

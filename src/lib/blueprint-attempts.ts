@@ -505,6 +505,11 @@ export async function runClaimedStageChecks(
   const nowFn = options.now ?? (() => new Date().toISOString());
   const stage = blueprint.stages.find((item) => item.id === stageId);
   const checkableOutputs = stage ? getCheckableRequiredOutputs(stage) : [];
+  const enforceRevisionBinding =
+    checkableOutputs.length > 0 ||
+    options.expectedRevision !== undefined ||
+    options.evidenceReceipts !== undefined ||
+    (options.evidencePaths !== undefined && options.evidencePaths.length > 0);
   const headBefore = await resolveHeadFn(baseCwd);
 
   // Validate explicit revision, required HEAD availability, and check.cwd revision
@@ -576,7 +581,13 @@ export async function runClaimedStageChecks(
     };
   }
 
-  if (stage && stage.kind !== "approve" && stage.checks && headBefore !== null) {
+  if (
+    enforceRevisionBinding &&
+    stage &&
+    stage.kind !== "approve" &&
+    stage.checks &&
+    headBefore !== null
+  ) {
     for (const check of stage.checks) {
       if (!check.cwd) continue;
       const checkCwd = resolve(baseCwd, check.cwd);
@@ -649,6 +660,7 @@ export async function runClaimedStageChecks(
     const headAfterChecks = await resolveHeadFn(baseCwd);
     let cwdDriftUnmet: UnmetEvidenceRequirement | null = null;
     if (
+      enforceRevisionBinding &&
       headBefore !== null &&
       headAfterChecks === headBefore &&
       stage.kind !== "approve" &&
