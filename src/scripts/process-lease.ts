@@ -27,6 +27,7 @@ import {
   claimWriterScope,
   releaseWriterScope,
   renewWriterScope,
+  restoreWriterScopeExpiry,
   type ScopeClaim,
   verifyScopeOwnership,
 } from "../lib/writer-scope.ts";
@@ -1029,6 +1030,7 @@ async function main([action, ...args]: string[]): Promise<void> {
             }
           }
           let scopeBinding: LeaseScopeBinding | undefined;
+          let priorScopeBinding: LeaseScopeBinding | undefined;
           let newlyClaimed = false;
           if (claimOpts.scopeToken) {
             if (!existingBinding || existingBinding.claim.claimToken !== claimOpts.scopeToken) {
@@ -1040,6 +1042,7 @@ async function main([action, ...args]: string[]): Promise<void> {
               action: "status",
             })) as Status;
             if (liveStatus.stopping) throw new Error("The lease is stopping");
+            priorScopeBinding = existingBinding;
             const renewed = await renewWriterScope({
               repoRoot: process.cwd(),
               storePath: existingBinding.storePath,
@@ -1049,8 +1052,21 @@ async function main([action, ...args]: string[]): Promise<void> {
             });
             if (!renewed.ok) throw new Error(`${renewed.code}: ${renewed.message}`);
             scopeBinding = { claim: renewed.claim, storePath: renewed.storePath };
-            bindings[claimOpts.owner] = scopeBinding;
-            writeScopeBindings(directory, claimOpts.id, bindings);
+            try {
+              bindings[claimOpts.owner] = scopeBinding;
+              writeScopeBindings(directory, claimOpts.id, bindings);
+            } catch (error) {
+              await restoreWriterScopeExpiry({
+                repoRoot: process.cwd(),
+                storePath: scopeBinding.storePath,
+                owner: claimOpts.owner,
+                claimToken: scopeBinding.claim.claimToken,
+                fencingToken: scopeBinding.claim.fencingToken,
+                expiresAt: priorScopeBinding.claim.expiresAt,
+                updatedAt: priorScopeBinding.claim.updatedAt,
+              }).catch(() => {});
+              throw error;
+            }
           } else if (wantsScope) {
             const claimed = await claimWriterScope({
               repoRoot: process.cwd(),
@@ -1107,6 +1123,31 @@ async function main([action, ...args]: string[]): Promise<void> {
                 }).catch((cleanupError) => {
                   console.error(
                     `Failed to release scope claim for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                  );
+                });
+              }
+            } else if (priorScopeBinding && scopeBinding) {
+              try {
+                if (bindings[claimOpts.owner]?.claim.claimToken === scopeBinding.claim.claimToken) {
+                  bindings[claimOpts.owner] = priorScopeBinding;
+                  writeScopeBindings(directory, claimOpts.id, bindings);
+                }
+              } catch (cleanupError) {
+                console.error(
+                  `Failed to restore scope binding for ${claimOpts.id}: ${errMessage(cleanupError)}`,
+                );
+              } finally {
+                await restoreWriterScopeExpiry({
+                  repoRoot: process.cwd(),
+                  storePath: scopeBinding.storePath,
+                  owner: claimOpts.owner,
+                  claimToken: scopeBinding.claim.claimToken,
+                  fencingToken: scopeBinding.claim.fencingToken,
+                  expiresAt: priorScopeBinding.claim.expiresAt,
+                  updatedAt: priorScopeBinding.claim.updatedAt,
+                }).catch((cleanupError) => {
+                  console.error(
+                    `Failed to restore scope claim expiry for ${claimOpts.id}: ${errMessage(cleanupError)}`,
                   );
                 });
               }

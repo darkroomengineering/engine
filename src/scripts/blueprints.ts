@@ -657,9 +657,10 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           printError(jsonMode, { ok: false, error: ttl.error }, ttl.error);
           return 1;
         }
+        const worktreeArg = flags.get("--worktree");
         const result = await claimWriterScope({
           repoRoot,
-          worktreeDir: flags.get("--worktree") ?? repoRoot,
+          worktreeDir: worktreeArg ? resolve(repoRoot, worktreeArg) : repoRoot,
           storePath,
           owner,
           role: role.value,
@@ -754,9 +755,10 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           printError(jsonMode, { ok: false, error: ttl.error }, ttl.error);
           return 1;
         }
+        const worktreeArg = flags.get("--worktree");
         const result = await reassignWriterScope({
           repoRoot,
-          worktreeDir: flags.get("--worktree") ?? repoRoot,
+          worktreeDir: worktreeArg ? resolve(repoRoot, worktreeArg) : repoRoot,
           storePath,
           owner,
           role: role.value,
@@ -784,9 +786,10 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           printError(jsonMode, { ok: false, error: role.error }, role.error);
           return 1;
         }
+        const reconcileWorktreeArg = flags.get("--worktree");
         const result = await reconcileScopeEdits({
           repoRoot,
-          worktreeDir: flags.get("--worktree"),
+          worktreeDir: reconcileWorktreeArg ? resolve(repoRoot, reconcileWorktreeArg) : undefined,
           storePath,
           owner: flags.get("--owner"),
           claimToken: flags.get("--token"),
@@ -842,11 +845,12 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         return 1;
       }
 
+      const replayWorktreeArg = flags.get("--worktree");
       const report = await replayBlueprintRunEvidence(selected.blueprint, loadedState.state, {
         blueprintHash: computeBlueprintHash(selected.blueprint),
         stageId: flags.get("--stage"),
         verifyDisk: booleans.has("--verify-disk"),
-        projectRoot: repoRoot,
+        projectRoot: replayWorktreeArg ? resolve(repoRoot, replayWorktreeArg) : repoRoot,
         currentRevision: flags.get("--revision"),
       });
 
@@ -914,8 +918,14 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         return 1;
       }
 
+      const worktreeArg = flags.get("--worktree");
+      const effectiveWorktree = worktreeArg ? resolve(repoRoot, worktreeArg) : repoRoot;
       const scopeToken = flags.get("--scope-token");
       const targetStageDef = selected.blueprint.stages.find((item) => item.id === stageId);
+      const stageDeclaresScope =
+        targetStageDef !== undefined &&
+        (("role" in targetStageDef && targetStageDef.role !== undefined) ||
+          ("paths" in targetStageDef && targetStageDef.paths !== undefined));
       const targetStageScopeExpectations = targetStageDef
         ? {
             expectedStageRole: effectiveStageRole(targetStageDef),
@@ -924,18 +934,33 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
               : {}),
           }
         : {};
+      const reconcileStageScope = (expectedAttemptClaimId?: string) =>
+        reconcileScopeEdits({
+          repoRoot,
+          worktreeDir: effectiveWorktree,
+          storePath: flags.get("--scopes"),
+          owner: flags.get("--owner"),
+          claimToken: scopeToken,
+          expectedRunId: loadedState.state.runId,
+          expectedStageId: stageId,
+          ...targetStageScopeExpectations,
+          ...(expectedAttemptClaimId ? { expectedAttemptClaimId } : {}),
+        });
       if (command === "run-checks") {
+        if (stageDeclaresScope && scopeToken === undefined) {
+          const message = `stage "${stageId}" declares writer-scope settings and requires --scope-token <token>`;
+          printError(
+            jsonMode,
+            { ok: false, code: "SCOPE_TOKEN_REQUIRED", message },
+            `SCOPE_TOKEN_REQUIRED: ${message}`,
+          );
+          return 1;
+        }
+        const preStageState = loadedState.state.stages[stageId];
         if (scopeToken !== undefined) {
-          const preScope = await reconcileScopeEdits({
-            repoRoot,
-            worktreeDir: flags.get("--worktree"),
-            storePath: flags.get("--scopes"),
-            owner: flags.get("--owner"),
-            claimToken: scopeToken,
-            expectedRunId: loadedState.state.runId,
-            expectedStageId: stageId,
-            ...targetStageScopeExpectations,
-          });
+          const preScope = await reconcileStageScope(
+            preStageState?.status === "running" ? preStageState.claim?.id : undefined,
+          );
           if (!preScope.ok) {
             printError(jsonMode, preScope, `${preScope.code}: ${preScope.message}`);
             return 1;
@@ -943,10 +968,32 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         }
         let outcome: AttemptRunResult;
         try {
-          outcome = await runClaimedStageChecks(selected.blueprint, statePath, stageId, repoRoot, {
-            ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
-            ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
-          });
+          outcome = await runClaimedStageChecks(
+            selected.blueprint,
+            statePath,
+            stageId,
+            effectiveWorktree,
+            {
+              ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
+              ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
+              ...(scopeToken !== undefined
+                ? {
+                    beforeSettle: async ({ claimId }) => {
+                      const postScope = await reconcileStageScope(claimId);
+                      if (!postScope.ok) {
+                        return {
+                          ok: false,
+                          code: postScope.code,
+                          message: postScope.message,
+                          details: postScope,
+                        };
+                      }
+                      return { ok: true };
+                    },
+                  }
+                : {}),
+            },
+          );
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           printError(jsonMode, { ok: false, code: "STATE_WRITE_FAILED", message }, message);
@@ -992,6 +1039,22 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             { ok: false, code, message, checkResults: outcome.checkResults },
             message,
           );
+          return 1;
+        }
+        if (outcome.kind === "precondition_failed") {
+          const payload =
+            outcome.details && typeof outcome.details === "object"
+              ? {
+                  ...(outcome.details as Record<string, unknown>),
+                  checkResults: outcome.checkResults,
+                }
+              : {
+                  ok: false,
+                  code: outcome.code,
+                  message: outcome.message,
+                  checkResults: outcome.checkResults,
+                };
+          printError(jsonMode, payload, `${outcome.code}: ${outcome.message}`);
           return 1;
         }
         if (outcome.kind === "evidence_failed") {
@@ -1055,20 +1118,19 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       } else if (command === "complete") {
         const stageDef = selected.blueprint.stages.find((item) => item.id === stageId);
         const stageState = loadedState.state.stages[stageId];
+        if (stageDeclaresScope && scopeToken === undefined) {
+          const message = `stage "${stageId}" declares writer-scope settings and requires --scope-token <token>`;
+          printError(
+            jsonMode,
+            { ok: false, code: "SCOPE_TOKEN_REQUIRED", message },
+            `SCOPE_TOKEN_REQUIRED: ${message}`,
+          );
+          return 1;
+        }
         if (scopeToken !== undefined) {
-          const scopeRec = await reconcileScopeEdits({
-            repoRoot,
-            worktreeDir: flags.get("--worktree"),
-            storePath: flags.get("--scopes"),
-            owner: flags.get("--owner"),
-            claimToken: scopeToken,
-            expectedRunId: loadedState.state.runId,
-            expectedStageId: stageId,
-            ...targetStageScopeExpectations,
-            ...(stageState?.status === "running" && stageState.claim
-              ? { expectedAttemptClaimId: stageState.claim.id }
-              : {}),
-          });
+          const scopeRec = await reconcileStageScope(
+            stageState?.status === "running" ? stageState.claim?.id : undefined,
+          );
           if (!scopeRec.ok) {
             printError(jsonMode, scopeRec, `${scopeRec.code}: ${scopeRec.message}`);
             return 1;
@@ -1086,7 +1148,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             evidencePaths.length > 0 ||
             suppliedRevision !== undefined)
         ) {
-          const actualHead = await resolveGitHead(repoRoot);
+          const actualHead = await resolveGitHead(effectiveWorktree);
           if (actualHead === null) {
             const detail =
               suppliedRevision !== undefined
@@ -1131,7 +1193,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             let receipts: readonly unknown[] = [];
             if (evidencePaths.length > 0) {
               const loaded = await loadEvidenceReceipts(
-                evidencePaths.map((p) => resolve(repoRoot, p)),
+                evidencePaths.map((p) => resolve(effectiveWorktree, p)),
               );
               if (!loaded.ok) {
                 const unmet = [
@@ -1163,7 +1225,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
               stage: stageDef,
               attempt: stageState.attempt,
               ...(stageState.claim ? { claimId: stageState.claim.id } : {}),
-              projectRoot: repoRoot,
+              projectRoot: effectiveWorktree,
               expectedRevision: actualHead,
               receipts,
             });
@@ -1192,7 +1254,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             evidenceManifest = verified.manifest;
           }
 
-          const headAfter = await resolveGitHead(repoRoot);
+          const headAfter = await resolveGitHead(effectiveWorktree);
           if (headAfter !== actualHead) {
             const detail = `repository HEAD changed during stage "${stageId}" verification from ${actualHead.slice(0, 12)} to ${headAfter ? headAfter.slice(0, 12) : "unavailable"}`;
             const unmet = [
@@ -1216,19 +1278,9 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         if (scopeToken !== undefined) {
           // Recheck active writer scope after evidence verification so a concurrent expiry or
           // reassignment during evidence checks cannot complete under a stale owner.
-          const postScope = await reconcileScopeEdits({
-            repoRoot,
-            worktreeDir: flags.get("--worktree"),
-            storePath: flags.get("--scopes"),
-            owner: flags.get("--owner"),
-            claimToken: scopeToken,
-            expectedRunId: loadedState.state.runId,
-            expectedStageId: stageId,
-            ...targetStageScopeExpectations,
-            ...(stageState?.status === "running" && stageState.claim
-              ? { expectedAttemptClaimId: stageState.claim.id }
-              : {}),
-          });
+          const postScope = await reconcileStageScope(
+            stageState?.status === "running" ? stageState.claim?.id : undefined,
+          );
           if (!postScope.ok) {
             printError(jsonMode, postScope, `${postScope.code}: ${postScope.message}`);
             return 1;

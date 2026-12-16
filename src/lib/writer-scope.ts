@@ -1144,6 +1144,87 @@ export async function renewWriterScope(options: {
 }
 
 /**
+ * Fenced rollback for a failed lease renewal: restores `expiresAt` (and `updatedAt`)
+ * only when `claimToken`, `fencingToken`, and `owner` still match the stored claim.
+ */
+export async function restoreWriterScopeExpiry(options: {
+  readonly repoRoot: string;
+  readonly storePath?: string;
+  readonly owner: string;
+  readonly claimToken: string;
+  readonly fencingToken: number;
+  readonly expiresAt: string;
+  readonly updatedAt?: string;
+}): Promise<RenewScopeResult> {
+  const owner = validateOwner(options.owner);
+  if (
+    !owner ||
+    !options.claimToken.trim() ||
+    !Number.isSafeInteger(options.fencingToken) ||
+    options.fencingToken < 1 ||
+    !Number.isFinite(Date.parse(options.expiresAt))
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "owner, claimToken, fencingToken, and valid expiresAt are required",
+    };
+  }
+  if (options.updatedAt !== undefined && !Number.isFinite(Date.parse(options.updatedAt))) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "updatedAt must be a valid ISO timestamp when provided",
+    };
+  }
+
+  const ctx = await resolveRepoContext(options.repoRoot);
+  const storePath = await resolveStorePath(ctx, options.storePath);
+  if (!storePath) {
+    return {
+      ok: false,
+      code: "STORE_UNAVAILABLE",
+      message: "cannot resolve scope store outside a git repository without --scopes <path>",
+    };
+  }
+
+  return withStateLock(
+    basename(storePath),
+    async () => {
+      const store = await loadScopeStoreUnlocked(storePath, ctx.repoId);
+      const exact = store.claims.find((claim) => claim.claimToken === options.claimToken);
+      if (!exact) {
+        return {
+          ok: false,
+          code: "CLAIM_NOT_FOUND",
+          message: "no matching scope claim found for expiry rollback",
+        } satisfies RenewScopeResult;
+      }
+      if (exact.owner !== owner || exact.fencingToken !== options.fencingToken) {
+        return {
+          ok: false,
+          code: "OWNERSHIP_CHANGED",
+          currentOwner: exact.owner,
+          message: `claim ownership or fencing changed; refusing expiry rollback for "${owner}"`,
+        } satisfies RenewScopeResult;
+      }
+
+      const restored: ScopeClaim = {
+        ...exact,
+        expiresAt: options.expiresAt,
+        updatedAt: options.updatedAt ?? exact.updatedAt,
+      };
+      const nextClaims = store.claims.map((claim) =>
+        claim.claimToken === options.claimToken ? restored : claim,
+      );
+      await atomicWriteJson(storePath, { ...store, claims: nextClaims });
+      return { ok: true, claim: restored, storePath } satisfies RenewScopeResult;
+    },
+    dirname(storePath),
+  );
+}
+
+/**
  * Fenced release: requires both the exact `claimToken` and `owner`.
  * A delayed former owner can never release another worker's claim.
  */

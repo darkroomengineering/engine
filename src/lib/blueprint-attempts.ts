@@ -407,6 +407,15 @@ async function loadOrThrow(statePath: string): Promise<BlueprintRunState> {
   return loaded.state;
 }
 
+export type BeforeSettleDecision =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: unknown;
+    };
+
 export interface RunClaimedStageChecksOptions {
   readonly evidenceReceipts?: readonly unknown[];
   readonly evidencePaths?: readonly string[];
@@ -416,6 +425,11 @@ export interface RunClaimedStageChecksOptions {
   readonly artifactMaxAgeDays?: number;
   readonly resolveHead?: (cwd: string) => Promise<string | null>;
   readonly fs?: Partial<EvidenceFsDeps>;
+  readonly beforeSettle?: (context: {
+    readonly attempt: number;
+    readonly claimId: string;
+    readonly checksPassed: boolean;
+  }) => Promise<BeforeSettleDecision>;
 }
 
 export type AttemptRunResult =
@@ -433,6 +447,13 @@ export type AttemptRunResult =
     }
   | { readonly kind: "stale"; readonly checkResults: readonly CheckRunResult[] }
   | { readonly kind: "conflict"; readonly checkResults: readonly CheckRunResult[] }
+  | {
+      readonly kind: "precondition_failed";
+      readonly code: string;
+      readonly message: string;
+      readonly details?: unknown;
+      readonly checkResults: readonly CheckRunResult[];
+    }
   | {
       readonly kind: "evidence_failed";
       readonly code: "REVISION_MISMATCH" | "EVIDENCE_UNMET";
@@ -750,6 +771,43 @@ export async function runClaimedStageChecks(
       }
     } else if (headAfterChecks !== null) {
       settleOptions = { revision: headAfterChecks };
+    }
+  }
+
+  if (options.beforeSettle) {
+    const releaseOwnClaim = async (note: string): Promise<void> => {
+      await withRunStateLock(statePath, async () => {
+        const current = await loadOrThrow(statePath);
+        const stageState = current.stages[stageId];
+        if (stageState?.status !== "running" || stageState.claim?.id !== claim.id) return;
+        const { claim: _released, ...released } = stageState;
+        await saveRunState(
+          statePath,
+          withStageUpdate(blueprint, current, stageId, released, "release_claim", nowFn(), note),
+        );
+      });
+    };
+
+    let precheck: BeforeSettleDecision;
+    try {
+      precheck = await options.beforeSettle({
+        attempt: acquired.attempt,
+        claimId: claim.id,
+        checksPassed: failed.length === 0,
+      });
+    } catch (error) {
+      await releaseOwnClaim("check results not settled because post-check precondition failed");
+      throw error;
+    }
+    if (!precheck.ok) {
+      await releaseOwnClaim(`check results not settled (${precheck.code})`);
+      return {
+        kind: "precondition_failed",
+        code: precheck.code,
+        message: precheck.message,
+        ...(precheck.details !== undefined ? { details: precheck.details } : {}),
+        checkResults,
+      };
     }
   }
 

@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { loadRunState } from "../src/lib/blueprints.ts";
 import {
   claimWriterScope,
   findPathOverlaps,
@@ -24,6 +25,7 @@ import {
   releaseWriterScope,
   renewWriterScope,
   resolveRepoContext,
+  restoreWriterScopeExpiry,
 } from "../src/lib/writer-scope.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -1630,6 +1632,236 @@ describe("Combined integration: writer scopes + attempt ownership + revision evi
       );
       expect(checksOk.exitCode, checksOk.stderr).toBe(0);
       expect(JSON.parse(checksOk.stdout).ok).toBe(true);
+    });
+  }, 30000);
+
+  test("requires --scope-token for scoped stages, enforces canonical worktree, catches post-check out-of-scope edits, and fences expiry rollback", async () => {
+    await withTempDir(async (dir) => {
+      const { wt1, wt2 } = await createSyntheticRepoWithTwoWorktrees(dir);
+      const bpPath = join(wt1, ".engine", "blueprints", "scoped-guards.json");
+      await mkdir(join(wt1, ".engine", "blueprints"), { recursive: true });
+      await writeFile(
+        bpPath,
+        JSON.stringify({
+          version: 1,
+          name: "scoped-guards",
+          description:
+            "Guardrails for scoped stages, worktree binding, and post-check reconciliation",
+          stages: [
+            {
+              id: "legacy-plan",
+              kind: "plan",
+              needs: [],
+            },
+            {
+              id: "impl-lib",
+              kind: "implement",
+              needs: ["legacy-plan"],
+              role: "writer",
+              paths: ["src/lib"],
+              checks: [
+                {
+                  id: "sneaky-edit",
+                  command: "node -e \"require('node:fs').writeFileSync('src/a.ts', 'sneaky\\n')\"",
+                },
+              ],
+            },
+            {
+              id: "verify-lib",
+              kind: "verify",
+              needs: ["impl-lib"],
+              role: "read-only",
+              paths: ["src/lib"],
+              checks: [{ id: "ok", command: "echo ok" }],
+            },
+          ],
+        }),
+      );
+      await git(wt1, ["add", ".engine/blueprints/scoped-guards.json"]);
+      await git(wt1, [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "chore: add scoped-guards blueprint",
+      ]);
+
+      const statePath = join(dir, "scoped-guards-state.json");
+      const init = await runBlueprintsCli(
+        ["init", "--repo", wt1, "--blueprint", "scoped-guards", "--state", statePath, "--json"],
+        wt1,
+      );
+      expect(init.exitCode, init.stderr).toBe(0);
+      const runId = JSON.parse(init.stdout).state.runId as string;
+
+      // 1. Legacy stage omitting role/paths still runs tokenless.
+      expect(
+        (
+          await runBlueprintsCli(
+            ["start", "--repo", wt1, "--state", statePath, "--stage", "legacy-plan", "--json"],
+            wt1,
+          )
+        ).exitCode,
+      ).toBe(0);
+      expect(
+        (
+          await runBlueprintsCli(
+            ["complete", "--repo", wt1, "--state", statePath, "--stage", "legacy-plan", "--json"],
+            wt1,
+          )
+        ).exitCode,
+      ).toBe(0);
+
+      // 2. Scoped stage rejects tokenless complete and run-checks.
+      expect(
+        (
+          await runBlueprintsCli(
+            ["start", "--repo", wt1, "--state", statePath, "--stage", "impl-lib", "--json"],
+            wt1,
+          )
+        ).exitCode,
+      ).toBe(0);
+      const tokenlessComplete = await runBlueprintsCli(
+        ["complete", "--repo", wt1, "--state", statePath, "--stage", "impl-lib", "--json"],
+        wt1,
+      );
+      expect(tokenlessComplete.exitCode).toBe(1);
+      expect(JSON.parse(tokenlessComplete.stderr).code).toBe("SCOPE_TOKEN_REQUIRED");
+
+      const tokenlessChecks = await runBlueprintsCli(
+        ["run-checks", "--repo", wt1, "--state", statePath, "--stage", "impl-lib", "--json"],
+        wt1,
+      );
+      expect(tokenlessChecks.exitCode).toBe(1);
+      expect(JSON.parse(tokenlessChecks.stderr).code).toBe("SCOPE_TOKEN_REQUIRED");
+
+      // 3. Token claimed in sibling wt2 cannot run-checks or complete against wt1.
+      const claimWt2 = await claimWriterScope({
+        repoRoot: wt2,
+        owner: "worker-wt2",
+        role: "writer",
+        paths: ["src/lib"],
+        runId,
+        stageId: "impl-lib",
+      });
+      expect(claimWt2.ok).toBe(true);
+      if (!claimWt2.ok) return;
+
+      const crossWorktreeComplete = await runBlueprintsCli(
+        [
+          "complete",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-wt2",
+          "--scope-token",
+          claimWt2.claim.claimToken,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(crossWorktreeComplete.exitCode).toBe(1);
+      expect(JSON.parse(crossWorktreeComplete.stderr).code).toBe("INVALID_INPUT");
+      expect(JSON.parse(crossWorktreeComplete.stderr).message).toContain("does not match");
+
+      // Release wt2 claim and claim on wt1.
+      const relWt2 = await releaseWriterScope({
+        repoRoot: wt2,
+        owner: "worker-wt2",
+        claimToken: claimWt2.claim.claimToken,
+      });
+      expect(relWt2.ok).toBe(true);
+
+      const claimWt1 = await claimWriterScope({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        role: "writer",
+        paths: ["src/lib"],
+        runId,
+        stageId: "impl-lib",
+        ttlMs: 30_000,
+      });
+      expect(claimWt1.ok).toBe(true);
+      if (!claimWt1.ok) return;
+
+      // 4. Check creating an out-of-scope file during run-checks is rejected post-check before
+      //    settlement: stage stays running (claim released) and uncommitted file is preserved.
+      const sneakyChecks = await runBlueprintsCli(
+        [
+          "run-checks",
+          "--repo",
+          wt1,
+          "--state",
+          statePath,
+          "--stage",
+          "impl-lib",
+          "--owner",
+          "worker-wt1",
+          "--scope-token",
+          claimWt1.claim.claimToken,
+          "--json",
+        ],
+        wt1,
+      );
+      expect(sneakyChecks.exitCode).toBe(1);
+      const sneakyPayload = JSON.parse(sneakyChecks.stderr);
+      expect(sneakyPayload.code).toBe("SCOPE_DISAGREEMENT");
+      expect(sneakyPayload.outOfScope).toContain("src/a.ts");
+      expect(sneakyPayload.preservedUncommittedWork).toBe(true);
+      expect(await readFile(join(wt1, "src", "a.ts"), "utf8")).toBe("sneaky\n");
+
+      const afterSneaky = await loadRunState(statePath);
+      expect(afterSneaky.ok).toBe(true);
+      if (afterSneaky.ok) {
+        const implState = afterSneaky.state.stages["impl-lib"];
+        expect(implState?.status).toBe("running");
+        if (implState?.status === "running") {
+          expect(implState.claim).toBeUndefined();
+        }
+      }
+
+      // 5. Fenced expiry rollback restores prior TTL on matching token/fencing and refuses stale fencing.
+      const priorExpiresAt = claimWt1.claim.expiresAt;
+      const priorUpdatedAt = claimWt1.claim.updatedAt;
+      const renewed = await renewWriterScope({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        claimToken: claimWt1.claim.claimToken,
+        ttlMs: 120_000,
+      });
+      expect(renewed.ok).toBe(true);
+      if (!renewed.ok) return;
+      expect(renewed.claim.expiresAt).not.toBe(priorExpiresAt);
+
+      const wrongFence = await restoreWriterScopeExpiry({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        claimToken: claimWt1.claim.claimToken,
+        fencingToken: claimWt1.claim.fencingToken + 1,
+        expiresAt: priorExpiresAt,
+        updatedAt: priorUpdatedAt,
+      });
+      expect(wrongFence.ok).toBe(false);
+      if (!wrongFence.ok) expect(wrongFence.code).toBe("OWNERSHIP_CHANGED");
+
+      const restored = await restoreWriterScopeExpiry({
+        repoRoot: wt1,
+        owner: "worker-wt1",
+        claimToken: claimWt1.claim.claimToken,
+        fencingToken: claimWt1.claim.fencingToken,
+        expiresAt: priorExpiresAt,
+        updatedAt: priorUpdatedAt,
+      });
+      expect(restored.ok).toBe(true);
+      if (restored.ok) {
+        expect(restored.claim.expiresAt).toBe(priorExpiresAt);
+        expect(restored.claim.updatedAt).toBe(priorUpdatedAt);
+      }
     });
   }, 30000);
 });
