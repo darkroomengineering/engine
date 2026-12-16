@@ -24,7 +24,7 @@ A TypeSafe key enables sending session content to `api.typesafe.ai`, a third par
 | Sender | What leaves the machine | Gated by `CC_TYPESAFE_PROJECT` |
 |---|---|---|
 | `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | Yes |
-| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | No |
+| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | Yes, enabled per project |
 
 Opt a project in through its `.claude/settings.json` or `.claude/settings.local.json`:
 
@@ -34,13 +34,16 @@ Opt a project in through its `.claude/settings.json` or `.claude/settings.local.
 
 Claude Code exposes the merged settings to plugins and passes these variables to hook processes. The value must be exactly `1`. Setting it in the shell or `~/.claude/settings.json` opts every project in. Drift scoring stays off without project opt-in.
 
-The upstream compaction plugin reads the key independently. To keep its requests out of a project, disable it in that project's `.claude/settings.json`:
+The upstream compaction plugin cannot read that variable: it sends wherever Claude Code enables it. Setup therefore keeps it off in `~/.claude/settings.json` (through `claude plugin disable --scope user`), and Claude Code compacts natively everywhere by default. A project that authorizes it turns on both, in the same project-level files:
 
 ```json
-{ "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": false } }
+{
+  "env": { "CC_TYPESAFE_PROJECT": "1" },
+  "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true }
+}
 ```
 
-Claude Code uses native summary compaction there.
+While CC_TYPESAFE_PROJECT is not `1`, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before it requests a compaction, so withdrawing consent mid-session closes that route. `bun src/setup.ts --status`, run in a project, reports its compaction state, and the SessionStart banner warns when the plugin is enabled at user scope or enabled in the project without consent.
 
 ### Verbatim compaction with Jev
 
