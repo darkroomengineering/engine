@@ -10,7 +10,7 @@ On tool-hook inputs for MCP tools, `mcp_server.built_in` is an optional literal 
 
 Function hooks run in process and require `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`. Engine sets it in `config/10-core.json`.
 
-- [`fast-jev-compaction`](https://github.com/tamaratran/fast-jev-compaction) prunes tool history on `session.compact`. Claude Code cannot pin the marketplace to a commit, so setup checks the marketplace checkout against the version it expects. See [Verbatim compaction with Jev](#verbatim-compaction-with-jev).
+- [`fast-jev-compaction`](https://github.com/tamaratran/fast-jev-compaction) prunes tool history on `session.compact`. Setup registers its marketplace but never installs it. See [Verbatim compaction with Jev](#verbatim-compaction-with-jev).
 - [`compaction-trigger`](../plugins/compaction-trigger/) requests compaction at a fixed token count. Setting the upstream plugin's `compactAtPercent` to 100 disables its own percentage trigger, which requests compaction more often than intended on large context windows. The trigger copies the TypeSafe key from settings to the process environment before requesting compaction so key rotation works in a running session. It redirects the upstream per-item decisions to the debug log through `ui.log`, leaving the summary in the transcript.
 - [`context-report`](../plugins/context-report/) shows which instructions Claude Code actually loads. It reads `instructionFiles` after `next()` because the built-in `agents-md` mod adds project instructions inside that call. In headless sessions the report goes to the debug log.
 - [`drift-fuse`](../plugins/drift-fuse/) scores whether unattended turns serve the user's task. A user's prompt always passes and resets the fuse. See the data sent below before opting in.
@@ -40,11 +40,18 @@ The value must be exactly `1`. Claude Code exposes the merged settings to plugin
 
 The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: it sends wherever Claude Code enables it, with a key from the session env or the key setup stored in its own `apiKey` option. Engine cannot stop that from inside the plugin. What Engine does:
 
-- Setup keeps the plugin off in `~/.claude/settings.json` (through `claude plugin disable --scope user`), so Claude Code compacts natively by default.
+- Setup never installs the plugin. `claude plugin install` has no disabled option: an install writes the plugin's entry from its manifest's `defaultEnabled`, at the scope it installs to, so a setup interrupted between an install and a disable would leave the plugin on for every project. The managed settings declare it `false` in `~/.claude/settings.json`, and an install that already exists is held off with `claude plugin disable --scope user` before setup stores a key in it. Claude Code compacts natively by default.
+- When the plugin is installed and its marketplace checkout is not at the commit Engine reviewed, setup warns. Claude Code cannot pin a marketplace to a commit.
 - Without the project's own consent, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before it requests a compaction. That closes the env route only; the plugin's stored `apiKey` still works.
 - `bun src/setup.ts --status`, run in a project, reports its compaction state. Status and the SessionStart banner warn when the plugin is enabled at user scope, or enabled in the project without the project's own consent.
 
-A project that authorizes Jev compaction sets both, in its own project-level files:
+A project that authorizes Jev compaction installs the plugin at project scope, from the project directory:
+
+```sh
+claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
+```
+
+That records the enable in the project's `.claude/settings.json`. `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone. Store a key in the plugin afterwards with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`. The project's files then hold both:
 
 ```json
 {
