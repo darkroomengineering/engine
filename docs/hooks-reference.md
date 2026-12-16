@@ -24,7 +24,7 @@ A TypeSafe key enables sending session content to `api.typesafe.ai`, a third par
 | Sender | What leaves the machine | Gated by `CC_TYPESAFE_PROJECT` |
 |---|---|---|
 | `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | Yes |
-| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | Yes, enabled per project |
+| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | No: off unless the project enables the plugin |
 
 Opt a project in through its `.claude/settings.json` or `.claude/settings.local.json`:
 
@@ -43,7 +43,7 @@ The upstream compaction plugin cannot read that variable: it sends wherever Clau
 }
 ```
 
-While CC_TYPESAFE_PROJECT is not `1`, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before it requests a compaction, so withdrawing consent mid-session closes that route. `bun src/setup.ts --status`, run in a project, reports its compaction state, and the SessionStart banner warns when the plugin is enabled at user scope or enabled in the project without consent.
+To withdraw, remove the `enabledPlugins` entry (or set it to `false`). Clearing CC_TYPESAFE_PROJECT alone is not enough: compaction-trigger then takes `TYPESAFE_API_KEY` out of the session env, but the plugin still holds the key setup stored in its own `apiKey` option, so an enabled plugin can still send. `bun src/setup.ts --status`, run in a project, reports its compaction state, and the SessionStart banner warns when the plugin is enabled at user scope or enabled in the project without consent.
 
 ### Verbatim compaction with Jev
 
