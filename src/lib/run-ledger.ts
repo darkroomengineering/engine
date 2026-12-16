@@ -7,25 +7,28 @@
 //
 // Persistence layout under `<ledgerDir>` (default: `~/.claude/state/run-ledger`
 // or `$ENGINE_RUN_LEDGER_DIR`):
-//   runs/<runId>.json  — latest materialized RunLedgerEntry, written atomically
-//                        (tmp + rename) under the ledger's SQLite writer lock
-//   ledger.jsonl       — append-only JSONL history of every recorded/appended
-//                        entry, written under the same lock
+//   ledger.jsonl       — the durable source: append-only snapshots and events,
+//                        written under the ledger's SQLite writer lock and
+//                        replayed by src/lib/run-ledger-replay.ts
+//   runs/<runId>.json  — cached latest state of one run, rewritten atomically
+//                        (tmp + rename) after each append; derived, never trusted
 //
 // All persisted strings and metadata values pass through canonical secret
 // redaction (reusing src/lib/redact.ts) before schema validation and disk I/O.
 
-import { appendFile, mkdir, readdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, truncate } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   type ArtifactKind,
-  type ModelUsage,
   type ProofReceipt,
   RUN_ID_RE,
   type RunArtifact,
+  type RunEventIdentity,
+  RunEventIdentitySchema,
   type RunLedgerEntry,
   type RunLedgerEntryInput,
   RunLedgerEntrySchema,
+  type RunLedgerEvent,
   type RunLedgerPatch,
   type RunLedgerPatchInput,
   RunLedgerPatchSchema,
@@ -43,6 +46,15 @@ import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { claudePath, isoNow } from "./platform.ts";
 import type { GateResult, ProbeName } from "./proof-of-work.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
+import {
+  applyRunPatch,
+  parseLedgerText,
+  patchDigest,
+  type ReplayState,
+  RunEventConflictError,
+  replayRecords,
+  runEventId,
+} from "./run-ledger-replay.ts";
 import { costOf, priceFor, total } from "./token-usage.ts";
 
 export const RUN_LEDGER_DIR = claudePath("state", "run-ledger");
@@ -248,56 +260,6 @@ export function estimateModelCostUsd(
   );
 }
 
-/** Merge two RunUsage records by summing tokens, wallClockMs, costUsd, and
- *  per-provider/model breakdowns. */
-export function mergeUsage(
-  existing: RunUsage | undefined,
-  incoming: RunUsage | undefined,
-): RunUsage | undefined {
-  if (!existing) return incoming;
-  if (!incoming) return existing;
-
-  const modelMap = new Map<string, ModelUsage>();
-  for (const m of [...existing.models, ...incoming.models]) {
-    const key = `${m.provider}\0${m.model}`;
-    const prev = modelMap.get(key);
-    if (!prev) {
-      modelMap.set(key, { ...m });
-    } else {
-      const mergedCost =
-        prev.costUsd !== undefined || m.costUsd !== undefined
-          ? (prev.costUsd ?? 0) + (m.costUsd ?? 0)
-          : undefined;
-      modelMap.set(key, {
-        provider: prev.provider,
-        model: prev.model,
-        inputTokens: prev.inputTokens + m.inputTokens,
-        outputTokens: prev.outputTokens + m.outputTokens,
-        cachedTokens: prev.cachedTokens + m.cachedTokens,
-        ...(mergedCost !== undefined ? { costUsd: mergedCost } : {}),
-      });
-    }
-  }
-
-  const wallClockMs =
-    existing.wallClockMs !== undefined || incoming.wallClockMs !== undefined
-      ? (existing.wallClockMs ?? 0) + (incoming.wallClockMs ?? 0)
-      : undefined;
-  const costUsd =
-    existing.costUsd !== undefined || incoming.costUsd !== undefined
-      ? (existing.costUsd ?? 0) + (incoming.costUsd ?? 0)
-      : undefined;
-
-  return {
-    inputTokens: existing.inputTokens + incoming.inputTokens,
-    outputTokens: existing.outputTokens + incoming.outputTokens,
-    cachedTokens: existing.cachedTokens + incoming.cachedTokens,
-    ...(wallClockMs !== undefined ? { wallClockMs } : {}),
-    ...(costUsd !== undefined ? { costUsd } : {}),
-    models: [...modelMap.values()],
-  };
-}
-
 const PROBE_COMMANDS: Record<ProbeName, string> = {
   typecheck: "bun run typecheck",
   test: "bun run test",
@@ -327,8 +289,67 @@ export interface RecordRunInput
   updatedAt?: string;
 }
 
-/** Atomically write (create or replace) a full RunLedgerEntry and append it to
- *  `ledger.jsonl` under the ledger's cross-process SQLite lock. */
+async function readLedgerText(dir: string): Promise<string> {
+  try {
+    return await readFile(ledgerJsonlPath(dir), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  }
+}
+
+/** Read a cached `runs/<runId>.json`. The cache is derived, so an unreadable
+ *  file is skipped rather than trusted. */
+async function readCachedRun(path: string): Promise<RunLedgerEntry | null> {
+  try {
+    const raw = await readJsonOrNull(path);
+    if (raw === null) return null;
+    const parsed = RunLedgerEntrySchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Replay `ledger.jsonl` into the current state of every run. Throws
+ *  RunLedgerDamagedError when history before the last line is unreadable. */
+// SHORTCUT: every read and every append replays the whole log.
+// ceiling: est. tens of thousands of lines before one replay passes ~100ms.
+// upgrade: when `run-ledger summary` takes over a second, checkpoint the replay state with the byte offset it covers and replay only the tail.
+export async function replayLedger(dir?: string): Promise<ReplayState> {
+  return replayRecords(parseLedgerText(await readLedgerText(resolveLedgerDir(dir))).records);
+}
+
+/** Under the ledger lock: cut an interrupted final write, end the last
+ *  committed line, and return the replayed state. Refuses damaged history. */
+async function prepareLedgerForAppend(dir: string): Promise<ReplayState> {
+  const text = await readLedgerText(dir);
+  const parsed = parseLedgerText(text);
+  if (parsed.committedLength < text.length) {
+    await truncate(ledgerJsonlPath(dir), Buffer.byteLength(text.slice(0, parsed.committedLength)));
+  } else if (parsed.needsNewline) {
+    await appendFile(ledgerJsonlPath(dir), "\n");
+  }
+  return replayRecords(parsed.records);
+}
+
+function parseEventIdentity(identity: RunEventIdentity): RunEventIdentity {
+  const parsed = RunEventIdentitySchema.parse(identity);
+  if (redactLedgerString(parsed.attemptId) !== parsed.attemptId) {
+    throw new Error("Invalid or unsafe attemptId");
+  }
+  return parsed;
+}
+
+export interface RecordRunInput
+  extends Omit<RunLedgerEntryInput, "runId" | "createdAt" | "updatedAt"> {
+  runId?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** Create or replace a full RunLedgerEntry: append it to `ledger.jsonl`
+ *  under the ledger's cross-process lock, then refresh the cached copy. */
 export async function recordRun(input: RecordRunInput, dir?: string): Promise<RunLedgerEntry> {
   const now = isoNow();
   const runId = input.runId ?? createRunId();
@@ -343,115 +364,93 @@ export async function recordRun(input: RecordRunInput, dir?: string): Promise<Ru
     LEDGER_LOCK_NAME,
     async () => {
       await mkdir(runEntriesDir(targetDir), { recursive: true });
-      await atomicWriteJson(runEntryPath(entry.runId, targetDir), entry);
+      await prepareLedgerForAppend(targetDir);
       await appendFile(ledgerJsonlPath(targetDir), `${JSON.stringify(entry)}\n`);
+      await atomicWriteJson(runEntryPath(entry.runId, targetDir), entry);
     },
     targetDir,
   );
   return entry;
 }
 
-/** Atomically append/merge a patch onto an existing run (or initialize a new
- *  run if `runId` does not yet exist) and append the materialized snapshot to
- *  `ledger.jsonl` under the ledger's cross-process SQLite lock. */
+/** Apply a patch to a run (creating it if needed) as one event in
+ *  `ledger.jsonl`, under the ledger's cross-process lock.
+ *
+ *  With an `identity`, the event is recorded at most once: an identical
+ *  redelivery returns the current run unchanged, and a different payload for
+ *  the same identity throws RunEventConflictError. A legitimate retry is a new
+ *  attempt, so it carries a new `attemptId`. Without an identity every call
+ *  counts. */
 export async function appendRun(
   runId: string,
   patchInput: RunLedgerPatchInput,
   dir?: string,
+  identity?: RunEventIdentity,
 ): Promise<RunLedgerEntry> {
   if (!isSafeRunId(runId)) {
     throw new Error(`Invalid or unsafe runId: "${String(runId)}"`);
   }
   const patch = sanitizeRunLedgerPatch(patchInput);
+  const eventIdentity = identity === undefined ? undefined : parseEventIdentity(identity);
   const targetDir = resolveLedgerDir(dir);
 
   return withStateLock(
     LEDGER_LOCK_NAME,
     async () => {
-      const path = runEntryPath(runId, targetDir);
-      const rawExisting = await readJsonOrNull(path);
-      const existing = rawExisting === null ? null : RunLedgerEntrySchema.parse(rawExisting);
-      const now = patch.updatedAt ?? isoNow();
-
-      const merged = sanitizeRunLedgerEntry({
-        schemaVersion: 1,
-        runId,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-        trigger: patch.trigger ?? existing?.trigger ?? { kind: "manual" },
-        repo: patch.repo ?? existing?.repo,
-        branch: patch.branch ?? existing?.branch,
-        worktree: patch.worktree ?? existing?.worktree,
-        prUrl: patch.prUrl ?? existing?.prUrl,
-        steps: [...(existing?.steps ?? []), ...(patch.steps ?? [])],
-        proofReceipts: [...(existing?.proofReceipts ?? []), ...(patch.proofReceipts ?? [])],
-        artifacts: [...(existing?.artifacts ?? []), ...(patch.artifacts ?? [])],
-        usage: mergeUsage(existing?.usage, patch.usage),
-        outcome: patch.outcome ?? existing?.outcome ?? "in_progress",
-        summary: patch.summary ?? existing?.summary,
-        sessionId: patch.sessionId ?? existing?.sessionId,
-        metadata:
-          existing?.metadata || patch.metadata
-            ? { ...(existing?.metadata ?? {}), ...(patch.metadata ?? {}) }
-            : undefined,
-      });
-
       await mkdir(runEntriesDir(targetDir), { recursive: true });
-      await atomicWriteJson(path, merged);
-      await appendFile(ledgerJsonlPath(targetDir), `${JSON.stringify(merged)}\n`);
-      return merged;
+      const state = await prepareLedgerForAppend(targetDir);
+      const path = runEntryPath(runId, targetDir);
+      const pending: string[] = [];
+
+      // A run cached before the log held it (an older writer stopped between
+      // its two writes) is adopted into the log so replay can rebuild it.
+      let base = state.runs.get(runId) ?? null;
+      if (base === null) {
+        base = await readCachedRun(path);
+        if (base !== null) pending.push(JSON.stringify(base));
+      }
+
+      const eventId = runEventId(runId, eventIdentity);
+      const stamped = { ...patch, updatedAt: patch.updatedAt ?? isoNow() };
+      const digest = patchDigest(stamped);
+      const seen = state.events.get(eventId);
+      if (seen !== undefined && seen !== digest) throw new RunEventConflictError(eventId);
+
+      let next: RunLedgerEntry;
+      if (seen !== undefined && base !== null) {
+        next = base;
+      } else {
+        next = applyRunPatch(base, runId, stamped);
+        const event: RunLedgerEvent = {
+          record: "event",
+          schemaVersion: 2,
+          eventId,
+          runId,
+          ...(eventIdentity ? { identity: eventIdentity } : {}),
+          digest,
+          patch: stamped,
+        };
+        pending.push(JSON.stringify(event));
+      }
+
+      if (pending.length > 0) {
+        await appendFile(ledgerJsonlPath(targetDir), `${pending.join("\n")}\n`);
+      }
+      // The cache write also repairs a copy left stale by a crash after the
+      // log append above.
+      await atomicWriteJson(path, next);
+      return next;
     },
     targetDir,
   );
 }
 
-/** Read one run entry by `runId`, or null when missing/unsafe/invalid. */
+/** Read one run by `runId` from the replayed log, or null when missing or
+ *  unsafe. Throws RunLedgerDamagedError for damaged history. */
 export async function getRun(runId: string, dir?: string): Promise<RunLedgerEntry | null> {
   if (!isSafeRunId(runId)) return null;
-  try {
-    const raw = await readJsonOrNull(runEntryPath(runId, dir));
-    if (raw === null) return null;
-    const parsed = RunLedgerEntrySchema.safeParse(raw);
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Parse a JSONL run-ledger file, skipping blank or malformed lines. */
-export async function readLedgerJsonl(filePath: string): Promise<RunLedgerEntry[]> {
-  let text: string;
-  try {
-    text = await readFile(filePath, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
-  }
-  const entries: RunLedgerEntry[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = RunLedgerEntrySchema.safeParse(JSON.parse(line));
-      if (parsed.success) entries.push(parsed.data);
-    } catch {
-      // Skip truncated/corrupt lines individually.
-    }
-  }
-  return entries;
-}
-
-/** Read the full append-only JSONL history from `<ledgerDir>/ledger.jsonl`. */
-export async function readLedgerHistory(dir?: string): Promise<RunLedgerEntry[]> {
-  return readLedgerJsonl(ledgerJsonlPath(dir));
-}
-
-/** Fold an append-only history into the latest snapshot per `runId`. */
-export function foldLatestRuns(entries: readonly RunLedgerEntry[]): RunLedgerEntry[] {
-  const byId = new Map<string, RunLedgerEntry>();
-  for (const entry of entries) {
-    byId.set(entry.runId, entry);
-  }
-  return [...byId.values()];
+  const state = await replayLedger(dir);
+  return state.runs.get(runId) ?? (await readCachedRun(runEntryPath(runId, dir)));
 }
 
 export interface ListRunsFilter {
@@ -508,30 +507,27 @@ export function filterRuns(
   return filtered;
 }
 
-/** List persisted runs from `<ledgerDir>/runs/*.json` (newest first). */
+/** List runs from the replayed log (newest first), plus any run that only
+ *  an older writer's cache holds. */
 export async function listRuns(
   dir?: string,
   filter: ListRunsFilter = {},
 ): Promise<RunLedgerEntry[]> {
+  const state = await replayLedger(dir);
+  const entries = [...state.runs.values()];
   const runsDir = runEntriesDir(dir);
   let names: string[];
   try {
     names = await readdir(runsDir);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return filterRuns(entries, filter);
     throw err;
   }
-  const entries: RunLedgerEntry[] = [];
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
-    try {
-      const raw = await readJsonOrNull(join(runsDir, name));
-      if (raw === null) continue;
-      const parsed = RunLedgerEntrySchema.safeParse(raw);
-      if (parsed.success) entries.push(parsed.data);
-    } catch {
-      // Skip individual corrupt run files so one bad file doesn't break queries.
-    }
+    if (state.runs.has(name.slice(0, -".json".length))) continue;
+    const cached = await readCachedRun(join(runsDir, name));
+    if (cached !== null && !state.runs.has(cached.runId)) entries.push(cached);
   }
   return filterRuns(entries, filter);
 }

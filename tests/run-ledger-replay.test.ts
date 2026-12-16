@@ -1,0 +1,382 @@
+// Replay of the run ledger: one event per attempt and type, whatever the
+// delivery pattern. Every fixture is synthetic.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  appendRun,
+  getRun,
+  ledgerJsonlPath,
+  listRuns,
+  recordRun,
+  replayLedger,
+  runEntriesDir,
+  runEntryPath,
+  summarizeRuns,
+} from "../src/lib/run-ledger.ts";
+import {
+  patchDigest,
+  RunEventConflictError,
+  RunLedgerDamagedError,
+} from "../src/lib/run-ledger-replay.ts";
+import type {
+  RunEventIdentity,
+  RunLedgerEventPatch,
+  RunLedgerPatchInput,
+} from "../src/schemas/run-ledger.ts";
+import { RunLedgerEventSchema } from "../src/schemas/run-ledger.ts";
+
+const ROOT = resolve(import.meta.dir, "..");
+const RUN_LEDGER_LIB = resolve(ROOT, "src/lib/run-ledger.ts");
+const RUN_ID = "bp-run-1";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+interface Delivery {
+  identity: RunEventIdentity;
+  patch: RunLedgerPatchInput;
+}
+
+// Attempt 1 is cancelled after spending tokens, attempt 2 fails its proof,
+// attempt 3 retries and passes. Every attempt's usage counts exactly once.
+const HISTORY: readonly Delivery[] = [
+  {
+    identity: { attemptId: "bp-1:verify:1", type: "usage" },
+    patch: {
+      updatedAt: "2026-12-16T10:00:00Z",
+      trigger: { kind: "issue", ref: "OSS-405" },
+      steps: [{ name: "verify", status: "cancelled" }],
+      usage: {
+        inputTokens: 100,
+        outputTokens: 20,
+        cachedTokens: 0,
+        costUsd: 0.01,
+        models: [{ provider: "synthetic", model: "model-a", inputTokens: 100, outputTokens: 20 }],
+      },
+    },
+  },
+  {
+    identity: { attemptId: "bp-1:verify:2", type: "proof" },
+    patch: {
+      updatedAt: "2026-12-16T10:05:00Z",
+      steps: [{ name: "verify", status: "failed" }],
+      proofReceipts: [{ gate: "test", verdict: "fail" }],
+    },
+  },
+  {
+    identity: { attemptId: "bp-1:verify:2", type: "usage" },
+    patch: {
+      updatedAt: "2026-12-16T10:05:01Z",
+      usage: {
+        inputTokens: 200,
+        outputTokens: 40,
+        cachedTokens: 10,
+        costUsd: 0.02,
+        models: [{ provider: "synthetic", model: "model-a", inputTokens: 200, outputTokens: 40 }],
+      },
+    },
+  },
+  {
+    identity: { attemptId: "bp-1:verify:3", type: "proof" },
+    patch: {
+      updatedAt: "2026-12-16T10:10:00Z",
+      steps: [{ name: "verify", status: "succeeded" }],
+      proofReceipts: [{ gate: "test", verdict: "pass" }],
+      outcome: "succeeded",
+    },
+  },
+];
+
+async function deliver(dir: string, deliveries: readonly Delivery[] = HISTORY): Promise<void> {
+  for (const d of deliveries) await appendRun(RUN_ID, d.patch, dir, d.identity);
+}
+
+async function logLines(dir: string): Promise<string[]> {
+  return (await readFile(ledgerJsonlPath(dir), "utf8")).split("\n").filter(Boolean);
+}
+
+async function cleanSummary() {
+  const dir = await makeTempDir("replay-clean-");
+  await deliver(dir);
+  return summarizeRuns(await listRuns(dir));
+}
+
+describe("replay of attempt events", () => {
+  test("a clean history replays to the same totals with or without the cache", async () => {
+    const dir = await makeTempDir("replay-clean-");
+    await deliver(dir);
+
+    const summary = summarizeRuns(await listRuns(dir));
+    expect(summary.usage.inputTokens).toBe(300);
+    expect(summary.usage.outputTokens).toBe(60);
+    expect(summary.usage.totalCostUsd).toBeCloseTo(0.03, 9);
+    expect(summary.usage.byProviderModel["synthetic/model-a"]?.inputTokens).toBe(300);
+    expect(summary.proofReceipts).toMatchObject({ total: 2, pass: 1, fail: 1 });
+    expect(summary.steps.total).toBe(3);
+    expect(summary.byOutcome.succeeded).toBe(1);
+
+    const first = await replayLedger(dir);
+    const second = await replayLedger(dir);
+    expect(second.runs.get(RUN_ID)).toEqual(first.runs.get(RUN_ID));
+
+    await rm(runEntriesDir(dir), { recursive: true, force: true });
+    expect(summarizeRuns(await listRuns(dir))).toEqual(summary);
+    expect(await getRun(RUN_ID, dir)).toEqual(first.runs.get(RUN_ID) ?? null);
+  });
+
+  test("redelivering every event changes nothing on disk or in totals", async () => {
+    const dir = await makeTempDir("replay-redeliver-");
+    await deliver(dir);
+    const before = await logLines(dir);
+    const cached = await readFile(runEntryPath(RUN_ID, dir), "utf8");
+
+    await deliver(dir);
+
+    expect(await logLines(dir)).toEqual(before);
+    expect(await readFile(runEntryPath(RUN_ID, dir), "utf8")).toBe(cached);
+    expect(summarizeRuns(await listRuns(dir))).toEqual(await cleanSummary());
+  });
+
+  test("two processes delivering the same events record each event once", async () => {
+    const dir = await makeTempDir("replay-two-writers-");
+    const scratch = await makeTempDir("replay-writer-script-");
+    const barrier = join(scratch, "go");
+    const script = join(scratch, "writer.ts");
+    await writeFile(
+      script,
+      [
+        `import { existsSync } from "node:fs";`,
+        `import { appendRun } from ${JSON.stringify(RUN_LEDGER_LIB)};`,
+        `const history = ${JSON.stringify(HISTORY)};`,
+        `while (!existsSync(${JSON.stringify(barrier)})) await Bun.sleep(5);`,
+        `for (const d of history) await appendRun(${JSON.stringify(RUN_ID)}, d.patch, ${JSON.stringify(dir)}, d.identity);`,
+      ].join("\n"),
+    );
+    const writers = [0, 1].map(() =>
+      Bun.spawn(["bun", script], { cwd: scratch, stdout: "pipe", stderr: "pipe" }),
+    );
+    await writeFile(barrier, "");
+    const results = await Promise.all(
+      writers.map(async (p) => ({
+        code: await p.exited,
+        err: await new Response(p.stderr).text(),
+      })),
+    );
+    for (const r of results) expect(r.code, r.err).toBe(0);
+
+    const lines = await logLines(dir);
+    expect(lines).toHaveLength(HISTORY.length);
+    expect(new Set(lines.map((l) => RunLedgerEventSchema.parse(JSON.parse(l)).eventId)).size).toBe(
+      HISTORY.length,
+    );
+    expect(summarizeRuns(await listRuns(dir))).toEqual(await cleanSummary());
+  });
+
+  test("an interrupted final write is ignored, then repaired by the next delivery", async () => {
+    const full = await makeTempDir("replay-full-");
+    await deliver(full);
+    const lastLine = (await logLines(full)).at(-1) ?? "";
+
+    const dir = await makeTempDir("replay-torn-");
+    await deliver(dir, HISTORY.slice(0, -1));
+    const committed = await readFile(ledgerJsonlPath(dir), "utf8");
+    await writeFile(ledgerJsonlPath(dir), committed + lastLine.slice(0, lastLine.length / 2));
+
+    const partial = await getRun(RUN_ID, dir);
+    expect(partial?.proofReceipts).toHaveLength(1);
+    expect(partial?.usage?.inputTokens).toBe(300);
+
+    await deliver(dir);
+    const lines = await logLines(dir);
+    expect(lines).toHaveLength(HISTORY.length);
+    for (const line of lines) expect(() => JSON.parse(line)).not.toThrow();
+    expect(summarizeRuns(await listRuns(dir))).toEqual(await cleanSummary());
+  });
+
+  test("damaged interior history fails explicitly instead of producing totals", async () => {
+    const dir = await makeTempDir("replay-damaged-");
+    await deliver(dir);
+    const lines = await logLines(dir);
+    const second = RunLedgerEventSchema.parse(JSON.parse(lines[1] ?? ""));
+
+    const variants: Record<string, string[]> = {
+      unreadable: [lines[0] ?? "", "{not json", ...lines.slice(1)],
+      "schema-invalid": [lines[0] ?? "", '{"record":"event"}', ...lines.slice(1)],
+      "payload changed after digest": [
+        lines[0] ?? "",
+        JSON.stringify({ ...second, patch: { ...second.patch, outcome: "failed" } }),
+        ...lines.slice(2),
+      ],
+      "same event, two payloads": [
+        ...lines,
+        (() => {
+          const patch: RunLedgerEventPatch = { ...second.patch, outcome: "failed" };
+          return JSON.stringify({ ...second, patch, digest: patchDigest(patch) });
+        })(),
+      ],
+    };
+
+    for (const [name, variant] of Object.entries(variants)) {
+      await writeFile(ledgerJsonlPath(dir), `${variant.join("\n")}\n`);
+      await expect(listRuns(dir), name).rejects.toBeInstanceOf(RunLedgerDamagedError);
+      await expect(
+        appendRun(RUN_ID, HISTORY[0]?.patch ?? {}, dir, HISTORY[0]?.identity),
+        name,
+      ).rejects.toBeInstanceOf(RunLedgerDamagedError);
+    }
+  });
+
+  test("a crash between the log append and the cache write loses nothing and repeats nothing", async () => {
+    const stale = await makeTempDir("replay-stale-");
+    await deliver(stale, HISTORY.slice(0, 2));
+    const staleCache = await readFile(runEntryPath(RUN_ID, stale), "utf8");
+
+    const dir = await makeTempDir("replay-crash-");
+    await deliver(dir);
+    const before = await logLines(dir);
+    await writeFile(runEntryPath(RUN_ID, dir), staleCache);
+
+    expect(summarizeRuns(await listRuns(dir))).toEqual(await cleanSummary());
+
+    const last = HISTORY.at(-1);
+    if (!last) throw new Error("fixture has no events");
+    const repaired = await appendRun(RUN_ID, last.patch, dir, last.identity);
+    expect(await logLines(dir)).toEqual(before);
+    expect(JSON.parse(await readFile(runEntryPath(RUN_ID, dir), "utf8"))).toEqual(repaired);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a failed cache write after the log append is recovered without repeating the event",
+    async () => {
+      const dir = await makeTempDir("replay-cache-fault-");
+      await deliver(dir, HISTORY.slice(0, 1));
+      const last = HISTORY[1];
+      if (!last) throw new Error("fixture has no events");
+
+      await chmod(runEntriesDir(dir), 0o500);
+      try {
+        await expect(appendRun(RUN_ID, last.patch, dir, last.identity)).rejects.toThrow();
+      } finally {
+        await chmod(runEntriesDir(dir), 0o700);
+      }
+      expect(await logLines(dir)).toHaveLength(2);
+      expect((await getRun(RUN_ID, dir))?.proofReceipts).toHaveLength(1);
+
+      const repaired = await appendRun(RUN_ID, last.patch, dir, last.identity);
+      expect(await logLines(dir)).toHaveLength(2);
+      expect(JSON.parse(await readFile(runEntryPath(RUN_ID, dir), "utf8"))).toEqual(repaired);
+    },
+  );
+
+  test("a writer killed mid-history is finished by a later delivery with no event twice", async () => {
+    const dir = await makeTempDir("replay-kill-");
+    const scratch = await makeTempDir("replay-kill-script-");
+    const total = 80;
+    const many: Delivery[] = Array.from({ length: total }, (_, i) => ({
+      identity: { attemptId: `bp-3:stage-${i}:1`, type: "usage" },
+      patch: {
+        updatedAt: "2026-12-16T11:00:00Z",
+        usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0 },
+      },
+    }));
+    const script = join(scratch, "writer.ts");
+    await writeFile(
+      script,
+      [
+        `import { appendRun } from ${JSON.stringify(RUN_LEDGER_LIB)};`,
+        `const history = ${JSON.stringify(many)};`,
+        `for (const d of history) await appendRun(${JSON.stringify(RUN_ID)}, d.patch, ${JSON.stringify(dir)}, d.identity);`,
+      ].join("\n"),
+    );
+    const writer = Bun.spawn(["bun", script], { cwd: scratch, stdout: "ignore", stderr: "ignore" });
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const text = await readFile(ledgerJsonlPath(dir), "utf8").catch(() => "");
+      if (text.split("\n").length > 10) break;
+      await Bun.sleep(2);
+    }
+    writer.kill("SIGKILL");
+    await writer.exited;
+    const recorded = (await readFile(ledgerJsonlPath(dir), "utf8")).split("\n").length;
+    expect(recorded).toBeLessThan(total);
+
+    await deliver(dir, many);
+    expect(await logLines(dir)).toHaveLength(total);
+    const run = await getRun(RUN_ID, dir);
+    expect(run?.usage?.inputTokens).toBe(total);
+    expect(run?.usage?.outputTokens).toBe(total);
+  }, 60_000);
+
+  test("a run only an older writer cached is adopted into the log", async () => {
+    const dir = await makeTempDir("replay-legacy-");
+    await recordRun({ runId: "other", trigger: { kind: "manual" }, outcome: "succeeded" }, dir);
+    await writeFile(
+      runEntryPath("legacy-1", dir),
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "legacy-1",
+        createdAt: "2026-12-01T00:00:00Z",
+        updatedAt: "2026-12-01T00:00:00Z",
+        trigger: { kind: "manual" },
+        steps: [{ name: "old", status: "succeeded" }],
+        proofReceipts: [],
+        artifacts: [],
+        outcome: "in_progress",
+      }),
+    );
+    expect((await listRuns(dir)).map((r) => r.runId).sort()).toEqual(["legacy-1", "other"]);
+
+    await appendRun("legacy-1", { steps: [{ name: "new", status: "succeeded" }] }, dir);
+    await rm(runEntryPath("legacy-1", dir));
+    expect((await getRun("legacy-1", dir))?.steps.map((s) => s.name)).toEqual(["old", "new"]);
+  });
+
+  test("a different payload for an existing attempt event is rejected and not recorded", async () => {
+    const dir = await makeTempDir("replay-conflict-");
+    await deliver(dir);
+    const before = await logLines(dir);
+    const first = HISTORY[0];
+    if (!first) throw new Error("fixture has no events");
+
+    await expect(
+      appendRun(
+        RUN_ID,
+        { ...first.patch, usage: { inputTokens: 999, outputTokens: 0, cachedTokens: 0 } },
+        dir,
+        first.identity,
+      ),
+    ).rejects.toBeInstanceOf(RunEventConflictError);
+    expect(await logLines(dir)).toEqual(before);
+    expect(summarizeRuns(await listRuns(dir))).toEqual(await cleanSummary());
+  });
+
+  test("event envelopes carry identity and a digest only, and refuse secret-shaped attempts", async () => {
+    const dir = await makeTempDir("replay-envelope-");
+    await deliver(dir, HISTORY.slice(0, 1));
+    const event = JSON.parse((await logLines(dir))[0] ?? "");
+    expect(Object.keys(event).sort()).toEqual(
+      ["digest", "eventId", "identity", "patch", "record", "runId", "schemaVersion"].sort(),
+    );
+    expect(event.eventId).toBe(`${RUN_ID}/bp-1:verify:1/usage`);
+
+    const fakeGhToken = ["ghp", "1234567890abcdefghijklmnop"].join("_");
+    await expect(
+      appendRun(RUN_ID, { outcome: "failed" }, dir, { attemptId: fakeGhToken, type: "usage" }),
+    ).rejects.toThrow(/unsafe attemptId/);
+  });
+});

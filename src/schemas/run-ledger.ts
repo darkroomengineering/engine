@@ -136,6 +136,32 @@ export const RunLedgerPatchSchema = z.strictObject({
   updatedAt: IsoTimestampSchema.optional(),
 });
 
+export const ATTEMPT_ID_RE = /^[A-Za-z0-9._:-]{1,160}$/;
+export const EVENT_TYPE_RE = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** Who delivered an event: one attempt of one unit of work (for example a
+ *  blueprint stage attempt) and what kind of event it is. Two deliveries with
+ *  the same identity are the same event. */
+export const RunEventIdentitySchema = z.strictObject({
+  attemptId: z.string().regex(ATTEMPT_ID_RE),
+  type: z.string().regex(EVENT_TYPE_RE),
+});
+
+/** One `ledger.jsonl` line that applies a patch to a run. Lines without
+ *  `record` are full snapshots (`RunLedgerEntrySchema`) that reset the run. */
+export const RunLedgerEventSchema = z.strictObject({
+  record: z.literal("event"),
+  schemaVersion: z.literal(2),
+  eventId: z.string().min(1).max(512),
+  runId: RunIdSchema,
+  identity: RunEventIdentitySchema.optional(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  patch: RunLedgerPatchSchema.extend({ updatedAt: IsoTimestampSchema }),
+});
+
+export type RunEventIdentity = z.infer<typeof RunEventIdentitySchema>;
+export type RunLedgerEvent = z.infer<typeof RunLedgerEventSchema>;
+export type RunLedgerEventPatch = RunLedgerEvent["patch"];
 export type TriggerKind = z.infer<typeof TriggerKindSchema>;
 export type RunTrigger = z.infer<typeof RunTriggerSchema>;
 export type RunStepStatus = z.infer<typeof RunStepStatusSchema>;
