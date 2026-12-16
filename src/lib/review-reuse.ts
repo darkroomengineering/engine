@@ -191,12 +191,15 @@ export async function acquireReview(
     const step = await withStateLock<Step>(LOCK_NAME, async () => {
       const entry = options.fresh ? null : await readFreshEntry(key);
       if (entry && entry.createdAt !== rejected) return { kind: "candidate", entry };
-      startedAt = Date.now();
-      if (options.fresh) return { kind: "claimed" };
+      if (options.fresh) {
+        startedAt = Date.now();
+        return { kind: "claimed" };
+      }
       const claim = await readParsed(claimPath(key), ClaimSchema);
       if (claim && isAlive(claim.pid) && Date.now() - claim.startedAt < options.claimTtlMs) {
         return { kind: "wait" };
       }
+      startedAt = Date.now();
       const record: Claim = { pid: process.pid, token, startedAt };
       await atomicWriteJson(claimPath(key), record, 0o600);
       return { kind: "claimed" };

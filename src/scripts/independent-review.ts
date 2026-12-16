@@ -420,7 +420,9 @@ async function runProviders(
     }
   } finally {
     // A cleanup failure must not discard a finished review.
-    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    await rm(cwd, { recursive: true, force: true }).catch((error: unknown) => {
+      console.error(`Could not remove ${cwd}: ${error instanceof Error ? error.message : error}`);
+    });
   }
   return null;
 }
