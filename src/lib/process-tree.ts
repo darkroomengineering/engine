@@ -1,6 +1,8 @@
 // Bounding a spawned CLI by its timeout: kill the process tree, then stop reading
 // its pipes. Shared by the two model bridges (src/lib/codex.ts, src/lib/claude-bridge.ts).
 
+import { join } from "node:path";
+
 const STRIPPED_SUBPROCESS_ENV_KEYS = new Set(["DARKROOM_PG_CONN_STRING"]);
 
 export function stripSensitiveEnv(
@@ -156,6 +158,175 @@ export async function supervisePosixCheck(argv: string[], timeoutMs: number): Pr
   while ((await state()) !== "alone") await Bun.sleep(50);
   if (performance.now() >= deadline) stop();
   clearTimeout(timer);
+  return code;
+}
+
+// Windows PowerShell owns an unnamed job outside the check. The launcher
+// gets no argv until its native process handle is a verified job member.
+// Keep the script fixed: paths and argv travel as UTF-8 data on stdin.
+const WINDOWS_CHECK_JOB = String.raw`
+$ErrorActionPreference = 'Stop'
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public static class EngineCheckJob {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Limits {
+        public long ProcessTime, JobTime;
+        public uint LimitFlags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ExtendedLimits {
+        public Limits Basic;
+        public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Accounting {
+        public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+        public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+    }
+
+    const uint KillOnJobClose = 0x2000;
+    const int BasicAccountingInformation = 1, ExtendedLimitInformation = 9;
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref ExtendedLimits limits, int length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(SafeFileHandle job, uint code);
+
+    static void Require(bool ok, string operation) {
+        if (!ok) throw new InvalidOperationException(operation + " failed, Win32 error " + Marshal.GetLastWin32Error());
+    }
+    static uint Active(SafeFileHandle job) {
+        Accounting info;
+        Require(QueryInformationJobObject(job, BasicAccountingInformation, out info,
+            Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero), "QueryInformationJobObject");
+        return info.ActiveProcesses;
+    }
+    static string Read() {
+        return Encoding.UTF8.GetString(Convert.FromBase64String(Console.ReadLine()));
+    }
+    static int Complete(string nonce, int code, bool timedOut) {
+        if (nonce.Length != 0) {
+            string kind = timedOut ? "timeout" : "exit";
+            byte[] receipt = Encoding.ASCII.GetBytes("\n" + nonce + ":" + kind + ":" + code + "\n");
+            var error = Console.OpenStandardError();
+            error.Write(receipt, 0, receipt.Length);
+            error.Flush();
+        } else if (timedOut) {
+            Console.Error.WriteLine("\n[engine] check killed at its time limit");
+        }
+        return code;
+    }
+    public static int Run() {
+        string bun = Read(), config = Read();
+        int timeout = int.Parse(Read());
+        string nonce = Read();
+        byte[] argv = Convert.FromBase64String(Console.ReadLine());
+        using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero)) {
+            Require(!job.IsInvalid, "CreateJobObject");
+            var limits = new ExtendedLimits();
+            limits.Basic.LimitFlags = KillOnJobClose;
+            Require(SetInformationJobObject(job, ExtendedLimitInformation, ref limits,
+                Marshal.SizeOf(limits)), "SetInformationJobObject");
+            const string relay = "const data=await Bun.stdin.text();if(!data)process.exit(1);" +
+                "const child=Bun.spawn(JSON.parse(data),{windowsHide:true,windowsVerbatimArguments:true," +
+                "stdin:'ignore',stdout:'inherit',stderr:'inherit'});process.exit(await child.exited);";
+            var start = new ProcessStartInfo(bun,
+                "--no-env-file --config=\"" + config + "\" -e \"" + relay + "\"");
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            start.RedirectStandardInput = true;
+            using (var launcher = Process.Start(start))
+            using (var input = launcher.StandardInput) {
+                Require(AssignProcessToJobObject(job, launcher.Handle), "AssignProcessToJobObject");
+                if (Active(job) != 1) throw new InvalidOperationException("Job membership not confirmed");
+                var clock = Stopwatch.StartNew();
+                if (!input.BaseStream.WriteAsync(argv, 0, argv.Length).Wait(timeout)) {
+                    throw new TimeoutException("Check launcher did not accept its command");
+                }
+                input.Close();
+                while (clock.ElapsedMilliseconds < timeout && Active(job) != 0) {
+                    Thread.Sleep(Math.Min(20, Math.Max(0, timeout - (int)clock.ElapsedMilliseconds)));
+                }
+                if (clock.ElapsedMilliseconds >= timeout) {
+                    Require(TerminateJobObject(job, 1), "TerminateJobObject");
+                    clock.Restart();
+                    while (Active(job) != 0) {
+                        if (clock.ElapsedMilliseconds > 1000) throw new TimeoutException("Job did not drain");
+                        Thread.Sleep(10);
+                    }
+                    return Complete(nonce, 1, true);
+                }
+                if (!launcher.WaitForExit(500)) throw new TimeoutException("Check launcher did not exit");
+                return Complete(nonce, launcher.ExitCode, false);
+            }
+        }
+    }
+}
+'@
+exit ([EngineCheckJob]::Run())
+} catch {
+    [Console]::Error.WriteLine($_.Exception.GetBaseException().Message)
+    [Console]::Error.WriteLine('[engine] Windows check supervision failed')
+    exit 1
+}
+`;
+
+export async function superviseWindowsCheck(
+  argvJson: string,
+  timeoutMs: number,
+  nonce: string,
+): Promise<number> {
+  const input = [
+    process.execPath,
+    join(import.meta.dir, "..", "bunfig.toml"),
+    String(timeoutMs),
+    nonce,
+    argvJson,
+  ]
+    .map((line) => Buffer.from(line).toString("base64"))
+    .join("\n");
+  const powershell = join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  const owner = Bun.spawn(
+    [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_CHECK_JOB],
+    {
+      windowsHide: true,
+      stdin: new Blob([input, "\n"]),
+      stdout: "inherit",
+      stderr: "inherit",
+    },
+  );
+  // Bound setup and teardown even when the CLI's outer backstop disappears.
+  if (!(await settlesWithin(owner.exited, timeoutMs + 8_000))) {
+    owner.kill("SIGKILL");
+    await owner.exited;
+    throw new Error("Windows check owner stopped");
+  }
+  const code = await owner.exited;
+  if (owner.signalCode) throw new Error("Windows check owner stopped");
   return code;
 }
 
