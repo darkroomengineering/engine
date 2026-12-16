@@ -57,6 +57,7 @@ import {
   reconcileScopeEdits,
   releaseWriterScope,
   renewWriterScope,
+  resolveRepoContext,
   sizeBlueprintMission,
   withActiveScopeLock,
 } from "../lib/writer-scope.ts";
@@ -932,7 +933,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       }
 
       const worktreeArg = flags.get("--worktree");
-      const effectiveWorktree = worktreeArg ? resolve(repoRoot, worktreeArg) : repoRoot;
+      const rawWorktree = worktreeArg ? resolve(repoRoot, worktreeArg) : repoRoot;
+      const effectiveWorktree = (await resolveRepoContext(rawWorktree)).worktreeRoot;
       const scopeToken = flags.get("--scope-token");
       const targetStageDef = selected.blueprint.stages.find((item) => item.id === stageId);
       const stageDeclaresScope =
@@ -1040,7 +1042,13 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
                           expectedAttemptClaimId: claimId,
                           requireIdentityBinding: true,
                         },
-                        async () => settleAndSave(),
+                        async () => {
+                          const lockedReconcile = await reconcileStageScope(claimId);
+                          if (!lockedReconcile.ok) {
+                            return { ok: false as const, error: lockedReconcile };
+                          }
+                          return { ok: true as const, outcome: await settleAndSave() };
+                        },
                       );
                       if (!guarded.ok) {
                         return {
@@ -1050,7 +1058,15 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
                           details: guarded,
                         };
                       }
-                      return { ok: true, value: guarded.value };
+                      if (!guarded.value.ok) {
+                        return {
+                          ok: false,
+                          code: guarded.value.error.code,
+                          message: guarded.value.error.message,
+                          details: guarded.value.error,
+                        };
+                      }
+                      return { ok: true, value: guarded.value.outcome };
                     },
                   }
                 : {}),
@@ -1368,7 +1384,12 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
                   requireIdentityBinding: true,
                 },
                 async () => {
+                  const lockedReconcile = await reconcileStageScope(expectedAttemptId);
+                  if (!lockedReconcile.ok) {
+                    return { ok: false as const, error: lockedReconcile };
+                  }
                   await write();
+                  return { ok: true as const };
                 },
               );
               if (!guarded.ok) {
@@ -1376,6 +1397,13 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
                   ok: false,
                   payload: guarded,
                   text: `${guarded.code}: ${guarded.message}`,
+                };
+              }
+              if (!guarded.value.ok) {
+                return {
+                  ok: false,
+                  payload: guarded.value.error,
+                  text: `${guarded.value.error.code}: ${guarded.value.error.message}`,
                 };
               }
               return { ok: true };

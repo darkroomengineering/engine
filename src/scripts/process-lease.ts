@@ -642,6 +642,7 @@ function recordLaunch(directory: string, status: Status): void {
 interface LeaseScopeBinding {
   readonly claim: ScopeClaim;
   readonly storePath: string;
+  readonly releasing?: boolean;
 }
 
 function scopeBindingsFile(directory: string, id: string): string {
@@ -1018,7 +1019,9 @@ async function main([action, ...args]: string[]): Promise<void> {
             });
             if (
               !checkExisting.ok &&
-              (checkExisting.code === "CLAIM_EXPIRED" || checkExisting.code === "CLAIM_NOT_FOUND")
+              (checkExisting.code === "CLAIM_EXPIRED" ||
+                checkExisting.code === "CLAIM_NOT_FOUND" ||
+                checkExisting.code === "OWNERSHIP_CHANGED")
             ) {
               delete bindings[claimOpts.owner];
               writeScopeBindings(directory, claimOpts.id, bindings);
@@ -1208,25 +1211,47 @@ async function main([action, ...args]: string[]): Promise<void> {
           }
           const resolvedStorePath = existingBinding?.storePath ?? releaseOpts.scopesPath;
           const scopeRepoRoot = existingBinding?.claim.worktreePath ?? process.cwd();
+          const resumingRelease = existingBinding?.releasing === true;
           if (releaseOpts.scopeToken !== undefined) {
             if (!existingBinding || existingBinding.claim.claimToken !== releaseOpts.scopeToken) {
               throw new Error(
                 `SCOPE_LEASE_MISMATCH: scope token is not bound to process lease ${releaseOpts.id} for "${releaseOpts.owner}"`,
               );
             }
-            const verified = await verifyScopeOwnership({
-              repoRoot: scopeRepoRoot,
-              storePath: resolvedStorePath,
-              owner: releaseOpts.owner,
-              claimToken: releaseOpts.scopeToken,
-              requireActive: false,
-            });
-            if (!verified.ok) throw new Error(`${verified.code}: ${verified.message}`);
+            if (!resumingRelease) {
+              const verified = await verifyScopeOwnership({
+                repoRoot: scopeRepoRoot,
+                storePath: resolvedStorePath,
+                owner: releaseOpts.owner,
+                claimToken: releaseOpts.scopeToken,
+                requireActive: false,
+              });
+              if (!verified.ok) throw new Error(`${verified.code}: ${verified.message}`);
+              bindings[releaseOpts.owner] = { ...existingBinding, releasing: true };
+              writeScopeBindings(directory, releaseOpts.id, bindings);
+            }
           }
-          const status = await send(directory, releaseOpts.id, {
-            action,
-            owner: releaseOpts.owner,
-          });
+          let status: unknown;
+          try {
+            status = await send(directory, releaseOpts.id, {
+              action,
+              owner: releaseOpts.owner,
+            });
+          } catch (error) {
+            if (!resumingRelease && existingBinding && releaseOpts.scopeToken !== undefined) {
+              try {
+                if (bindings[releaseOpts.owner]?.claim.claimToken === releaseOpts.scopeToken) {
+                  bindings[releaseOpts.owner] = existingBinding;
+                  writeScopeBindings(directory, releaseOpts.id, bindings);
+                }
+              } catch (cleanupError) {
+                console.error(
+                  `Failed to revert release marker for ${releaseOpts.id}: ${errMessage(cleanupError)}`,
+                );
+              }
+            }
+            throw error;
+          }
           let releasedScope: ScopeClaim | undefined;
           if (releaseOpts.scopeToken !== undefined) {
             const released = await releaseWriterScope({
@@ -1235,8 +1260,15 @@ async function main([action, ...args]: string[]): Promise<void> {
               owner: releaseOpts.owner,
               claimToken: releaseOpts.scopeToken,
             });
-            if (!released.ok) throw new Error(`${released.code}: ${released.message}`);
-            releasedScope = released.released;
+            if (!released.ok) {
+              if (resumingRelease && released.code === "CLAIM_NOT_FOUND") {
+                releasedScope = existingBinding?.claim;
+              } else {
+                throw new Error(`${released.code}: ${released.message}`);
+              }
+            } else {
+              releasedScope = released.released;
+            }
             if (bindings[releaseOpts.owner]?.claim.claimToken === releaseOpts.scopeToken) {
               delete bindings[releaseOpts.owner];
               writeScopeBindings(directory, releaseOpts.id, bindings);
