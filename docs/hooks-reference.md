@@ -23,7 +23,7 @@ A TypeSafe key enables sending session content to `api.typesafe.ai`, a third par
 
 | Sender | What leaves the machine | What turns it on |
 |---|---|---|
-| `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | `CC_TYPESAFE_PROJECT=1` from any source, including the shell and `~/.claude/settings.json` (OSS-413) |
+| `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | `CC_TYPESAFE_PROJECT=1` in the current project's settings, with local settings taking precedence |
 | `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | The plugin being enabled. Engine's checks add project consent, but the plugin itself does not check it (OSS-412) |
 
 Approve a project in its own `.claude/settings.json` or `.claude/settings.local.json`:
@@ -36,7 +36,7 @@ The value must be exactly `1`. Claude Code exposes the merged settings to plugin
 
 **Compaction consent is project-specific.** Engine's compaction checks (compaction-trigger, `setup --status` and the SessionStart banner) count only the value in the project's `.claude/settings.local.json`, then its `.claude/settings.json`. A value in `settings.local.json` decides, so a local `"0"` overrides a project `"1"`. A value in the shell or in `~/.claude/settings.json` applies to every project, so these checks ignore it. A file, `env` block or value that does not parse as expected withholds consent.
 
-**Drift scoring is not project-specific yet.** drift-fuse also accepts the shell and `~/.claude/settings.json`, so a value there turns drift scoring on in every project (OSS-413).
+**Drift scoring** checks the project's settings before each scoring attempt. An explicit local value takes precedence. An unreadable source, malformed value or missing opt-in leaves scoring off. A value inherited from the shell or user settings cannot authorize a project.
 
 The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: it sends wherever Claude Code enables it, with a key from the session env or the key setup stored in its own `apiKey` option. Engine cannot stop that from inside the plugin. What Engine does:
 
@@ -73,8 +73,6 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
 Store a key in the plugin with `claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`, which reads `{"apiKey": "<your key>"}` as JSON on stdin. Have your existing credential manager write that JSON into the command's stdin. Never type the key into the command line itself: shell history keeps it, and other users can read process arguments.
 
 **What the upstream plugin does regardless.** The plugin does not read `CC_TYPESAFE_PROJECT`. Wherever Claude Code enables it, it sends that project's conversations on each compaction with any key it holds. A project with the plugin enabled but no consent variable is not a supported setup: `setup --status` and the SessionStart banner flag it as unconsented, and the plugin still sends there (OSS-412). Engine's only control in that state is compaction-trigger stripping `TYPESAFE_API_KEY` from the compactions it requests; a manual `/compact`, Claude Code's own auto-compaction and the plugin's stored `apiKey` are not covered.
-
-**Drift scoring outside a project's authorization.** drift-fuse is Engine's plugin, but it still reads `CC_TYPESAFE_PROJECT` from the shell and `~/.claude/settings.json` as well as the project (OSS-413). Keep the variable out of both so drift scoring stays off in projects that have not authorized it.
 
 **Withdrawing.** Set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. To stop drift scoring for yourself, set `"CC_TYPESAFE_PROJECT": "0"` in the project's `.claude/settings.local.json`: a local value decides, and only `"1"` counts. Remove the committed value from `.claude/settings.json` only to withdraw for the whole team. Then run `/reload-plugins` or start a new session, since a running session keeps the plugins it loaded. Clearing the variable alone does not stop the plugin (OSS-412).
 

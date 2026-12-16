@@ -405,7 +405,7 @@ function canonical(path: string): string {
 export const FAST_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --scope project`;
 
 /** The one opt-in setup describes, matching what setup --status reports as consented. */
-export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step. Exceptions setup --status flags: a project that enables the plugin without that variable still sends (OSS-412), and drift scoring also reads the variable from the shell and ~/.claude/settings.json (OSS-413)`;
+export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step. An enabled plugin can still send without that variable (OSS-412). Drift scoring checks the current project's settings before each request.`;
 
 /** How to store a key later without typing it: the credential manager writes
  *  the JSON to stdin, so the key never lands in shell history or argv. */
@@ -437,7 +437,7 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "  Where the plugin is not enabled, Claude Code compacts natively; CC_TYPESAFE_PROJECT does not gate an enabled plugin.",
   "Upstream behavior Engine cannot change: the plugin does not read CC_TYPESAFE_PROJECT. Wherever it is",
   "  enabled it sends with the key it holds; setup --status flags an enable without the variable as unconsented (OSS-412).",
-  "  Drift scoring also accepts the variable from the shell or ~/.claude/settings.json, for every project (OSS-413).",
+  "  Drift scoring checks local settings first, then project settings. A shell or user setting cannot authorize scoring.",
   "To withdraw Jev, set the plugin to false in the project's .claude/settings.local.json and start a new session.",
 ];
 

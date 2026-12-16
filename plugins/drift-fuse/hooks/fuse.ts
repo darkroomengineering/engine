@@ -8,7 +8,8 @@
 // context line naming the drift, or drops it when `onTrip` is "pause"; a
 // prompt a person types always passes and resets the contract. Fail-open:
 // without a TYPESAFE_API_KEY, in a project that has not set
-// CC_TYPESAFE_PROJECT=1, or on any Jev failure, nothing is scored. See
+// CC_TYPESAFE_PROJECT=1 in its own settings, or on any Jev failure, nothing
+// is scored. See
 // docs/hooks-reference.md "Function hooks (early access)".
 //
 // PRIVACY: in a project that opted in, the contract prompt, the turn's file
@@ -190,27 +191,50 @@ export function redirectLine(contract: string, strikes: number, lastActions: rea
 }
 
 /** The TypeSafe key the settings `env` block holds, or undefined. */
-export function settingsTypesafeKey(settings: Readonly<Record<string, unknown>>): string | undefined {
+export function settingsTypesafeKey(settings: unknown): string | undefined {
+  if (!settings || typeof settings !== "object" || !("env" in settings)) return undefined;
   const env = settings.env;
-  if (!env || typeof env !== "object") return undefined;
-  const value = (env as Record<string, unknown>).TYPESAFE_API_KEY;
+  if (!env || typeof env !== "object" || !("TYPESAFE_API_KEY" in env)) return undefined;
+  const value = env.TYPESAFE_API_KEY;
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 type Engine = {
   env: { get: (name: string) => Promise<string | undefined> };
-  settings: { read: () => Promise<Readonly<Record<string, unknown>>> };
+  settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
   http: { fetch: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{ ok: boolean; text: string }> };
   clock: { sleep: (ms: number) => Promise<void> };
 };
 
-/** True when this project (or the user, globally) set CC_TYPESAFE_PROJECT=1 in
- *  the process env or in any settings source's `env` block; `$.settings.read()`
- *  merges the project's `.claude/settings.json` and `settings.local.json`. */
-export async function projectOptedIn($: Pick<Engine, "env" | "settings">): Promise<boolean> {
-  if ((await $.env.get("CC_TYPESAFE_PROJECT")) === "1") return true;
-  const env = (await $.settings.read()).env;
-  return !!env && typeof env === "object" && (env as Record<string, unknown>).CC_TYPESAFE_PROJECT === "1";
+/**
+ * True only when the project approved TypeSafe calls itself:
+ * CC_TYPESAFE_PROJECT is exactly "1" in its .claude/settings.local.json or,
+ * when local has no value, its .claude/settings.json. The local value decides,
+ * so a local "0" beats a project "1". ~/.claude/settings.json and the process
+ * env (an inherited shell, or a value from before a withdrawal) apply to every
+ * project, so they are never a project's approval. A malformed `env` block or
+ * value, or a source that cannot be read, withholds. Use the host's loaded
+ * settings on each attempt. Mirrors Engine's projectConsented because
+ * plugins cannot import Engine code.
+ */
+export async function projectOptedIn($: Pick<Engine, "settings">): Promise<boolean> {
+  // Sequential: the project file is read only when local has no value, so an
+  // unreadable project file cannot override an explicit local decision.
+  for (const source of ["local", "project"] as const) {
+    let layer: unknown;
+    try {
+      layer = await $.settings.read({ source });
+    } catch {
+      return false;
+    }
+    if (!layer || typeof layer !== "object" || Array.isArray(layer)) return false;
+    if (!("env" in layer)) continue;
+    const env = layer.env;
+    if (!env || typeof env !== "object" || Array.isArray(env)) return false;
+    if (!("CC_TYPESAFE_PROJECT" in env)) continue;
+    return env.CC_TYPESAFE_PROJECT === "1";
+  }
+  return false;
 }
 
 /** The key from the process env, else from settings; undefined when unset and
@@ -224,6 +248,8 @@ export async function typesafeKey($: Pick<Engine, "env" | "settings">): Promise<
 
 /** One scoring call through the host; null on any failure or past the timeout. */
 export async function scoreTurn($: Engine, key: string, state: Record<string, string>): Promise<number | null> {
+  // Consent may have changed while the host resolved the key.
+  if (!(await projectOptedIn($))) return null;
   const call = $.http
     .fetch(JEV_ENDPOINT, {
       method: "POST",
