@@ -1183,7 +1183,8 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       await writeFile(reportPath, '{"suite":"synthetic","passed":42}\n');
 
       // Check command writes a sentinel file whenever executed.
-      const checkCmd = `bun -e 'require("node:fs").writeFileSync("sentinel.txt", "ran")'`;
+      // Double quotes outside, single inside: the one form both sh and cmd parse.
+      const checkCmd = `bun -e "require('node:fs').writeFileSync('sentinel.txt', 'ran')"`;
       const bp = makeEvidenceBlueprint({ checkCommand: checkCmd });
       await writeFile(
         join(repo, ".engine", "blueprints", "evidence-check.json"),
@@ -1858,7 +1859,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       const commitB = await resolveGitHead(repo);
       if (!commitB) throw new Error("expected commitB");
 
-      const counterCmd = `${JSON.stringify(process.execPath)} -e 'require("node:fs").appendFileSync("counter.log", "1\\n")'`;
+      const counterCmd = `${JSON.stringify(process.execPath)} -e "require('node:fs').appendFileSync('counter.log', '1\\n')"`;
       const bp = BlueprintSchema.parse({
         version: 1,
         name: "single-effect-evidence",
@@ -2072,8 +2073,9 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       const refA = await createEvidenceArtifactRef(repo, "artifacts/a.json", "report");
       const refB = await createEvidenceArtifactRef(repo, "artifacts/b.json", "report");
 
-      const cmdA = `${JSON.stringify(process.execPath)} -e 'require("node:fs").appendFileSync(${JSON.stringify(counterA)}, "1\\n"); Bun.sleepSync(80);'`;
-      const cmdB = `${JSON.stringify(process.execPath)} -e 'require("node:fs").appendFileSync(${JSON.stringify(counterB)}, "1\\n"); Bun.sleepSync(80);'`;
+      // Checks run in the repo, so relative names keep Windows backslashes out of the JS source.
+      const cmdA = `${JSON.stringify(process.execPath)} -e "require('node:fs').appendFileSync('counter-a.log', '1\\n'); Bun.sleepSync(80);"`;
+      const cmdB = `${JSON.stringify(process.execPath)} -e "require('node:fs').appendFileSync('counter-b.log', '1\\n'); Bun.sleepSync(80);"`;
 
       const bp = BlueprintSchema.parse({
         version: 1,
