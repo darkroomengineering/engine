@@ -73,7 +73,11 @@ const DEFAULT_CHECK_TIMEOUT_SECONDS = 300;
 const GATED_CHECK_SCRIPT = 'IFS= read -r _ && exec sh -c "$1"';
 // cmd has no exec, so on Windows a Bun gate holds the same line, then spawns
 // the check argv unchanged and owns its timeout. The gate's pid is the one
-// registered; it lives until the check exits. When its timeout kills the
+// registered; it lives until the check exits. It starts detached: Bun puts
+// every other child in a job that Windows kills with the parent, while the
+// commands cmd starts leave that job, so a killed runner would take the gate
+// and leave the check running unregistered. Detached, the gate has no console,
+// so the console cmd gets is hidden. When its timeout kills the
 // check, it ends stderr with this marker so the caller can report it exactly.
 // Both time limits stop the whole tree: a shell that forks its command (cmd
 // always, dash on Linux) would otherwise leave the command running, acting
@@ -92,6 +96,7 @@ while (!line.includes("\\n")) {
 }
 const { killProcessTree } = await import(processTreeModule);
 const check = Bun.spawn(JSON.parse(argvJson), {
+  windowsHide: true,
   stdin: "ignore",
   stdout: "inherit",
   stderr: "inherit",
@@ -1428,14 +1433,17 @@ export async function runStageChecks(
           argv: runtimeGatedArgv(["cmd", "/c", check.command], timeoutMs),
           timeout: timeoutMs + RUNTIME_GATE_GRACE_MS,
           reportsTimeout: true,
+          detached: true,
         }
       : {
           argv: ["sh", "-c", GATED_CHECK_SCRIPT, "engine-check", check.command],
           timeout: timeoutMs,
           reportsTimeout: false,
+          detached: false,
         };
     const started = Date.now();
     const proc = Bun.spawn(gated.argv, {
+      detached: gated.detached,
       cwd: checkCwd,
       env: { ...scrubProjectSubprocessEnv(), ...options.env },
       stdin: "pipe",
