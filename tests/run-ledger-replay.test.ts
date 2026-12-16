@@ -30,6 +30,7 @@ import { RunLedgerEventSchema } from "../src/schemas/run-ledger.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const RUN_LEDGER_LIB = resolve(ROOT, "src/lib/run-ledger.ts");
+const PROOF_CLI = resolve(ROOT, "src/scripts/proof.ts");
 const RUN_ID = "bp-run-1";
 
 const tempDirs: string[] = [];
@@ -378,5 +379,44 @@ describe("replay of attempt events", () => {
     await expect(
       appendRun(RUN_ID, { outcome: "failed" }, dir, { attemptId: fakeGhToken, type: "usage" }),
     ).rejects.toThrow(/unsafe attemptId/);
+  });
+});
+
+describe("proof.ts attempt identity", () => {
+  test("one proof event per attempt; a new attempt counts again", async () => {
+    const fixture = await makeTempDir("replay-proof-fixture-");
+    const ledgerDir = await makeTempDir("replay-proof-store-");
+    await writeFile(join(fixture, "pass.js"), "process.exit(0);\n");
+    await writeFile(
+      join(fixture, "package.json"),
+      JSON.stringify({ name: "proof-fixture", scripts: { typecheck: "bun pass.js" } }),
+    );
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && !k.startsWith("ENGINE_RUN_")) env[k] = v;
+    }
+    const proof = async (attempt: string) => {
+      const p = Bun.spawn(
+        ["bun", PROOF_CLI, "--run-id", "proof-attempts", "--ledger-dir", ledgerDir],
+        {
+          cwd: fixture,
+          env: { ...env, ENGINE_RUN_ATTEMPT_ID: attempt },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      return { code: await p.exited, stderr: await new Response(p.stderr).text() };
+    };
+
+    expect((await proof("bp-2:verify:1")).code).toBe(0);
+    const rerun = await proof("bp-2:verify:1");
+    expect(rerun.code).toBe(0);
+    expect(rerun.stderr).toContain("already recorded with a different payload");
+    expect((await getRun("proof-attempts", ledgerDir))?.proofReceipts).toHaveLength(1);
+
+    expect((await proof("bp-2:verify:2")).code).toBe(0);
+    const run = await getRun("proof-attempts", ledgerDir);
+    expect(run?.proofReceipts).toHaveLength(2);
+    expect(run?.steps).toHaveLength(2);
   });
 });

@@ -45,7 +45,7 @@ import {
   runReactDoctor,
 } from "../lib/proof-of-work.ts";
 import { appendRun, createRunId, getRun, proofReceiptsFromGateResults } from "../lib/run-ledger.ts";
-import { type TriggerKind, TriggerKindSchema } from "../schemas/run-ledger.ts";
+import { ATTEMPT_ID_RE, type TriggerKind, TriggerKindSchema } from "../schemas/run-ledger.ts";
 
 export interface ProofLedgerConfig {
   enabled: boolean;
@@ -53,6 +53,9 @@ export interface ProofLedgerConfig {
   ledgerDir?: string;
   trigger?: TriggerKind;
   triggerRef?: string;
+  /** Identity of the attempt this proof belongs to (for example a blueprint
+   *  stage attempt). The ledger records one proof event per attempt. */
+  attemptId?: string;
 }
 
 export interface ProofCliOptions {
@@ -66,7 +69,7 @@ export interface ProofCliOptions {
 }
 
 const USAGE =
-  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>] [--ledger] [--run-id <id>] [--ledger-dir <dir>] [--trigger <kind>] [--trigger-ref <ref>]";
+  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>] [--ledger] [--run-id <id>] [--ledger-dir <dir>] [--trigger <kind>] [--trigger-ref <ref>] [--attempt-id <id>]";
 
 function parsePositiveInt(raw: string | undefined, flag: string): number {
   if (!raw || !/^\d+$/.test(raw)) {
@@ -92,6 +95,7 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
   let ledgerDir: string | undefined;
   let triggerFlag: string | undefined;
   let triggerRefFlag: string | undefined;
+  let attemptIdFlag: string | undefined;
 
   const options: Omit<ProofCliOptions, "ledger"> = {
     json: false,
@@ -130,6 +134,8 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
       triggerFlag = parseFlagValue(argv[++i], "--trigger");
     } else if (arg === "--trigger-ref") {
       triggerRefFlag = parseFlagValue(argv[++i], "--trigger-ref");
+    } else if (arg === "--attempt-id") {
+      attemptIdFlag = parseFlagValue(argv[++i], "--attempt-id");
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -144,6 +150,18 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
   const trigger = triggerRaw ? TriggerKindSchema.parse(triggerRaw) : undefined;
   const triggerRef =
     triggerRefFlag ?? (process.env.ENGINE_RUN_LEDGER_TRIGGER_REF?.trim() || undefined);
+  if (attemptIdFlag !== undefined && runId === undefined) {
+    throw new Error("--attempt-id requires --run-id or ENGINE_RUN_LEDGER_RUN_ID");
+  }
+  // An attempt only identifies an event within a named run; with a generated
+  // runId every delivery is a new run anyway, so an env attempt is ignored.
+  const attemptId =
+    runId === undefined
+      ? undefined
+      : (attemptIdFlag ?? (process.env.ENGINE_RUN_ATTEMPT_ID?.trim() || undefined));
+  if (attemptId !== undefined && !ATTEMPT_ID_RE.test(attemptId)) {
+    throw new Error("--attempt-id must match [A-Za-z0-9._:-]{1,160}");
+  }
 
   return {
     ...options,
@@ -155,6 +173,7 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
             ledgerDir,
             trigger,
             triggerRef,
+            ...(attemptId !== undefined ? { attemptId } : {}),
           },
         }
       : {}),
@@ -213,6 +232,7 @@ async function emitProofToLedger(
         ...(!existing ? { outcome: green ? "succeeded" : "failed" } : {}),
       },
       config.ledgerDir,
+      config.attemptId !== undefined ? { attemptId: config.attemptId, type: "proof" } : undefined,
     );
   } catch (err) {
     console.error(`Warning: failed to write run ledger: ${(err as Error).message}`);
