@@ -627,3 +627,146 @@ console.log("COMMANDS " + JSON.stringify(commands));
     expect(output).not.toContain(DUMMY);
   });
 });
+
+// Setup can be killed inside any `claude plugin` command. The fake CLI below
+// keeps user-scope plugin state in a file the way Claude Code does: `install`
+// enables at the scope it installs to, `disable --scope user` turns it off.
+// Setup is killed inside each command in turn, after the command's effect,
+// and the recorded effects must never enable fast-jev-compaction at user
+// scope or store a key in it while it is on.
+describe("an interrupted setup never turns fast-jev-compaction on", () => {
+  interface Scenario {
+    name: string;
+    installed: boolean;
+    enabled: boolean;
+    key: { key: string; source: "flag" | "settings" } | null;
+  }
+  // Dummy keys: the fake CLI never reaches a network or the real store.
+  const scenarios: Scenario[] = [
+    {
+      name: "fresh machine, key already in settings env",
+      installed: false,
+      enabled: false,
+      key: { key: "tsk-dummy-existing", source: "settings" },
+    },
+    {
+      name: "fresh machine, new key by flag",
+      installed: false,
+      enabled: false,
+      key: { key: "tsk-dummy-flag", source: "flag" },
+    },
+    {
+      name: "earlier install held off, key stored, new key by flag",
+      installed: true,
+      enabled: false,
+      key: { key: "tsk-dummy-flag", source: "flag" },
+    },
+    {
+      name: "earlier install left on at user scope",
+      installed: true,
+      enabled: true,
+      key: { key: "tsk-dummy-existing", source: "settings" },
+    },
+  ];
+
+  async function run(s: Scenario, killAt: number | null) {
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-interrupt-home-"));
+    const stateFile = join(home, "fake-cli-state.json");
+    const script = `
+import { readFileSync, writeFileSync } from "node:fs";
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const file = ${JSON.stringify(stateFile)};
+const FAST = ${JSON.stringify(FAST_JEV_PLUGIN_ID)};
+const killAt = ${JSON.stringify(killAt)};
+let n = 0;
+Bun.spawn = ([, ...args]) => {
+  const st = JSON.parse(readFileSync(file, "utf8"));
+  n++;
+  st.commands.push(args.join(" "));
+  let out = "";
+  let code = 0;
+  const [, verb, id] = args;
+  const scope = args.includes("--scope") ? args[args.indexOf("--scope") + 1] : "user";
+  if (verb === "list") out = "[]";
+  else if (verb === "marketplace") out = args[2] === "list" ? "[]" : "";
+  if (verb === "list" && args[0] === "plugin")
+    out = JSON.stringify(st.installed.map((p) => ({ id: p, enabled: st.user[p] === true })));
+  if (verb === "install" || verb === "enable") {
+    if (!st.installed.includes(id)) st.installed.push(id);
+    if (scope === "user") {
+      st.user[id] = true;
+      if (id === FAST) st.violations.push("enabled at user scope by: " + args.join(" "));
+    }
+  } else if (verb === "disable") {
+    if (st.installed.includes(id)) { if (scope === "user") st.user[id] = false; }
+    else code = 1;
+  } else if (verb === "configure") {
+    if (st.user[FAST] === true) st.violations.push("key stored while enabled at user scope");
+  }
+  writeFileSync(file, JSON.stringify(st));
+  if (killAt === n) process.exit(137);
+  return {
+    exitCode: code,
+    exited: Promise.resolve(code),
+    kill() {},
+    stdout: new Blob([out]).stream(),
+    stderr: new Blob([code ? "not installed" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
+`;
+    try {
+      await writeFile(
+        stateFile,
+        JSON.stringify({
+          installed: s.installed ? [FAST_JEV_PLUGIN_ID] : [],
+          user: s.installed ? { [FAST_JEV_PLUGIN_ID]: s.enabled } : {},
+          commands: [],
+          violations: [],
+        }),
+      );
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          TYPESAFE_API_KEY: undefined,
+        },
+      });
+      const state = JSON.parse(await Bun.file(stateFile).text()) as {
+        user: Record<string, boolean>;
+        commands: string[];
+        violations: string[];
+      };
+      return { exit: result.exit, ...state };
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  for (const s of scenarios) {
+    test(s.name, async () => {
+      const full = await run(s, null);
+      expect(full.exit).toBe(0);
+      expect(full.violations).toEqual([]);
+      // Setup touches only user scope; a project's own choice is never written.
+      expect(full.commands.filter((c) => /--scope (project|local)/.test(c))).toEqual([]);
+      if (s.installed) expect(full.user[FAST_JEV_PLUGIN_ID]).toBe(false);
+      else expect(full.user[FAST_JEV_PLUGIN_ID]).toBeUndefined();
+      // Kill setup inside each command in turn.
+      for (let k = 1; k <= full.commands.length; k++) {
+        const cut = await run(s, k);
+        expect(cut.exit).toBe(137);
+        expect({ k, violations: cut.violations }).toEqual({ k, violations: [] });
+        // Never turned on; only an install that was already on can still be on.
+        expect({ k, on: cut.user[FAST_JEV_PLUGIN_ID] === true }).toEqual({
+          k,
+          on: s.enabled && cut.user[FAST_JEV_PLUGIN_ID] === true,
+        });
+      }
+    }, 60_000);
+  }
+});
