@@ -51,14 +51,13 @@ Installing the plugin in a project is what authorizes Jev compaction there. From
 claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
 ```
 
-That records the enable in the project's `.claude/settings.json`. `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone. Store a key in the plugin afterwards with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`. Setting `CC_TYPESAFE_PROJECT=1` as well is a separate step: it turns on drift scoring and lets compaction-trigger leave Engine's `TYPESAFE_API_KEY` in place on the compactions it requests. Without it, the trigger strips the key only from those; a manual `/compact` or Claude Code's own auto-compaction is not covered, and the plugin may still read the key there. The project's files then hold both:
+That records the enable in the project's `.claude/settings.json`. `--scope local` records it in `.claude/settings.local.json` instead, for this machine only. Each collaborator runs the install once per clone. Store a key in the plugin afterwards with `printf '{"apiKey":"<key>"}' | claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`. For Jev alone, the project's settings then hold only:
 
 ```json
-{
-  "env": { "CC_TYPESAFE_PROJECT": "1" },
-  "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true }
-}
+{ "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } }
 ```
+
+`CC_TYPESAFE_PROJECT=1` is optional and separate. It also turns on drift scoring, which sends more data (see the table above), and lets compaction-trigger leave Engine's `TYPESAFE_API_KEY` in place on the compactions it requests. Without it, the trigger strips the key only from those; a manual `/compact` or Claude Code's own auto-compaction is not covered, and the plugin may still read the key there.
 
 To withdraw, set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. Clearing `CC_TYPESAFE_PROJECT` alone is not enough: an enabled plugin can still send with its stored key (OSS-412).
 
