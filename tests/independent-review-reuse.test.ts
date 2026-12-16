@@ -421,7 +421,7 @@ test("one review records one usage event, and a reuse records none", async () =>
     expect(results.map((r) => r.exit)).toEqual([0, 0]);
     expect(await calls(fx)).toBe(1);
     const [event] = await reviewEvents(fx);
-    expect(event).toMatch(/^oss-408-review\/review:[0-9a-f]{64}:[^/]+\/review-usage$/);
+    expect(event).toMatch(/^oss-408-review\/review:[0-9a-f]{64}:[0-9a-f-]{36}\/review-usage$/);
 
     const later = await run(fx, fx.main, [], ledger(fx));
     expect(reused(later.stdout)).toBe(true);

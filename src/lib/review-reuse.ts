@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ReviewScope } from "./codex.ts";
 import { runGit } from "./git.ts";
-import { withStateLock } from "./hook-runtime.ts";
+import { withStateLock, withStateLockSync } from "./hook-runtime.ts";
 import { atomicWriteJson } from "./json-io.ts";
 import { claudePath, sha256 } from "./platform.ts";
 import { appendRun } from "./run-ledger.ts";
@@ -235,7 +235,14 @@ function claimSettler(key: string, token: string, startedAt: number, fresh: bool
   // An interrupted claimant releases its claim so a waiting request runs its
   // own review instead of waiting out the claim lifetime.
   const onSignal = (signal: NodeJS.Signals) => {
-    if (!fresh) releaseClaimSync(key, token);
+    // Under the lock, so the release never races a waiter taking over.
+    if (!fresh) {
+      try {
+        withStateLockSync(LOCK_NAME, () => releaseClaimSync(key, token));
+      } catch {
+        // The claim then expires with this process.
+      }
+    }
     process.exit(signal === "SIGINT" ? 130 : 143);
   };
   if (!fresh) {
@@ -336,8 +343,11 @@ export async function reviewOnce(
 }
 
 /** Run the review and, when the caller names a Run Ledger run, record one
- *  usage event for the provider call it made. A reused review makes no call
- *  and records nothing, so one review is never charged twice. */
+ *  usage event for the completed review: the provider that answered, and the
+ *  wall-clock time of the whole provider chain, failed fallbacks included.
+ *  Providers report no token usage here, and a chain where every provider
+ *  fails records nothing. A reused review makes no call and records nothing,
+ *  so one review is never charged twice. */
 async function runAndRecord(
   request: ReuseRequest,
   key: string | undefined,
@@ -346,8 +356,9 @@ async function runAndRecord(
   const result = await request.run();
   const runId = process.env.ENGINE_RUN_LEDGER_RUN_ID?.trim();
   if (!result || !runId) return result;
-  // Unique per provider call: a --fresh rerun of the same review counts again.
-  const attemptId = `review:${key ?? `unkeyed-${crypto.randomUUID()}`}:${new Date().toISOString()}`;
+  // Unique per completed review: a --fresh rerun, even in the same millisecond,
+  // counts again.
+  const attemptId = `review:${key ?? "unkeyed"}:${crypto.randomUUID()}`;
   const usage = {
     wallClockMs: Date.now() - started,
     models: [{ provider: result.provider, model: result.model ?? "default" }],
