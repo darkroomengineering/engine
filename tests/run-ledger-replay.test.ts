@@ -277,6 +277,15 @@ describe("replay of attempt events", () => {
     await expect(listRuns(dir)).rejects.toThrow("recorded twice with different payloads");
   });
 
+  test("the first write into directories it creates is readable and repeatable", async () => {
+    const root = await makeTempDir("replay-nested-");
+    const dir = join(root, "a", "b", "ledger");
+    await deliver(dir, HISTORY.slice(0, 1));
+    await deliver(dir, HISTORY.slice(0, 1));
+    expect(await logLines(dir)).toHaveLength(1);
+    expect(await getRun(RUN_ID, dir)).not.toBeNull();
+  });
+
   test("one-off and identified event ids never collide", () => {
     const oneOff = runEventId(RUN_ID, undefined);
     const [, , uuid] = oneOff.split("/");

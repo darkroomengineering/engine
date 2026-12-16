@@ -472,25 +472,42 @@ export async function appendRun(
 }
 
 /** Append to the log and flush it to disk before the write is acknowledged,
- *  so a committed event survives a machine crash, not only a process exit.
- *  A newly created log also flushes its directory entry (POSIX only). */
+ *  so a committed event survives a machine crash, not only a process exit. */
 async function appendDurable(path: string, text: string): Promise<void> {
   const handle = await open(path, "a");
-  let created = false;
   try {
-    created = (await handle.stat()).size === 0;
     await handle.appendFile(text);
     await handle.sync();
   } finally {
     await handle.close();
   }
-  if (created && process.platform !== "win32") {
-    const dir = await open(dirname(path), "r");
+  await syncDirectoryChain(dirname(path));
+}
+
+/** Directory fsync codes from filesystems that cannot sync a directory; there
+ *  is nothing further to flush on them. */
+const DIR_SYNC_UNSUPPORTED = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
+
+/** Flush a directory and every ancestor (POSIX only). Every append does this,
+ *  not only the one that created the log: directories the first write created
+ *  need their entries flushed in their parents, and a sync that failed before
+ *  is retried instead of skipped. */
+async function syncDirectoryChain(start: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let current = start;
+  for (;;) {
+    const dir = await open(current, "r");
     try {
       await dir.sync();
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (typeof code !== "string" || !DIR_SYNC_UNSUPPORTED.has(code)) throw error;
     } finally {
       await dir.close();
     }
+    const parent = dirname(current);
+    if (parent === current) return;
+    current = parent;
   }
 }
 
