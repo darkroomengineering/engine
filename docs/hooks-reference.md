@@ -53,7 +53,7 @@ A project that authorizes Jev compaction sets both, in its own project-level fil
 }
 ```
 
-To withdraw, remove the `enabledPlugins` entry or set it to `false`. Clearing `CC_TYPESAFE_PROJECT` alone is not enough: an enabled plugin can still send with its stored key (OSS-412).
+To withdraw, set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. Clearing `CC_TYPESAFE_PROJECT` alone is not enough: an enabled plugin can still send with its stored key (OSS-412).
 
 ### Verbatim compaction with Jev
 

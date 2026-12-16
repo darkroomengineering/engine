@@ -136,7 +136,7 @@ export function describeCompactionConsent(consent: CompactionConsent): {
       };
     case "unconsented":
       return {
-        line: `fast-jev-compaction is enabled in ${SCOPE_FILE[consent.enabledAt]} without ${CONSENT_ENV_KEY}=1 in this project's own settings, so it can send conversations to api.typesafe.ai without this project's consent. Set both here, or remove the entry`,
+        line: `fast-jev-compaction is enabled in ${SCOPE_FILE[consent.enabledAt]} without ${CONSENT_ENV_KEY}=1 in this project's own settings, so it can send conversations to api.typesafe.ai without this project's consent. Set ${CONSENT_ENV_KEY}=1 here, or set the plugin to false in ${SCOPE_FILE.local}`,
         warn: true,
       };
     case "consented":
