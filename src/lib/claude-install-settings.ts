@@ -405,7 +405,7 @@ function canonical(path: string): string {
 export const FAST_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --scope project`;
 
 /** The one opt-in setup describes, matching what setup --status reports as consented. */
-export const NATIVE_DEFAULT_SUMMARY = `Compaction stays native unless a project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step`;
+export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step. Exceptions setup --status flags: a project that enables the plugin without that variable still sends (OSS-412), and drift scoring also reads the variable from the shell and ~/.claude/settings.json (OSS-413)`;
 
 const LATER_KEY_COMMAND = `printf '{"apiKey":"<key>"}' | claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin`;
 
