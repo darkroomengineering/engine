@@ -31,6 +31,8 @@ import {
   ProofReceiptSchema,
   ProofVerdictSchema,
   RunArtifactSchema,
+  type RunEventIdentity,
+  RunEventIdentitySchema,
   type RunLedgerEntryInput,
   type RunLedgerPatchInput,
   type RunMetadata,
@@ -73,6 +75,12 @@ Write options (record / append):
   --artifact <json>     Repeatable RunArtifact JSON object
   --usage <json>        RunUsage JSON object
   --meta <k=v>          Repeatable metadata key=value pair
+
+Event identity (append):
+  --event-type <type>   Record this append at most once per attempt and type
+                        (e.g. usage, proof); a repeat with the same payload is a
+                        no-op and a different payload is an error
+  --attempt-id <id>     Attempt the event belongs to (default: $ENGINE_RUN_ATTEMPT_ID)
 
 Shorthand append flags:
   --step-name <n> --step-status <s> [--step-duration-ms <ms>] [--step-detail <d>]
@@ -156,7 +164,28 @@ const WRITE_OPTIONS = {
   "artifact-path": { type: "string" },
   "artifact-uri": { type: "string" },
   "artifact-summary": { type: "string" },
+  "event-type": { type: "string" },
+  "attempt-id": { type: "string" },
 } as const;
+
+function eventIdentityFrom(values: {
+  "event-type"?: string;
+  "attempt-id"?: string;
+}): RunEventIdentity | undefined {
+  const type = values["event-type"];
+  if (type === undefined) {
+    if (values["attempt-id"] !== undefined) {
+      throw new Error("--attempt-id requires --event-type");
+    }
+    return undefined;
+  }
+  const attemptId =
+    values["attempt-id"] ?? (process.env.ENGINE_RUN_ATTEMPT_ID?.trim() || undefined);
+  if (attemptId === undefined) {
+    throw new Error("--event-type requires --attempt-id or ENGINE_RUN_ATTEMPT_ID");
+  }
+  return RunEventIdentitySchema.parse({ attemptId, type });
+}
 
 function collectWritePatch(
   values: ReturnType<typeof parseArgs<{ options: typeof WRITE_OPTIONS }>>["values"],
@@ -362,6 +391,9 @@ async function runCli(argv: string[]): Promise<number> {
         allowPositionals: true,
         strict: true,
       });
+      if (values["event-type"] !== undefined || values["attempt-id"] !== undefined) {
+        throw new Error("record replaces a whole run; use append for attempt events");
+      }
       const base = values.input ? await readInputPayload(values.input) : {};
       const patch = collectWritePatch(values, base);
       const runId =
@@ -403,7 +435,7 @@ async function runCli(argv: string[]): Promise<number> {
         throw new Error("append requires --run-id <id> (or positional <runId>)");
       }
       const patch = collectWritePatch(values, base);
-      const entry = await appendRun(runId, patch, values.dir);
+      const entry = await appendRun(runId, patch, values.dir, eventIdentityFrom(values));
       if (values.json) {
         console.log(JSON.stringify(entry, null, 2));
       } else {
