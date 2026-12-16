@@ -12,11 +12,21 @@ import {
   type BlueprintSkill,
   type BlueprintStage,
   type CheckRunResult,
+  GitRevisionSchema,
   type RunLifecycle,
   resolveStageDependencies,
+  type StageEvidenceManifest,
   type StageState,
   type TransitionRecord,
+  type UnmetEvidenceRequirement,
 } from "../schemas/blueprint.ts";
+import {
+  type EvidenceFsDeps,
+  getCheckableRequiredOutputs,
+  replayStageEvidence,
+  resolveGitHead,
+  verifyStageEvidence,
+} from "./blueprint-evidence.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { isWindows, sha256 } from "./platform.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
@@ -111,7 +121,9 @@ export type TransitionErrorCode =
   | "APPROVAL_APPROVER_INVALID"
   | "APPROVAL_APPROVER_UNAUTHORIZED"
   | "APPROVAL_TOKEN_MISMATCH"
-  | "APPROVAL_REASON_REQUIRED";
+  | "APPROVAL_REASON_REQUIRED"
+  | "EVIDENCE_UNMET"
+  | "REVISION_MISMATCH";
 
 export type BlueprintEvent =
   | { readonly type: "start_stage"; readonly stageId: string }
@@ -120,6 +132,8 @@ export type BlueprintEvent =
       readonly stageId: string;
       readonly checkResults?: readonly CheckRunResult[];
       readonly note?: string;
+      readonly revision?: string;
+      readonly evidenceManifest?: StageEvidenceManifest;
     }
   | {
       readonly type: "fail_stage";
@@ -144,7 +158,12 @@ export type BlueprintEvent =
 
 export type TransitionResult =
   | { readonly ok: true; readonly state: BlueprintRunState }
-  | { readonly ok: false; readonly code: TransitionErrorCode; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: TransitionErrorCode;
+      readonly message: string;
+      readonly unmetRequirements?: readonly UnmetEvidenceRequirement[];
+    };
 
 export type NextAction =
   | { readonly kind: "run_stage"; readonly stageIds: readonly string[] }
@@ -965,13 +984,98 @@ export function transitionBlueprintRun(
         }
       }
 
+      if (event.revision !== undefined && !GitRevisionSchema.safeParse(event.revision).success) {
+        const unmet: UnmetEvidenceRequirement[] = [
+          {
+            requirementId: stage.id,
+            code: "revision_mismatch",
+            detail: `invalid git revision "${event.revision}" for stage "${stage.id}"`,
+            actualRevision: event.revision,
+          },
+        ];
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete with invalid revision: ${formatUnmetRequirements(unmet)}`,
+          unmetRequirements: unmet,
+        };
+      }
+
+      const checkRevisionMismatches = findCheckRevisionMismatches(
+        results,
+        event.evidenceManifest?.revision ?? event.revision,
+      );
+      if (checkRevisionMismatches.length > 0) {
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `stage "${stage.id}" cannot complete with checks from another revision: ${formatUnmetRequirements(checkRevisionMismatches)}`,
+          unmetRequirements: checkRevisionMismatches,
+        };
+      }
+
+      const checkableOutputs = getCheckableRequiredOutputs(stage);
+      if (checkableOutputs.length > 0) {
+        if (!event.evidenceManifest) {
+          const unmet: UnmetEvidenceRequirement[] = checkableOutputs.map((req) => ({
+            requirementId: req.id,
+            gate: req.gate,
+            code: "missing",
+            detail: `missing verified proof receipt for required output "${req.id}" (gate "${req.gate}")`,
+            ...(req.path ? { path: req.path } : {}),
+          }));
+          return {
+            ok: false,
+            code: "EVIDENCE_UNMET",
+            message: `stage "${stage.id}" cannot complete without verified requiredOutputs: ${formatUnmetRequirements(unmet)}`,
+            unmetRequirements: unmet,
+          };
+        }
+        const replayed = replayStageEvidence(event.evidenceManifest, {
+          blueprintHash: state.blueprintHash,
+          runId: state.runId,
+          stage,
+          expectedAttempt: current.attempt,
+          expectedRevision: event.revision,
+        });
+        if (!replayed.ok || replayed.verdict !== "pass") {
+          const code = classifyEvidenceErrorCode(replayed.unmetRequirements);
+          return {
+            ok: false,
+            code,
+            message: `stage "${stage.id}" evidence verification failed: ${formatUnmetRequirements(replayed.unmetRequirements)}`,
+            unmetRequirements: replayed.unmetRequirements,
+          };
+        }
+      } else if (event.evidenceManifest !== undefined) {
+        const replayed = replayStageEvidence(event.evidenceManifest, {
+          blueprintHash: state.blueprintHash,
+          runId: state.runId,
+          stage,
+          expectedAttempt: current.attempt,
+          expectedRevision: event.revision,
+        });
+        if (!replayed.ok || replayed.verdict !== "pass") {
+          const code = classifyEvidenceErrorCode(replayed.unmetRequirements);
+          return {
+            ok: false,
+            code,
+            message: `stage "${stage.id}" evidence manifest is invalid: ${formatUnmetRequirements(replayed.unmetRequirements)}`,
+            unmetRequirements: replayed.unmetRequirements,
+          };
+        }
+      }
+
       const trimmedNote = event.note?.trim();
+      const effectiveRevision = event.evidenceManifest?.revision ?? event.revision;
       const nextStage: StageState = {
         status: "completed",
         attempts: current.attempt,
         completedAt: now,
         checkResults: results,
         ...(trimmedNote ? { note: trimmedNote } : {}),
+        ...(effectiveRevision ? { revision: effectiveRevision } : {}),
+        ...(event.evidenceManifest ? { evidence: event.evidenceManifest } : {}),
       };
       return {
         ok: true,
@@ -1119,6 +1223,56 @@ export function transitionBlueprintRun(
   }
 }
 
+function classifyEvidenceErrorCode(
+  unmet: readonly UnmetEvidenceRequirement[],
+): "REVISION_MISMATCH" | "EVIDENCE_UNMET" {
+  return unmet.length > 0 && unmet.every((item) => item.code === "revision_mismatch")
+    ? "REVISION_MISMATCH"
+    : "EVIDENCE_UNMET";
+}
+
+function formatUnmetRequirements(unmet: readonly UnmetEvidenceRequirement[]): string {
+  return unmet.map((item) => `${item.requirementId} [${item.code}]: ${item.detail}`).join("; ");
+}
+
+function findCheckRevisionMismatches(
+  results: readonly CheckRunResult[],
+  expectedRevision?: string,
+): UnmetEvidenceRequirement[] {
+  const mismatches: UnmetEvidenceRequirement[] = [];
+  if (expectedRevision !== undefined) {
+    for (const res of results) {
+      if (res.revision !== undefined && res.revision !== expectedRevision) {
+        mismatches.push({
+          requirementId: res.id,
+          code: "revision_mismatch",
+          detail: `check "${res.id}" passed on revision ${res.revision.slice(0, 12)}, not current revision ${expectedRevision.slice(0, 12)}`,
+          ...(GitRevisionSchema.safeParse(expectedRevision).success ? { expectedRevision } : {}),
+          actualRevision: res.revision,
+        });
+      }
+    }
+    return mismatches;
+  }
+
+  let firstRevision: string | undefined;
+  for (const res of results) {
+    if (res.revision === undefined) continue;
+    if (firstRevision === undefined) {
+      firstRevision = res.revision;
+    } else if (res.revision !== firstRevision) {
+      mismatches.push({
+        requirementId: res.id,
+        code: "revision_mismatch",
+        detail: `check "${res.id}" ran on revision ${res.revision.slice(0, 12)}, which conflicts with earlier check revision ${firstRevision.slice(0, 12)}`,
+        expectedRevision: firstRevision,
+        actualRevision: res.revision,
+      });
+    }
+  }
+  return mismatches;
+}
+
 function tailText(text: string, limit: number = MAX_CAPTURE_CHARS): string {
   if (text.length <= limit) return text;
   return `...[truncated ${text.length - limit} chars]\n${text.slice(text.length - limit)}`;
@@ -1127,7 +1281,7 @@ function tailText(text: string, limit: number = MAX_CAPTURE_CHARS): string {
 export async function runStageChecks(
   blueprint: Blueprint,
   stage: BlueprintStage,
-  options: { cwd?: string } = {},
+  options: { cwd?: string; revision?: string } = {},
 ): Promise<CheckRunResult[]> {
   if (stage.kind === "approve" || !stage.checks || stage.checks.length === 0) {
     return [];
@@ -1135,6 +1289,10 @@ export async function runStageChecks(
   const baseCwd = resolve(options.cwd ?? process.cwd());
   const defaultTimeout = blueprint.defaults?.timeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS;
   const results: CheckRunResult[] = [];
+  const stampedRevision =
+    options.revision !== undefined && GitRevisionSchema.safeParse(options.revision).success
+      ? options.revision
+      : undefined;
 
   for (const check of stage.checks) {
     const checkCwd = check.cwd ? resolve(baseCwd, check.cwd) : baseCwd;
@@ -1164,18 +1322,36 @@ export async function runStageChecks(
       timedOut,
       stdout: tailText(stdout),
       stderr: tailText(stderr),
+      ...(stampedRevision ? { revision: stampedRevision } : {}),
     });
   }
 
   return results;
 }
 
+export interface ExecuteStageChecksOptions {
+  readonly cwd?: string;
+  readonly now?: string;
+  readonly evidenceReceipts?: readonly unknown[];
+  readonly expectedRevision?: string;
+  readonly claimId?: string;
+  readonly defaultMaxAgeSeconds?: number;
+  readonly artifactMaxAgeDays?: number;
+  readonly resolveHead?: (cwd: string) => Promise<string | null>;
+  readonly fs?: Partial<EvidenceFsDeps>;
+}
+
 export async function executeStageChecks(
   blueprint: Blueprint,
   state: BlueprintRunState,
   stageId: string,
-  options: { cwd?: string; now?: string } = {},
-): Promise<TransitionResult & { checkResults?: readonly CheckRunResult[] }> {
+  options: ExecuteStageChecksOptions = {},
+): Promise<
+  TransitionResult & {
+    checkResults?: readonly CheckRunResult[];
+    evidenceManifest?: StageEvidenceManifest;
+  }
+> {
   const stage = blueprint.stages.find((item) => item.id === stageId);
   if (!stage) {
     return {
@@ -1197,6 +1373,46 @@ export async function executeStageChecks(
       code: "CHECKS_INCOMPLETE",
       message: `stage "${stage.id}" defines no checks; use complete_stage after work finishes`,
     };
+  }
+
+  const baseCwd = resolve(options.cwd ?? process.cwd());
+  const resolveHeadFn = options.resolveHead ?? resolveGitHead;
+  const headBefore = await resolveHeadFn(baseCwd);
+
+  if (options.expectedRevision !== undefined) {
+    if (!GitRevisionSchema.safeParse(options.expectedRevision).success) {
+      const unmet: UnmetEvidenceRequirement[] = [
+        {
+          requirementId: stage.id,
+          code: "revision_mismatch",
+          detail: `invalid expectedRevision "${options.expectedRevision}"`,
+          actualRevision: options.expectedRevision,
+        },
+      ];
+      return {
+        ok: false,
+        code: "REVISION_MISMATCH",
+        message: `stage "${stage.id}" rejected invalid expectedRevision "${options.expectedRevision}"`,
+        unmetRequirements: unmet,
+      };
+    }
+    if (headBefore !== null && headBefore !== options.expectedRevision) {
+      const unmet: UnmetEvidenceRequirement[] = [
+        {
+          requirementId: stage.id,
+          code: "revision_mismatch",
+          detail: `working tree HEAD ${headBefore.slice(0, 12)} does not match expected revision ${options.expectedRevision.slice(0, 12)}`,
+          expectedRevision: options.expectedRevision,
+          actualRevision: headBefore,
+        },
+      ];
+      return {
+        ok: false,
+        code: "REVISION_MISMATCH",
+        message: `stage "${stage.id}" cannot run checks: ${formatUnmetRequirements(unmet)}`,
+        unmetRequirements: unmet,
+      };
+    }
   }
 
   let working = state;
@@ -1221,13 +1437,89 @@ export async function executeStageChecks(
     working = attempted.state;
   }
 
-  const checkResults = await runStageChecks(blueprint, stage, { cwd: options.cwd });
+  const runningStage = working.stages[stageId];
+  const activeAttempt = runningStage?.status === "running" ? runningStage.attempt : 1;
+
+  const checkResults = await runStageChecks(blueprint, stage, {
+    cwd: options.cwd,
+    revision: headBefore ?? options.expectedRevision,
+  });
+  const headAfter = await resolveHeadFn(baseCwd);
+  if (headBefore !== null && headAfter !== null && headBefore !== headAfter) {
+    const unmet: UnmetEvidenceRequirement[] = [
+      {
+        requirementId: stage.id,
+        code: "revision_mismatch",
+        detail: `git HEAD changed during stage "${stage.id}" checks from ${headBefore.slice(0, 12)} to ${headAfter.slice(0, 12)}; shell exit 0 from another revision cannot satisfy completion`,
+        expectedRevision: headAfter,
+        actualRevision: headBefore,
+      },
+    ];
+    return {
+      ok: false,
+      code: "REVISION_MISMATCH",
+      message: `stage "${stage.id}" cannot complete: ${formatUnmetRequirements(unmet)}`,
+      unmetRequirements: unmet,
+      checkResults,
+    };
+  }
+
   const failed = checkResults.filter((res) => res.exitCode !== 0 || res.timedOut);
   if (failed.length === 0) {
+    const effectiveRevision = options.expectedRevision ?? headAfter ?? headBefore;
+    const checkableOutputs = getCheckableRequiredOutputs(stage);
+    if (checkableOutputs.length > 0 || options.evidenceReceipts !== undefined) {
+      const verified = await verifyStageEvidence({
+        blueprint,
+        blueprintHash: working.blueprintHash,
+        runId: working.runId,
+        stage,
+        attempt: activeAttempt,
+        claimId: options.claimId,
+        projectRoot: baseCwd,
+        expectedRevision: effectiveRevision,
+        receipts: options.evidenceReceipts ?? [],
+        checkResults,
+        now: options.now,
+        defaultMaxAgeSeconds: options.defaultMaxAgeSeconds,
+        artifactMaxAgeDays: options.artifactMaxAgeDays,
+        fs: options.fs,
+      });
+      if (!verified.ok) {
+        const code = classifyEvidenceErrorCode(verified.unmetRequirements);
+        return {
+          ok: false,
+          code,
+          message: `stage "${stage.id}" evidence verification failed: ${formatUnmetRequirements(verified.unmetRequirements)}`,
+          unmetRequirements: verified.unmetRequirements,
+          evidenceManifest: verified.manifest,
+          checkResults,
+        };
+      }
+      const completed = transitionBlueprintRun(
+        blueprint,
+        working,
+        {
+          type: "complete_stage",
+          stageId,
+          checkResults,
+          revision: verified.manifest.revision ?? undefined,
+          evidenceManifest: verified.manifest,
+        },
+        options.now,
+      );
+      return { ...completed, checkResults, evidenceManifest: verified.manifest };
+    }
+
     const completed = transitionBlueprintRun(
       blueprint,
       working,
-      { type: "complete_stage", stageId, checkResults },
+      {
+        type: "complete_stage",
+        stageId,
+        checkResults,
+        ...(effectiveRevision ? { revision: effectiveRevision } : {}),
+      },
       options.now,
     );
     return { ...completed, checkResults };

@@ -8,8 +8,9 @@
 //   bun run blueprints status --blueprint <name|path> --state <path> [--repo <dir>] [--json]
 //   bun run blueprints mission --state <path> --slots <0..100> [--repo <dir>] [--json]
 //   bun run blueprints start --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
-//   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
-//   bun run blueprints complete --blueprint <name|path> --state <path> --stage <id> [--note <text>] [--repo <dir>] [--json]
+//   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
+//   bun run blueprints complete --blueprint <name|path> --state <path> --stage <id> [--note <text>] [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
+//   bun run blueprints replay --blueprint <name|path> --state <path> [--stage <id>] [--verify-disk] [--revision <sha>] [--repo <dir>] [--json]
 //   bun run blueprints fail --blueprint <name|path> --state <path> --stage <id> --error <text> [--repo <dir>] [--json]
 //   bun run blueprints approve --blueprint <name|path> --state <path> --stage <id> --decision <approved|rejected> --approver <name> --token <token> [--reason <text>] [--repo <dir>] [--json]
 //
@@ -22,7 +23,15 @@ import { lstat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  getCheckableRequiredOutputs,
+  loadEvidenceReceipts,
+  replayBlueprintRunEvidence,
+  resolveGitHead,
+  verifyStageEvidence,
+} from "../lib/blueprint-evidence.ts";
+import {
   assertNoBypassFlags,
+  computeBlueprintHash,
   createBlueprintRun,
   discoverBlueprints,
   evaluateBlueprintRun,
@@ -37,10 +46,16 @@ import {
   transitionBlueprintRun,
 } from "../lib/blueprints.ts";
 import { withStateLock } from "../lib/hook-runtime.ts";
-import { type Blueprint, type BlueprintRunState, BlueprintSkill } from "../schemas/blueprint.ts";
+import {
+  type Blueprint,
+  type BlueprintRunState,
+  BlueprintSkill,
+  type StageEvidenceManifest,
+} from "../schemas/blueprint.ts";
 
 interface ParsedFlags {
   readonly flags: ReadonlyMap<string, string>;
+  readonly evidencePaths: readonly string[];
   readonly booleans: ReadonlySet<string>;
   readonly positionals: readonly string[];
 }
@@ -59,9 +74,11 @@ const VALUE_FLAGS = new Set([
   "--approver",
   "--token",
   "--reason",
+  "--evidence",
+  "--revision",
 ]);
 
-const BOOLEAN_FLAGS = new Set(["--json", "--help", "-h"]);
+const BOOLEAN_FLAGS = new Set(["--json", "--verify-disk", "--help", "-h"]);
 
 function parseArgs(
   argv: readonly string[],
@@ -70,6 +87,7 @@ function parseArgs(
   if (bypassError) return { ok: false, error: bypassError };
 
   const flags = new Map<string, string>();
+  const evidencePaths: string[] = [];
   const booleans = new Set<string>();
   const positionals: string[] = [];
 
@@ -85,7 +103,11 @@ function parseArgs(
       if (value === undefined || value.startsWith("--")) {
         return { ok: false, error: `flag "${arg}" requires a value` };
       }
-      flags.set(arg, value);
+      if (arg === "--evidence") {
+        evidencePaths.push(value);
+      } else {
+        flags.set(arg, value);
+      }
       i++;
       continue;
     }
@@ -95,7 +117,7 @@ function parseArgs(
     positionals.push(arg);
   }
 
-  return { ok: true, parsed: { flags, booleans, positionals } };
+  return { ok: true, parsed: { flags, evidencePaths, booleans, positionals } };
 }
 
 function usage(): string {
@@ -110,7 +132,8 @@ function usage(): string {
     "  mission     Preview worker demand from --state and --slots <0..100> without starting work",
     "  start       Start a ready stage or enter a mandatory human approval gate",
     "  run-checks  Execute required check commands for a stage and record pass/fail",
-    "  complete    Complete a running check-free stage",
+    "  complete    Complete a running check-free stage (verifying checkable requiredOutputs)",
+    "  replay      Deterministically replay recorded stage evidence without running checks",
     "  fail        Record a stage failure and consume one retry attempt",
     "  approve     Record an explicit human decision (approved|rejected) with its approval token",
   ].join("\n");
@@ -285,7 +308,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
     console.error(`blueprints: ${parsedArgs.error}`);
     return 1;
   }
-  const { flags, booleans, positionals } = parsedArgs.parsed;
+  const { flags, evidencePaths, booleans, positionals } = parsedArgs.parsed;
   const jsonMode = booleans.has("--json");
 
   if (booleans.has("--help") || booleans.has("-h")) {
@@ -527,6 +550,68 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       return 0;
     }
 
+    case "replay": {
+      const stateArg = flags.get("--state");
+      if (!stateArg) {
+        printError(
+          jsonMode,
+          { ok: false, error: "missing --state <path>" },
+          "missing --state <path>",
+        );
+        return 1;
+      }
+      const loadedState = await loadRunState(resolve(repoRoot, stateArg));
+      if (!loadedState.ok) {
+        printError(
+          jsonMode,
+          { ok: false, errors: loadedState.errors },
+          loadedState.errors.join("\n"),
+        );
+        return 1;
+      }
+      const selected = await resolveSelectedBlueprint(
+        repoRoot,
+        flags,
+        loadedState.state.blueprintPath ?? loadedState.state.blueprintName,
+      );
+      if (!selected.ok) {
+        printError(jsonMode, { ok: false, errors: selected.errors }, selected.errors.join("\n"));
+        return 1;
+      }
+
+      const report = await replayBlueprintRunEvidence(selected.blueprint, loadedState.state, {
+        blueprintHash: computeBlueprintHash(selected.blueprint),
+        stageId: flags.get("--stage"),
+        verifyDisk: booleans.has("--verify-disk"),
+        projectRoot: repoRoot,
+        currentRevision: flags.get("--revision"),
+      });
+
+      if (!report.ok) {
+        const detail =
+          report.error ??
+          report.stages
+            .filter((s) => !s.ok)
+            .map(
+              (s) =>
+                `${s.stageId}: ${s.unmetRequirements.map((u) => `${u.requirementId} [${u.code}] ${u.detail}`).join("; ")}`,
+            )
+            .join("\n");
+        printError(jsonMode, report, `replay failed:\n${detail}`);
+        return 1;
+      }
+
+      const lines = [
+        `Replay OK: ${report.blueprintName} (run ${report.runId})`,
+        ...report.stages.map(
+          (s) =>
+            `  - ${s.stageId}: ${s.verdict}${s.replayDigest ? ` (digest ${s.replayDigest.slice(0, 12)})` : ""}`,
+        ),
+      ];
+      printOutput(jsonMode, report, lines);
+      return 0;
+    }
+
     case "start":
     case "run-checks":
     case "complete":
@@ -567,8 +652,36 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       }
 
       if (command === "run-checks") {
+        let evidenceReceipts: readonly unknown[] | undefined;
+        if (evidencePaths.length > 0) {
+          const loaded = await loadEvidenceReceipts(evidencePaths.map((p) => resolve(repoRoot, p)));
+          if (!loaded.ok) {
+            const unmet = [
+              {
+                requirementId: stageId,
+                code: loaded.code,
+                detail: loaded.detail,
+                path: loaded.path,
+              },
+            ];
+            printError(
+              jsonMode,
+              {
+                ok: false,
+                code: "EVIDENCE_UNMET",
+                message: loaded.detail,
+                unmetRequirements: unmet,
+              },
+              `EVIDENCE_UNMET: ${loaded.detail}`,
+            );
+            return 1;
+          }
+          evidenceReceipts = loaded.receipts;
+        }
         const outcome = await executeStageChecks(selected.blueprint, loadedState.state, stageId, {
           cwd: repoRoot,
+          ...(evidenceReceipts !== undefined ? { evidenceReceipts } : {}),
+          ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
         });
         if (!outcome.ok) {
           printError(jsonMode, outcome, `${outcome.code}: ${outcome.message}`);
@@ -584,7 +697,12 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         );
         printOutput(
           jsonMode,
-          { ok: passed, state: outcome.state, checkResults: outcome.checkResults ?? [] },
+          {
+            ok: passed,
+            state: outcome.state,
+            checkResults: outcome.checkResults ?? [],
+            ...(outcome.evidenceManifest ? { evidenceManifest: outcome.evidenceManifest } : {}),
+          },
           [`Stage "${stageId}" -> ${stageState?.status ?? "unknown"}`, ...checkLines],
         );
         return passed ? 0 : 1;
@@ -597,10 +715,88 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           stageId,
         });
       } else if (command === "complete") {
+        const stageDef = selected.blueprint.stages.find((item) => item.id === stageId);
+        const stageState = loadedState.state.stages[stageId];
+        const checkableOutputs = stageDef ? getCheckableRequiredOutputs(stageDef) : [];
+        let revision = flags.get("--revision");
+        let evidenceManifest: StageEvidenceManifest | undefined;
+
+        if (
+          stageDef &&
+          stageState?.status === "running" &&
+          (checkableOutputs.length > 0 || evidencePaths.length > 0)
+        ) {
+          let receipts: readonly unknown[] = [];
+          if (evidencePaths.length > 0) {
+            const loaded = await loadEvidenceReceipts(
+              evidencePaths.map((p) => resolve(repoRoot, p)),
+            );
+            if (!loaded.ok) {
+              const unmet = [
+                {
+                  requirementId: stageId,
+                  code: loaded.code,
+                  detail: loaded.detail,
+                  path: loaded.path,
+                },
+              ];
+              printError(
+                jsonMode,
+                {
+                  ok: false,
+                  code: "EVIDENCE_UNMET",
+                  message: loaded.detail,
+                  unmetRequirements: unmet,
+                },
+                `EVIDENCE_UNMET: ${loaded.detail}`,
+              );
+              return 1;
+            }
+            receipts = loaded.receipts;
+          }
+          const expectedRevision = revision ?? (await resolveGitHead(repoRoot));
+          const verified = await verifyStageEvidence({
+            blueprint: selected.blueprint,
+            blueprintHash: loadedState.state.blueprintHash,
+            runId: loadedState.state.runId,
+            stage: stageDef,
+            attempt: stageState.attempt,
+            projectRoot: repoRoot,
+            expectedRevision,
+            receipts,
+          });
+          if (!verified.ok) {
+            const code =
+              verified.unmetRequirements.length > 0 &&
+              verified.unmetRequirements.every((item) => item.code === "revision_mismatch")
+                ? "REVISION_MISMATCH"
+                : "EVIDENCE_UNMET";
+            const summary = verified.unmetRequirements
+              .map((item) => `${item.requirementId} [${item.code}]: ${item.detail}`)
+              .join("; ");
+            printError(
+              jsonMode,
+              {
+                ok: false,
+                code,
+                message: `stage "${stageId}" evidence verification failed: ${summary}`,
+                unmetRequirements: verified.unmetRequirements,
+                evidenceManifest: verified.manifest,
+              },
+              `${code}: stage "${stageId}" evidence verification failed: ${summary}`,
+            );
+            return 1;
+          }
+          evidenceManifest = verified.manifest;
+          revision = verified.manifest.revision ?? revision;
+        }
+
         transition = transitionBlueprintRun(selected.blueprint, loadedState.state, {
           type: "complete_stage",
           stageId,
           note: flags.get("--note"),
+          ...(revision ? { revision } : {}),
+          ...(evidenceManifest ? { evidenceManifest } : {}),
         });
       } else if (command === "fail") {
         const errorMsg = flags.get("--error");
