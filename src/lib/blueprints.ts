@@ -1020,6 +1020,14 @@ export function transitionBlueprintRun(
         }
       }
 
+      if (current.claim?.conflict) {
+        return {
+          ok: false,
+          code: "INVALID_TRANSITION",
+          message: `stage "${stage.id}" attempt ${current.attempt} is paused after a state conflict (${current.claim.conflict.reason}); reconcile with fail_stage before completing or retrying`,
+        };
+      }
+
       if (event.revision !== undefined && !GitRevisionSchema.safeParse(event.revision).success) {
         const unmet: UnmetEvidenceRequirement[] = [
           {

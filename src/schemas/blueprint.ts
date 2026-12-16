@@ -467,6 +467,15 @@ export const AttemptClaimSchema = z.strictObject({
   claimedAt: NonEmptyLine,
   // The check process the owner launched last. It can outlive the owner.
   checkPid: z.number().int().min(1).optional(),
+  // Set when the run changed while this attempt's checks ran. The checks may
+  // have acted, so the attempt stays claimed and nothing reruns it until a
+  // person records the outcome with `fail`.
+  conflict: z
+    .strictObject({
+      at: NonEmptyLine,
+      reason: NonEmptyLine,
+    })
+    .optional(),
 });
 export type AttemptClaim = z.infer<typeof AttemptClaimSchema>;
 

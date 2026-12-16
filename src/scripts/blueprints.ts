@@ -214,7 +214,8 @@ function summarizeRun(blueprint: Blueprint, state: BlueprintRunState): string[] 
     let extra = "";
     if (st?.status === "running") {
       const owner = st.claim ? `, pid ${st.claim.owner.pid} on ${st.claim.owner.host}` : "";
-      extra = ` (attempt ${st.attempt}${owner})`;
+      const paused = st.claim?.conflict ? ", paused until reconciled with fail" : "";
+      extra = ` (attempt ${st.attempt}${owner}${paused})`;
     } else if (st?.status === "retry_waiting")
       extra = ` (attempt ${st.attempts}/${st.maxAttempts}: ${st.error})`;
     else if (st?.status === "exhausted")
@@ -272,6 +273,13 @@ function heldAttemptError(
     code: "STAGE_CLAIMED",
     message: `Attempt ${held.attempt} of "${stageId}" is owned by ${who} (claimed ${claimedAt}), which is ${reach}. Nothing was executed.`,
   };
+}
+
+function conflictMessage(stageId: string, attempt: number, earlier: boolean): string {
+  const when = earlier
+    ? `The run changed while attempt ${attempt} of "${stageId}" ran its checks, so nothing was executed now.`
+    : `The run changed while attempt ${attempt} of "${stageId}" ran its checks. Their results were not recorded.`;
+  return `${when} The checks may have acted, so the attempt is paused: inspect their effects, then record the outcome with "fail --stage ${stageId} --error <what you found>". That consumes the attempt and allows a retry only if the stage has one left.`;
 }
 
 // Checks can take minutes. Lock only the comparison and write so a reviewer can
@@ -702,6 +710,21 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           );
           return 1;
         }
+        if (outcome.kind === "conflicted") {
+          const message = conflictMessage(stageId, outcome.attempt, true);
+          printError(
+            jsonMode,
+            {
+              ok: false,
+              code: "STATE_CONFLICT",
+              message,
+              attempt: outcome.attempt,
+              claim: outcome.claim,
+            },
+            message,
+          );
+          return 1;
+        }
         if (outcome.kind === "held") {
           const { code, message } = heldAttemptError(stageId, outcome);
           printError(
@@ -714,10 +737,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         if (outcome.kind === "conflict" || outcome.kind === "stale") {
           const [code, message] =
             outcome.kind === "conflict"
-              ? [
-                  "STATE_CONFLICT",
-                  "Run state changed while the checks ran. Their results were not recorded; review the latest status before retrying.",
-                ]
+              ? ["STATE_CONFLICT", conflictMessage(stageId, outcome.attempt, false)]
               : [
                   "STALE_CLAIM",
                   "This attempt was reconciled while the checks ran. Their results were not recorded.",
@@ -765,11 +785,12 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
       }
 
       // A live runner owns its attempt. A person may complete or fail it by hand
-      // once its processes have exited, or when they ran on another host.
+      // once its processes have exited, when they ran on another host, or once
+      // the runner paused the attempt for conflict reconciliation.
       const claimed = loadedState.state.stages[stageId];
       if ((command === "complete" || command === "fail") && claimed?.status === "running") {
         const activity = claimed.claim ? ownerActivity(claimed.claim) : "gone";
-        if (claimed.claim && activity === "alive") {
+        if (claimed.claim && !claimed.claim.conflict && activity === "alive") {
           const { code, message } = heldAttemptError(stageId, {
             kind: "held",
             claim: claimed.claim,
@@ -798,6 +819,8 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         if (
           stageDef &&
           stageState?.status === "running" &&
+          !stageState.claim?.conflict &&
+          !(stageDef.kind !== "approve" && stageDef.checks && stageDef.checks.length > 0) &&
           (checkableOutputs.length > 0 ||
             evidencePaths.length > 0 ||
             suppliedRevision !== undefined)

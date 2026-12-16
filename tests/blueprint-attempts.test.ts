@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  attemptId,
   claimStageAttempt,
   ownerActivity,
   settleStageAttempt,
@@ -19,9 +20,12 @@ import {
 import {
   type AttemptClaim,
   type Blueprint,
+  type BlueprintRunState,
   BlueprintSchema,
   type CheckRunResult,
+  StageIdSchema,
 } from "../src/schemas/blueprint.ts";
+import { ATTEMPT_ID_RE } from "../src/schemas/run-ledger.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const CLI_SCRIPT = resolve(ROOT, "src", "scripts", "blueprints.ts");
@@ -92,6 +96,51 @@ describe("attempt claims (pure)", () => {
   const blueprint = blueprintWith(0);
   const fresh = () => createBlueprintRun(blueprint, { runId: "claims", now: NOW });
 
+  // Claim verify, approve the gate meanwhile, then settle verify's results.
+  function settleAcrossApproval(results: readonly CheckRunResult[]) {
+    const first = claimStageAttempt(blueprint, fresh(), "verify", claimFor("claim-one"), NOW);
+    if (first.kind !== "claimed") throw new Error(first.kind);
+    const gate = transitionBlueprintRun(
+      blueprint,
+      first.state,
+      { type: "start_stage", stageId: "review" },
+      NOW,
+    );
+    if (!gate.ok) throw new Error(gate.message);
+    const token =
+      gate.state.stages.review?.status === "awaiting_approval"
+        ? gate.state.stages.review.approvalToken
+        : "";
+    const decided = transitionBlueprintRun(
+      blueprint,
+      gate.state,
+      {
+        type: "record_approval",
+        stageId: "review",
+        decision: "approved",
+        approver: "alice",
+        token,
+      },
+      NOW,
+    );
+    if (!decided.ok) throw new Error(decided.message);
+    return settleStageAttempt(
+      blueprint,
+      decided.state,
+      first.state,
+      "verify",
+      "claim-one",
+      results,
+      LATER,
+    );
+  }
+
+  function conflictedState(results: readonly CheckRunResult[]): BlueprintRunState {
+    const settled = settleAcrossApproval(results);
+    if (settled.kind !== "conflict") throw new Error(settled.kind);
+    return settled.state;
+  }
+
   test("a second claimer sees the owner instead of a ready stage", () => {
     const first = claimStageAttempt(blueprint, fresh(), "verify", claimFor("claim-one"), NOW);
     expect(first.kind).toBe("claimed");
@@ -127,46 +176,102 @@ describe("attempt claims (pure)", () => {
     ).toEqual({ kind: "stale" });
   });
 
-  test("a concurrent decision is kept and the claim is released", () => {
-    const first = claimStageAttempt(blueprint, fresh(), "verify", claimFor("claim-one"), NOW);
-    if (first.kind !== "claimed") throw new Error(first.kind);
-    const gate = transitionBlueprintRun(
-      blueprint,
-      first.state,
-      { type: "start_stage", stageId: "review" },
-      NOW,
-    );
-    if (!gate.ok) throw new Error(gate.message);
-    const token =
-      gate.state.stages.review?.status === "awaiting_approval"
-        ? gate.state.stages.review.approvalToken
-        : "";
-    const decided = transitionBlueprintRun(
-      blueprint,
-      gate.state,
-      {
-        type: "record_approval",
-        stageId: "review",
-        decision: "approved",
-        approver: "alice",
-        token,
-      },
-      NOW,
-    );
-    if (!decided.ok) throw new Error(decided.message);
-    const settled = settleStageAttempt(
-      blueprint,
-      decided.state,
-      first.state,
-      "verify",
-      "claim-one",
-      PASSED,
-      LATER,
-    );
+  test("a concurrent decision is kept and the attempt pauses with its claim", () => {
+    const settled = settleAcrossApproval(PASSED);
     expect(settled.kind).toBe("conflict");
     if (settled.kind !== "conflict") return;
     expect(settled.state.stages.review?.status).toBe("approved");
-    expect(settled.state.stages.verify).toEqual({ status: "running", attempt: 1, startedAt: NOW });
+    // The checks may have acted, so the claim stays, marked for reconciliation.
+    expect(settled.state.stages.verify).toEqual({
+      status: "running",
+      attempt: 1,
+      startedAt: NOW,
+      claim: {
+        ...claimFor("claim-one"),
+        conflict: {
+          at: LATER,
+          reason:
+            "run state changed while checks ran; results not recorded (count passed); effects may have happened",
+        },
+      },
+    });
+    expect(settled.state.history.at(-1)?.event).toBe("attempt_conflict");
+  });
+
+  test("a paused attempt refuses every claim, whether its owner lives or not", () => {
+    const paused = conflictedState(PASSED);
+    const again = claimStageAttempt(blueprint, paused, "verify", claimFor("claim-two"), LATER);
+    expect(again.kind).toBe("conflicted");
+    if (again.kind === "conflicted") expect(again.claim.id).toBe("claim-one");
+    // A local owner that has exited and a claim made years ago still refuse.
+    const verify = paused.stages.verify;
+    if (verify?.status !== "running" || !verify.claim) throw new Error("verify not paused");
+    const ancient: BlueprintRunState = {
+      ...paused,
+      stages: {
+        ...paused.stages,
+        verify: {
+          ...verify,
+          startedAt: "2000-01-01T00:00:00.000Z",
+          claim: {
+            ...verify.claim,
+            owner: { pid: 2 ** 22 + 1, host: hostname() },
+            claimedAt: "2000-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    };
+    const stillPaused = claimStageAttempt(
+      blueprint,
+      ancient,
+      "verify",
+      claimFor("claim-three"),
+      LATER,
+    );
+    expect(stillPaused.kind).toBe("conflicted");
+  });
+
+  test("a check past its time limit cannot authorize a rerun across a conflict", () => {
+    const timedOut = PASSED.map((res) => ({ ...res, exitCode: 137, timedOut: true }));
+    const paused = conflictedState(timedOut);
+    const verify = paused.stages.verify;
+    expect(verify?.status === "running" && verify.claim?.conflict?.reason).toContain(
+      "count exited 137 after its time limit",
+    );
+    expect(claimStageAttempt(blueprint, paused, "verify", claimFor("claim-two"), LATER).kind).toBe(
+      "conflicted",
+    );
+  });
+
+  test("fail reconciles a paused attempt and spends it from the retry budget", () => {
+    const paused = conflictedState(PASSED);
+    const reconciled = transitionBlueprintRun(
+      blueprint,
+      paused,
+      { type: "fail_stage", stageId: "verify", error: "count wrote once; not rerun" },
+      LATER,
+    );
+    if (!reconciled.ok) throw new Error(reconciled.message);
+    // maxRetries 0: the paused attempt was the only one, so none is refunded.
+    expect(reconciled.state.stages.verify).toMatchObject({ status: "exhausted", attempts: 1 });
+    expect(
+      claimStageAttempt(blueprint, reconciled.state, "verify", claimFor("claim-two"), LATER),
+    ).toMatchObject({ kind: "refused" });
+
+    const roomy = blueprintWith(1);
+    const second = transitionBlueprintRun(
+      roomy,
+      {
+        ...paused,
+        blueprintHash: createBlueprintRun(roomy, { runId: "x", now: NOW }).blueprintHash,
+      },
+      { type: "fail_stage", stageId: "verify", error: "count wrote once; retry" },
+      LATER,
+    );
+    if (!second.ok) throw new Error(second.message);
+    expect(second.state.stages.verify).toMatchObject({ status: "retry_waiting", attempts: 1 });
+    const retried = claimStageAttempt(roomy, second.state, "verify", claimFor("claim-two"), LATER);
+    expect(retried.kind === "claimed" && retried.attempt).toBe(2);
   });
 
   test("independent check stages settle against each other's attempts", () => {
@@ -205,7 +310,7 @@ describe("attempt claims (pure)", () => {
     expect(settledB.state.stages["verify-b"]).toMatchObject({ status: "completed", attempts: 1 });
   });
 
-  test("a stage that blocked the run meanwhile releases the other claim", () => {
+  test("a stage that blocked the run meanwhile pauses the other attempt", () => {
     const run = createBlueprintRun(TWO_STAGES, { runId: "two", now: NOW });
     const a = claimStageAttempt(TWO_STAGES, run, "verify-a", claimFor("claim-a"), NOW);
     if (a.kind !== "claimed") throw new Error(a.kind);
@@ -230,10 +335,11 @@ describe("attempt claims (pure)", () => {
     );
     expect(settled.kind).toBe("conflict");
     if (settled.kind !== "conflict") return;
-    expect(settled.state.stages["verify-a"]).toEqual({
+    expect(settled.state.stages["verify-a"]).toMatchObject({
       status: "running",
       attempt: 1,
       startedAt: NOW,
+      claim: { id: "claim-a", conflict: { at: LATER } },
     });
     expect(settled.state.stages["verify-b"]?.status).toBe("exhausted");
   });
@@ -257,6 +363,22 @@ describe("attempt claims (pure)", () => {
     );
     expect(again.kind).toBe("refused");
     if (again.kind === "refused") expect(again.code).toBe("RUN_BLOCKED");
+  });
+
+  test("attempt ids keep valid stage ids and bound long ones stably", () => {
+    const claimId = "0123abcd-0123-4abc-8def-0123456789ab";
+    expect(attemptId("verify", 2, claimId)).toBe(`verify:2:${claimId}`);
+    const long = Array.from({ length: 40 }, (_, i) => `step${i}`).join("-");
+    const other = `${long}-x`;
+    expect(StageIdSchema.safeParse(long).success).toBe(true);
+    const bounded = attemptId(long, 21, claimId);
+    expect(ATTEMPT_ID_RE.test(bounded)).toBe(true);
+    expect(bounded).toBe(attemptId(long, 21, claimId));
+    expect(bounded).not.toBe(attemptId(other, 21, claimId));
+    expect(bounded.startsWith(`${long.slice(0, 32)}.`)).toBe(true);
+    expect(bounded.endsWith(`:21:${claimId}`)).toBe(true);
+    // The shortened stage part has a "." no kebab-case stage id can contain.
+    expect(StageIdSchema.safeParse(bounded.split(":")[0]).success).toBe(false);
   });
 
   test("owner activity depends on the process, never on elapsed time", async () => {
@@ -589,6 +711,92 @@ describe("run-checks claims an attempt before executing", () => {
       expect(blocked.exitCode).toBe(1);
       expect(JSON.parse(blocked.stderr).code).toBe("RUN_BLOCKED");
       expect(await counterLines(dir)).toBe(1);
+    });
+  }, 30_000);
+
+  test("an approval during the check pauses the attempt until a person reconciles it", async () => {
+    await withTempDir(async (dir) => {
+      const args = await setup(dir, 1, "before-barrier");
+      const json = [...args, "--json"];
+      const statePath = join(dir, "state.json");
+      const runner = spawnCli(["run-checks", ...json, "--stage", "verify"], dir);
+      await waitForFile(join(dir, "check.pid"));
+      expect(await counterLines(dir)).toBe(1);
+
+      // A person approves the gate while the check is still running.
+      const gate = await runCli(["start", ...json, "--stage", "review"], dir);
+      // Exit 2 means the gate now awaits a decision.
+      expect(gate.exitCode, gate.stderr).toBe(2);
+      const token = JSON.parse(gate.stdout).state.stages.review.approvalToken;
+      const approval = await runCli(
+        [
+          "approve",
+          ...json,
+          "--stage",
+          "review",
+          "--decision",
+          "approved",
+          "--approver",
+          "alice",
+          "--token",
+          token,
+          "--reason",
+          "reviewed",
+        ],
+        dir,
+      );
+      expect(approval.exitCode, approval.stderr).toBe(0);
+      await writeFile(join(dir, "go"), "");
+
+      const first = await runner.result;
+      expect(first.exitCode).toBe(1);
+      expect(JSON.parse(first.stderr).code).toBe("STATE_CONFLICT");
+      const paused = await loadRunState(statePath);
+      if (!paused.ok) throw new Error(paused.errors.join("\n"));
+      expect(paused.state.stages.review?.status).toBe("approved");
+      expect(paused.state.stages.verify).toMatchObject({
+        status: "running",
+        attempt: 1,
+        claim: { conflict: { reason: expect.stringContaining("effects may have happened") } },
+      });
+
+      // Restarted runners refuse, even with the owner gone, and change nothing.
+      for (let restart = 0; restart < 2; restart++) {
+        const again = await runCli(["run-checks", ...json, "--stage", "verify"], dir);
+        expect(again.exitCode).toBe(1);
+        expect(JSON.parse(again.stderr).code).toBe("STATE_CONFLICT");
+        expect(await counterLines(dir)).toBe(1);
+        expect(await loadRunState(statePath)).toEqual(paused);
+      }
+
+      // `complete` cannot close it: the paused checks' results were discarded.
+      const completed = await runCli(["complete", ...json, "--stage", "verify"], dir);
+      expect(completed.exitCode).toBe(1);
+      expect(JSON.parse(completed.stderr).code).toBe("CHECKS_INCOMPLETE");
+      expect(await loadRunState(statePath)).toEqual(paused);
+
+      // A person records what the paused attempt did; that spends attempt 1.
+      const reconciled = await runCli(
+        ["fail", ...json, "--stage", "verify", "--error", "counter written once; retrying"],
+        dir,
+      );
+      expect(reconciled.exitCode, reconciled.stderr).toBe(0);
+      expect(JSON.parse(reconciled.stdout).state.stages.verify).toMatchObject({
+        status: "retry_waiting",
+        attempts: 1,
+      });
+
+      // The one remaining attempt runs the check exactly once more.
+      const retried = await runCli(["run-checks", ...json, "--stage", "verify"], dir);
+      expect(retried.exitCode, retried.stderr).toBe(0);
+      expect(await counterLines(dir)).toBe(2);
+      const done = await loadRunState(statePath);
+      if (!done.ok) throw new Error(done.errors.join("\n"));
+      expect(done.state.stages.verify).toMatchObject({ status: "completed", attempts: 2 });
+      expect(done.state.stages.review?.status).toBe("approved");
+      expect(done.state.history.filter((entry) => entry.event === "record_approval")).toHaveLength(
+        1,
+      );
     });
   }, 30_000);
 });

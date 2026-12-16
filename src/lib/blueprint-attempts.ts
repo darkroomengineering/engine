@@ -3,9 +3,11 @@
 // A runner claims the attempt under the state lock, releases the lock while the
 // checks run, then takes it again to settle. Only the runner holding the
 // current claim may record results, so two CLIs racing on one ready stage run
-// its checks once.
+// its checks once. When a decision or blocker changes the run while checks run,
+// the claim stays with a conflict marker: the checks may have acted, so no
+// runner may start them again until a person records the outcome with `fail`.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -19,6 +21,7 @@ import {
   type StageState,
   type UnmetEvidenceRequirement,
 } from "../schemas/blueprint.ts";
+import { ATTEMPT_ID_RE } from "../schemas/run-ledger.ts";
 import {
   type EvidenceFsDeps,
   getCheckableRequiredOutputs,
@@ -44,6 +47,7 @@ type RunningStage = Extract<StageState, { status: "running" }>;
 export type ClaimOutcome =
   | { readonly kind: "claimed"; readonly state: BlueprintRunState; readonly attempt: number }
   | { readonly kind: "held"; readonly claim: AttemptClaim; readonly attempt: number }
+  | { readonly kind: "conflicted"; readonly claim: AttemptClaim; readonly attempt: number }
   | { readonly kind: "refused"; readonly code: TransitionErrorCode; readonly message: string };
 
 export interface EvidenceSettlementFailure {
@@ -112,6 +116,11 @@ export function claimStageAttempt(
   let working = state;
   const current = state.stages[stageId];
   if (current?.status === "running") {
+    // A conflict is checked first: whether its owner lives or not, and however
+    // long ago it was recorded, only a person's `fail` clears it.
+    if (current.claim?.conflict) {
+      return { kind: "conflicted", claim: current.claim, attempt: current.attempt };
+    }
     if (current.claim) return { kind: "held", claim: current.claim, attempt: current.attempt };
     const evaluated = evaluateBlueprintRun(blueprint, state);
     if (!evaluated.ok) return { kind: "refused", code: evaluated.code, message: evaluated.message };
@@ -200,24 +209,21 @@ export function settleStageAttempt(
   }
 
   if (!onlyIndependentAttemptsChanged(blueprint, current, claimed, stageId)) {
-    // A decision or blocker changed the run while the checks ran. Keep it,
-    // discard these results and free the attempt so a person can rerun it.
-    const { claim: _released, ...released } = stageState;
+    // A decision or blocker changed the run while the checks ran. Keep it and
+    // discard these results, but keep the claim: the checks may have acted, so
+    // a rerun waits for a person to reconcile the attempt with `fail`.
+    const reason = `run state changed while checks ran; results not recorded (${summarizeResults(checkResults)}); effects may have happened`;
+    const paused: RunningStage = {
+      ...stageState,
+      claim: { ...stageState.claim, conflict: { at: now, reason } },
+    };
     return {
       kind: "conflict",
-      state: withStageUpdate(
-        blueprint,
-        current,
-        stageId,
-        released,
-        "release_claim",
-        now,
-        "check results discarded because the run state changed while checks ran",
-      ),
+      state: withStageUpdate(blueprint, current, stageId, paused, "attempt_conflict", now, reason),
     };
   }
 
-  const failed = checkResults.filter((res) => res.exitCode !== 0 || res.timedOut);
+  const failed = checkResults.filter(checkFailed);
   if (failed.length > 0) {
     const result = transitionBlueprintRun(
       blueprint,
@@ -323,6 +329,21 @@ export function settleStageAttempt(
   return { kind: "settled", state: completed.state };
 }
 
+function checkFailed(res: CheckRunResult): boolean {
+  return res.exitCode !== 0 || res.timedOut;
+}
+
+function summarizeResults(checkResults: readonly CheckRunResult[]): string {
+  if (checkResults.length === 0) return "no check started";
+  return checkResults
+    .map((res) =>
+      checkFailed(res)
+        ? `${res.id} exited ${res.exitCode}${res.timedOut ? " after its time limit" : ""}`
+        : `${res.id} passed`,
+    )
+    .join(", ");
+}
+
 /**
  * Note the running check's pid on the claim so the attempt stays active if the
  * owner dies first. Returns null when the claim is no longer current. Only this
@@ -350,7 +371,20 @@ export function attemptEnv(
   attempt: number,
   claimId: string,
 ): Record<string, string> {
-  return { ENGINE_RUN_ATTEMPT_ID: `${stageId}:${attempt}:${claimId}` };
+  return { ENGINE_RUN_ATTEMPT_ID: attemptId(stageId, attempt, claimId) };
+}
+
+// Stage ids are kebab-case, so they never contain ".". A stage id too long for
+// the ledger's attempt-id limit is shortened to a prefix plus "." and 128 bits
+// of its SHA-256, which stays stable across runs and cannot equal a real id.
+const STAGE_PREFIX_LENGTH = 32;
+const STAGE_DIGEST_LENGTH = 32;
+
+export function attemptId(stageId: string, attempt: number, claimId: string): string {
+  const full = `${stageId}:${attempt}:${claimId}`;
+  if (ATTEMPT_ID_RE.test(full)) return full;
+  const digest = createHash("sha256").update(stageId).digest("hex").slice(0, STAGE_DIGEST_LENGTH);
+  return `${stageId.slice(0, STAGE_PREFIX_LENGTH)}.${digest}:${attempt}:${claimId}`;
 }
 
 export type OwnerActivity = "alive" | "gone" | "unverifiable";
@@ -431,8 +465,13 @@ export type AttemptRunResult =
       readonly attempt: number;
       readonly activity: OwnerActivity;
     }
+  | { readonly kind: "conflicted"; readonly claim: AttemptClaim; readonly attempt: number }
   | { readonly kind: "stale"; readonly checkResults: readonly CheckRunResult[] }
-  | { readonly kind: "conflict"; readonly checkResults: readonly CheckRunResult[] }
+  | {
+      readonly kind: "conflict";
+      readonly attempt: number;
+      readonly checkResults: readonly CheckRunResult[];
+    }
   | {
       readonly kind: "evidence_failed";
       readonly code: "REVISION_MISMATCH" | "EVIDENCE_UNMET";
@@ -574,7 +613,7 @@ export async function runClaimedStageChecks(
     if (outcome.kind === "claimed") await saveRunState(statePath, outcome.state);
     return outcome;
   });
-  if (acquired.kind === "refused") return acquired;
+  if (acquired.kind === "refused" || acquired.kind === "conflicted") return acquired;
   if (acquired.kind === "held") {
     return { ...acquired, activity: ownerActivity(acquired.claim) };
   }
@@ -603,7 +642,7 @@ export async function runClaimedStageChecks(
     },
   });
 
-  const failed = checkResults.filter((res) => res.exitCode !== 0 || res.timedOut);
+  const failed = checkResults.filter(checkFailed);
   let settleOptions: SettleAttemptOptions = {};
 
   if (failed.length === 0) {
@@ -768,7 +807,9 @@ export async function runClaimedStageChecks(
     if (settled.kind === "refused") return settled;
     if (settled.kind === "stale") return { kind: "stale", checkResults };
     await saveRunState(statePath, settled.state);
-    if (settled.kind === "conflict") return { kind: "conflict", checkResults };
+    if (settled.kind === "conflict") {
+      return { kind: "conflict", attempt: acquired.attempt, checkResults };
+    }
     if (settled.kind === "evidence_failed") {
       return {
         kind: "evidence_failed",
