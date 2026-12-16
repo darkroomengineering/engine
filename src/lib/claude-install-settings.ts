@@ -1060,15 +1060,21 @@ export async function installPlugins(
     if (args[2] === "add") await execute(args);
   }
   // Adding a marketplace by URL can leave a pre-existing clone under the same name.
-  const verified = await engineMarketplaceVerified(
-    parseMarketplaceListJson(
-      await runClaudeCommand(
-        ["plugin", "marketplace", "list", "--json"],
-        undefined,
-        OFFLINE_PROBE_ENV,
-      ),
+  const marketplacesAfterAdd = parseMarketplaceListJson(
+    await runClaudeCommand(
+      ["plugin", "marketplace", "list", "--json"],
+      undefined,
+      OFFLINE_PROBE_ENV,
     ),
   );
+  const verified = await engineMarketplaceVerified(marketplacesAfterAdd);
+  // A project install takes whatever this checkout holds, so check it on
+  // every run, fresh machines included. The list is read after the adds so a
+  // marketplace registered just now is in it.
+  const fastJevCheckout = marketplacesAfterAdd?.find(
+    (m) => m.name === "fast-jev-compaction",
+  )?.installLocation;
+  const fastJevCloneHead = fastJevCheckout ? await readGitHead(fastJevCheckout) : null;
   if (verified) {
     for (const args of marketplaceDecision.toRun) {
       if (args[2] === "update") await execute(args);
@@ -1083,19 +1089,11 @@ export async function installPlugins(
   // update cc-settings" (just run above, unconditionally) has refreshed the
   // clones on disk.
   const offeredVersions: Record<string, string | null> = {};
-  let fastJevCloneHead: string | null = null;
   if (installedPlugins && registeredMarketplaces) {
-    const fastJevMarketplace = registeredMarketplaces.find((m) => m.name === "fast-jev-compaction");
-    const [versions, head] = await Promise.all([
-      readOfferedVersions(),
-      fastJevMarketplace?.installLocation
-        ? readGitHead(fastJevMarketplace.installLocation)
-        : Promise.resolve(null),
-    ]);
+    const versions = await readOfferedVersions();
     for (const name of CC_SETTINGS_PLUGINS) {
       offeredVersions[`${name}@cc-settings`] = versions[name] ?? null;
     }
-    fastJevCloneHead = head;
   }
 
   const installDecision = decidePluginCommands(
@@ -1120,7 +1118,11 @@ export async function installPlugins(
   // A project install takes whatever this checkout holds, so warn before any
   // project opts in. The checkout's HEAD says nothing about the revision an
   // existing install already runs.
-  if (fastJevCloneHead && fastJevCloneHead !== UPSTREAM_PINNED_SHA) {
+  if (fastJevCloneHead === null) {
+    warn(
+      `Could not verify the fast-jev-compaction marketplace checkout against the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}; check it before a project installs the plugin`,
+    );
+  } else if (fastJevCloneHead !== UPSTREAM_PINNED_SHA) {
     warn(
       `The fast-jev-compaction marketplace checkout is at ${fastJevCloneHead.slice(0, 7)}, not the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}; a project install would take that revision`,
     );

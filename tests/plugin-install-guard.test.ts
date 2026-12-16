@@ -829,7 +829,10 @@ console.log("COMMANDS " + JSON.stringify(commands));
 });
 
 describe("the fast-jev-compaction checkout is checked before any project installs it", () => {
-  async function run(head: string): Promise<string> {
+  async function run(
+    head: string | null,
+    opts: { listedOnlyAfterAdd?: boolean; pluginProbeFails?: boolean } = {},
+  ): Promise<string> {
     const script = `
 import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
 Bun.which = () => "claude";
@@ -837,12 +840,23 @@ Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
 const marketplaces = JSON.stringify([
   { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
 ]);
+let marketplaceLists = 0;
 Bun.spawn = ([bin, ...args]) => {
-  const out =
-    bin === "git" ? ${JSON.stringify(`${head}\n`)} : args[2] === "list" ? marketplaces : "[]";
+  let code = 0;
+  let out = "[]";
+  if (bin === "git") {
+    out = ${JSON.stringify(head === null ? "" : `${head}\n`)};
+    code = ${head === null ? 1 : 0};
+  } else if (args[1] === "marketplace" && args[2] === "list") {
+    marketplaceLists++;
+    out = ${JSON.stringify(!!opts.listedOnlyAfterAdd)} && marketplaceLists === 1 ? "[]" : marketplaces;
+  } else if (args[1] === "list" && ${JSON.stringify(!!opts.pluginProbeFails)}) {
+    code = 1;
+    out = "";
+  }
   return {
-    exitCode: 0,
-    exited: Promise.resolve(0),
+    exitCode: code,
+    exited: Promise.resolve(code),
     kill() {},
     stdout: new Blob([out]).stream(),
     stderr: new Blob().stream(),
@@ -873,6 +887,19 @@ await installPlugins("full", false, { resolvedKey: null });
   });
 
   test("stays quiet at the reviewed commit", async () => {
-    expect(await run(UPSTREAM_PINNED_SHA)).not.toContain("not the reviewed");
+    const output = await run(UPSTREAM_PINNED_SHA);
+    expect(output).not.toContain("not the reviewed");
+    expect(output).not.toContain("Could not verify");
+  });
+
+  test("checks a marketplace registered by this run, even when the plugin probe fails", async () => {
+    const output = await run("0".repeat(40), { listedOnlyAfterAdd: true, pluginProbeFails: true });
+    expect(output).toContain("not the reviewed");
+  });
+
+  test("warns when the checkout's revision cannot be read", async () => {
+    expect(await run(null)).toContain(
+      "Could not verify the fast-jev-compaction marketplace checkout",
+    );
   });
 });
