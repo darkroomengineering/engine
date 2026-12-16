@@ -419,7 +419,8 @@ async function runProviders(
       }
     }
   } finally {
-    await rm(cwd, { recursive: true, force: true });
+    // A cleanup failure must not discard a finished review.
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
   }
   return null;
 }

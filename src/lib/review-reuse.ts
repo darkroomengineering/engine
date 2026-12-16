@@ -181,13 +181,17 @@ export async function acquireReview(
   if (!KEY_RE.test(key)) throw new Error("Invalid review key.");
   await mkdir(storeDir(), { recursive: true, mode: 0o700 });
   const token = crypto.randomUUID();
-  const startedAt = Date.now();
-  let rejected = options.fresh;
+  // Set when the claim is written, so time spent waiting never counts against it.
+  let startedAt = Date.now();
+  // Only the entry this request found unusable is skipped; a newer one is
+  // checked again when it appears.
+  let rejected: string | undefined;
 
   for (;;) {
     const step = await withStateLock<Step>(LOCK_NAME, async () => {
-      const entry = rejected ? null : await readFreshEntry(key);
-      if (entry) return { kind: "candidate", entry };
+      const entry = options.fresh ? null : await readFreshEntry(key);
+      if (entry && entry.createdAt !== rejected) return { kind: "candidate", entry };
+      startedAt = Date.now();
       if (options.fresh) return { kind: "claimed" };
       const claim = await readParsed(claimPath(key), ClaimSchema);
       if (claim && isAlive(claim.pid) && Date.now() - claim.startedAt < options.claimTtlMs) {
@@ -204,7 +208,7 @@ export async function acquireReview(
     }
     if (step.kind === "candidate") {
       if (await options.usable(step.entry)) return { kind: "reused", entry: step.entry };
-      rejected = true;
+      rejected = step.entry.createdAt;
       continue;
     }
     return { kind: "claimed", settle: claimSettler(key, token, startedAt, options.fresh) };
