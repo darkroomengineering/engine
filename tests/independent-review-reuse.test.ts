@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { replayLedger } from "../src/lib/run-ledger.ts";
 import { envWithoutPath, prependTestPath } from "./support/portable-process.ts";
 
 // Identical reviews from two worktrees share one provider call. Every provider
@@ -120,6 +121,10 @@ function start(
       CC_SETTINGS_HOME: fx.home,
       CC_SETTINGS_INDEPENDENT_REVIEW: undefined,
       AGY_REVIEW_MODEL: undefined,
+      ENGINE_RUN_LEDGER_RUN_ID: undefined,
+      ENGINE_RUN_LEDGER_DIR: undefined,
+      ENGINE_RUN_LEDGER: undefined,
+      ENGINE_RUN_ATTEMPT_ID: undefined,
       GIT_CONFIG_NOSYSTEM: "1",
       REVIEW_TRACE: fx.trace,
       ...env,
@@ -395,3 +400,72 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   },
   60_000,
 );
+
+// Run Ledger accounting, checked by replaying the log the CLI wrote.
+const RUN_ID = "oss-408-review";
+const ledger = (fx: Fixture) => ({
+  ENGINE_RUN_LEDGER_RUN_ID: RUN_ID,
+  ENGINE_RUN_LEDGER_DIR: join(fx.home, "run-ledger"),
+});
+
+async function reviewEvents(fx: Fixture): Promise<string[]> {
+  const state = await replayLedger(join(fx.home, "run-ledger"));
+  // Every event in the run counts, typed or not, so a stray charge is caught.
+  return [...state.events.keys()].filter((id) => id.startsWith(`${RUN_ID}/`));
+}
+
+test("one review records one usage event, and a reuse records none", async () => {
+  await withFixture(async (fx) => {
+    const env = { ...ledger(fx), AGY_DELAY_MS: "1500" };
+    const results = await Promise.all([run(fx, fx.main, [], env), run(fx, fx.worktree, [], env)]);
+    expect(results.map((r) => r.exit)).toEqual([0, 0]);
+    expect(await calls(fx)).toBe(1);
+    const [event] = await reviewEvents(fx);
+    expect(event).toMatch(/^oss-408-review\/review:[0-9a-f]{64}:[^/]+\/review-usage$/);
+
+    const later = await run(fx, fx.main, [], ledger(fx));
+    expect(reused(later.stdout)).toBe(true);
+    expect(await reviewEvents(fx)).toHaveLength(1);
+
+    const state = await replayLedger(join(fx.home, "run-ledger"));
+    const usage = state.runs.get(RUN_ID)?.usage;
+    expect(usage?.models.map((m) => m.provider)).toEqual(["gemini"]);
+    expect(usage?.wallClockMs).toBeGreaterThan(0);
+  });
+}, 60_000);
+
+test("baseline: the same two requests with --fresh record two usage events", async () => {
+  await withFixture(async (fx) => {
+    const env = { ...ledger(fx), AGY_DELAY_MS: "500" };
+    const results = await Promise.all([
+      run(fx, fx.main, ["--fresh"], env),
+      run(fx, fx.worktree, ["--fresh"], env),
+    ]);
+    expect(results.map((r) => r.exit)).toEqual([0, 0]);
+    expect(await calls(fx)).toBe(2);
+    expect(await reviewEvents(fx)).toHaveLength(2);
+  });
+}, 60_000);
+
+test("a failed review records no usage, and an unusable ledger never blocks a review", async () => {
+  await withFixture(async (fx) => {
+    const failed = await run(fx, fx.main, [], { ...ledger(fx), AGY_FAIL: "1" });
+    expect(failed.exit).toBe(1);
+    expect(await reviewEvents(fx)).toEqual([]);
+
+    const unsafe = await run(fx, fx.main, [], { ...ledger(fx), ENGINE_RUN_LEDGER_RUN_ID: "../x" });
+    expect(unsafe.exit).toBe(0);
+    expect(unsafe.stdout).toStartWith("Provider: gemini\n");
+    expect(unsafe.stderr).toContain("could not be recorded in the Run Ledger");
+  });
+}, 60_000);
+
+test("without a ledger run id, a review writes no ledger", async () => {
+  await withFixture(async (fx) => {
+    const result = await run(fx, fx.main, [], {
+      ENGINE_RUN_LEDGER_DIR: join(fx.home, "run-ledger"),
+    });
+    expect(result.exit).toBe(0);
+    expect(await readdir(join(fx.home, "run-ledger")).catch(() => [])).toEqual([]);
+  });
+}, 60_000);
