@@ -13,6 +13,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PLUGIN_INSTALL_COMMANDS, UPSTREAM_PINNED_SHA } from "./claude-install-settings.ts";
 import { heading, palette, progressOk, success, terminalText, warn } from "./colors.ts";
+import { describeCompactionConsent } from "./compaction-consent.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { LIGHT_SKILLS, PROFILE_MANIFEST } from "./light-profile.ts";
 import { ACTIVE_SKILLS } from "./managed-skills.ts";
@@ -397,6 +398,15 @@ export function printStatus(data: StatusData): void {
       2,
     ),
   );
+
+  console.log("");
+  console.log("Compaction (this project):");
+  console.log(terminalText(data.compaction.projectDir, 2));
+  const compaction = describeCompactionConsent(data.compaction.consent);
+  const compactionMark = compaction.warn
+    ? `${palette.yellow}✗${palette.reset}`
+    : `${palette.green}✓${palette.reset}`;
+  console.log(terminalText(`${compactionMark} ${compaction.line}`, 2));
 
   if (data.autoUpdate) {
     const { enrolled, plistPresent, jobState, lastRun } = data.autoUpdate;

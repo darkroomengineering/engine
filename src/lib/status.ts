@@ -11,6 +11,12 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Settings } from "../schemas/settings.ts";
+import {
+  CONSENT_ENV_KEY,
+  describeCompactionConsent,
+  readConsentLayers,
+  resolveCompactionConsent,
+} from "./compaction-consent.ts";
 import { runGit } from "./git.ts";
 import { readState } from "./hook-runtime.ts";
 import { readJsonOrNull } from "./json-io.ts";
@@ -62,11 +68,15 @@ async function gatherGitDrift(sourceDir: string, claudeDir: string): Promise<Git
  *               real host even when handed a fixture directory (F3).
  * @param packagedVersion  The VERSION constant from setup.ts — passed in so
  *                         this function doesn't need to import it.
+ * @param projectDir  The project whose third-party compaction state to report.
+ * @param shellConsent  CC_TYPESAFE_PROJECT from the shell running setup.
  */
 export async function gatherStatus(
   sourceDir: string,
   paths: InstallPaths,
   packagedVersion: string,
+  projectDir: string = process.cwd(),
+  shellConsent: string | undefined = process.env[CONSENT_ENV_KEY],
 ): Promise<StatusData> {
   const { claudeDir } = paths;
   // --- Sentinel ---
@@ -150,8 +160,17 @@ export async function gatherStatus(
   } | null;
   const mcp: McpData = { servers: Object.keys(claudeJson?.mcpServers ?? {}) };
 
+  // --- Third-party compaction ---
+  const consent = resolveCompactionConsent(
+    await readConsentLayers(claudeDir, projectDir),
+    shellConsent,
+  );
+  const compaction = { projectDir, consent };
+
   // --- Warnings ---
   const warnings: { message: string }[] = [];
+  const compactionLine = describeCompactionConsent(consent);
+  if (compactionLine.warn) warnings.push({ message: compactionLine.line });
   if (missing.length > 0) warnings.push({ message: `${missing.length} skill(s) missing` });
   if (sentinel.version && sentinel.version !== packagedVersion) {
     if (STRICT_VERSION.test(sentinel.version) && STRICT_VERSION.test(packagedVersion)) {
@@ -198,6 +217,7 @@ export async function gatherStatus(
     envVars,
     permissions,
     mcp,
+    compaction,
     autoUpdate,
     warnings,
   };
