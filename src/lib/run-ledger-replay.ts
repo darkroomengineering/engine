@@ -131,12 +131,16 @@ export function patchSha256(patch: RunLedgerPatch): string {
     .digest("hex");
 }
 
+/** One-off ids use `~once`, which no attempt id can spell, so identified
+ *  and one-off events never share an id. */
+const ONE_OFF_SEGMENT = "~once";
+
 /** Stable identity for an event, or a one-off identity when the caller has
- *  none (every such delivery counts, as before identities existed). */
+ *  none (every such delivery counts). */
 export function runEventId(runId: string, identity: RunEventIdentity | undefined): string {
   return identity
     ? `${runId}/${identity.attemptId}/${identity.type}`
-    : `${runId}/once/${crypto.randomUUID()}`;
+    : `${runId}/${ONE_OFF_SEGMENT}/${crypto.randomUUID()}`;
 }
 
 /** Merge two RunUsage records by summing tokens, wallClockMs, costUsd, and
@@ -234,7 +238,7 @@ function checkEvent(event: RunLedgerEvent, line: number): void {
   }
   const prefix = event.identity
     ? `${event.runId}/${event.identity.attemptId}/${event.identity.type}`
-    : `${event.runId}/once/`;
+    : `${event.runId}/${ONE_OFF_SEGMENT}/`;
   const matches = event.identity ? event.eventId === prefix : event.eventId.startsWith(prefix);
   if (!matches) {
     throw new RunLedgerDamagedError(

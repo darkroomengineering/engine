@@ -18,8 +18,10 @@ import {
 } from "../src/lib/run-ledger.ts";
 import {
   patchDigest,
+  patchSha256,
   RunEventConflictError,
   RunLedgerDamagedError,
+  runEventId,
 } from "../src/lib/run-ledger-replay.ts";
 import type {
   RunEventIdentity,
@@ -252,7 +254,12 @@ describe("replay of attempt events", () => {
         ...lines,
         (() => {
           const patch: RunLedgerEventPatch = { ...second.patch, outcome: "failed" };
-          return JSON.stringify({ ...second, patch, digest: patchDigest(patch) });
+          return JSON.stringify({
+            ...second,
+            patch,
+            digest: patchDigest(patch),
+            patchSha256: patchSha256(patch),
+          });
         })(),
       ],
     };
@@ -265,6 +272,18 @@ describe("replay of attempt events", () => {
         name,
       ).rejects.toBeInstanceOf(RunLedgerDamagedError);
     }
+
+    await writeFile(ledgerJsonlPath(dir), `${variants["same event, two payloads"]?.join("\n")}\n`);
+    await expect(listRuns(dir)).rejects.toThrow("recorded twice with different payloads");
+  });
+
+  test("one-off and identified event ids never collide", () => {
+    const oneOff = runEventId(RUN_ID, undefined);
+    const [, , uuid] = oneOff.split("/");
+    if (!uuid) throw new Error("one-off id has no uuid");
+    const lookalike = runEventId(RUN_ID, { attemptId: "once", type: `a${uuid.slice(1)}` });
+    expect(oneOff.startsWith(`${RUN_ID}/~once/`)).toBe(true);
+    expect(lookalike.startsWith(`${RUN_ID}/~once/`)).toBe(false);
   });
 
   test("a crash between the log append and the cache write loses nothing and repeats nothing", async () => {
