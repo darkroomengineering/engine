@@ -53,7 +53,7 @@ Claude Code loads these as path-scoped rules (`rules/design.md`, `rules/writing.
 - Before building a landing page, write a short brief: who it is for, the one claim it must prove, the proof the user actually has, and one visual idea taken from the product. Ask for what is missing. Never invent logos, testimonials, quotes, or stats; mark placeholders instead.
 - Avoid the templated page: a badge pill above a centered gradient-text headline, two buttons, a three-up icon card grid (Zap, Shield, Sparkles), a stats band, a "Most popular" pricing tier, and a logo marquee. Order sections by the argument and cut sections with nothing real behind them.
 - Avoid the stock visual reflexes: purple or neon glow on dark, blurred blobs, accent bars on one side of cards, cards in cards, fade-in-up on every section, and the unmodified component-kit look.
-- Copy names what the product does with real specifics. Skip contrast reveals ("It's not X. It's Y."), self-answered questions, verb-pair headlines on every section, filler like supercharge, seamless, unlock, elevate, and em dashes.
+- Write from verified product details. For existing drafts, follow **Review or edit copy** in `$dr-review`. A review leaves the draft intact.
 
 ## Response shape
 

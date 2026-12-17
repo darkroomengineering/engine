@@ -14,9 +14,9 @@ paths:
 
 # Writing
 
-> Copy that a person would write about this product, not copy any generator would write about any product. Applies to UI copy, landing pages, emails, PRs, and Slack. Ideas adapted from [deslop-skills](https://github.com/kmaida/deslop-skills).
+> Applies to UI copy, landing pages, emails, PRs, and Slack. Ideas adapted from [deslop-skills](https://github.com/kmaida/deslop-skills).
 
-Readers spot generated copy within a sentence, and once they do they stop trusting the product. The cure is specifics: what the product does, for whom, with what proof. Every pattern below is a way of saying nothing while sounding like something.
+For an existing draft, follow [Review or edit copy](../skills/dr-review/SKILL.md#review-or-edit-copy). Use the patterns below as prompts to check meaning. An approved line, a quotation or a distinctive voice may use any of them.
 
 ## Start from facts, not adjectives
 
@@ -27,7 +27,7 @@ Before writing a headline, collect what is actually true: what the product does 
 - Use real numbers, and only real ones. Never invent stats, customers, logos, testimonials, or quotes; that is fabrication, not copywriting.
 - Write in the product's own voice. If the brand has a writing guide, it wins over this file.
 
-## Structures that read as generated
+## Structures that can hide the point
 
 - Contrast reveals: "It's not X. It's Y." / "Not just X, but Y." / "No X. No Y. Just Z." Say what it is.
 - Self-answered questions: "The result? Faster builds." State the result.
