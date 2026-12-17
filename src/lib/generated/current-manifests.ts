@@ -502,6 +502,27 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
       removed: [],
     },
   },
+  {
+    version: 93,
+    full: {
+      added: [
+        "src/lib/processing-scope.ts",
+        "src/lib/route-decision-export.ts",
+        "src/lib/route-decision.ts",
+        "src/lib/route-reasons.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: [
+        "src/lib/processing-scope.ts",
+        "src/lib/route-decision-export.ts",
+        "src/lib/route-decision.ts",
+        "src/lib/route-reasons.ts",
+      ],
+      removed: [],
+    },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -787,5 +808,15 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
       ],
       removed: [],
     },
+  },
+  {
+    version: 77,
+    added: [
+      "src/lib/processing-scope.ts",
+      "src/lib/route-decision-export.ts",
+      "src/lib/route-decision.ts",
+      "src/lib/route-reasons.ts",
+    ],
+    removed: [],
   },
 ];

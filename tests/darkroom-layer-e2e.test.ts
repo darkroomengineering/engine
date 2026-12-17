@@ -22,6 +22,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { claudeManagedManifestPaths } from "../src/lib/claude-managed-file-manifests.ts";
 import { runtimePathsForVersion } from "../src/lib/codex-runtime-manifests.ts";
 import {
   CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION,
@@ -428,13 +429,19 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
       const claudeSentinel = await readJson<
         Record<string, unknown> & { managed_files: Record<string, string> }
       >(claudeSentinelPath);
-      const claudeSplitAdded = [
-        "darkroom/AGENTS.md",
-        "darkroom/CLAUDE.md",
-        "src/lib/darkroom-layer.ts",
-        "src/lib/git-commands.ts",
-      ];
-      for (const rel of claudeSplitAdded) {
+      const v91ClaudePaths = new Set([
+        ...claudeManagedManifestPaths(
+          CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION,
+          "full",
+          "pre-split-fixture",
+          true,
+        ),
+        ".cc-settings-hooks-fingerprint",
+        ".cc-settings-src-manifest",
+        ".cc-settings-baseline.json",
+      ]);
+      for (const rel of Object.keys(claudeSentinel.managed_files)) {
+        if (v91ClaudePaths.has(rel)) continue;
         delete claudeSentinel.managed_files[rel];
         await rm(join(claudeDir, rel), { force: true });
       }
@@ -447,21 +454,18 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
       const codexSentinel = await readJson<
         Record<string, unknown> & { managed_source_hashes: Record<string, string> }
       >(codexSentinelPath);
-      const codexSplitAdded = [
-        "darkroom/AGENTS.md",
-        "src/lib/darkroom-layer.ts",
-        "src/lib/git-commands.ts",
-      ];
-      for (const rel of codexSplitAdded) {
-        delete codexSentinel.managed_source_hashes[rel];
-        await rm(join(codexSource, rel), { force: true });
-      }
-      await rm(join(codexSource, "darkroom"), { recursive: true, force: true });
       const v75RuntimePaths = runtimePathsForVersion(
         CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION,
         "pre-split-fixture",
         true,
       );
+      const v75RuntimeSet = new Set(v75RuntimePaths);
+      for (const rel of Object.keys(codexSentinel.managed_source_hashes)) {
+        if (!v75RuntimeSet.has(rel)) {
+          await rm(join(codexSource, rel), { force: true });
+        }
+      }
+      await rm(join(codexSource, "darkroom"), { recursive: true, force: true });
       codexSentinel.managed_source_hashes = Object.fromEntries(
         v75RuntimePaths
           .filter((rel) => rel in codexSentinel.managed_source_hashes)
