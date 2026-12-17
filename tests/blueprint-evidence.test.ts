@@ -368,75 +368,77 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
     }
   });
 
-  test("3. rejects changed HEAD and refuses treating a successful shell exit as evidence for another revision", async () => {
-    const repo = await makeRepo("oss-406-head-");
-    try {
-      const commitA = await resolveGitHead(repo);
-      if (!commitA) throw new Error("expected commitA");
+  async function prepareRevisionCheck(repo: string) {
+    const commitA = await resolveGitHead(repo);
+    if (!commitA) throw new Error("expected commitA");
 
-      await mkdir(join(repo, "artifacts"), { recursive: true });
-      await writeFile(join(repo, "artifacts", "test-report.json"), '{"commit":"A"}\n');
-      const artifactRef = await createEvidenceArtifactRef(
-        repo,
-        "artifacts/test-report.json",
-        "report",
-      );
+    await mkdir(join(repo, "artifacts"), { recursive: true });
+    await writeFile(join(repo, "artifacts", "test-report.json"), '{"commit":"A"}\n');
+    const artifactRef = await createEvidenceArtifactRef(
+      repo,
+      "artifacts/test-report.json",
+      "report",
+    );
 
-      // Advance HEAD to commit B.
-      await writeFile(join(repo, "README.md"), "# commit B\n");
-      await git(repo, ["add", "README.md"]);
-      await git(repo, ["commit", "-m", "commit B"]);
-      const commitB = await resolveGitHead(repo);
-      if (!commitB) throw new Error("expected commitB");
-      expect(commitB).not.toBe(commitA);
+    // Advance HEAD to commit B.
+    await writeFile(join(repo, "README.md"), "# commit B\n");
+    await git(repo, ["add", "README.md"]);
+    await git(repo, ["commit", "-m", "commit B"]);
+    const commitB = await resolveGitHead(repo);
+    if (!commitB) throw new Error("expected commitB");
+    expect(commitB).not.toBe(commitA);
 
-      const bp = makeEvidenceBlueprint({ checkCommand: "true" });
-      const hash = computeBlueprintHash(bp);
-      let state = createBlueprintRun(bp, { runId: "run-head-1", now: "2026-12-16T12:00:00Z" });
+    const bp = makeEvidenceBlueprint({ checkCommand: "true" });
+    const hash = computeBlueprintHash(bp);
+    const state = createBlueprintRun(bp, { runId: "run-head-1", now: "2026-12-16T12:00:00Z" });
 
-      // Complete implement with commitB receipt so verify stage is ready.
-      const startImpl = transitionBlueprintRun(bp, state, {
-        type: "start_stage",
+    // Complete implement with commitB receipt so verify stage is ready.
+    const startImpl = transitionBlueprintRun(bp, state, {
+      type: "start_stage",
+      stageId: "implement",
+    });
+    if (!startImpl.ok) throw new Error(startImpl.message);
+    const implReceiptB = createStageEvidenceReceipt({
+      runId: state.runId,
+      stageId: "implement",
+      attempt: 1,
+      revision: commitB,
+      gate: "test",
+      verdict: "pass",
+      recordedAt: "2026-12-16T12:00:05Z",
+      artifacts: [artifactRef],
+    });
+    const implVerified = await verifyStageEvidence({
+      blueprint: bp,
+      blueprintHash: hash,
+      runId: state.runId,
+      stage: firstStage(bp),
+      attempt: 1,
+      projectRoot: repo,
+      expectedRevision: commitB,
+      receipts: [implReceiptB],
+      now: "2026-12-16T12:00:10Z",
+    });
+    expect(implVerified.ok).toBe(true);
+    const doneImpl = transitionBlueprintRun(
+      bp,
+      startImpl.state,
+      {
+        type: "complete_stage",
         stageId: "implement",
-      });
-      if (!startImpl.ok) throw new Error(startImpl.message);
-      const implReceiptB = createStageEvidenceReceipt({
-        runId: state.runId,
-        stageId: "implement",
-        attempt: 1,
         revision: commitB,
-        gate: "test",
-        verdict: "pass",
-        recordedAt: "2026-12-16T12:00:05Z",
-        artifacts: [artifactRef],
-      });
-      const implVerified = await verifyStageEvidence({
-        blueprint: bp,
-        blueprintHash: hash,
-        runId: state.runId,
-        stage: firstStage(bp),
-        attempt: 1,
-        projectRoot: repo,
-        expectedRevision: commitB,
-        receipts: [implReceiptB],
-        now: "2026-12-16T12:00:10Z",
-      });
-      expect(implVerified.ok).toBe(true);
-      const doneImpl = transitionBlueprintRun(
-        bp,
-        startImpl.state,
-        {
-          type: "complete_stage",
-          stageId: "implement",
-          revision: commitB,
-          evidenceManifest: implVerified.manifest,
-        },
-        "2026-12-16T12:00:11Z",
-      );
-      if (!doneImpl.ok) throw new Error(doneImpl.message);
-      state = doneImpl.state;
+        evidenceManifest: implVerified.manifest,
+      },
+      "2026-12-16T12:00:11Z",
+    );
+    if (!doneImpl.ok) throw new Error(doneImpl.message);
+    return { bp, state: doneImpl.state, commitA, commitB, artifactRef };
+  }
 
-      // (a) Verify stage has check command "true" (exits 0), but only commitA receipt exists.
+  test("3a. a successful shell check cannot validate evidence from an older revision", async () => {
+    const repo = await makeRepo("oss-406-receipt-");
+    try {
+      const { bp, state, commitA, commitB, artifactRef } = await prepareRevisionCheck(repo);
       const statePathA = join(repo, ".engine", "runs", "head-a.json");
       await saveRunState(statePathA, state);
       const staleVerifyReceiptA = createStageEvidenceReceipt({
@@ -491,8 +493,15 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       if (!staleCheckAttempt.ok) {
         expect(staleCheckAttempt.code).toBe("REVISION_MISMATCH");
       }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
 
-      // (c) HEAD moves while checks are running -> exit 0 cannot complete the stage.
+  test("3b. a successful shell check cannot complete a stage if HEAD moves during the check", async () => {
+    const repo = await makeRepo("oss-406-head-");
+    try {
+      const { bp, state, commitA, commitB } = await prepareRevisionCheck(repo);
       const statePathMoved = join(repo, ".engine", "runs", "head-moved.json");
       await saveRunState(statePathMoved, state);
       let headCalls = 0;
@@ -502,6 +511,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
       });
       expect(movedHead.kind).toBe("evidence_failed");
       if (movedHead.kind === "evidence_failed") {
+        expect(movedHead.checkResults[0]?.exitCode).toBe(0);
         expect(movedHead.code).toBe("REVISION_MISMATCH");
         expect(movedHead.unmetRequirements[0]?.code).toBe("revision_mismatch");
         expect(movedHead.state.stages.verify?.status).not.toBe("completed");
