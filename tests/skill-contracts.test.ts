@@ -61,6 +61,30 @@ describe("land commit and PR contract", () => {
   });
 });
 
+describe("release handoff contract", () => {
+  const land = read("skills/land/SKILL.md");
+  const orchestrate = read("skills/orchestrate/SKILL.md");
+
+  test("shipping requires proof for every requested target", () => {
+    const release = section(land, "### Verify delivery");
+    expect(release).toContain("merge commit");
+    expect(release).toContain("git merge-base --is-ancestor");
+    expect(release).toContain("each target");
+    expect(release).toContain("update feed");
+    expect(release).toContain("reopen");
+    expect(release).toContain("human merge");
+  });
+
+  test("the lead reconciles work before dispatch and protects live sessions", () => {
+    const planning = section(orchestrate, "## Phase 1");
+    expect(planning).toContain("existing PR");
+    expect(planning).toContain("one owner");
+    expect(planning).toContain("unsent input");
+    expect(section(orchestrate, "### Completion Promise")).toContain("Verify delivery");
+    expect(land).not.toContain("Leave only main");
+  });
+});
+
 describe("handoff resume contract", () => {
   const untrusted = section(read("skills/handoff/SKILL.md"), "### Untrusted source");
 

@@ -1,6 +1,6 @@
 ---
 name: land
-description: Push, open a PR, and watch CI; merge mode merges and cleans branches. Triggers "land it", "ship it", "create PR", "babysit CI", "fix CI and merge".
+description: Push and watch a PR, merge it when authorized, and verify requested releases. Triggers "land it", "ship it", "create PR", "babysit CI", "fix CI and merge".
 context: fork
 ---
 
@@ -15,6 +15,8 @@ explicitly. Use `git diff --name-only`, direct import searches, and test-name
 searches to choose affected tests.
 
 Execute the shipping checklist in order.
+
+Determine the requested endpoint first. A PR-only request stops after PR checks. For a merge or release, inspect the repository's release workflow before pushing. Identify automatic publication, affected targets, version rules and approval holds. If a merge publishes, it requires authorization for that release. Preserve human-only gates and use the existing release channel.
 
 ## Claude current state
 - Branch: !`git branch --show-current 2>/dev/null || echo "unknown"`
@@ -212,19 +214,23 @@ Guardrails:
 - If the failure is unrelated to the PR and already fixed on main, merge main into the branch instead of bloating the PR.
 - Never take a watcher pipeline's exit code as the verdict — in `gh run watch ID; gh run view ID ...` the shell reports the *last* command's exit, not the run's outcome. Read the conclusion explicitly: `gh run view ID --json conclusion --jq .conclusion` (or `gh pr checks`).
 
-### Land Mode (existing PR → merged → clean)
+### Land Mode
 
 Invoked as `/land merge` or when the ask is "review/fix CI then merge then clean up" on a PR that already exists. Skip Steps 0–8; run:
 
 1. Capture the head you're validating: `gh pr view --json headRefOid,reviewDecision,mergeable`. Everything below is checked against THIS `headRefOid`.
 2. Run Step 9 (required set, one blocking watch, verdict). If red, run its CI-fix loop until green. A CI fix that pushes a new commit moves the head: re-capture `headRefOid` and re-check against it.
-3. Confirm review state from step 1: if `reviewDecision` is CHANGES_REQUESTED or `mergeable` is CONFLICTING, stop and report — do not merge through either. Apply the Step 6 review policy to the captured head and current PR base. Reuse findings on the identical patch and refresh coverage after a material CI fix. For a fresh bridge review, use a checkout verified to match the captured head and review against the current PR base ref. Stop before merge if a confirmed blocker remains.
-4. **Re-validate immediately before merging** — `gh pr view --json headRefOid,reviewDecision,mergeable`. All three can drift while the CI loop ran (a new push moves `headRefOid`; a late review flips `reviewDecision` to CHANGES_REQUESTED; a base-branch change flips `mergeable`) — the head moving is not the only race. If `headRefOid` differs from the SHA you validated, STOP and re-run checks against the new head; if `reviewDecision`/`mergeable` regressed, STOP and report. Don't merge stale-green. (A post-*merge* SHA check can't catch a moved head: a squash commit does not contain the PR head as an ancestor, so the guard has to run *before* merge. See the `gh-merge-race` learning.)
-5. Merge with the repo's preferred strategy (`gh pr merge --squash --delete-branch --match-head-commit SHA` unless repo convention says otherwise; `--match-head-commit` makes GitHub refuse the merge if the head moved after your check). If the repo disallows auto-merge, never wait on `--auto`; merge directly once Step 9 is green. Branch protection / a merge queue, if enabled, is the atomic final gate.
-6. Cleanup: `git checkout main && git pull`, delete the local branch, prune remotes (`git remote prune origin`). Leave only main unless other branches have open PRs.
-7. Report: PR link, merge commit, branches deleted.
+3. Apply Step 6 to the captured head and current base. Verify review findings against the diff. Resolve confirmed blockers. Consult required review rules from the trusted base, including changes to tests, workflow files and the rules themselves.
+4. Immediately before merge, reread the head, review decision, mergeability and current base branch tip. If the head moved, verify the new revision. If the base moved, check the combined tree and revalidate affected behavior, version and release notes. Stop on conflicts, changes requested or missing required checks.
+5. Respect the repository's merge rules. Use `gh pr merge --match-head-commit SHA` with the allowed strategy. For a merge queue, wait for the actual merge. External-org repos remain outside merge mode.
+6. Confirm the merged state and merge commit. For requested releases or automatic publication, continue through Verify delivery.
+7. Clean up only this task's worktrees and branches after verifying preservation. Leave dirty checkouts, shared branches, active sessions and drafts alone. Report the PR, merge commit and any cleanup still needed.
 
-Per `CLAUDE-FULL.md` "Autonomy": steps 5–7 are pre-approved once CI is green, the head is confirmed unchanged, and review is clean — report, don't ask. External-org repos: merge mode is forbidden entirely.
+### Verify delivery
+
+1. Check each target separately. Match the release run to the merge commit and read its conclusion and publish steps. On GitHub, use `gh pr view NUMBER --json state,mergeCommit`, `gh run list --commit SHA` and `gh run view ID --json conclusion,headSha,jobs`. A skipped publisher, dry run, canceled job or previous green run cannot prove delivery.
+2. Verify the distributed version against the update feed, registry, installed package or deployment receipt. Match the artifact to the build and source revision. If a newer build supersedes this one, verify `git merge-base --is-ancestor MERGE_SHA PUBLISHED_SHA` in the source repo and check that the change is still present. A mutable tag alone is insufficient.
+3. Record the target, version, revision, evidence link and outstanding acceptance checks on the existing task. If a merge closes it early, reopen it when authorized. Preserve any human merge, signing or deployment hold. For missing evidence, name the owner and next check. Reconcile uncertain publication before retrying to avoid duplicate releases.
 
 ## Output
 Return:
@@ -234,4 +240,5 @@ Return:
 - **Review status**: Approved/Needs Changes, plus the independent provider and reviewed scope or why that pass was unavailable
 - **Commits created**: Count and summary of each
 - **PR link**: URL if created
+- **Delivery** — state what merged and what reached each requested target, with evidence or the remaining blocker.
 - **Linked issue** (if applicable): ID and link, marked created or existing; or skipped, with the reason
