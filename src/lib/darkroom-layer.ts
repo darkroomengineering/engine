@@ -9,8 +9,8 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 /** Highest manifest versions shipped before the Core/Darkroom split. */
-export const CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION = 90;
-export const CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION = 74;
+export const CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION = 91;
+export const CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION = 75;
 
 export const DARKROOM_INSTRUCTION_FILES = ["darkroom/AGENTS.md", "darkroom/CLAUDE.md"] as const;
 

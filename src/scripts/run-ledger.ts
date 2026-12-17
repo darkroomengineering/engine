@@ -14,6 +14,7 @@
 
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
+import { attemptPatch, attemptSummary } from "../lib/run-attempts.ts";
 import {
   appendRun,
   createRunId,
@@ -48,6 +49,8 @@ const USAGE = `Usage: run-ledger <command> [options]
 Commands:
   record   Create or replace a run entry
   append   Append updates (steps, proof receipts, artifacts, usage, outcome) to a run
+  attempt  Save one measured attempt (--run-id <id> --attempt-id <id> --input <file|->)
+  attempts Export the bounded attempt summary for Programa (--run-id <id>, JSON)
   get      Show one run by runId
   list     List runs with optional filters
   summary  Roll up outcomes, triggers, proof receipts, artifacts, and usage
@@ -446,6 +449,39 @@ async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case "attempt": {
+      const { values } = parseArgs({
+        args: rest,
+        options: {
+          dir: { type: "string" },
+          json: { type: "boolean" },
+          "run-id": { type: "string" },
+          "attempt-id": { type: "string" },
+          input: { type: "string" },
+        },
+      });
+      const runId = values["run-id"];
+      if (!runId || !values.input) throw new Error("attempt requires --run-id and --input");
+      const identity = eventIdentityFrom({
+        "event-type": "usage",
+        "attempt-id": values["attempt-id"],
+      });
+      let patch: RunLedgerPatchInput;
+      try {
+        patch = attemptPatch(await readInputPayload(values.input));
+      } catch (error) {
+        if (error instanceof Error && "code" in error)
+          throw new Error("Cannot read attempt input. Check the file and its permissions.");
+        throw new Error(
+          "Invalid attempt data. Check the receipt fields, counts, stop reason and evidence.",
+        );
+      }
+      const entry = await appendRun(runId, patch, values.dir, identity);
+      console.log(values.json ? JSON.stringify(attemptSummary(entry)) : "Attempt recorded.");
+      return 0;
+    }
+
+    case "attempts":
     case "get": {
       const { values, positionals } = parseArgs({
         args: rest,
@@ -465,6 +501,10 @@ async function runCli(argv: string[]): Promise<number> {
       if (!entry) {
         console.error(`Run not found: ${runId}`);
         return 1;
+      }
+      if (command === "attempts") {
+        console.log(JSON.stringify(attemptSummary(entry)));
+        return 0;
       }
       console.log(values.json ? JSON.stringify(entry, null, 2) : formatRunDetail(entry));
       return 0;

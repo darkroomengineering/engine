@@ -100,6 +100,21 @@ The closest review tools answer different questions:
 | What is visibly risky in an unfamiliar repository? | `triage` |
 | What is wrong across an entire repository or journey? | `audit` |
 
+### Check a draft
+
+Give [dr-review](../skills/dr-review/SKILL.md#review-or-edit-copy) the draft and its source notes. “Review this copy” returns feedback without edits. “Edit this copy” returns a replacement and a reason. To change a file, name it and ask the calling session to apply the edit. Neither request publishes anything.
+
+For an offline check, use the same four synthetic drafts in both modes. Compare local output with the [review rubric](../evals/dr-review-copy-review/graders/criteria.md) and [edit rubric](../evals/dr-review-copy-edit/graders/criteria.md). No provider, installation or network access is needed to read or score the examples by hand.
+
+| Example in the [review](../evals/dr-review-copy-review/prompt.md) and [edit](../evals/dr-review-copy-edit/prompt.md) prompts | What to check |
+|---|---|
+| 1. Website | Keep approved wording, regional Spanish and the control label. |
+| 2. Retainer update | Keep the observed count. Ask for evidence before claiming a speed improvement. |
+| 3. Permission dialog | Preserve the scope, duration and exact button label. |
+| 4. Meeting recap or reply | Keep the quotation, tentative date and approval condition. Leave an unassigned task open. |
+
+Compare the source before and after review. Any change fails the review. For edits, check the changed lines against the notes and confirm the rest stayed intact. To run both cases with a model in an authorized Engine checkout, use `claude plugin eval . --case 'dr-review-copy-*' --runs 1 -j 1 --ablation none --trust-plugin --no-scaffold --no-publish`. This uses the signed-in account.
+
 For browser defects, [`fix`](../skills/fix/SKILL.md) links captures to the
 reproduction steps and uses video for timing or motion. [`triage`](../skills/triage/SKILL.md)
 can explore primary journeys on an already running target and reports the

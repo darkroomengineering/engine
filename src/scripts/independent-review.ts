@@ -24,11 +24,22 @@ import {
 } from "../lib/process-tree.ts";
 import { PRIVATE_KEY_HEADER, redactReviewText } from "../lib/redact.ts";
 import {
+  appendEvent,
+  deriveFindings,
+  findingId,
+  programaExport,
+  projectId,
+  readLedger,
+} from "../lib/review-findings.ts";
+import {
   FAMILIES,
   type Family,
   formatReport,
+  policyDigest,
   REUSE_TTL_MS,
   type ReviewResult,
+  repositoryState,
+  reuseApproved,
   reviewOnce,
 } from "../lib/review-reuse.ts";
 
@@ -38,6 +49,8 @@ interface AuditPin {
 }
 type Request =
   | { kind: "ask"; question: string }
+  | { kind: "findings"; scope: ReviewScope; detail?: string }
+  | { kind: "record"; scope: ReviewScope; detail?: never }
   | { kind: "review"; scope: ReviewScope; fresh: boolean };
 type Result = { output: string; model?: string } | { error: string };
 type ModelChoice = { model: string } | { error: string };
@@ -49,9 +62,10 @@ interface Parsed {
 }
 
 const USAGE =
-  "Usage: independent-review.ts <ask|review> --author <claude|codex|gemini> " +
+  "Usage: independent-review.ts <ask|review|findings|record> --author <claude|codex|gemini> " +
   "[--exclude <family>]... [--provider <family>] " +
   "(ask: -- <question>; review: [--staged | --base <ref> | --commit <sha>] [--fresh])\n" +
+  "findings [--detail <id>] prints local history. record takes one event on stdin. Both use review scope flags.\n" +
   "Stage new files to include them in the Git diff. In a repository opted in with " +
   "`git config darkroom.reviewReuse public`, an identical review from the last " +
   `${REUSE_TTL_MS / 60_000} minutes is reused; --fresh runs a new one.`;
@@ -78,7 +92,8 @@ function isFamily(value: string | undefined): value is Family {
 
 function parseArgs(args: string[]): Parsed {
   const [kind, ...flags] = args;
-  if (kind !== "ask" && kind !== "review") throw new Error("Choose ask or review.");
+  if (kind !== "ask" && kind !== "review" && kind !== "findings" && kind !== "record")
+    throw new Error("Choose ask, review, findings or record.");
 
   let author: Family | undefined;
   let provider: Family | undefined;
@@ -102,7 +117,9 @@ function parseArgs(args: string[]): Parsed {
     throw new Error("The selected provider is an author or was excluded.");
   }
 
-  const providers = provider ? [provider] : ROUTES[kind][author].filter((p) => !excluded.has(p));
+  const providers = provider
+    ? [provider]
+    : ROUTES[kind === "ask" ? "ask" : "review"][author].filter((p) => !excluded.has(p));
   const route = { author, excluded: [...excluded].sort(), providers };
   const rest = flags.slice(index);
   if (kind === "ask") {
@@ -110,12 +127,25 @@ function parseArgs(args: string[]): Parsed {
     if (rest[0] !== "--" || !question) throw new Error("Pass the question after --.");
     return { request: { kind, question }, ...route };
   }
+  let detail: string | undefined;
+  const indexOfDetail = rest.indexOf("--detail");
+  if (kind === "findings" && indexOfDetail >= 0) {
+    if (rest.lastIndexOf("--detail") !== indexOfDetail) throw new Error("Choose one finding.");
+    detail = rest[indexOfDetail + 1];
+    if (!detail || !/^[0-9a-f]{64}$/.test(detail)) throw new Error("Use the full finding ID.");
+    rest.splice(indexOfDetail, 2);
+  }
   const scopeArgs = rest.filter((arg) => arg !== "--fresh");
   if (rest.length - scopeArgs.length > 1) throw new Error("--fresh can only be set once.");
   const review = parseReviewArgs(scopeArgs);
   if (!review.ok) throw new Error(review.error);
   if (review.force || review.model) throw new Error("Choose a provider with --provider.");
   const fresh = scopeArgs.length !== rest.length;
+  if (kind === "findings" || kind === "record") {
+    if (fresh || provider) throw new Error("Local history takes no provider or refresh flag.");
+    if (kind === "record") return { request: { kind, scope: review.scope }, ...route };
+    return { request: { kind, scope: review.scope, detail }, ...route };
+  }
   return { request: { kind, scope: review.scope, fresh }, ...route };
 }
 
@@ -300,7 +330,7 @@ async function runGemini(
 }
 
 /** The model a provider would run, from the pin or its environment override. */
-function providerModel(provider: Family, kind: Request["kind"], pinned?: string): ModelChoice {
+function providerModel(provider: Family, kind: "ask" | "review", pinned?: string): ModelChoice {
   if (provider === "gemini") {
     const model = pinned ?? (process.env.AGY_REVIEW_MODEL?.trim() || AGY_MODEL);
     return /^gemini-[0-9][a-z0-9.-]*$/.test(model)
@@ -333,7 +363,7 @@ async function providerEligible(provider: Family): Promise<boolean> {
 
 async function consult(
   provider: Family,
-  kind: Request["kind"],
+  kind: "ask" | "review",
   prompt: string,
   cwd: string,
   pin?: AuditPin,
@@ -395,7 +425,7 @@ export async function consultPinned(
 /** Try each eligible provider in order and return the first non-empty answer. */
 async function runProviders(
   providers: Family[],
-  kind: Request["kind"],
+  kind: "ask" | "review",
   prompt: string,
 ): Promise<ReviewResult | null> {
   const cwd = await mkdtemp(join(tmpdir(), "darkroom-independent-"));
@@ -424,6 +454,145 @@ async function runProviders(
   return null;
 }
 
+async function localFindings(
+  parsed: Parsed,
+  action: "findings" | "record",
+  scope: ReviewScope,
+  detail?: string,
+) {
+  if (!(await reuseApproved()))
+    throw new Error("Local history requires repository review reuse opt-in.");
+  let input: unknown;
+  if (action === "record") {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const bytes of Bun.stdin.stream()) {
+      size += bytes.byteLength;
+      if (size > 65536) throw new Error("Review event exceeds 64 KiB.");
+      chunks.push(bytes);
+    }
+    try {
+      input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      throw new Error("Expected one JSON review event.");
+    }
+    if (!isPlainObject(input)) throw new Error("Expected a review object.");
+  }
+  const project = await projectId(process.cwd());
+  const state = await repositoryState(scope);
+  const revision =
+    scope.kind === "commit"
+      ? await runGit(["rev-parse", "--verify", "--end-of-options", `${scope.sha}^{commit}`], {
+          throwOnFailure: true,
+        })
+      : state.head;
+  const snapshot = await reviewSnapshot(
+    scope.kind === "commit" ? { kind: "commit", sha: revision } : scope,
+  );
+  const policy = await policyDigest([
+    import.meta.path,
+    join(import.meta.dir, "../lib/review-findings.ts"),
+  ]);
+  const { author, excluded } = parsed;
+  const ctx = { project, revision, diffDigest: snapshot.digest, policy, author, excluded };
+  if (!(await reuseApproved())) throw new Error("Review reuse withdrawn.");
+  if (isPlainObject(input)) {
+    if (!snapshot.text) throw new Error("Select a nonempty diff to record a finding.");
+    const { anchor, ...fields } = input;
+    const event = {
+      ...fields,
+      v: 1,
+      at: new Date().toISOString(),
+      project,
+      revision,
+      diffDigest: ctx.diffDigest,
+      policy,
+    };
+    if (fields.kind === "observed") {
+      const { rule, path } = fields;
+      if (
+        typeof anchor !== "string" ||
+        !anchor.trim() ||
+        typeof rule !== "string" ||
+        typeof path !== "string"
+      )
+        throw new Error("Observations require an anchor, rule and path.");
+      const id = findingId({ project, rule, path, anchor });
+      // HEAD names the parent of staged edits, not their contents.
+      const sourceRevision =
+        scope.kind === "commit" || scope.kind === "base" ? revision : undefined;
+      if (scope.kind === "base" && (await repositoryState(scope)).head !== revision)
+        throw new Error("The reviewed commit changed during capture.");
+      await appendEvent({ ...event, author, excluded, findingId: id, sourceRevision });
+      console.log(JSON.stringify({ findingId: id }));
+    } else {
+      const clearing =
+        fields.kind === "fix-verified" ||
+        fields.verdict === "refuted" ||
+        fields.verdict === "superseded";
+      const reviewer = isPlainObject(fields.actor) ? fields.actor.family : undefined;
+      if (clearing && !parsed.providers.some((family) => family === reviewer))
+        throw new Error("The reviewer is not independent for this revision.");
+      await appendEvent(event);
+    }
+    return 0;
+  }
+  const ledger = await readLedger(project);
+  if (detail) {
+    const finding = deriveFindings(ledger.events, ctx).find((f) => f.id === detail);
+    if (ledger.integrity !== "ok" || !finding || !(await reuseApproved()))
+      throw new Error("Review detail unavailable.");
+    const events = ledger.events.filter((e) => e.findingId === detail);
+    const history = events.slice(-50).map((e) => {
+      const common = {
+        kind: e.kind,
+        revision: e.revision,
+        diffDigest: e.diffDigest,
+        at: e.at,
+        family: e.actor.family,
+        refs: e.evidence
+          .slice(0, 8)
+          .map((item) => item.ref)
+          .filter((ref) => ref.length <= 256 && !/[\p{Cc}\p{Cf}]/u.test(ref)),
+      };
+      if (e.kind === "verdict")
+        return {
+          ...common,
+          verdict: e.verdict,
+          reason: e.reason.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 512),
+          supersededBy: e.supersededBy,
+        };
+      if (e.kind !== "observed") return common;
+      if (
+        e.path.length > 512 ||
+        /[\\:\p{Cc}\p{Cf}]/u.test(e.path) ||
+        e.path
+          .split("/")
+          .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
+      )
+        throw new Error("Review location unavailable.");
+      return { ...common, path: e.path, line: e.line, sourceRevision: e.sourceRevision };
+    });
+    console.log(
+      JSON.stringify({
+        version: 1,
+        project,
+        revision,
+        diffDigest: ctx.diffDigest,
+        id: detail,
+        status: finding.status,
+        blocking: finding.blocking,
+        history,
+        truncated: events.length - history.length,
+      }),
+    );
+    return 0;
+  }
+  const result = programaExport(ledger, ctx, new Date());
+  console.log(JSON.stringify(result));
+  return result.pass ? 0 : 1;
+}
+
 async function main(): Promise<number> {
   if (process.env.CC_SETTINGS_INDEPENDENT_REVIEW) {
     console.error("Independent review cannot call another model bridge.");
@@ -437,6 +606,9 @@ async function main(): Promise<number> {
     return 2;
   }
 
+  if (parsed.request.kind === "findings" || parsed.request.kind === "record") {
+    return localFindings(parsed, parsed.request.kind, parsed.request.scope, parsed.request.detail);
+  }
   if (parsed.providers.length === 0) {
     console.error("All eligible model families were excluded.");
     return 1;
@@ -479,7 +651,7 @@ async function main(): Promise<number> {
     result = outcome.result;
     if (result) console.log(formatReport(result, outcome.reused));
   } else {
-    result = await runProviders(parsed.providers, request.kind, prompt);
+    result = await runProviders(parsed.providers, "ask", prompt);
     if (result) console.log(formatReport(result));
   }
   if (result) return 0;
