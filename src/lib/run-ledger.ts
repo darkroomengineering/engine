@@ -47,6 +47,7 @@ import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { claudePath, isoNow } from "./platform.ts";
 import type { GateResult, ProbeName } from "./proof-of-work.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
+import { parseAttemptReceipt, RECEIPT_PREFIX } from "./run-attempts.ts";
 import {
   applyRunPatch,
   cacheMayLead,
@@ -218,6 +219,9 @@ export function sanitizeRunLedgerEntry(input: RunLedgerEntryInput): RunLedgerEnt
     ...(parsed.sessionId !== undefined ? { sessionId: redactOptional(parsed.sessionId) } : {}),
     ...(parsed.metadata !== undefined ? { metadata: redactLedgerMetadata(parsed.metadata) } : {}),
   };
+  for (const [key, value] of Object.entries(redacted.metadata ?? {})) {
+    if (key.startsWith(RECEIPT_PREFIX)) parseAttemptReceipt(key, value);
+  }
   return RunLedgerEntrySchema.parse(redacted);
 }
 
@@ -447,6 +451,22 @@ export async function appendRun(
       if (seen !== undefined && base !== null) {
         next = base;
       } else {
+        let hasReceipt = false;
+        for (const [key, value] of Object.entries(patch.metadata ?? {})) {
+          if (!key.startsWith(RECEIPT_PREFIX)) continue;
+          if (eventIdentity?.type !== "usage") throw new Error("An attempt requires a usage event");
+          if (Object.hasOwn(base?.metadata ?? {}, key))
+            throw new Error("Attempt order already recorded");
+          if (hasReceipt) throw new Error("Only one attempt per usage event");
+          hasReceipt = true;
+          const { usage } = parseAttemptReceipt(key, value);
+          if (
+            patch.usage?.inputTokens !== (usage.inputTokens ?? 0) ||
+            patch.usage.outputTokens !== (usage.outputTokens ?? 0) ||
+            patch.usage.cachedTokens !== (usage.cacheReadTokens ?? 0)
+          )
+            throw new Error("Usage does not match attempt receipt");
+        }
         next = applyRunPatch(base, runId, stamped);
         const event: RunLedgerEvent = {
           record: "event",
