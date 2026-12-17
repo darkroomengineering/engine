@@ -171,13 +171,37 @@ test("a failed review is not stored, and a request waiting on it runs its own", 
   });
 }, 60_000);
 
+// Raises SIGINT inside the review process once the test creates the trigger
+// file. Bun raises the same event for Ctrl+C on Windows (its console control
+// handler), where no other process can send a catchable signal: `kill` there
+// is TerminateProcess. Every OS then checks the same graceful path.
+const INTERRUPT_PRELOAD = `import { existsSync } from "node:fs";
+const trigger = process.env.REVIEW_INTERRUPT_FILE;
+const timer = setInterval(() => {
+  if (!existsSync(trigger)) return;
+  clearInterval(timer);
+  process.emit("SIGINT", "SIGINT");
+}, 10);
+timer.unref();
+`;
+
 test("an interrupted review releases its claim and stores nothing", async () => {
   await withFixture(async (fx) => {
-    const leader = start(fx, fx.main, [], { AGY_DELAY_MS: "10000" });
+    const preload = join(fx.home, "interrupt.js");
+    const trigger = join(fx.home, "interrupt-now");
+    await writeFile(preload, INTERRUPT_PRELOAD);
+    const leader = start(
+      fx,
+      fx.main,
+      [],
+      { AGY_DELAY_MS: "10000", REVIEW_INTERRUPT_FILE: trigger },
+      ["--preload", preload],
+    );
     await until(async () => (await calls(fx)) === 1);
-    leader.proc.kill("SIGTERM");
+    expect(await storeFiles(fx, ".claim")).toHaveLength(1);
+    await writeFile(trigger, "");
     const stopped = await leader.done;
-    if (process.platform !== "win32") expect(stopped.exit).toBe(143);
+    expect(stopped.exit).toBe(130);
     expect(await storeFiles(fx, ".claim")).toEqual([]);
     expect(await storeFiles(fx, ".json")).toEqual([]);
 
@@ -185,6 +209,34 @@ test("an interrupted review releases its claim and stores nothing", async () => 
     expect(next.exit).toBe(0);
     expect(reused(next.stdout)).toBe(false);
     expect(await calls(fx)).toBe(2);
+  });
+}, 60_000);
+
+test("SIGTERM releases the claim where it is a signal, and a terminated claim is taken over", async () => {
+  await withFixture(async (fx) => {
+    const leader = start(fx, fx.main, [], { AGY_DELAY_MS: "10000" });
+    await until(async () => (await calls(fx)) === 1);
+    leader.proc.kill("SIGTERM");
+    const stopped = await leader.done;
+    const claims = await storeFiles(fx, ".claim");
+    if (process.platform === "win32") {
+      // Windows has no SIGTERM: Bun ends the process with TerminateProcess, so
+      // no handler runs. The claim names a dead owner, which nothing waits on.
+      expect(claims).toHaveLength(1);
+      const claim = JSON.parse(await readFile(claims[0] ?? "", "utf8"));
+      expect(claim.pid).toBe(leader.proc.pid);
+      expect(() => process.kill(claim.pid, 0)).toThrow();
+    } else {
+      expect(stopped.exit).toBe(143);
+      expect(claims).toEqual([]);
+    }
+    expect(await storeFiles(fx, ".json")).toEqual([]);
+
+    const next = await run(fx, fx.worktree);
+    expect(next.exit).toBe(0);
+    expect(reused(next.stdout)).toBe(false);
+    expect(await calls(fx)).toBe(2);
+    expect(await storeFiles(fx, ".claim")).toEqual([]);
   });
 }, 60_000);
 

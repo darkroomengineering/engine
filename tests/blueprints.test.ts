@@ -253,6 +253,107 @@ describe("Blueprint schema validation & graph invariants", () => {
     }
   });
 
+  test("accepts optional stage role and paths and rejects traversal or approval-stage scopes", async () => {
+    const valid = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "scoped-feature",
+        description: "Scoped parallel work",
+        stages: [
+          {
+            id: "impl-a",
+            kind: "implement",
+            needs: [],
+            role: "writer",
+            paths: ["src/lib/a.ts", "tests/a.test.ts"],
+          },
+          {
+            id: "rev-a",
+            kind: "review",
+            needs: [],
+            role: "read-only",
+            paths: ["src/lib/a.ts"],
+          },
+          {
+            id: "verify-a",
+            kind: "verify",
+            needs: ["impl-a"],
+            role: "read-only",
+            checks: [{ id: "ok", command: "true" }],
+          },
+        ],
+      }),
+      "json",
+    );
+    expect(valid.ok).toBe(true);
+
+    for (const badPath of [
+      "../outside.ts",
+      "src/../../outside.ts",
+      "src/lib/../a.ts",
+      "/etc/passwd",
+      "C:\\temp\\a.ts",
+      "\\\\server\\share\\file.ts",
+    ]) {
+      const bad = parseBlueprintText(
+        JSON.stringify({
+          version: 1,
+          name: "bad-scope",
+          description: "Escaping path",
+          stages: [{ id: "impl", kind: "implement", paths: [badPath] }],
+        }),
+        "json",
+      );
+      expect(bad.ok).toBe(false);
+    }
+
+    // Emitted JSON Schema pattern must reject the exact same invalid paths and accept valid ones.
+    const schemaJson = JSON.parse(
+      await readFile(resolve(import.meta.dir, "../schemas/blueprint.schema.json"), "utf8"),
+    ) as {
+      properties: {
+        stages: {
+          items: { anyOf: Array<{ properties?: { paths?: { items?: { pattern?: string } } } }> };
+        };
+      };
+    };
+    const pathPatterns = schemaJson.properties.stages.items.anyOf
+      .map((variant) => variant.properties?.paths?.items?.pattern)
+      .filter((p): p is string => typeof p === "string");
+    expect(pathPatterns.length).toBeGreaterThanOrEqual(2);
+    for (const pattern of pathPatterns) {
+      const re = new RegExp(pattern);
+      for (const goodPath of [".", "./", "src/lib/a.ts", "src/lib/", ".github/workflows/ci.yml"]) {
+        expect(re.test(goodPath)).toBe(true);
+      }
+      for (const badPath of [
+        "../outside.ts",
+        "src/../../outside.ts",
+        "src/lib/../a.ts",
+        "/etc/passwd",
+        "C:\\temp\\a.ts",
+        "\\\\server\\share\\file.ts",
+        "   ",
+        "src/\0a.ts",
+      ]) {
+        expect(re.test(badPath)).toBe(false);
+      }
+    }
+
+    const approveWithPaths = parseBlueprintText(
+      JSON.stringify({
+        version: 1,
+        name: "bad-approve-scope",
+        description: "Approve stage must not accept role or paths",
+        stages: [
+          { id: "gate", kind: "approve", prompt: "Review", role: "read-only", paths: ["src"] },
+        ],
+      }),
+      "json",
+    );
+    expect(approveWithPaths.ok).toBe(false);
+  });
+
   test("rejects duplicate stage IDs and duplicate check IDs", () => {
     const dupStages = parseBlueprintText(
       JSON.stringify({

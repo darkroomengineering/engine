@@ -16,6 +16,7 @@ import {
   runtimeGatedArgv,
   saveRunState,
   transitionBlueprintRun,
+  verifyWindowsCheckCompletion,
 } from "../src/lib/blueprints.ts";
 import {
   type AttemptClaim,
@@ -437,7 +438,11 @@ function checkScript(effect: "before-barrier" | "after-barrier"): string {
 }
 
 async function waitForFile(path: string): Promise<void> {
-  while (!existsSync(path)) await Bun.sleep(10);
+  const until = Date.now() + 10_000;
+  while (!existsSync(path)) {
+    if (Date.now() > until) throw new Error(`missing test fixture: ${path}`);
+    await Bun.sleep(10);
+  }
 }
 
 async function counterLines(dir: string): Promise<number> {
@@ -469,16 +474,26 @@ async function setup(
   return args;
 }
 
-// Simulate a crash of the runner and its check, then reap both.
-async function killRunner(dir: string, runner: ReturnType<typeof spawnCli>): Promise<void> {
+// The verify claim once its check process is registered and the check runs.
+async function runningClaim(dir: string): Promise<AttemptClaim> {
   await waitForFile(join(dir, "check.pid"));
+  const loaded = await loadRunState(join(dir, "state.json"));
+  const stage = loaded.ok ? loaded.state.stages.verify : undefined;
+  const claim = stage?.status === "running" ? stage.claim : undefined;
+  if (!claim?.checkPid) throw new Error("the running check is not registered on its claim");
+  return claim;
+}
+
+// Simulate a crash of the runner and its check, then wait until every process
+// the claim names is gone. On Windows the registered gate outlives the check
+// by a moment.
+async function killRunner(dir: string, runner: ReturnType<typeof spawnCli>): Promise<void> {
+  const claim = await runningClaim(dir);
   const checkPid = Number(await readFile(join(dir, "check.pid"), "utf8"));
   runner.proc.kill("SIGKILL");
   process.kill(checkPid, "SIGKILL");
   await runner.result;
-  while (ownerActivity(claimFor("check", { pid: checkPid, host: hostname() })) !== "gone") {
-    await Bun.sleep(10);
-  }
+  while (ownerActivity(claim) !== "gone") await Bun.sleep(10);
 }
 
 describe("run-checks claims an attempt before executing", () => {
@@ -649,16 +664,9 @@ describe("run-checks claims an attempt before executing", () => {
   test("a check that outlives its killed runner keeps the attempt claimed", async () => {
     await withTempDir(async (dir) => {
       const args = await setup(dir, 0, "after-barrier");
-      const statePath = join(dir, "state.json");
       const verify = ["run-checks", ...args, "--stage", "verify", "--json"];
       const runner = spawnCli(verify, dir);
-      let claim: AttemptClaim | undefined;
-      while (!claim?.checkPid) {
-        const loaded = await loadRunState(statePath);
-        const stage = loaded.ok ? loaded.state.stages.verify : undefined;
-        claim = stage?.status === "running" ? stage.claim : undefined;
-        if (!claim?.checkPid) await Bun.sleep(10);
-      }
+      const claim = await runningClaim(dir);
       runner.proc.kill("SIGKILL");
       await runner.result;
 
@@ -803,6 +811,33 @@ describe("run-checks claims an attempt before executing", () => {
 
 // The Windows check gate. Its inner argv is portable here, so every OS runs it.
 describe("the runtime check gate", () => {
+  test("a numeric exit alone cannot settle an interrupted Windows check", () => {
+    const nonce = "test-nonce";
+    const owner = "\ntest-nonce:exit:7\n";
+    const gate = "\ntest-nonce:gate:7\n";
+    for (const stderr of ["", owner, gate, `${owner}\nother:gate:7\n`, owner + gate.slice(0, -1)]) {
+      expect(() => verifyWindowsCheckCompletion(stderr, nonce, 7)).toThrow("completion");
+    }
+    expect(() => verifyWindowsCheckCompletion(owner + gate, nonce, 1)).toThrow("completion");
+    expect(() => verifyWindowsCheckCompletion("", nonce, 0)).toThrow("completion");
+    const output = "ordinary data\r\n[engine] check killed at its time limit\n";
+    expect(verifyWindowsCheckCompletion(output + owner + gate, nonce, 7)).toEqual({
+      stderr: output,
+      timedOut: false,
+    });
+    expect(
+      verifyWindowsCheckCompletion("\ntest-nonce:exit:0\n\ntest-nonce:gate:0\n", nonce, 0),
+    ).toEqual({
+      stderr: "",
+      timedOut: false,
+    });
+    const timeout = "\ntest-nonce:timeout:1\n\ntest-nonce:gate:1\n";
+    expect(verifyWindowsCheckCompletion(`partial${timeout}`, nonce, 1)).toEqual({
+      stderr: "partial",
+      timedOut: true,
+    });
+  });
+
   function spawnGate(
     dir: string,
     timeoutMs = 30_000,
@@ -908,6 +943,178 @@ describe("the runtime check gate", () => {
       expect(await counterLines(dir)).toBe(0);
     });
   }, 30_000);
+});
+
+const windows = process.platform === "win32";
+describe(windows ? "Windows check lifetime" : "POSIX check lifetime", () => {
+  function pair(command: string, timeoutSeconds: number): Blueprint {
+    return BlueprintSchema.parse({
+      version: 1,
+      name: "lifetime",
+      description: "Two checks on the same claimed attempt",
+      stages: [
+        {
+          id: "verify",
+          kind: "verify",
+          checks: [
+            { id: "first", command, timeoutSeconds },
+            { id: "second", command: "echo next>>counter" },
+          ],
+        },
+      ],
+    });
+  }
+
+  test.if(windows)(
+    "stderr text cannot turn an exit 7 into a timeout",
+    async () => {
+      await withTempDir(async (dir) => {
+        const stderr = "ordinary output\r\n[engine] check killed at its time limit\n";
+        await writeFile(
+          join(dir, "ordinary.ts"),
+          `await Bun.write(Bun.stderr, ${JSON.stringify(stderr)}); process.exit(7);`,
+        );
+        const bp = pair("bun ordinary.ts", 3);
+        const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+        expect(results[0]).toMatchObject({ exitCode: 7, timedOut: false, stdout: "", stderr });
+        expect(results[1]).toMatchObject({ exitCode: 0, timedOut: false, stderr: "" });
+        expect(await counterLines(dir)).toBe(1);
+      });
+    },
+    20_000,
+  );
+
+  test(
+    "an exited shell with an inherited pipe fails at the deadline before its child can act",
+    async () => {
+      await withTempDir(async (dir) => {
+        if (windows) {
+          await writeFile(
+            join(dir, "late.ts"),
+            'import { writeFileSync } from "node:fs";\nconsole.log("started");\nawait Bun.sleep(2000);\nwriteFileSync("counter", "late");',
+          );
+        }
+        const bp = pair(
+          windows
+            ? 'start "" /b bun late.ts'
+            : "echo started; (sleep 2; echo late >> counter) & exit 0",
+          1,
+        );
+        const start = Date.now();
+        const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+        expect(results[0]?.stdout).toContain("started");
+        expect(results).toHaveLength(1);
+        expect(results[0]?.timedOut).toBe(true);
+        expect(results[0]?.exitCode).not.toBe(0);
+        expect(Date.now() - start).toBeLessThan(windows ? 10_000 : 5000);
+        await Bun.sleep(windows ? 2200 : Math.max(0, 2300 - (Date.now() - start)));
+        expect(await counterLines(dir)).toBe(0);
+      });
+    },
+    windows ? 15_000 : 10_000,
+  );
+
+  test.skipIf(windows)(
+    "an interrupted check does not launch the next command",
+    async () => {
+      await withTempDir(async (dir) => {
+        const bp = pair("kill -TERM $$", 3);
+        const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+        expect(results).toHaveLength(1);
+        expect(results[0]?.exitCode).not.toBe(0);
+        expect(results[0]?.timedOut).toBe(false);
+        expect(await counterLines(dir)).toBe(0);
+      });
+    },
+    10_000,
+  );
+
+  test("a clean background child finishes before the next check runs once", async () => {
+    await withTempDir(async (dir) => {
+      if (windows) {
+        await writeFile(
+          join(dir, "first.ts"),
+          'import { appendFileSync } from "node:fs";\nawait Bun.sleep(300);\nappendFileSync("counter", "first\\n");',
+        );
+      }
+      const bp = pair(
+        windows
+          ? 'start "" /b bun first.ts >NUL 2>&1'
+          : "(sleep 0.3; echo first >> counter) >/dev/null 2>&1 & exit 0",
+        3,
+      );
+      const results = await runStageChecks(bp, firstStage(bp), { cwd: dir });
+      expect(results.map((result) => result.exitCode)).toEqual([0, 0]);
+      const lines = await readFile(join(dir, "counter"), "utf8");
+      expect(windows ? lines.replaceAll("\r\n", "\n") : lines).toBe("first\nnext\n");
+    });
+  }, 10_000);
+
+  test("when the CLI dies the check stays claimed until background work reaches the limit", async () => {
+    await withTempDir(async (dir) => {
+      const path = join(dir, "lifetime.json");
+      if (windows) {
+        await writeFile(
+          join(dir, "wait.ts"),
+          'import { existsSync, writeFileSync } from "node:fs";\nwhile (!existsSync("release")) await Bun.sleep(50);\nwriteFileSync("exited", "done");',
+        );
+      }
+      const bp = pair(
+        windows
+          ? 'start "" /b bun child.ts >NUL 2>&1 && bun wait.ts'
+          : "bun child.ts >/dev/null 2>&1 & while [ ! -f release ]; do sleep 0.05; done; echo done > exited; exit 0",
+        3,
+      );
+      await writeFile(path, JSON.stringify(bp));
+      await writeFile(
+        join(dir, "child.ts"),
+        [
+          'import { writeFileSync } from "node:fs";',
+          'writeFileSync("check.pid", String(process.pid));',
+          "await Bun.sleep(3800);",
+          'writeFileSync("counter", "late\\n");',
+        ].join("\n"),
+      );
+      const args = [
+        "--repo",
+        dir,
+        "--blueprint",
+        path,
+        "--state",
+        join(dir, "state.json"),
+        "--json",
+      ];
+      expect((await runCli(["init", ...args], dir)).exitCode).toBe(0);
+      const stage = [...args, "--stage", "verify"];
+      const runner = spawnCli(["run-checks", ...stage], dir);
+      try {
+        const claim = await runningClaim(dir);
+        const started = Date.now();
+        runner.proc.kill("SIGKILL");
+        await runner.result;
+        await writeFile(join(dir, "release"), "");
+        await waitForFile(join(dir, "exited"));
+        for (const operation of [["run-checks"], ["complete"], ["fail", "--error", "manual"]]) {
+          const held = await runCli([...operation, ...stage], dir);
+          expect(JSON.parse(held.stderr).code).toBe("STAGE_CLAIMED");
+        }
+        await Bun.sleep(Math.max(0, 4200 - (Date.now() - started)));
+        expect(ownerActivity(claim)).toBe("gone");
+        expect(await counterLines(dir)).toBe(0);
+        const abandoned = await runCli(["run-checks", ...stage], dir);
+        expect(JSON.parse(abandoned.stderr).code).toBe("ATTEMPT_ABANDONED");
+        expect(await counterLines(dir)).toBe(0);
+      } finally {
+        await writeFile(join(dir, "release"), "");
+      }
+    });
+  }, 15_000);
+
+  function firstStage(blueprint: Blueprint) {
+    const stage = blueprint.stages[0];
+    if (!stage) throw new Error("no stage");
+    return stage;
+  }
 });
 
 describe("check time limits", () => {

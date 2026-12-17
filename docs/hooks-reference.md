@@ -10,7 +10,7 @@ On tool-hook inputs for MCP tools, `mcp_server.built_in` is an optional literal 
 
 Function hooks run in process and require `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`. Engine sets it in `config/10-core.json`.
 
-- [`fast-jev-compaction`](https://github.com/tamaratran/fast-jev-compaction) prunes tool history on `session.compact`. Claude Code cannot pin the marketplace to a commit, so setup checks the marketplace checkout against the version it expects. See [Verbatim compaction with Jev](#verbatim-compaction-with-jev).
+- [`fast-jev-compaction`](https://github.com/tamaratran/fast-jev-compaction) prunes tool history on `session.compact`. Setup registers its marketplace but never installs it. See [Verbatim compaction with Jev](#verbatim-compaction-with-jev).
 - [`compaction-trigger`](../plugins/compaction-trigger/) requests compaction at a fixed token count. Setting the upstream plugin's `compactAtPercent` to 100 disables its own percentage trigger, which requests compaction more often than intended on large context windows. The trigger copies the TypeSafe key from settings to the process environment before requesting compaction so key rotation works in a running session. It redirects the upstream per-item decisions to the debug log through `ui.log`, leaving the summary in the transcript.
 - [`context-report`](../plugins/context-report/) shows which instructions Claude Code actually loads. It reads `instructionFiles` after `next()` because the built-in `agents-md` mod adds project instructions inside that call. In headless sessions the report goes to the debug log.
 - [`drift-fuse`](../plugins/drift-fuse/) scores whether unattended turns serve the user's task. A user's prompt always passes and resets the fuse. See the data sent below before opting in.
@@ -21,26 +21,60 @@ Regenerate the shared plugin types with `/plugin-types` after a Claude Code upgr
 
 A TypeSafe key enables sending session content to `api.typesafe.ai`, a third party. Check the project's confidentiality terms before enabling it.
 
-| Sender | What leaves the machine | Gated by `CC_TYPESAFE_PROJECT` |
+| Sender | What leaves the machine | What turns it on |
 |---|---|---|
-| `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | Yes |
-| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | No |
+| `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | `CC_TYPESAFE_PROJECT=1` in the current project's settings, with local settings taking precedence |
+| `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | The plugin being enabled. Engine's checks add project consent, but the plugin itself does not check it (OSS-412) |
 
-Opt a project in through its `.claude/settings.json` or `.claude/settings.local.json`:
+Approve a project in its own `.claude/settings.json` or `.claude/settings.local.json`:
 
 ```json
 { "env": { "CC_TYPESAFE_PROJECT": "1" } }
 ```
 
-Claude Code exposes the merged settings to plugins and passes these variables to hook processes. The value must be exactly `1`. Setting it in the shell or `~/.claude/settings.json` opts every project in. Drift scoring stays off without project opt-in.
+The value must be exactly `1`. Claude Code exposes the merged settings to plugins and passes these variables to hook processes.
 
-The upstream compaction plugin reads the key independently. To keep its requests out of a project, disable it in that project's `.claude/settings.json`:
+**Compaction consent is project-specific.** Engine's compaction checks (compaction-trigger, `setup --status` and the SessionStart banner) count only the value in the project's `.claude/settings.local.json`, then its `.claude/settings.json`. A value in `settings.local.json` decides, so a local `"0"` overrides a project `"1"`. A value in the shell or in `~/.claude/settings.json` applies to every project, so these checks ignore it. A file, `env` block or value that does not parse as expected withholds consent.
 
-```json
-{ "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": false } }
-```
+**Drift scoring** checks the project's settings before each scoring attempt. An explicit local value takes precedence. An unreadable source, malformed value or missing opt-in leaves scoring off. A value inherited from the shell or user settings cannot authorize a project.
 
-Claude Code uses native summary compaction there.
+The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: it sends wherever Claude Code enables it, with a key from the session env or the key setup stored in its own `apiKey` option. Engine cannot stop that from inside the plugin. What Engine does:
+
+- Setup never installs the plugin. `claude plugin install` has no disabled option: an install writes the plugin's entry from its manifest's `defaultEnabled`, at the scope it installs to, so a setup interrupted between an install and a disable would leave the plugin on for every project. The managed settings declare it `false` in `~/.claude/settings.json`, and an install that already exists is held off with `claude plugin disable --scope user` before setup stores a key in it. Claude Code compacts natively by default.
+- When the plugin's marketplace checkout is not at the commit Engine reviewed, or setup cannot read its revision, setup warns, since a project install takes whatever the checkout holds. Claude Code cannot pin a marketplace to a commit. The check compares the checkout's commit only: it does not detect local file changes in the checkout, or the revision an existing install runs.
+- Without the project's own consent, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env before each compaction it requests. That covers only those compactions and only the env route: a manual `/compact` or Claude Code's own auto-compaction is not covered, and the plugin's stored `apiKey` still works.
+- `bun src/setup.ts --status`, run in a project, reports its compaction state. Status and the SessionStart banner warn when the plugin is enabled at user scope, or enabled in the project without the project's own consent.
+
+**Authorizing Jev in a project** takes both of these, in the project's own files. This is the state `setup --status` reports as consented. Check the project's confidentiality terms first: the same variable also turns on drift scoring, which sends its own data (see the table above).
+
+1. Run `bun src/setup.ts --status` in the project first. It should report third-party compaction off; if the plugin is already enabled there, for example from a collaborator's committed settings, it can already send, and the order below no longer protects anything. Then record consent, in `.claude/settings.json` or `.claude/settings.local.json`. With the plugin off, Jev does not send yet, but drift scoring starts immediately for a session with a key.
+
+   ```json
+   { "env": { "CC_TYPESAFE_PROJECT": "1" } }
+   ```
+
+2. Install the plugin from the project directory, as the last step. This enables Jev compaction, and from then on it can send. Choose the scope deliberately:
+   - `--scope project` records the enable in the committed `.claude/settings.json`. That is a shared decision: every collaborator who pulls it and has the plugin installed and a key inherits an active sender. Commit the consent variable and the enable together only when the whole team has agreed.
+   - `--scope local` records it in `.claude/settings.local.json`, for this machine only. Use it, with the consent variable in the same file, for an individual opt-in.
+
+   ```sh
+   claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
+   ```
+
+   The project's files then hold both:
+
+   ```json
+   {
+     "env": { "CC_TYPESAFE_PROJECT": "1" },
+     "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true }
+   }
+   ```
+
+Store a key in the plugin with `claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`, which reads `{"apiKey": "<your key>"}` as JSON on stdin. Have your existing credential manager write that JSON into the command's stdin. Never type the key into the command line itself: shell history keeps it, and other users can read process arguments.
+
+**What the upstream plugin does regardless.** The plugin does not read `CC_TYPESAFE_PROJECT`. Wherever Claude Code enables it, it sends that project's conversations on each compaction with any key it holds. A project with the plugin enabled but no consent variable is not a supported setup: `setup --status` and the SessionStart banner flag it as unconsented, and the plugin still sends there (OSS-412). Engine's only control in that state is compaction-trigger stripping `TYPESAFE_API_KEY` from the compactions it requests; a manual `/compact`, Claude Code's own auto-compaction and the plugin's stored `apiKey` are not covered.
+
+**Withdrawing.** Set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. To stop drift scoring for yourself, set `"CC_TYPESAFE_PROJECT": "0"` in the project's `.claude/settings.local.json`: a local value decides, and only `"1"` counts. Remove the committed value from `.claude/settings.json` only to withdraw for the whole team. Then run `/reload-plugins` or start a new session, since a running session keeps the plugins it loaded. Clearing the variable alone does not stop the plugin (OSS-412).
 
 ### Verbatim compaction with Jev
 

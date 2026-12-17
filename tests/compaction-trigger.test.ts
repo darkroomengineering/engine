@@ -131,7 +131,9 @@ describe("resolveTriggerConfig", () => {
 // --- register wiring -------------------------------------------------------
 //
 // A minimal fake `on`/`$` pair, just enough surface for the handler this
-// plugin registers: `$.session.usage()`, `$.session.compact()`, `$.ui.log()`.
+// plugin registers: `$.session.usage()`, `$.session.compact()`, `$.ui.log()`,
+// plus `noConsentHost()`'s env and settings, without which the handler
+// requests no compaction.
 
 type FakeHandler = ($: unknown, event: unknown, next: (e: unknown) => unknown) => Promise<unknown>;
 
@@ -148,6 +150,15 @@ function fakeOn(): { on: (event: string, handler: FakeHandler) => void; get: () 
   };
 }
 
+/** The env and settings of a host whose project has not opted in and holds
+ *  no key: the consent check succeeds and has nothing to withhold. */
+function noConsentHost() {
+  return {
+    env: { get: async () => undefined, set: async () => {} },
+    settings: { read: async () => ({}) },
+  };
+}
+
 describe("register", () => {
   test("calls $.session.compact() exactly once when over threshold and returns next(event)", async () => {
     const { on, get } = fakeOn();
@@ -160,6 +171,7 @@ describe("register", () => {
     let compactCalls = 0;
     const logs: string[] = [];
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200, window: 1_000_000 } }),
         compact: async () => {
@@ -189,6 +201,7 @@ describe("register", () => {
 
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 500, window: 1_000_000 } }),
         compact: async () => {
@@ -217,6 +230,7 @@ describe("register", () => {
 
     const logs: string[] = [];
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200, window: 1_000_000 } }),
         compact: async () => {
@@ -244,6 +258,7 @@ describe("register", () => {
 
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200, window: 1_000_000 } }),
         compact: async () => {
@@ -277,6 +292,7 @@ describe("register", () => {
     const finished = Promise.withResolvers<{ messages: never[] }>();
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200 } }),
         compact: () => {
@@ -310,6 +326,7 @@ describe("register", () => {
     let compactCalls = 0;
     let usageCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => {
           usageCalls += 1;
@@ -347,6 +364,7 @@ describe("register", () => {
     let usageCalls = 0;
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: () => (++usageCalls === 1 ? firstUsage.promise : secondUsage.promise),
         compact: () => {
@@ -382,6 +400,7 @@ describe("register", () => {
     const handler = get();
     let compactCalls = 0;
     const $ = {
+      ...noConsentHost(),
       session: {
         usage: async () => ({ context: { tokens: 200 } }),
         compact: async () => {
@@ -404,17 +423,56 @@ describe("register", () => {
 });
 
 describe("syncTypesafeKey", () => {
-  const fake = (settingsKey: string | undefined, envKey: string | undefined) => {
+  /**
+   * `consent` is the project's own .claude/settings.json value (null: no
+   * entry; undefined would take the default). `layers` overrides any source
+   * whole, e.g. a user-scope value or a malformed local file. The merged
+   * read, which only supplies the key, sees user < project < local.
+   */
+  const fake = (
+    settingsKey: string | undefined,
+    envKey: string | undefined,
+    consent: string | null = "1",
+    sessionConsent?: string,
+    layers: { user?: unknown; project?: unknown; local?: unknown } = {},
+  ) => {
     const sets: Array<[string, string | undefined]> = [];
+    const user = layers.user ?? (settingsKey ? { env: { TYPESAFE_API_KEY: settingsKey } } : {});
+    const project =
+      "project" in layers
+        ? layers.project
+        : consent === null
+          ? {}
+          : { env: { CC_TYPESAFE_PROJECT: consent } };
+    const local = layers.local ?? {};
+    const envOf = (layer: unknown) =>
+      layer && typeof layer === "object" && !Array.isArray(layer)
+        ? ((layer as { env?: unknown }).env ?? {})
+        : {};
     const $ = {
       env: {
-        get: async (name: string) => (name === "TYPESAFE_API_KEY" ? envKey : undefined),
+        get: async (name: string) =>
+          name === "TYPESAFE_API_KEY"
+            ? envKey
+            : name === "CC_TYPESAFE_PROJECT"
+              ? sessionConsent
+              : undefined,
         set: async (name: string, value: string | undefined) => {
           sets.push([name, value]);
         },
       },
       settings: {
-        read: async () => (settingsKey ? { env: { TYPESAFE_API_KEY: settingsKey } } : {}),
+        read: async (args?: { source?: "project" | "local" }) => {
+          if (args?.source === "project") return project as Record<string, unknown>;
+          if (args?.source === "local") return local as Record<string, unknown>;
+          const merged: Record<string, unknown> = {};
+          for (const layer of [user, project, local]) {
+            const env = envOf(layer);
+            if (env && typeof env === "object") Object.assign(merged, env);
+          }
+          if (settingsKey) merged.TYPESAFE_API_KEY = settingsKey;
+          return { env: merged };
+        },
       },
     };
     return { $, sets };
@@ -422,26 +480,116 @@ describe("syncTypesafeKey", () => {
 
   test("writes the settings key into env when the env holds a different (rotated-away) key", async () => {
     const { $, sets } = fake("new-key", "old-key");
-    expect(await syncTypesafeKey($)).toBe(true);
+    expect(await syncTypesafeKey($)).toBe("refreshed");
     expect(sets).toEqual([["TYPESAFE_API_KEY", "new-key"]]);
   });
 
   test("writes when env is unset", async () => {
     const { $, sets } = fake("new-key", undefined);
-    expect(await syncTypesafeKey($)).toBe(true);
+    expect(await syncTypesafeKey($)).toBe("refreshed");
     expect(sets).toEqual([["TYPESAFE_API_KEY", "new-key"]]);
   });
 
   test("no-op when env already matches settings", async () => {
     const { $, sets } = fake("same", "same");
-    expect(await syncTypesafeKey($)).toBe(false);
+    expect(await syncTypesafeKey($)).toBe("unchanged");
     expect(sets).toEqual([]);
   });
 
-  test("no-op when settings has no key: never clears an env-only key", async () => {
+  test("opted in, settings has no key: keeps an env-only key", async () => {
     const { $, sets } = fake(undefined, "env-only");
-    expect(await syncTypesafeKey($)).toBe(false);
+    expect(await syncTypesafeKey($)).toBe("unchanged");
     expect(sets).toEqual([]);
+  });
+
+  test("without project consent, never copies the settings key into env", async () => {
+    for (const consent of [null, "0", "true", ""]) {
+      const { $, sets } = fake("settings-key", undefined, consent);
+      expect(await syncTypesafeKey($)).toBe("unchanged");
+      expect(sets).toEqual([]);
+    }
+  });
+
+  test("without project consent, takes a key already in env out (withdrawn mid-session)", async () => {
+    const { $, sets } = fake("settings-key", "settings-key", null);
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a settings value withdrawing consent beats a stale session env 1", async () => {
+    const { $, sets } = fake("settings-key", "settings-key", "0", "1");
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a shell or session env 1 alone is not the project's approval", async () => {
+    const copy = fake("settings-key", undefined, null, "1");
+    expect(await syncTypesafeKey(copy.$)).toBe("unchanged");
+    expect(copy.sets).toEqual([]);
+    const held = fake("settings-key", "settings-key", null, "1");
+    expect(await syncTypesafeKey(held.$)).toBe("withheld");
+    expect(held.sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a user-scope (global) 1 is not the project's approval", async () => {
+    const user = { env: { TYPESAFE_API_KEY: "settings-key", CC_TYPESAFE_PROJECT: "1" } };
+    const { $, sets } = fake("settings-key", "settings-key", null, undefined, { user });
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("settings.local.json decides first: a local 0 beats a project 1, a local 1 approves", async () => {
+    const denied = fake("settings-key", "settings-key", "1", undefined, {
+      local: { env: { CC_TYPESAFE_PROJECT: "0" } },
+    });
+    expect(await syncTypesafeKey(denied.$)).toBe("withheld");
+    const approved = fake("settings-key", undefined, null, undefined, {
+      local: { env: { CC_TYPESAFE_PROJECT: "1" } },
+    });
+    expect(await syncTypesafeKey(approved.$)).toBe("refreshed");
+  });
+
+  test("malformed consent input withholds", async () => {
+    const cases: Array<{ project?: unknown; local?: unknown }> = [
+      { project: { env: { CC_TYPESAFE_PROJECT: 1 } } },
+      { project: { env: ["CC_TYPESAFE_PROJECT=1"] } },
+      { project: { env: "CC_TYPESAFE_PROJECT=1" } },
+      {
+        project: { env: { CC_TYPESAFE_PROJECT: "1" } },
+        local: { env: { CC_TYPESAFE_PROJECT: true } },
+      },
+      { project: { env: { CC_TYPESAFE_PROJECT: "1" } }, local: { env: null } },
+      { project: [] },
+    ];
+    for (const layers of cases) {
+      const { $, sets } = fake("settings-key", "settings-key", null, undefined, layers);
+      expect(await syncTypesafeKey($)).toBe("withheld");
+      expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+    }
+  });
+
+  test("an explicit local value decides even when the project file is unreadable", async () => {
+    const { $, sets } = fake("settings-key", undefined, null, undefined, {
+      local: { env: { CC_TYPESAFE_PROJECT: "1" } },
+    });
+    const read = $.settings.read;
+    $.settings.read = async (args?: { source?: "project" | "local" }) => {
+      if (args?.source === "project") throw new Error("unreadable");
+      return read(args);
+    };
+    expect(await syncTypesafeKey($)).toBe("refreshed");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", "settings-key"]]);
+  });
+
+  test("an unreadable settings source withholds", async () => {
+    const { $, sets } = fake("settings-key", "settings-key");
+    const merged = $.settings.read;
+    $.settings.read = async (args?: { source?: "project" | "local" }) => {
+      if (args?.source) throw new Error("unreadable");
+      return merged(args);
+    };
+    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
   test("settingsTypesafeKey ignores non-string and empty values", () => {
@@ -452,7 +600,7 @@ describe("syncTypesafeKey", () => {
     expect(settingsTypesafeKey({ env: { TYPESAFE_API_KEY: "k" } })).toBe("k");
   });
 
-  test("register: a $ without env/settings still compacts and logs the skipped sync", async () => {
+  test("register: a $ without env/settings requests no compaction, since consent cannot be checked", async () => {
     const { on, get } = fakeOn();
     register(on as unknown as Parameters<typeof register>[0], {
       compactAtTokens: 100,
@@ -472,9 +620,13 @@ describe("syncTypesafeKey", () => {
       ui: { log: (text: string) => logs.push(text) },
     };
     await handler($, { turnId: "t1" }, (e: unknown) => e);
-    expect(compactCalls).toBe(1);
-    expect(logs.some((l) => l.includes("key sync skipped"))).toBe(true);
-    expect(logs.some((l) => l.includes("requested at 200 tokens"))).toBe(true);
+    expect(compactCalls).toBe(0);
+    expect(logs.some((l) => l.includes("compaction not requested; key check failed"))).toBe(true);
+    expect(logs.some((l) => l.includes("requested at 200 tokens"))).toBe(false);
+    // The failed check resets the cycle instead of wedging it in "compacting".
+    await handler($, { turnId: "t2" }, (e: unknown) => e);
+    expect(compactCalls).toBe(0);
+    expect(logs.filter((l) => l.includes("key check failed")).length).toBe(2);
   });
 });
 

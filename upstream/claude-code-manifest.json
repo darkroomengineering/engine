@@ -1,6 +1,6 @@
 {
-  "lastScan": "2026-12-11T00:00:00.000Z",
-  "claudeCodeVersion": "2.1.341",
+  "lastScan": "2026-12-16T00:00:00.000Z",
+  "claudeCodeVersion": "2.1.351",
   "knownSettingsKeys": [
     "$schema",
     "additionalMarketplaces",
@@ -54,6 +54,7 @@
     "disableBundledSkills",
     "disableBypassPermissionsMode",
     "disableDeepLinkRegistration",
+    "disableDirectMcpSkills",
     "disabledMcpjsonServers",
     "disableRemoteControl",
     "disableSkillShellExecution",
@@ -84,6 +85,7 @@
     "idleCompaction",
     "includeCoAuthoredBy",
     "includeGitInstructions",
+    "inferenceIdpOidc",
     "isolatePeerMachines",
     "keybindingFlavor",
     "language",
@@ -334,7 +336,11 @@
     "CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME",
     "CLAUDE_CODE_RESUME_HINT_COMMAND",
     "CLAUDE_CODE_FULL_SIGN_IN_LINK",
-    "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION"
+    "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION",
+    "CLAUDE_CODE_WEB_SEARCH_MODEL",
+    "CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP",
+    "OTEL_LOG_SYSTEM_PROMPTS",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
   ],
   "knownBuiltinTools": [
     "Agent",
@@ -451,6 +457,7 @@
     "v2.1.333 sync (2026-12-01). Tracked CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS (documented, not set). Docs only: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP also caps asyncRewake wakes; native /code-review follows a repo root REVIEW.md. Checked --allowedTools/--tools single-value launch rule against claude-bridge.ts and eval-triggers.ts (already one value). Skipped: mod API additions (vendored types still at 2.1.277, regenerate with /plugin-types), Windows/PowerShell, gateway, self-hosted runner, Desktop, built-in plugin moves, bug fixes with no local workaround.",
     "v2.1.335 sync (2026-12-03). Adopted the Interrupt hook event in the schema (not wired). Skipped: claude mcp add --web, /claude-api audits, mod API additions (vendored types still at 2.1.277), gateway, self-hosted runner, web, Claude Tag, Code Review settings, IDE, computer use, Windows and Bitbucket changes, auto-compact window near 400K on 1M models (the 200K working ceiling in CLAUDE-FULL.md is guidance, not a setting), folder-level REVIEW.md for /code-review, and bug fixes with no local workaround.",
     "v2.1.336 and v2.1.337 sync (2026-12-07). Adopted: allowedAdminConsoleOrgUUIDs, disableWindowsBashCommandSplit, skill background, five tracked environment variables, and the native status-line input-token count. Docs only: MCP tool-hook built_in, Enterprise Admin Console settings, Artifacts policy, plugin installs, auto-mode behavior, and VS Code traffic controls. Skipped: native runtime and UI fixes. Bundled hook types await a repository generator.",
-    "v2.1.339\u20132.1.341 sync (2026-12-10; upstream skipped v2.1.338). Adopted: customHeadersHelper (2.1.341), lockedEffortLevel (2.1.340), and sandbox.credentials.preset (2.1.341) in src/schemas/settings.ts; tracked CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG (2.1.339/2.1.341) and CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS (2.1.341) in knownEnvVars (left unset). Docs only: sandbox default login hiding and preset: \"none\", Remote Control startup prompt and disableRemoteControl, HTTP hook hosts in sandbox.network.allowedDomains behind a proxy, auto-loading newly installed plugins, 64 KB frontmatter limit, and auto mode blocking flagged browser/simulator MCP actions. No dedupe: config/30-permissions.json already allows Bash(mv:*). Skipped: self-hosted runner, gateway, Enterprise Admin Console Vertex login, Compliance API, mod API additions (vendored types stay at 2.1.277), VSCode, web, Claude Tag, Code Review, Windows, and bug fixes."
+    "v2.1.339\u20132.1.341 sync (2026-12-10; upstream skipped v2.1.338). Adopted: customHeadersHelper (2.1.341), lockedEffortLevel (2.1.340), and sandbox.credentials.preset (2.1.341) in src/schemas/settings.ts; tracked CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG (2.1.339/2.1.341) and CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS (2.1.341) in knownEnvVars (left unset). Docs only: sandbox default login hiding and preset: \"none\", Remote Control startup prompt and disableRemoteControl, HTTP hook hosts in sandbox.network.allowedDomains behind a proxy, auto-loading newly installed plugins, 64 KB frontmatter limit, and auto mode blocking flagged browser/simulator MCP actions. No dedupe: config/30-permissions.json already allows Bash(mv:*). Skipped: self-hosted runner, gateway, Enterprise Admin Console Vertex login, Compliance API, mod API additions (vendored types stay at 2.1.277), VSCode, web, Claude Tag, Code Review, Windows, and bug fixes.",
+    "v2.1.342\u20132.1.351 sync (2026-12-16; 2.1.350 and 2.1.351 were bug fixes only). Adopted: sandbox.allowNewRepositories (2.1.346, macOS), managed sandbox.allowManagedExcludedCommandsOnly and permissions.webFetchAllowRulesSkipAsk (2.1.345), managed disableDirectMcpSkills and inferenceIdpOidc (2.1.347; inferenceIdpOidc is z.unknown because its shape is undocumented). Env vars tracked: CLAUDE_CODE_WEB_SEARCH_MODEL (2.1.349), CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP (2.1.348), OTEL_LOG_SYSTEM_PROMPTS (2.1.346), CLAUDE_CODE_DISABLE_BACKGROUND_TASKS (named in 2.1.349). Docs only: /release-notes renamed /changelog (2.1.345); git status/diff/log ask unless the folder is trusted (2.1.349); Bash allow rules no longer cover commands that xargs runs (2.1.347, breaking); CLAUDE_CONFIG_DIR stops ~/.claude instructions loading (2.1.347, breaking). No dedupe: hooks now receive model and context_window.context_window_size (2.1.345) but no Engine hook derives them; the native home-folder deletion refusal (2.1.347) is narrower than safety-net.ts; auto mode ignoring approvals from agent hooks (2.1.345) does not touch browser-guard.ts, which only blocks. Skipped: MCP event subscriptions, Claude Platform plugin, UserPromptSubmit attachments, subagent concurrency default 64, PostToolUse output for backgrounded sleep, MEMORY.md framing, sandbox and network-prompt behavior, /code-review, /eval-builder, /design removals, OTEL, gateway, Bedrock/Vertex/Foundry, self-hosted runner, VSCode, web, Windows."
   ]
 }

@@ -64,12 +64,12 @@ Every stage uses a strict schema (unknown fields fail validation) with a unique 
 
 | `kind` | Purpose | Required fields | Structural guarantees |
 |---|---|---|---|
-| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
-| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
-| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. |
-| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. Accepts optional `role` and `paths`. |
+| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
 | `approve` | Mandatory human-in-the-loop gate | `id`, `kind`, `prompt` | Accepts optional `approvers` and `requireReason`. Structurally forbids `checks`, `maxRetries`, and any skip or auto-approve fields. |
-| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`. |
+| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
 
 ## Deterministic state machine
 
@@ -85,10 +85,16 @@ The CLI reserves a new state path on `init` and reports `STATE_EXISTS` if the pa
 `run-checks` takes that lock twice and releases it while the checks run, so approvals and rejections stay available:
 
 1. **Claim.** Before launching anything it saves a `claim` on the stage's `running` attempt: a fresh `id`, the owner's `pid` and `host`, the `--repo` Git `revision` (or `null`), and `claimedAt`. Once a check starts, its `checkPid` joins the claim. Checks see the attempt as `ENGINE_RUN_ATTEMPT_ID=<stage>:<attempt>:<claim id>`. When that would exceed the run ledger's 160-character attempt-id limit, `<stage>` becomes the stage id's first 32 characters, a `.`, and 32 hex characters of its SHA-256. The result is stable across runs and cannot equal a real stage id, which never contains `.`.
-2. **Contenders.** A second `run-checks` on a claimed stage executes nothing. It exits `1` with `STAGE_CLAIMED` while the owner or its check process is alive, or when they run on another host, and with `ATTEMPT_ABANDONED` once both have exited. Activity is those processes, never elapsed time, so a slow check is not reclaimed.
+2. **Contenders.** A second `run-checks` on a claimed stage executes nothing. It exits `1` with `STAGE_CLAIMED` while the owner or its check is alive or activity cannot be verified. It reports `ATTEMPT_ABANDONED` once both have exited. Elapsed time alone never releases a claim.
 3. **Settle.** Results count only for the current claim, and they are applied to the latest state, so independent check stages can run at once and both results persist. If anything other than another non-approval stage's attempt changed (an approval or rejection, or a run that became blocked), the command reports `STATE_CONFLICT`. The checks may have acted, so the claim stays with a `conflict` marker recording when and what ran. Every later `run-checks` on that stage reports `STATE_CONFLICT` and runs nothing, whether or not the owner is still alive and however long ago the conflict was recorded. A person inspects the effects and records the outcome with `fail --error <what you found>`; that spends the attempt, and a retry runs only if the stage has one left. If the claim was reconciled meanwhile, it reports `STALE_CLAIM`. Neither records the results.
 
-An abandoned attempt may have produced its effect. Inspect it, then record the outcome with `fail --error <what you found>`. That consumes the attempt, so the retry cap still bounds reruns. `complete` and `fail` refuse a claimed attempt whose runner or check is still alive. A claim from another host cannot be checked, so `run-checks` never reruns it, but a person who has confirmed that host can no longer act may reconcile it with `fail`. On every OS the check waits until its pid is saved on the claim before running, so a runner that dies first, or fails to save the pid, leaves nothing running. On Windows a small Bun process holds the check, then runs the same `cmd /c` command and enforces its time limit; its pid is the one saved. It ignores the project's env file and `bunfig.toml`, so no project code runs before the check is released. At its time limit a check is stopped together with the processes it started, including the command a shell forked. A process that has already detached from the check, for example by daemonizing, can keep running.
+An abandoned attempt may have produced its effect. Inspect it, then record the outcome with `fail --error <what you found>`. That consumes the attempt, so the retry cap still bounds reruns. `complete` and `fail` refuse a claimed attempt whose runner or check is still alive. A claim from another host cannot be checked, so `run-checks` never reruns it, but a person who has confirmed that host can no longer act may reconcile it with `fail`.
+
+A detached Bun process waits for the runner to save its PID on the claim before starting the check. It ignores the project's env file and `bunfig.toml`. Once released it enforces the time limit even if the runner dies.
+
+On Windows, the gate uses Windows PowerShell without profiles and loads the Windows Job Object APIs through `Add-Type`. The job owner verifies the launcher belongs to its private job before sending it the command. The time limit starts at release and includes background jobs that outlive `cmd /c`. The owner waits for the job to empty before returning. A timeout stops the job and skips subsequent checks. If local policy blocks setup or nested jobs, Engine withholds the command and leaves the attempt for inspection. External services that accept work from the check are outside the job.
+
+On macOS and Linux the check runs under `sh -c` in the Bun process's own group. Background jobs in that group keep the attempt active after the shell exits. The next check waits for all live members to exit. A timeout or interruption stops the group and skips remaining checks. Recovery requires a successful `/bin/ps` snapshot and ignores zombies. A daemon that leaves the group can keep running. If it holds an output pipe open, inspect the attempt before reconciling it.
 
 1. **Preconditions:** a stage cannot start until every stage in its resolved `needs` is satisfied (`completed` for work/check stages, `approved` for `approve` stages).
 2. **Hard verification gates:** a stage with `checks` cannot be marked `completed` unless every declared check ID has a passing result (`exitCode === 0`, `timedOut === false`).
@@ -98,6 +104,7 @@ An abandoned attempt may have produced its effect. Inspect it, then record the o
    - `skip`, `complete`, and automated bypass flags (`--skip-approval`, `--skip-gate`, `--auto-approve`, `--bypass`, `--force`, `--yes`, `-y`) are unconditionally refused.
    - Recording an approval requires `--decision approved|rejected`, a non-empty human `--approver` (automated identifiers such as `auto`, `bot`, `agent`, `ci`, `system` are rejected, and `approvers` allow-lists are enforced when declared), the matching `--token`, and `--reason` when `requireReason: true`.
 5. **Blueprint drift protection:** the run state records a SHA-256 hash of the blueprint. Editing the blueprint mid-run fails subsequent evaluations with `BLUEPRINT_DRIFT`.
+6. **Revision-bound `requiredOutputs` evidence:** `requiredOutputs` accepts legacy descriptive strings (non-gating) and structured `proof_receipt` entries (`{ id, kind: "proof_receipt", gate, artifactKind?, path?, maxAgeSeconds?, description? }`). Before completing a stage with structured entries, Engine binds each proof receipt to the active `(runId, stageId, attempt, revision)` (and optional `claimId`), checks expiry, verifies every referenced artifact stays inside the authorized project root with a matching SHA-256 content digest, and stores a canonical `StageEvidenceManifest` with a `replayDigest`. Missing, changed, expired, inaccessible, out-of-project, or wrong-revision/wrong-attempt evidence fails completion with specific `unmetRequirements`. A successful shell exit on another revision never satisfies completion. Use `bun run blueprints replay --state <path> [--verify-disk]` to re-verify recorded manifests deterministically without rerunning external commands.
 
 ## CLI workflow
 
@@ -114,7 +121,8 @@ bun run blueprints start --state .engine/runs/feat-123.json --stage plan
 bun run blueprints complete --state .engine/runs/feat-123.json --stage plan --note "Plan approved"
 bun run blueprints start --state .engine/runs/feat-123.json --stage implement
 bun run blueprints complete --state .engine/runs/feat-123.json --stage implement
-bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify
+bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify --evidence .engine/evidence/verify.json
+bun run blueprints replay --state .engine/runs/feat-123.json --stage verify --verify-disk
 
 # 4. Enter a mandatory human approval gate (exits 2 and prints approval token)
 bun run blueprints start --state .engine/runs/feat-123.json --stage approve-pr
@@ -147,13 +155,20 @@ Supply an integer from 0 through 100. If capacity is unknown, obtain a fresh rea
 bun run blueprints mission --state .engine/runs/feat-123.json --slots 3 --json
 ```
 
-The version 1 result contains only `version`, `phase`, `total`, `completed`, `running`,
-`ready`, `slots` and `recommended`. Completed stages include approved gates. The preview
-reads the same evaluator as `status`. It never starts workers, changes run state, calls a
+The version 1 result contains `version`, `phase`, `total`, `completed`, `running`,
+`ready`, `slots` and `recommended`. When ready writer stages are blocked by an overlapping
+scope or a missing scope while another writer is active, it also includes `blocked` with
+each blocked stage's `stageId`, `reason`, current `owner` and overlapping `paths`. Completed
+stages include approved gates. The preview reads the same evaluator as `status` and reads
+active writer scope leases read-only. It never starts workers, changes run state, calls a
 provider or grants permission to share project data.
 
-* `ready` recommends at most one worker per eligible stage, bounded by free slots.
-  Planning or landing limits the whole group to one. Check for conflicting writes before delegating.
+* `ready` recommends at most one worker per admitted stage, bounded by free slots.
+  Read-only stages (`review`, `verify`, `plan` by default, or explicit `role: "read-only"`)
+  and writers (`implement`, `land` by default, or explicit `role: "writer"`) with disjoint
+  normalized `paths` stay parallel. Overlapping writers or writers missing `paths` while
+  another writer is active are listed in `blocked` with the current owner. Planning or
+  landing still limits the whole group to one.
 * `capacity` means work is ready but no slots are free.
 * `running` waits for the current group. `retry` requires a decision about a failed attempt.
 * `approval` exits 2 when a gate is next or already open. Use `status` locally to distinguish
@@ -161,6 +176,31 @@ provider or grants permission to share project data.
 * `blocked` exits 1. `completed` exits 0. Neither recommends new work.
 
 Invalid inputs exit 1 without a snapshot. When piping the result, preserve the producer's exit code.
+
+## Writer scopes and pre-integration reconciliation
+
+Parallel workers can claim, renew, reassign, reconcile, and release repository-normalized
+write scopes without modifying uncommitted files:
+
+```bash
+# Claim disjoint writer scopes across worktrees
+bun run blueprints scope claim --owner worker-a --role writer --path src/lib/a.ts --json
+bun run blueprints scope claim --owner worker-b --role writer --path src/lib/b.ts --json
+
+# Reconcile actual uncommitted/committed edits against the assigned paths before integration
+bun run blueprints scope reconcile --owner worker-a --token <claim-token> --worktree <dir> --json
+
+# Fenced release (requires the current owner and claim token; stale former owners are refused)
+bun run blueprints scope release --owner worker-a --token <claim-token> --json
+```
+
+Active claims default to `<git-common-dir>/engine-scopes.json` (shared across linked git
+worktrees, or pass `--scopes <path>`) and record the worktree's baseline `HEAD` commit.
+Paths normalize across worktrees and in-repo symlinks while rejecting traversal outside the
+repository. Claim-bound reconciliation checks both uncommitted edits and commits since the
+recorded baseline (`--base <ref>` is reserved for standalone checks), compares Git-reported
+paths literally, rechecks ownership after scanning, stays strictly read-only, and preserves
+uncommitted work on disagreement, expiry, or ownership reassignment.
 
 ## Reference templates
 

@@ -127,8 +127,10 @@ export function start(
   cwd: string,
   args: string[] = [],
   env: Record<string, string | undefined> = {},
+  runtimeArgs: string[] = [],
 ) {
-  const proc = Bun.spawn([process.execPath, "--no-env-file", CLI, ...ROUTE, ...args], {
+  const argv = [process.execPath, "--no-env-file", ...runtimeArgs, CLI, ...ROUTE, ...args];
+  const proc = Bun.spawn(argv, {
     cwd,
     env: {
       ...envWithoutPath(),

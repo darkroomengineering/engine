@@ -142,21 +142,54 @@ function fakeOn(): { on: Any; handlers: Map<string, Handler> } {
   return { on: (event: string, h: Handler) => handlers.set(event, h), handlers };
 }
 
+/** One project's settings sources as `$.settings.read({ source })` answers
+ *  them: `{}` for a missing file, a thrown error for an unreadable one. */
+interface Layers {
+  local?: unknown;
+  project?: unknown;
+  user?: unknown;
+}
+
+const CONSENTED: Layers = { project: { env: { CC_TYPESAFE_PROJECT: "1" } } };
+
+function layerFor(layers: Layers, source: string | undefined): unknown {
+  const value =
+    source === "local" ? layers.local : source === "project" ? layers.project : layers.user;
+  if (value instanceof Error) throw value;
+  return value === undefined ? {} : value;
+}
+
 /** A fake engine: Jev answers `onTask` (or fails when null); the clock never
- *  wakes, so the timeout branch stays out of the race. */
-function fakeEngine(onTask: number | null, key: string | undefined, optIn = true) {
+ *  wakes, so the timeout branch stays out of the race. No real transport:
+ *  `http.fetch` only records the body. `layers` is mutable, so a test can
+ *  withdraw consent or switch projects between turns. */
+function fakeEngine(onTask: number | null, key: string | undefined, layers: Layers = CONSENTED) {
   const logs: { text: string; to?: string }[] = [];
   const bodies: string[] = [];
+  const reads: (string | undefined)[] = [];
+  const state = { layers };
   const $ = {
     env: {
+      // The shell value of CC_TYPESAFE_PROJECT is "1" in every fake: it must
+      // never count as a project's approval.
       get: async (name: string) =>
-        name === "TYPESAFE_API_KEY"
-          ? key
-          : name === "CC_TYPESAFE_PROJECT" && optIn
-            ? "1"
-            : undefined,
+        name === "TYPESAFE_API_KEY" ? key : name === "CC_TYPESAFE_PROJECT" ? "1" : undefined,
     },
-    settings: { read: async () => ({}) },
+    settings: {
+      read: async (args?: { source?: string }) => {
+        reads.push(args?.source);
+        if (args?.source === undefined) {
+          // The merge: user-level env included, as the engine reports it.
+          const merged: Record<string, unknown> = {};
+          for (const s of ["user", "project", "local"]) {
+            const l = layerFor(state.layers, s);
+            if (l && typeof l === "object") Object.assign(merged, l);
+          }
+          return merged;
+        }
+        return layerFor(state.layers, args.source);
+      },
+    },
     http: {
       fetch: async (_url: string, init?: { body?: string }) => {
         bodies.push(init?.body ?? "");
@@ -167,7 +200,7 @@ function fakeEngine(onTask: number | null, key: string | undefined, optIn = true
     clock: { sleep: () => new Promise<void>(() => {}) },
     ui: { log: (text: string, opts?: { to?: string }) => logs.push({ text, to: opts?.to }) },
   };
-  return { $, logs, bodies };
+  return { $, logs, bodies, reads, state };
 }
 
 const passthrough = (e: Any) => e;
@@ -373,7 +406,10 @@ describe("register", () => {
   test("a project that has not opted in sends nothing, key or not", async () => {
     const { on, handlers } = fakeOn();
     register(on, {});
-    const { $, logs, bodies } = fakeEngine(0.1, "k", false);
+    // The shell and ~/.claude/settings.json both say "1"; the project is silent.
+    const { $, logs, bodies } = fakeEngine(0.1, "k", {
+      user: { env: { CC_TYPESAFE_PROJECT: "1" } },
+    });
     await startTask(handlers, $);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
@@ -381,25 +417,203 @@ describe("register", () => {
     expect(logs.filter((l) => l.text.includes("tripped"))).toHaveLength(0);
   });
 
-  test("the opt-in is read from the process env or any settings source's env block", async () => {
-    const settingsWith = (env: unknown) => ({ read: async () => ({ env }) });
-    const none = { get: async () => undefined };
-    expect(await projectOptedIn({ env: none, settings: settingsWith({}) })).toBe(false);
-    expect(
-      await projectOptedIn({ env: none, settings: settingsWith({ CC_TYPESAFE_PROJECT: "0" }) }),
-    ).toBe(false);
-    expect(await projectOptedIn({ env: none, settings: settingsWith(undefined) })).toBe(false);
-    expect(
-      await projectOptedIn({ env: none, settings: settingsWith({ CC_TYPESAFE_PROJECT: "1" }) }),
-    ).toBe(true);
-    expect(
-      await projectOptedIn({
-        env: { get: async (n: string) => (n === "CC_TYPESAFE_PROJECT" ? "1" : undefined) },
-        settings: settingsWith({}),
-      }),
-    ).toBe(true);
+  test("a withdrawal stops the next scoring attempt, and a resume restarts it", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, { tripAfter: 5 });
+    const { $, bodies, state } = fakeEngine(0.9, "k");
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(1);
+
+    // Withdrawn individually with a local "0" over the committed "1".
+    state.layers = { ...CONSENTED, local: { env: { CC_TYPESAFE_PROJECT: "0" } } };
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(1);
+
+    // Withdrawn team-wide: the committed value removed.
+    state.layers = {};
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(1);
+
+    state.layers = CONSENTED;
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(2);
   });
 
+  test("switching to an unrelated project stops scoring there and resumes on return", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, { tripAfter: 5 });
+    const projectA = CONSENTED;
+    const projectB: Layers = { project: { env: { OTHER: "x" } } };
+    const { $, bodies, state } = fakeEngine(0.9, "k", projectA);
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(1);
+    state.layers = projectB;
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(1);
+    state.layers = projectA;
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(2);
+  });
+
+  test("consent is read per source on every scoring attempt, never from the merge", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, reads } = fakeEngine(0.9, "k", { local: { env: { CC_TYPESAFE_PROJECT: "1" } } });
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    // Check before key lookup and again at dispatch on each turn.
+    expect(reads.filter((s) => s === "local")).toHaveLength(4);
+    expect(reads.filter((s) => s === "project")).toHaveLength(0);
+  });
+
+  test("withdrawal during key lookup stops the pending request", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies, state } = fakeEngine(0.9, "k");
+    const get = $.env.get;
+    $.env.get = async (name: string) => {
+      if (name === "TYPESAFE_API_KEY") {
+        state.layers = { ...CONSENTED, local: { env: { CC_TYPESAFE_PROJECT: "0" } } };
+      }
+      return get(name);
+    };
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(state.layers.local).toEqual({ env: { CC_TYPESAFE_PROJECT: "0" } });
+    expect(bodies).toHaveLength(0);
+  });
+
+  test("an allowed project scores with the key, and no log line carries the key", async () => {
+    const secret = "ts-SECRET-key-value";
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies, logs } = fakeEngine(0.1, undefined, {
+      project: { env: { CC_TYPESAFE_PROJECT: "1", TYPESAFE_API_KEY: secret } },
+    });
+    const headers: Record<string, string>[] = [];
+    const fetch = $.http.fetch;
+    $.http.fetch = async (url, init?: { headers?: Record<string, string>; body?: string }) => {
+      headers.push(init?.headers ?? {});
+      return fetch(url, init);
+    };
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(2);
+    expect(headers[0]?.authorization).toBe(`Bearer ${secret}`);
+    expect(bodies.some((b) => b.includes(secret))).toBe(false);
+    expect(logs.some((l) => l.text.startsWith("drift-fuse: tripped"))).toBe(true);
+    expect(logs.some((l) => l.text.includes(secret))).toBe(false);
+  });
+
+  test("a failed settings read sends nothing and logs no key", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies, logs } = fakeEngine(0.1, "ts-SECRET", {
+      local: new Error("EACCES"),
+      project: { env: { CC_TYPESAFE_PROJECT: "1" } },
+    });
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(0);
+    expect(logs.some((l) => l.text.includes("ts-SECRET"))).toBe(false);
+  });
+});
+
+describe("projectOptedIn", () => {
+  const optIn = (layers: Layers) =>
+    projectOptedIn({ settings: { read: async (args) => layerFor(layers, args?.source) } });
+
+  test.each([
+    ["absent everywhere", {}, false],
+    ["project 1", { project: { env: { CC_TYPESAFE_PROJECT: "1" } } }, true],
+    ["local 1", { local: { env: { CC_TYPESAFE_PROJECT: "1" } } }, true],
+    [
+      "project 1, local 0: local decides",
+      {
+        project: { env: { CC_TYPESAFE_PROJECT: "1" } },
+        local: { env: { CC_TYPESAFE_PROJECT: "0" } },
+      },
+      false,
+    ],
+    [
+      "project 0, local 1: local override approves",
+      {
+        project: { env: { CC_TYPESAFE_PROJECT: "0" } },
+        local: { env: { CC_TYPESAFE_PROJECT: "1" } },
+      },
+      true,
+    ],
+    [
+      "local env without the key falls through to project",
+      { local: { env: { OTHER: "x" } }, project: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      true,
+    ],
+    [
+      "user 1 only (~/.claude/settings.json)",
+      { user: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      false,
+    ],
+    ["numeric 1", { project: { env: { CC_TYPESAFE_PROJECT: 1 } } }, false],
+    ["string true", { project: { env: { CC_TYPESAFE_PROJECT: "true" } } }, false],
+    [
+      "local env is an array",
+      { local: { env: [] }, project: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      false,
+    ],
+    [
+      "local env is a string",
+      { local: { env: "x" }, project: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      false,
+    ],
+    [
+      "local env is null",
+      { local: { env: null }, project: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      false,
+    ],
+    [
+      "local layer is not an object",
+      { local: [1], project: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      false,
+    ],
+    [
+      "local unreadable",
+      { local: new Error("x"), project: { env: { CC_TYPESAFE_PROJECT: "1" } } },
+      false,
+    ],
+    ["project unreadable", { project: new Error("x") }, false],
+    ["local file contains null", { local: null, ...CONSENTED }, false],
+    [
+      "local decides before an unreadable project",
+      { local: { env: { CC_TYPESAFE_PROJECT: "1" } }, project: new Error("x") },
+      true,
+    ],
+  ] as const)("%s", async (_name, layers, expected) => {
+    expect(await optIn(layers)).toBe(expected);
+  });
+
+  test("ignores CC_TYPESAFE_PROJECT in the process env", async () => {
+    let envRead = false;
+    const $ = {
+      env: {
+        get: async () => {
+          envRead = true;
+          return "1";
+        },
+      },
+      settings: { read: async () => ({}) },
+    };
+    expect(await projectOptedIn($)).toBe(false);
+    expect(envRead).toBe(false);
+  });
+});
+
+describe("queued prompts", () => {
   test("a person's prompt queued mid-turn discards that turn's score", async () => {
     const { on, handlers } = fakeOn();
     register(on, { tripAfter: 1 });

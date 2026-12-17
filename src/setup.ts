@@ -126,7 +126,7 @@ import {
   readPersonalOverrides,
 } from "./lib/personal-overrides.ts";
 import { CLAUDE_DIR, getTimestamp, installPaths, isWindows } from "./lib/platform.ts";
-import { isInteractive, promptYn } from "./lib/prompts.ts";
+import { isInteractive, PromptInterrupted, promptYn } from "./lib/prompts.ts";
 import { askRsrcUpfront, installRsrc } from "./lib/rsrc.ts";
 import { snapshotAutoUpdateState } from "./lib/schedule.ts";
 import {
@@ -150,7 +150,7 @@ import type { PersonalOverrides } from "./schemas/personal-overrides.ts";
 
 export type { InstallTarget } from "./lib/install-types.ts";
 
-const VERSION = "17.1.3";
+const VERSION = "17.2.0";
 const STRICT_VERSION = /^\d+\.\d+\.\d+$/;
 
 export function parseArgs(argv: string[]): InstallArgs {
@@ -1014,6 +1014,10 @@ if (import.meta.main) {
   main()
     .then((code) => process.exit(code))
     .catch((err) => {
+      if (err instanceof PromptInterrupted) {
+        console.error(err.message);
+        process.exit(130);
+      }
       const detail =
         err instanceof Error
           ? [err.message, err.stack]

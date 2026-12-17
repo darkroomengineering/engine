@@ -4,6 +4,28 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.2.0] — 2026-12-16
+
+Upstream sync with Claude Code v2.1.351 (from v2.1.341), Codex v0.178.0 (from v0.177.1), Antigravity CLI v1.5.32 (from v1.5.29), the Codex and Antigravity app changelogs through 2026-12-15, and five outside sources. The settings schema now accepts five new upstream keys instead of dropping them; shipped config is unchanged.
+
+**Adopted:**
+- `sandbox.allowNewRepositories` (v2.1.346, macOS) in `src/schemas/settings.ts` and the sandbox table: sandboxed commands may clone or create repositories inside the project. Engine leaves it unset.
+- Managed `sandbox.allowManagedExcludedCommandsOnly` and `permissions.webFetchAllowRulesSkipAsk` (v2.1.345) in `src/schemas/settings.ts` and `src/schemas/permissions.ts`. `Permissions` is a strict object, so a managed file carrying the WebFetch key would have lost it on parse.
+- Managed `disableDirectMcpSkills` and `inferenceIdpOidc` (v2.1.347) in the schema, `knownSettingsKeys` and the key reference. `inferenceIdpOidc` stays untyped until upstream documents its shape.
+- `CLAUDE_CODE_WEB_SEARCH_MODEL`, `CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP`, `OTEL_LOG_SYSTEM_PROMPTS` and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` tracked in `knownEnvVars`.
+- `docs/settings-reference.md`: `/changelog` replaces `/release-notes` (v2.1.345); Bash allow rules no longer cover commands that `xargs` runs (v2.1.347, breaking, deny rules unaffected); `git status`, `diff` and `log` ask unless the folder is trusted (v2.1.349); `CLAUDE_CONFIG_DIR` stops `~/.claude` instructions loading (v2.1.347, breaking).
+- `docs/codex.md`: GPT-6.3 Astra is the Codex default (0.177.3), and the `/statusline` MCP footer needs no experimental setting (0.178.0). The skill budget is unverified for the new model.
+
+**Deletions / Native-now-redundant:** none. Hooks now receive `model` and `context_window.context_window_size` (v2.1.345), but no Engine hook derives them. The native refusal to delete the home folder (v2.1.347) is narrower than `safety-net.ts`. Auto mode ignoring approvals from agent hooks (v2.1.345) does not affect `browser-guard.ts`, which only blocks.
+
+**Skipped:** Antigravity CLI 1.5.30–1.5.32 and App 2.40.0–2.41.2 touch no Engine surface. Outside sources reviewed with no change: emilkowalski/skills, cursor/plugins, DietrichGebert/ponytail v5.4.0, millionco/react-doctor. research-sources v0.4.0 and v0.5.0 are deferred: moving `RSRC_COMMIT` needs a security review, and v0.5.0 changes the JSON the skill reads.
+
+**Files changed:**
+- src/schemas/settings.ts, src/schemas/permissions.ts, schemas/settings.schema.json
+- upstream/claude-code-manifest.json, upstream/codex-manifest.json, upstream/antigravity-manifest.json, upstream/sources.json
+- docs/settings-reference.md, docs/codex.md
+- package.json, .claude-plugin/plugin.json, plugin.json, src/setup.ts
+
 ## [17.1.3] — 2026-12-14
 
 - Audit routing reads Darkroom OS's authoritative PostgreSQL approval ledger (`project_processing_approvals` via `DARKROOM_PG_CONN_STRING`) with uncached primary-only `REPEATABLE READ, READ ONLY` queries (`NOT pg_is_in_recovery()`), evaluating effective and expiry windows against PostgreSQL `clock_timestamp()`, enforcing mandatory TLS on non-loopback hosts, and stripping `DARKROOM_PG_CONN_STRING` across all provider and account-probe child spawns.

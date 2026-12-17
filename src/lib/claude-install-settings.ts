@@ -1,12 +1,13 @@
 import { existsSync, realpathSync } from "node:fs";
 import { chmod } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { McpStdioServer } from "../schemas/mcp.ts";
 import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { type EngineDescriptor, ensureEngineInstalled } from "./code-intel-engine.ts";
 import { debug, info, progressArrow, progressOk, warn, withProgress } from "./colors.ts";
+import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
 import { composeSettings } from "./compose-settings.ts";
 import { runGit } from "./git.ts";
 import { writeFingerprint as writeHooksFingerprint } from "./hooks-fingerprint.ts";
@@ -341,19 +342,16 @@ export const UPSTREAM_PINNED_SHA = "e3f262a7f4d42bd8dd32ced30d26176f7cb545b0";
 
 // Exported so the --dry-run reporter (install-display.ts) prints exactly what
 // installPlugins would run, instead of a second hand-maintained copy.
+// fast-jev-compaction is never installed here: `claude plugin install` has no
+// disabled option and enables at the scope it installs to, so a setup killed
+// before its follow-up disable would leave the plugin on for every project.
+// A project installs it at its own scope (FAST_JEV_PROJECT_INSTALL_COMMAND).
 export const PLUGIN_INSTALL_COMMANDS: readonly (readonly string[])[] = [
   ["plugin", "marketplace", "add", "darkroomengineering/engine"],
   ["plugin", "marketplace", "add", "tamaratran/fast-jev-compaction"],
   // `add` is a no-op for a marketplace already registered; `update` refreshes
   // the clone so a plugin added in this release is visible to `install`.
   ["plugin", "marketplace", "update", "cc-settings"],
-  [
-    "plugin",
-    "install",
-    "fast-jev-compaction@fast-jev-compaction",
-    "--config",
-    "compactAtPercent=100",
-  ],
   ["plugin", "install", "compaction-trigger@cc-settings"],
   ["plugin", "install", "context-report@cc-settings"],
   ["plugin", "install", "drift-fuse@cc-settings"],
@@ -400,8 +398,18 @@ function canonical(path: string): string {
   return abs.replace(/[\\/]+$/, "");
 }
 
-export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
-const LATER_KEY_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --config apiKey=<key>`;
+/** The supported opt-in: run from a project, it enables the plugin in that
+ *  project's .claude/settings.json only (`--scope local` uses the uncommitted
+ *  settings.local.json instead). compactAtPercent comes from the managed
+ *  pluginConfigs. */
+export const FAST_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --scope project`;
+
+/** The one opt-in setup describes, matching what setup --status reports as consented. */
+export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step. An enabled plugin can still send without that variable (OSS-412). Drift scoring checks the current project's settings before each request.`;
+
+/** How to store a key later without typing it: the credential manager writes
+ *  the JSON to stdin, so the key never lands in shell history or argv. */
+const LATER_KEY_COMMAND = `claude plugin configure ${FAST_JEV_PLUGIN_ID} --values-stdin, with your credential manager piping {"apiKey": "<your key>"} on stdin, the key JSON-escaped as a string (never type the key into the command, where shell history and argv keep it)`;
 
 /** Replace every occurrence of a secret in text with a redaction marker, so
  *  warnings and dry-run lines can never leak it. */
@@ -419,10 +427,18 @@ export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "TypeSafe sends session content to api.typesafe.ai, a third party. With a key:",
   "  - drift-fuse sends the task prompt, edited file paths, Bash command heads and the start of the answer, each scored turn",
   "  - fast-jev-compaction sends the conversation (messages, tool calls and results) when a session compacts",
-  "That can be client material. Drift scoring stays off in a project until it sets",
-  '  "env": { "CC_TYPESAFE_PROJECT": "1" } in that project\'s .claude/settings.json or settings.local.json.',
-  "fast-jev-compaction is upstream code that variable cannot gate: it sends in every project where it is enabled.",
-  '  Keep a client project off it with "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": false } in that project\'s .claude/settings.json.',
+  "That can be client material. A project authorizes them only in its own .claude/settings.json or settings.local.json:",
+  '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring.',
+  `  Jev compaction needs that variable first, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} run in the project as the last step.`,
+  '  It writes "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } to the shared .claude/settings.json,',
+  "  a team decision; --scope local writes it to settings.local.json, for an individual opt-in.",
+  "  Authorizing Jev this way also turns on drift scoring.",
+  "Setup never installs fast-jev-compaction and keeps fast-jev-compaction off in ~/.claude/settings.json.",
+  "  Where the plugin is not enabled, Claude Code compacts natively; CC_TYPESAFE_PROJECT does not gate an enabled plugin.",
+  "Upstream behavior Engine cannot change: the plugin does not read CC_TYPESAFE_PROJECT. Wherever it is",
+  "  enabled it sends with the key it holds; setup --status flags an enable without the variable as unconsented (OSS-412).",
+  "  Drift scoring checks local settings first, then project settings. A shell or user setting cannot authorize scoring.",
+  "To withdraw Jev, set the plugin to false in the project's .claude/settings.local.json and start a new session.",
 ];
 
 /** Find a TypeSafe key: the flag, the environment, the installed settings'
@@ -568,6 +584,12 @@ export interface ParsedPluginEntry {
   enabled?: boolean;
 }
 
+export interface PluginInventoryEntry extends ParsedPluginEntry {
+  // Only an omitted scope gets the installer's legacy user-wide treatment.
+  scope: string | null | undefined;
+  projectPath?: string;
+}
+
 export interface ParsedMarketplaceEntry {
   name: string;
   repo?: string;
@@ -623,8 +645,6 @@ export function decidePluginCommands(
   installedPlugins: readonly ParsedPluginEntry[] | null,
   registeredMarketplaces: readonly ParsedMarketplaceEntry[] | null,
   offeredVersions: Readonly<Record<string, string | null | undefined>>,
-  pinnedShaMatch: boolean,
-  storeKey: boolean,
 ): PluginCommandDecision {
   if (!installedPlugins || !registeredMarketplaces) {
     return { toRun: commands.map((args) => args), skipped: [] };
@@ -651,17 +671,6 @@ export function decidePluginCommands(
 
     if (args[0] === "plugin" && args[1] === "install") {
       const pluginId = args[2] ?? "";
-      if (pluginId === FAST_JEV_PLUGIN_ID) {
-        // A key-bearing command must always run — it's the only way a freshly
-        // supplied key reaches the plugin's sensitive config option.
-        const entry = installedById.get(pluginId);
-        if (!storeKey && entry?.enabled && pinnedShaMatch) {
-          skipped.push(`${pluginId} already at declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)}`);
-          continue;
-        }
-        toRun.push(args);
-        continue;
-      }
       const entry = installedById.get(pluginId);
       const offered = offeredVersions[pluginId];
       if (entry?.enabled && offered != null && entry.version === offered) {
@@ -685,27 +694,45 @@ export function decidePluginCommands(
   return { toRun, skipped };
 }
 
-function parsePluginListJson(result: ClaudeCommandResult): ParsedPluginEntry[] | null {
+/** Installed entries, never proof of which modules a running host has loaded.
+ * A failed probe is null. Keep malformed rows as null and duplicates in order
+ * so neither can be mistaken for an empty inventory. */
+export function parsePluginInventory(
+  result: ClaudeCommandResult,
+): readonly (PluginInventoryEntry | null)[] | null {
   if (result.kind === "timed-out" || result.exitCode !== 0) return null;
   try {
-    const data = JSON.parse(result.stdout);
+    const data: unknown = JSON.parse(result.stdout);
     if (!Array.isArray(data)) return null;
-    return (
-      data
-        .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
-        // The installer installs user-wide. A project or local install of the same
-        // plugin must not make it skip the user install other projects rely on.
-        .filter((e) => e.scope === undefined || e.scope === "user")
-        .map((e) => ({
-          id: typeof e.id === "string" ? e.id : "",
-          version: typeof e.version === "string" ? e.version : undefined,
-          enabled: typeof e.enabled === "boolean" ? e.enabled : undefined,
-        }))
-        .filter((e) => e.id.length > 0)
-    );
+    return data.map((row: unknown) => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const entry = row as Record<string, unknown>;
+      const { id, version, enabled, scope, projectPath } = entry;
+      if (typeof id !== "string" || !id.trim()) return null;
+      return {
+        id,
+        version: typeof version === "string" ? version : undefined,
+        enabled: typeof enabled === "boolean" ? enabled : undefined,
+        scope: typeof scope === "string" || scope === undefined ? scope : null,
+        projectPath:
+          typeof projectPath === "string" && isAbsolute(projectPath) && !projectPath.includes("\0")
+            ? projectPath
+            : undefined,
+      };
+    });
   } catch {
     return null;
   }
+}
+
+function parsePluginListJson(result: ClaudeCommandResult): ParsedPluginEntry[] | null {
+  const inventory = parsePluginInventory(result);
+  if (!inventory) return null;
+  // A project or local install cannot satisfy a user-wide install.
+  return inventory.filter(
+    (entry): entry is PluginInventoryEntry =>
+      entry !== null && (entry.scope === undefined || entry.scope === "user"),
+  );
 }
 
 function parseMarketplaceListJson(result: ClaudeCommandResult): ParsedMarketplaceEntry[] | null {
@@ -803,9 +830,7 @@ function commandLabel(args: readonly string[]): string {
   if (args[1] === "update") return `updating ${(args[2] ?? "").split("@")[0]}`;
   if (args[1] === "install") {
     const plugin = args[2] ?? "";
-    return plugin === FAST_JEV_PLUGIN_ID
-      ? "installing fast-jev-compaction (declared sha)"
-      : `installing ${plugin.split("@")[0] ?? plugin}`;
+    return `installing ${plugin.split("@")[0] ?? plugin}`;
   }
   return args.join(" ");
 }
@@ -876,34 +901,51 @@ const PLUGIN_CONFIGURE_ARGS = [
 /** Stores the key in the plugin's sensitive option. The key goes on stdin so
  *  it never appears in process arguments, which other users can read (`ps`,
  *  /proc/<pid>/cmdline). `plugin configure --values-stdin` needs Claude Code
- *  2.1.285+; on an older CLI the call fails and the key falls back to
- *  `plugin install --config apiKey=<key>`. */
+ *  2.1.285+. On an older CLI the key is not stored in the plugin: the only
+ *  other route, `plugin install --config apiKey=<key>`, enables the plugin at
+ *  user scope with the key before setup could disable it again. */
+/** `claude plugin install` enables at user scope, where the plugin would send
+ *  every project's conversations. Disable it there through Claude Code, which
+ *  owns settings.json; a project enables it in its own .claude/settings.json. */
+/** Returns false when the disable failed and the plugin may be on at user scope. */
+async function holdThirdPartyCompactionOff(): Promise<boolean> {
+  const result = await runClaudeCommand(PLUGIN_HOLD_OFF_ARGS);
+  if (claudeCommandSucceeded(result)) {
+    progressArrow("fast-jev-compaction held off at user scope; projects enable it themselves");
+    return true;
+  }
+  warn(
+    `fast-jev-compaction may be on in every project: disabling it at user scope failed. Run: claude ${PLUGIN_HOLD_OFF_ARGS.join(" ")}`,
+  );
+  return false;
+}
+
+export const PLUGIN_HOLD_OFF_ARGS = [
+  "plugin",
+  "disable",
+  FAST_JEV_PLUGIN_ID,
+  "--scope",
+  "user",
+] as const;
+
 async function storePluginKey(key: string): Promise<void> {
   const configured = await runClaudeCommand(PLUGIN_CONFIGURE_ARGS, JSON.stringify({ apiKey: key }));
   if (claudeCommandSucceeded(configured)) return;
+  // Redact before truncating: a cut through the key would leave a prefix
+  // that redactKey, which matches the whole key, cannot find.
+  const raw =
+    configured.kind === "timed-out" ? "timed out" : configured.stderr || configured.stdout;
+  const detail = redactKey(raw.trim(), key).slice(0, 300);
   warn(
-    "claude plugin configure --values-stdin failed (Claude Code before 2.1.285?); passing the key as an argument instead",
+    `Did not store the TypeSafe key in fast-jev-compaction: claude ${PLUGIN_CONFIGURE_ARGS.join(" ")} failed (needs Claude Code 2.1.285+): ${detail}`,
   );
-  const legacy = await runClaudeCommand([
-    "plugin",
-    "install",
-    FAST_JEV_PLUGIN_ID,
-    "--config",
-    `apiKey=${key}`,
-  ]);
-  if (!claudeCommandSucceeded(legacy)) {
-    const detail = (legacy.kind === "timed-out" ? "timed out" : legacy.stderr || legacy.stdout)
-      .trim()
-      .slice(0, 300);
-    warn(`Storing the TypeSafe key in the plugin failed: ${redactKey(detail, key)}`);
-  }
 }
 
 /**
- * Registers the two marketplaces and installs the two compaction plugins
- * (upstream fast-jev-compaction, reinstalled when its marketplace clone is not
- * at UPSTREAM_PINNED_SHA, and cc-settings' own compaction-trigger) via the `claude` CLI, mirroring what settings.json's
- * enabledPlugins/pluginConfigs already declare.
+ * Registers the two marketplaces and installs cc-settings' own plugins via the
+ * `claude` CLI, mirroring what settings.json's enabledPlugins/pluginConfigs
+ * already declare. Upstream fast-jev-compaction is never installed here (see
+ * PLUGIN_INSTALL_COMMANDS); an existing install is held off at user scope.
  *
  * Fail-open throughout: any `claude plugin ...` command failing must never
  * fail the cc-settings install, only warn. Skipped entirely for the light
@@ -979,11 +1021,7 @@ export async function installPlugins(
           .slice(0, 300);
         warn(`${shown(args)} failed: ${redactKey(detail, resolved?.key)}`);
       } else if (plugin) {
-        installed.push(
-          plugin === FAST_JEV_PLUGIN_ID
-            ? `fast-jev-compaction (declared sha ${UPSTREAM_PINNED_SHA.slice(0, 7)})`
-            : (plugin.split("@")[0] ?? plugin),
-        );
+        installed.push(plugin.split("@")[0] ?? plugin);
       }
     } catch (e) {
       warn(`${shown(args)} failed: ${redactKey((e as Error).message, resolved?.key)}`);
@@ -1048,22 +1086,26 @@ export async function installPlugins(
     installedPlugins,
     registeredMarketplaces,
     {},
-    false,
-    !!storeKey,
   );
   for (const args of marketplaceDecision.toRun) {
     if (args[2] === "add") await execute(args);
   }
   // Adding a marketplace by URL can leave a pre-existing clone under the same name.
-  const verified = await engineMarketplaceVerified(
-    parseMarketplaceListJson(
-      await runClaudeCommand(
-        ["plugin", "marketplace", "list", "--json"],
-        undefined,
-        OFFLINE_PROBE_ENV,
-      ),
+  const marketplacesAfterAdd = parseMarketplaceListJson(
+    await runClaudeCommand(
+      ["plugin", "marketplace", "list", "--json"],
+      undefined,
+      OFFLINE_PROBE_ENV,
     ),
   );
+  const verified = await engineMarketplaceVerified(marketplacesAfterAdd);
+  // A project install takes whatever this checkout holds, so check it on
+  // every run, fresh machines included. The list is read after the adds so a
+  // marketplace registered just now is in it.
+  const fastJevCheckout = marketplacesAfterAdd?.find(
+    (m) => m.name === "fast-jev-compaction",
+  )?.installLocation;
+  const fastJevCloneHead = fastJevCheckout ? await readGitHead(fastJevCheckout) : null;
   if (verified) {
     for (const args of marketplaceDecision.toRun) {
       if (args[2] === "update") await execute(args);
@@ -1078,19 +1120,11 @@ export async function installPlugins(
   // update cc-settings" (just run above, unconditionally) has refreshed the
   // clones on disk.
   const offeredVersions: Record<string, string | null> = {};
-  let pinnedShaMatch = false;
   if (installedPlugins && registeredMarketplaces) {
-    const fastJevMarketplace = registeredMarketplaces.find((m) => m.name === "fast-jev-compaction");
-    const [versions, head] = await Promise.all([
-      readOfferedVersions(),
-      fastJevMarketplace?.installLocation
-        ? readGitHead(fastJevMarketplace.installLocation)
-        : Promise.resolve(null),
-    ]);
+    const versions = await readOfferedVersions();
     for (const name of CC_SETTINGS_PLUGINS) {
       offeredVersions[`${name}@cc-settings`] = versions[name] ?? null;
     }
-    pinnedShaMatch = head === UPSTREAM_PINNED_SHA;
   }
 
   const installDecision = decidePluginCommands(
@@ -1098,11 +1132,43 @@ export async function installPlugins(
     installedPlugins,
     registeredMarketplaces,
     offeredVersions,
-    pinnedShaMatch,
-    !!storeKey,
   );
   for (const args of installDecision.toRun) await execute(args);
-  if (storeKey) await storePluginKey(resolved.key);
+  // Setup installs nothing that enables fast-jev-compaction. An install left
+  // by an earlier setup, or by the user at user scope, is held off before a
+  // key is stored in it, so a usable key never sits in a plugin enabled for
+  // every project. An unreadable probe (null) counts as enabled.
+  // installedPlugins holds user-scope (or unscoped) entries only; parsePluginListJson
+  // drops project and local installs, so a project's own choice never triggers
+  // the user-scope disable. Every user-scope entry counts, and one without an `enabled` field counts as
+  // on: only an explicit false lets setup skip the disable.
+  const fastJevEntries = installedPlugins?.filter((p) => p.id === FAST_JEV_PLUGIN_ID) ?? [];
+  const fastJevMayBeEnabled =
+    installedPlugins === null || fastJevEntries.some((p) => p.enabled !== false);
+  const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
+  // A successful disable after an unreadable probe shows the plugin exists.
+  const fastJevInstalled = installedPlugins === null ? heldOff : fastJevEntries.length > 0;
+  // A project install takes whatever this checkout holds, so warn before any
+  // project opts in. The checkout's HEAD says nothing about the revision an
+  // existing install already runs.
+  if (fastJevCloneHead === null) {
+    warn(
+      `Could not verify the fast-jev-compaction marketplace checkout against the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}; check it before a project installs the plugin`,
+    );
+  } else if (fastJevCloneHead !== UPSTREAM_PINNED_SHA) {
+    warn(
+      `The fast-jev-compaction marketplace checkout is at ${fastJevCloneHead.slice(0, 7)}, not the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}; a project install would take that revision`,
+    );
+  }
+  if (storeKey && !heldOff) {
+    warn("Did not store the TypeSafe key in fast-jev-compaction while it may be on everywhere");
+  } else if (storeKey && fastJevInstalled) {
+    await storePluginKey(resolved.key);
+  } else if (storeKey) {
+    progressArrow(
+      `No user-scope fast-jev-compaction install, so no plugin key was set; TYPESAFE_API_KEY is in settings env. A project install keeps its own stored key: update it from that project with ${LATER_KEY_COMMAND}`,
+    );
+  }
 
   const allSkipped = [
     ...marketplaceDecision.skipped,
@@ -1112,11 +1178,15 @@ export async function installPlugins(
   if (allSkipped.length > 0) progressArrow(`Already current, skipped: ${allSkipped.join("; ")}`);
 
   if (installed.length > 0) progressOk(`Plugins: ${installed.join(", ")}`);
-  if (resolved) {
+  if (!heldOff) {
+    // Fail-open like the rest of this phase, but never report native
+    // compaction when the user-scope disable did not land.
+    warn("Compaction may send to api.typesafe.ai from every project until that command succeeds");
+  } else if (resolved) {
     progressOk(
-      `Compaction: verbatim (Jev), key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. Prompt and drift scoring send only in projects that set CC_TYPESAFE_PROJECT=1`,
+      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. ${NATIVE_DEFAULT_SUMMARY}; setup --status shows a project's state`,
     );
   } else {
-    progressArrow(`Compaction stays native. Later: ${LATER_KEY_COMMAND}`);
+    progressArrow(`${NATIVE_DEFAULT_SUMMARY}; store a key with ${LATER_KEY_COMMAND}`);
   }
 }

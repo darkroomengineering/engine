@@ -312,6 +312,21 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 86,
+    full: { added: ["src/lib/blueprint-evidence.ts"], removed: [] },
+    light: { added: ["src/lib/blueprint-evidence.ts"], removed: [] },
+  },
+  {
+    version: 87,
+    full: { added: ["src/lib/writer-scope.ts"], removed: [] },
+    light: { added: ["src/lib/writer-scope.ts"], removed: [] },
+  },
+  {
+    version: 88,
+    full: { added: ["src/lib/compaction-consent.ts"], removed: [] },
+    light: { added: ["src/lib/compaction-consent.ts"], removed: [] },
+  },
+  {
+    version: 89,
     full: {
       added: [
         "skills/1password/SKILL.md",
@@ -450,8 +465,11 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 67, added: ["src/lib/run-ledger-replay.ts"], removed: [] },
   { version: 68, added: ["src/lib/review-reuse.ts"], removed: [] },
   { version: 69, added: ["src/lib/blueprint-attempts.ts"], removed: [] },
+  { version: 70, added: ["src/lib/blueprint-evidence.ts"], removed: [] },
+  { version: 71, added: ["src/lib/writer-scope.ts"], removed: [] },
+  { version: 72, added: ["src/lib/compaction-consent.ts"], removed: [] },
   {
-    version: 70,
+    version: 73,
     added: [
       "skills/1password/SKILL.md",
       "skills/1password/scripts/migrate-envs.ts",

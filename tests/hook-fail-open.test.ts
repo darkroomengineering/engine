@@ -91,12 +91,11 @@ describe("hook scripts fail open", () => {
               TOOL_INPUT_command: "not json{{{",
               TOOL_INPUT_file_path: "",
             },
-            stdin: "pipe",
+            // A hook may close stdin before the parent gets to flush a pipe.
+            stdin: new Blob(["not json{{{"]),
             stdout: "pipe",
             stderr: "pipe",
           });
-          proc.stdin.write("not json{{{");
-          proc.stdin.end();
           const exit = await proc.exited;
           return { cmd: [rel, ...args].join(" "), exit };
         }),
