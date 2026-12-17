@@ -169,6 +169,7 @@ jobs:
           CC_SETTINGS_HOME: ${{ runner.temp }}/inherited-runtime
       - run: bun test tests/session-continuity.test.ts
       - run: bun test tests/safety-net.test.ts -t 'protects repo metadata'
+      - run: bun test tests/darkroom-layer-hooks.test.ts
       # pwsh fails a step on its last exit code only, so each run is its own step.
       - name: Verify blueprint evidence and revision checks on Windows
         env:
