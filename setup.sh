@@ -15,6 +15,8 @@
 #   --target=TARGET   auto, claude, codex, antigravity, both, claude-antigravity, or all (default: auto)
 #   --source=DIR      source checkout (advanced; normally set by this script)
 #   --light           smaller product-specific profile; see docs/install.md
+#   --darkroom        include Darkroom's optional studio layer (preserved on upgrades)
+#   --no-darkroom     install generic Core only (removes Darkroom layer if installed)
 #   --typesafe-key=<key>  TypeSafe key for verbatim Jev compaction (prompted when interactive)
 #   --fresh           reinstall as if from scratch; see docs/install.md
 #   --accept-overrides  apply changed personal-overrides.json without asking

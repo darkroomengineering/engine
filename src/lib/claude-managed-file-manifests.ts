@@ -1,3 +1,4 @@
+import { CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { CLAUDE_MANIFEST_RECORDS } from "./generated/current-manifests.ts";
 import {
   AUDIT_PERFORMANCE_RESOURCES,
@@ -493,7 +494,13 @@ const EXCLUSIONS_BY_VERSION = new Map<number, Set<string>>([
   [6, VERSION_6_EXCLUSIONS],
 ]);
 
-const MANIFESTS = new Map<number, Record<Profile, readonly string[]>>(
+interface ClaudeManifestEntry {
+  full: readonly string[];
+  light: readonly string[];
+  darkroom?: readonly string[];
+}
+
+const MANIFESTS = new Map<number, ClaudeManifestEntry>(
   [...EXCLUSIONS_BY_VERSION].map(([version, exclusions]) => [
     version,
     {
@@ -1011,9 +1018,14 @@ MANIFESTS.set(51, v51);
 // Version 52: the git-cow worktree hooks and their detection helper (every profile: src/ is
 // installed from the light list).
 const ADDED_IN_V52 = ["src/hooks/worktree-cow.ts", "src/lib/git-cow.ts"];
-let latest: Record<Profile, readonly string[]> = {
+let latest: {
+  full: readonly string[];
+  light: readonly string[];
+  darkroom: readonly string[];
+} = {
   full: [...v51.full, ...ADDED_IN_V52],
   light: [...v51.light, ...ADDED_IN_V52],
+  darkroom: [],
 };
 MANIFESTS.set(LAST_HAND_WRITTEN_VERSION, latest);
 assertSequentialRecords(CLAUDE_MANIFEST_RECORDS, LAST_HAND_WRITTEN_VERSION, "Claude");
@@ -1021,6 +1033,9 @@ for (const record of CLAUDE_MANIFEST_RECORDS) {
   latest = {
     full: applyManifestDelta(latest.full, record.full),
     light: applyManifestDelta(latest.light, record.light),
+    darkroom: record.darkroom
+      ? applyManifestDelta(latest.darkroom, record.darkroom)
+      : latest.darkroom,
   };
   MANIFESTS.set(record.version, latest);
 }
@@ -1040,11 +1055,15 @@ export interface ClaudeManagedSourceFile {
 }
 
 /** Exact tracked source files copied by a current Claude install. */
-export function currentClaudeManagedSourceFiles(profile: Profile): ClaudeManagedSourceFile[] {
+export function currentClaudeManagedSourceFiles(
+  profile: Profile,
+  darkroom = true,
+): ClaudeManagedSourceFile[] {
   return claudeManagedManifestPaths(
     CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
     profile,
     "current installer",
+    darkroom,
   )
     .filter((destination) => !GENERATED_MANAGED_FILES.has(destination))
     .map((destination) => {
@@ -1064,9 +1083,8 @@ export function currentClaudeManagedSourceFiles(profile: Profile): ClaudeManaged
     });
 }
 
-export function claudeManagedManifestPaths(
+export function claudeManagedDarkroomManifestPaths(
   version: number,
-  profile: Profile,
   source: string,
 ): readonly string[] {
   const manifest = MANIFESTS.get(version);
@@ -1076,5 +1094,25 @@ export function claudeManagedManifestPaths(
         "Reinstall cc-settings once to establish supported ownership metadata.",
     );
   }
-  return manifest[profile];
+  return manifest.darkroom ?? [];
+}
+
+export function claudeManagedManifestPaths(
+  version: number,
+  profile: Profile,
+  source: string,
+  darkroom = true,
+): readonly string[] {
+  const manifest = MANIFESTS.get(version);
+  if (!manifest) {
+    throw new Error(
+      `Unsupported Claude managed-files manifest version ${version} in ${source}. ` +
+        "Reinstall cc-settings once to establish supported ownership metadata.",
+    );
+  }
+  if (profile === "light") return manifest.light;
+  if (version <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION) return manifest.full;
+  if (!darkroom) return manifest.full;
+  const darkroomPaths = manifest.darkroom ?? [];
+  return darkroomPaths.length > 0 ? [...manifest.full, ...darkroomPaths] : manifest.full;
 }

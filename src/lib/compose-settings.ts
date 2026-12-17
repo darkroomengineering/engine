@@ -24,10 +24,14 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Settings } from "../schemas/settings.ts";
+import { applyDarkroomSettingsFilter } from "./darkroom-layer.ts";
 
 const PREFIX_RE = /^(\d+)-/;
 
-export async function composeSettings(sourceDir: string): Promise<Record<string, unknown>> {
+export async function composeSettings(
+  sourceDir: string,
+  options?: { darkroom?: boolean },
+): Promise<Record<string, unknown>> {
   const configDir = join(sourceDir, "config");
   if (!existsSync(configDir)) {
     throw new Error(`config/ not found in ${sourceDir}`);
@@ -78,15 +82,17 @@ export async function composeSettings(sourceDir: string): Promise<Record<string,
     }
   }
 
+  const filtered = applyDarkroomSettingsFilter(merged, options?.darkroom ?? true);
+
   // The fragments are repo-controlled config — a typo here must fail the
   // install loudly, not debug-log. (User settings.json stays tolerant in
   // settings-merge.ts; forward-compat is deliberate THERE, not here.)
-  // Return the raw merged object, not `result.data`: nested sub-schemas strip
+  // Return the raw filtered object, not `result.data`: nested sub-schemas strip
   // unknown keys, and the composed output must round-trip byte-identical.
-  const result = Settings.safeParse(merged);
+  const result = Settings.safeParse(filtered);
   if (!result.success) {
     const issues = result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("\n  ");
     throw new Error(`config/ fragments compose to an invalid settings.json:\n  ${issues}`);
   }
-  return merged;
+  return filtered;
 }

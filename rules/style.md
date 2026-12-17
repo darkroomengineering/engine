@@ -11,17 +11,18 @@ paths:
 
 > Modern CSS patterns adapted from [good-css.com](https://good-css.com); no inline styles.
 
-In a Nulla repo (`AGENTS.md` names Nulla), skip Tailwind and third-party primitive library guidance (Base UI, React Aria, Radix UI) and follow Nulla's `README.md`; keep platform-universal CSS, mobile, typography, and compositor rules.
+In zero-framework or non-Tailwind repos, skip utility-class and third-party primitive library guidance below and follow the repo's own CSS conventions; keep the platform-universal CSS, mobile, typography, and compositor rules.
 
 ---
 
 ## DO
 
 ### Viewport Units
-```tsx
-<div className="min-h-svh">  {/* Documents and heroes. Never h-screen / 100vh */}
+```css
+/* Documents and heroes: use 100svh (e.g., Tailwind min-h-svh), never 100vh / h-screen */
+.hero { min-height: 100svh; }
 ```
-Use `dvh` (`h-dvh`) only for app shells that should track browser toolbar retraction.
+Use `100dvh` (`h-dvh`) only for app shells that should track browser toolbar retraction.
 
 ### Full-Bleed Color Behind Mobile Safari's Toolbars
 `theme-color` alone leaves Safari's status bar and bottom toolbar white in the browser, and it takes one color. Safari does extend a fixed element's background behind its controls, so pin a thin strip to each edge ([source](https://joshpuckett.me/seamless-mobile-safari)):
@@ -106,4 +107,4 @@ Components that render data get checked against the data that breaks them, not t
 .element { will-change: transform; }
 ```
 
-- **Open every Figma-exported SVG and strip `<filter>`** before using it as a background or mask. Texture effects export as `feTurbulence` filters that re-rasterize on the main thread. If the effect matters visually, apply it to an inline SVG on a composited layer and measure before shipping.
+- **Open every design-tool-exported SVG (for example from Figma or Illustrator) and strip `<filter>`** before using it as a background or mask. Texture effects export as `feTurbulence` filters that re-rasterize on the main thread. If the effect matters visually, apply it to an inline SVG on a composited layer and measure before shipping.

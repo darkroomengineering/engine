@@ -63,7 +63,7 @@ raised it. In Claude, `/effort ultracode` or a dynamic workflow makes the run re
    lenses, at the higher severity.
 2. **Rank on one scale.** Severity first, CONFIRMED before PLAUSIBLE at equal severity, then
    security and data-loss findings before the rest.
-3. **Run the cross-model and team-knowledge passes** (`./audit-contract.md`) once, on the
+3. **Run the cross-model pass and (when configured) the optional team-knowledge pass** (`./audit-contract.md`) once, on the
    merged list.
 
 ### Output

@@ -35,11 +35,11 @@ See AGENTS.md "Name the Cause" for the guess-vs-cause example. If you can only p
 Identify the one element causing the cutoff first. One precise rule beats four hopeful ones.
 
 ### Don't ship `h-screen` / `100vh` on iOS-facing scrollers
-```tsx
-// WRONG: Lenis or fullscreen scrollers — iOS browser chrome cuts the bottom
-<div className="h-screen overflow-y-auto">
-// CORRECT
-<div className="h-svh overflow-y-auto">
+```css
+/* WRONG: fullscreen or custom-scroll containers — iOS browser chrome cuts the bottom */
+.scroller { height: 100vh; overflow-y: auto; } /* or Tailwind: h-screen */
+/* CORRECT */
+.scroller { height: 100svh; overflow-y: auto; } /* or Tailwind: h-svh */
 ```
 `100svh` / `h-svh` matches the smallest viewport (chrome visible). Use `100dvh` only for app shells meant to track chrome retraction.
 

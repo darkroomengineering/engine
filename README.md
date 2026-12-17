@@ -1,8 +1,12 @@
 # Engine
 
-Engine gives Claude Code, Codex, and Google Antigravity the Darkroom engineering team's
-standards, task workflows, safety checks, and proof gates. One installer applies the team setup
+Engine gives Claude Code, Codex, and Google Antigravity shared engineering
+standards, task workflows, safety checks, and proof gates. One installer applies the setup
 while preserving personal configuration.
+
+Fresh installs ship generic, stack-agnostic **Core** infrastructure by default. Teams using
+Darkroom Engineering's stack defaults and integrations opt into the studio layer with
+`--darkroom` (existing pre-split installs keep it automatically on upgrade).
 
 The practical effect is simple: "fix this bug" gets a cause-first debugging workflow, "review my
 changes" stays read-only, and "ship it" must prove the real build and tests before anything is
@@ -60,6 +64,8 @@ powershell -ExecutionPolicy Bypass -c "& ([scriptblock]::Create((irm https://raw
 The default target starts with Claude Code and detects `codex` and `agy` on `PATH`.
 Use `--target=antigravity` for Antigravity alone, `--target=both` for Claude Code and Codex,
 or `--target=all` for all three. `--light` selects the minimal Claude Code and Codex profiles.
+Fresh installs use generic **Core**; pass `--darkroom` to enable the optional Darkroom layer
+(or `--no-darkroom` to opt out). Existing pre-split installs preserve `--darkroom` on bare upgrades.
 Clone the repository only when you want a source checkout you own:
 
 ```bash
@@ -113,10 +119,10 @@ Most days are some path through these steps:
 | Build | "add a stats dashboard to the admin page" | `/build` | A plan proportionate to the change, the implementation, and verification |
 | Check | "review my changes" | `/dr-review` | Findings on the current diff by severity, with no edits |
 | Prove | "is this review-ready?" | `/proof-of-work` | The project's real typecheck, tests, lint, and visual proof for browser and native app UI work |
-| Land | "ship it" | `/land` | A pushed branch, a PR in the house format, and CI watched until it settles |
+| Land | "ship it" | `/land` | A pushed branch, a clear PR description, and CI watched until it settles |
 | Pause | "done for today" | `/handoff` | Saved state; "continue where we left off" resumes it in a new session |
 
-Claude Code's built-in `/code-review` reviews a diff without the Darkroom checklist. `/dr-review`
+Claude Code's built-in `/code-review` reviews a diff without Engine's review checklist. `/dr-review`
 applies it.
 
 Big tasks split themselves. Work that spans several files, a long chain of tool calls, or
@@ -130,12 +136,12 @@ repo, and adversarial verification, is in the [manual](./MANUAL.md). The
 
 ## Set up the projects you work in
 
-Engine brings the team standards to every repository. Each project can add its own
+Engine brings shared engineering standards to every repository. Each project can add its own
 instructions on top.
 
-- **Starting a new Darkroom project:** say "new darkroom project" or run `/dr-init`. It creates the
-  project from the satus or novus starter. The native `/init` is a different command that only
-  writes a `CLAUDE.md`.
+- **Starting a new starter project (`--darkroom`):** when the Darkroom layer is enabled, say
+  "new darkroom project" or run `/dr-init` to scaffold from the `satus` or `novus` starter. The
+  native `/init` is a different command that only writes a `CLAUDE.md`.
 - **Giving a project its own instructions:** put them in `AGENTS.md` at the project root. Claude
   Code and Codex both read it. Good content is what an agent cannot learn from the code: the
   commands to run, the environments, the traps, and the decisions that look wrong but are
@@ -197,9 +203,9 @@ use `bun run process-lease` with the same arguments.
 Engine improves when people feed back what they learn. There are three levels, from quickest
 to most involved:
 
-1. **Share a lesson.** When you hit a gotcha, a convention, or a decision the team should know,
-   say "share this" or run `/share-learning`. It lands in the shared team-knowledge repository, and
-   every machine sees it right before the command or file edit it applies to.
+1. **Share a lesson (`--darkroom`):** when the Darkroom layer and a team-knowledge repository are
+   configured, say "share this" or run `/share-learning` to capture a team gotcha, convention, or
+   decision so every machine sees it right before the command or file edit it applies to.
 2. **Keep a workflow that worked.** When a session found a good way to do something repeatable,
    say "turn this session into a skill" or run `/harvest`. It proposes a skill, rule, or team note
    built from what actually happened.
@@ -230,54 +236,61 @@ The short version:
 
 ## What Engine adds on top of a vanilla install
 
-A fresh Claude Code or Codex install is a capable general assistant with no memory of how this
-team works. Engine installs that memory, plus the checks that make "done" mean the same thing
-on every machine. The same request behaves differently once it is installed:
+A fresh Claude Code, Codex, or Antigravity install is a capable general assistant with no shared
+workflow memory. Engine installs reusable standards, workflows, and checks that make "done" mean
+the same thing on every machine. The same request behaves differently once it is installed:
 
 | You say | Vanilla Claude Code or Codex | With Engine |
 |---|---|---|
 | "Fix this bug" | Edits the first plausible cause and reports done | Reproduces first, names the cause before the fix, keeps the change inside the bug's scope, runs the real tests afterwards |
-| "Review my changes" | May start editing while it reviews | Stays read-only, checks the diff against the team checklist, reports by severity |
-| "Ship it" | Pushes whatever is in the tree | Runs the repository's own type check, build, tests, and lint, opens the PR in the house style, watches CI |
-| "Build a header component" | Writes a component its way | Uses the Darkroom starter conventions: CSS modules, no manual memoization, the accessibility and performance rules |
+| "Review my changes" | May start editing while it reviews | Stays read-only, checks the diff against Engine's review checklist, reports by severity |
+| "Ship it" | Pushes whatever is in the tree | Runs the repository's own type check, build, tests, and lint, opens a clear PR, watches CI |
+| "Build a header component" | Writes a component its way | Follows the repository's conventions, accessibility, and performance rules (plus Darkroom starter conventions with `--darkroom`) |
 | `git push --force origin main` | Runs it | A permission rule denies it; a hook blocks `rm -rf` and other destructive commands before they execute |
-| `bun drizzle-kit push` on a project with data | Runs it | A hook surfaces the team note that this command can truncate production tables |
+| Risky migration or deploy command (`--darkroom`) | Runs it | A team-knowledge hook surfaces matching team notes before the command executes |
 | Working in a large repo | Reads files one at a time | Delegates to focused agents for exploration, implementation, testing, review, and security, on cheaper models |
-| Something worth remembering for the team | Lost when the session ends | `/share-learning` posts it to the shared knowledge repo, and later sessions on every machine are reminded of it when it applies |
+| Something worth remembering for the team (`--darkroom`) | Lost when the session ends | `/share-learning` posts it to the shared knowledge repo, and later sessions on every machine are reminded of it when it applies |
 
 ### The pieces
 
 - **Standards.** [AGENTS.md](./AGENTS.md) holds the coding standards and guardrails every tool
   reads; Claude Code gets its copy as [CLAUDE-FULL.md](./CLAUDE-FULL.md), installed as `~/.claude/CLAUDE.md`. Eighteen topic rules (code shape, TypeScript,
-  React, performance, accessibility, security, git, motion, style) load only for the files they
-  cover, and nine stack profiles (Next.js, React Router, React Native, Tauri, WebGL,
-  native apps, [Swift](./profiles/swift.md), [Android](./profiles/android.md), and durable agents)
+  React, performance, accessibility, security, git, motion, style, plus two `--darkroom` rules) load only for the files they
+  cover, and nine stack profiles (Next.js, React Router, React Native, Tauri,
+  native apps, [Swift](./profiles/swift.md), [Android](./profiles/android.md), durable agents, plus WebGL with `--darkroom`)
   add the specifics of each stack.
-- **26 skills.** Named workflows selected from ordinary language or pinned with `/name` in Claude
+- **26 skills (19 Core + 7 `--darkroom`).** Named workflows selected from ordinary language or pinned with `/name` in Claude
   and `$name` in Codex: fix, build, review, land, audit, poke-holes, handoff, and the
-  rest. The [skill guide](./docs/skills.md) lists what each one changes and when it asks.
-- **11 role agents.** Planner, explorer, implementer, tester, reviewer, security reviewer,
-  deslopper, orchestrator, browser, Linear, and a cross-model verifier. Each role handles a
+  rest. The [skill guide](./docs/skills.md) lists what each one changes, which layer owns it, and when it asks.
+- **11 role agents (10 Core + 1 `--darkroom`).** Planner, explorer, implementer, tester, reviewer, security reviewer,
+  deslopper, orchestrator, browser, a cross-model verifier, and the optional `--darkroom` Linear agent. Each role handles a
   distinct part of larger tasks and runs on the model tier its job needs.
 - **31 hooks on 18 lifecycle events.** Small programs that run around tool calls, compaction, and
   session start or end. They block destructive commands and git hook skips, remind about docs
   before an install, nudge when unreviewed agent output piles up, and inject
-  context the model would otherwise never see. Claude gets the full set; Codex gets the compatible
+  context the model would otherwise never see (Linear and team-knowledge hooks activate with `--darkroom`). Claude gets the full set; Codex gets the compatible
   plugin subset and asks you to review it once through `/hooks`.
+- **Core vs. Darkroom layer.** Fresh installs across Claude Code, Codex, and Antigravity ship Core
+  only. Passing `--darkroom` adds Darkroom's stack guidance (`darkroom/AGENTS.md`,
+  `darkroom/CLAUDE.md`), output style (`output-styles/darkroom.md`), stealth attribution, Figma MCP,
+  the `linear` agent, studio skills (`1password`, `case-study`, `component`, `dr-init`, `fleet`,
+  `share-learning`, `stories`), `rules/{releases,writing}.md`, `profiles/webgl.md`, and
+  Linear/team-knowledge hooks. Passing `--no-darkroom` opts out; bare upgrades of pre-split installs
+  preserve `--darkroom` automatically. See [installation](./docs/install.md#core-vs-darkroom-layer).
 - **Model routing.** Effort pinned to medium, read-only subagents on Sonnet, planning, decisions and
   code-editing agents on the session model, bulk or mechanical work and one cross-model review per PR or direct push routed to Codex when
   the bridge is installed. The statusline shows the usage limits that drive that routing.
-- **Connected tools.** In Claude, three MCP servers: Context7 for current library docs, a TypeScript
-  code map for call graphs and blast radius, and Figma. The `tester` agent starts Chrome DevTools
-  for screenshots and Lighthouse while it runs. Codex gets the Figma server only and reports a
+- **Connected tools.** In Claude Core, two MCP servers: Context7 for current library docs and a TypeScript
+  code map for call graphs and blast radius; `--darkroom` adds Figma. The `tester` agent starts Chrome DevTools
+  for screenshots and Lighthouse while it runs. Codex gets the Figma server only when `--darkroom` is enabled and reports a
   missing capability instead of faking the rest.
 - **Verbatim compaction.** With a TypeSafe key, long sessions can compact near 150K tokens
   by removing stale tool output that Jev scores as no longer needed, while every user and
   assistant message stays word for word. Without a key, native summary compaction applies. See
   [verbatim compaction with Jev](./docs/hooks-reference.md#verbatim-compaction-with-jev).
-- **Team knowledge.** A shared repository of decisions, conventions, and gotchas that every
-  machine reads. Notes are posted with `/share-learning` and surface automatically before the
-  command or file edit they apply to.
+- **Team knowledge (`--darkroom`).** A shared repository of decisions, conventions, and gotchas that
+  opted-in machines read. Notes are posted with `/share-learning` and surface automatically before
+  the command or file edit they apply to.
 - **Ownership and rollback.** The installer records what it owns, keeps a backup per product,
   fingerprints its hooks, and can preview, roll back, or uninstall without touching your own
   configuration. Read [SECURITY.md](./SECURITY.md) if a session ever warns about hook trust.

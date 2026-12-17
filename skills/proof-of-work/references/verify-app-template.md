@@ -2,8 +2,8 @@
 
 The template for a project's own app verification skill. It lives in the
 project at `.claude/skills/verify-app/SKILL.md`, not in the Engine skill
-library. Proof of work uses it for the UI and feature step, and `/dr-init`
-writes one after scaffolding.
+library. Proof of work uses it for the UI and feature step, and scaffolding
+workflows (such as `/dr-init` when the Darkroom layer is enabled) can generate one.
 
 ## How to fill it in
 
@@ -51,9 +51,9 @@ Run the sections in order. Cleanup runs even when a step fails.
 
 ## Launch
 
-- Command: `{{bun dev}}` from the repo root, started in the background in its
+- Command: `{{<dev command, e.g. npm run dev or bun dev>}}` from the repo root, started in the background in its
   own process group, since a dev script usually forks the real server:
-  `set -m; {{bun dev}} > .verify-app/run/app.log 2>&1 & echo $! > .verify-app/run/app.pgid`.
+  `set -m; {{<dev command>}} > .verify-app/run/app.log 2>&1 & echo $! > .verify-app/run/app.pgid`.
   With job control on, the background job's pid is also its process group id.
 - URL: `{{http://localhost:3000}}`. Port: `{{3000}}`, or `PORT={{port}}` when
   that port is taken.
@@ -66,8 +66,8 @@ Run the sections in order. Cleanup runs even when a step fails.
 
 Run before the first drive, and again after any failed step:
 
-- Prerequisites: `{{bun --version}}`, dependencies installed
-  (`{{bun install --frozen-lockfile}}`), env file present.
+- Prerequisites: `{{<runtime --version>}}`, dependencies installed
+  (`{{<frozen install command>}}`), env file present.
 - Port owner: the listener from `lsof -nP -t -iTCP:{{3000}} -sTCP:LISTEN`
   belongs to this run's process group (`ps -o pgid= -p <listener pid>` equals
   `.verify-app/run/app.pgid`), not to another app. Never drive an instance
@@ -77,7 +77,7 @@ Run before the first drive, and again after any failed step:
 
 ## Drive
 
-Use connected Browsee MCP when it fits the flow. The `proof-of-work` skill's Browsee guide has the workflow. Otherwise use an authorized configured browser tool, such as Playwright MCP or the Claude `tester` agent's Chrome DevTools MCP.
+Use an authorized configured browser tool, such as Playwright MCP, the Claude `tester` agent's Chrome DevTools MCP, or optional Browsee MCP when connected (see the `proof-of-work` skill's Browsee guide).
 Prefer roles and accessible names (`getByRole("link", { name: "About" })`) over
 CSS selectors. Wait for an element or a network response, never a fixed sleep.
 Use an isolated browser profile or session for flows that require clean state.

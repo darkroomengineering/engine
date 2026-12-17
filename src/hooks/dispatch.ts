@@ -39,6 +39,7 @@
 // script with top-level side effects).
 
 import { writeSync } from "node:fs";
+import { isDarkroomHookHandler, isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
 import { captureIO, HookBlocked, type HookIO, parseHookInput } from "../lib/hook-runtime.ts";
 import {
   type DispatchEvent,
@@ -152,9 +153,11 @@ export async function runHandlers(
   const { tool_name: toolName = "" } = parseHookInput<{ tool_name: string }>(raw, {
     tool_name: "TOOL_NAME",
   });
+  const darkroomEnabled = isDarkroomLayerEnabled();
   const result: DispatchResult = { context: [], asks: [], notices: [], errors: [] };
 
   for (const handler of handlers) {
+    if (!darkroomEnabled && isDarkroomHookHandler(handler.name)) continue;
     if (!matchesTool(handler.matcher ?? null, toolName)) continue;
     const io = captureIO(raw);
     try {

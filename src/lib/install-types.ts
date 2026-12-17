@@ -20,6 +20,10 @@ export type InstallArgs = {
   typesafeKey: string | null;
   /** --accept-overrides: apply changed personal overrides without a prompt. */
   acceptOverrides: boolean;
+  /** Explicit CLI choice: true for --darkroom, false for --no-darkroom, undefined when omitted. */
+  darkroomFlag?: boolean;
+  /** Resolved Darkroom layer state (false by default; resolved against prior sentinels before install). */
+  darkroom: boolean;
   errors: string[];
 };
 

@@ -58,8 +58,8 @@ passed in this session, after the last edit, at the current HEAD. Record the
 exact command, the HEAD SHA it ran at, and its result line:
 
 ```
-Green: `bun run test` at 3f2a9c1, result: `412 pass, 0 fail`
-Not run: `bun run lint` (last passed before the final edit)
+Green: `<test command>` (e.g., `npm test`, `bun run test`, `pytest`, `cargo test`) at 3f2a9c1, result: `412 pass, 0 fail`
+Not run: `<lint command>` (last passed before the final edit)
 ```
 
 A gate that passed before a later edit or commit is not run. Never carry a

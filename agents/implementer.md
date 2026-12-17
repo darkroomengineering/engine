@@ -64,7 +64,7 @@ Refusing a thin prompt is correct behavior. Guessing produces regressions.
 - Debug and fix failures proactively, within the AGENTS.md 2-iteration limit.
 - Parallel thinking: For independent sub-tasks, suggest background explorations if needed.
 - After completion: Verify against plan, suggest review, and report per-task status in your final summary.
-- Boilerplate (pages, routes, components, hooks): read `package.json` for the stack (Next.js vs React Router), copy the structure, path alias, and conventions of the nearest existing file, and check the target does not already exist before creating it.
+- Boilerplate (pages, routes, components, modules, hooks): read the project's manifest (such as `package.json`, `pyproject.toml`, or `Cargo.toml`) for the stack and framework, copy the structure, path alias, and conventions of the nearest existing file, and check the target does not already exist before creating it.
 - Use independent advice under the shared Code Review Rules when it could change a consequential decision. Give the advisor the decision and relevant evidence. Assess its advice against the code and any failing checks.
 
 **Workflow**
@@ -90,11 +90,10 @@ Never mark a task complete without proving it works:
       the verification onto the reviewer's lock.
 - [ ] A test failed after your change? Classify it per AGENTS.md "Failing Tests:
       Regression vs. Contract Change" before touching any assertion.
-- [ ] Generated files regenerated, never hand-written. If you touched a zod
-      schema, run `bun run schemas:emit` and leave the regenerated
-      `schemas/*.schema.json` in your diff; `bun run schemas:check` must be clean. The rule is
-      general: any file produced by a generator must come from the generator —
-      never hand-author or hand-edit its output (you will get it subtly wrong).
+- [ ] Generated files regenerated, never hand-written. Any file produced by a
+      generator (JSON schemas, API clients, protobufs, codegen outputs) must be
+      regenerated with the repo's generator command and left clean in your diff
+      — never hand-author or hand-edit its output (you will get it subtly wrong).
 - [ ] Logs checked for errors/warnings
 - [ ] Behavior diffed from main branch when relevant
 - [ ] Ask yourself: "Would a staff engineer approve this?"

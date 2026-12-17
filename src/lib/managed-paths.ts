@@ -83,6 +83,7 @@ const OUTPUT_STYLES_OWNED_FILES = ["darkroom.md"] as const;
 export const MANAGED_TOP_LEVEL_PATHS: ManagedTopLevelEntry[] = [
   { rel: "CLAUDE.md", wipe: "recursive" },
   { rel: "AGENTS.md", wipe: "recursive" },
+  { rel: "darkroom", wipe: "recursive" },
   { rel: "agents", wipe: { glob: /\.md$/ } },
   { rel: "skills", wipe: { glob: /\.(json|md)$/ } },
   { rel: "rules", wipe: { glob: /\.md$/ } },

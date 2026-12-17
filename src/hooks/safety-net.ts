@@ -42,6 +42,7 @@ import {
 import { appendFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
 import {
   continuationAt,
   decodeBacktick,
@@ -459,26 +460,28 @@ function checkRmPath(
   // ALLOW: ship's per-project build cache; it recreates anything it needs.
   // Like the scratchpad, only a lone rm qualifies, and no component below
   // home may be a symlink, so the path cannot be redirected out of the cache.
-  const shipCache = join(homedir(), "Library", "Caches", "shipit");
-  if (within(shipCache)) {
-    if (!plainRmInvocation)
-      block(`rm -rf in ship's cache chained with another command: ${target}`, cmd);
-    const parts = target.split("/").filter(Boolean);
-    if (parts.some((part) => part === ".." || /[*?[{()]/.test(part))) {
-      block(`rm -rf with an unresolved ship cache path: ${target}`, cmd);
-    }
-    let componentPath = homedir();
-    try {
-      for (const component of relative(homedir(), absolute).split(sep)) {
-        componentPath = join(componentPath, component);
-        if (lstatSync(componentPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
-          block(`rm -rf through a symlink in ship's cache: ${target}`, cmd);
-        }
+  if (isDarkroomLayerEnabled()) {
+    const shipCache = join(homedir(), "Library", "Caches", "shipit");
+    if (within(shipCache)) {
+      if (!plainRmInvocation)
+        block(`rm -rf in ship's cache chained with another command: ${target}`, cmd);
+      const parts = target.split("/").filter(Boolean);
+      if (parts.some((part) => part === ".." || /[*?[{()]/.test(part))) {
+        block(`rm -rf with an unresolved ship cache path: ${target}`, cmd);
       }
-    } catch {
-      block(`rm -rf with an unreadable ship cache path: ${target}`, cmd);
+      let componentPath = homedir();
+      try {
+        for (const component of relative(homedir(), absolute).split(sep)) {
+          componentPath = join(componentPath, component);
+          if (lstatSync(componentPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            block(`rm -rf through a symlink in ship's cache: ${target}`, cmd);
+          }
+        }
+      } catch {
+        block(`rm -rf with an unreadable ship cache path: ${target}`, cmd);
+      }
+      return;
     }
-    return;
   }
 
   if (insideChainedRepo) return;
@@ -535,6 +538,7 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
 // --- Rule: AI attribution --------------------------------------------------
 
 function checkAiAttribution(cmd: string): void {
+  if (!isDarkroomLayerEnabled()) return;
   const isCommit = /git[ \t]+commit/i.test(cmd);
   const isPr = /gh[ \t]+pr[ \t]+create/i.test(cmd);
   if (!isCommit && !isPr) return;
@@ -598,6 +602,7 @@ function checkNpx(args: string[], runner: string, cmd: string, packages: string[
 }
 
 function checkPackageManager(c: Command, cmd: string): void {
+  if (!isDarkroomLayerEnabled()) return;
   if (c.word === "npx") {
     checkNpx(c.args, "npx", cmd);
     return;
@@ -4803,6 +4808,7 @@ function checkGhWrites(c: ParsedShellCommand, ctx: ShellCtx, cmd: string): void 
     what = "api write";
     endpoint = api.endpoint;
     checkGhApiMainWrite(api, cmd);
+    if (!isDarkroomLayerEnabled()) return;
     // A graphql mutation names its target by opaque node id, so the owner
     // cannot be read; a query (also sent as POST) only reads.
     if (/^\/?graphql$/.test(api.endpoint)) {
@@ -4812,7 +4818,7 @@ function checkGhWrites(c: ParsedShellCommand, ctx: ShellCtx, cmd: string): void 
       }
       return;
     }
-  } else if (!GH_WRITES[group]?.has(sub)) {
+  } else if (!isDarkroomLayerEnabled() || !GH_WRITES[group]?.has(sub)) {
     return;
   }
 

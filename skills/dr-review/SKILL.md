@@ -1,6 +1,6 @@
 ---
 name: dr-review
-description: Review the local diff against Darkroom's checklist, or address feedback on the active PR. Triggers "review my changes", "check this diff", "address PR feedback", "review these tickets". Native /code-review handles a diff or PR without the checklist.
+description: Review the local diff against the repo checklist, or address feedback on the active PR. Triggers "review my changes", "check this diff", "address PR feedback", "review these tickets". Native /code-review handles a diff or PR without the checklist.
 context: fork
 agent: reviewer
 ---
@@ -109,7 +109,7 @@ Remedial order, earliest first: delete the animation, reduce it, fix the easing,
 
 ## Generic Copy & UI Checklist
 
-Fires when the diff adds or changes user-facing copy or the markup and styles of a page, landing page, or marketing section. The catalogs live in `rules/writing.md` and `rules/design.md`; both are path-scoped and may not be loaded in this fork, so read them before flagging. These are Warnings, never Critical, with one exception: invented testimonials, customer logos, quotes, or stats presented as real are Critical (fabricated proof).
+Fires when the diff adds or changes user-facing copy or the markup and styles of a page, landing page, or marketing section. Design tells live in `rules/design.md` (and house copy rules live in `rules/writing.md` when the Darkroom layer is enabled); both are path-scoped and may not be loaded in this fork, so read whichever are installed before flagging. These are Warnings, never Critical, with one exception: invented testimonials, customer logos, quotes, or stats presented as real are Critical (fabricated proof).
 
 - **Templated landing page:** three or more pieces of the pattern in `rules/design.md` together. Report it once, list the pieces, and name what the page should lead with instead.
 - **Visual reflex:** gradient headline text, purple or neon glow, blurred blobs, accent bars on one side of cards, cards in cards, Zap/Shield/Sparkles or emoji feature icons, fade-in-up on every section, the unmodified component-kit look.
@@ -126,9 +126,9 @@ When the user asks to review tickets or user stories ("review these tickets", "a
 
 - **A file** (`tickets.md` or a path they name): read it.
 - **A GitHub issue:** `gh issue view <n> --json title,body,comments`.
-- **A Linear ID** (`OSS-123`): call `mcp__linear-darkroom__get_issue` with `includeRelations: true`, then `mcp__linear-darkroom__list_issues` with `parentId` set to that issue to get its sub-issues, and `get_issue` on each sub-issue the review needs in full. Call `mcp__linear-darkroom__list_comments` on an issue when a finding depends on its discussion, such as the closing comment of a ticket marked done. If these tools are not available (the `linear-darkroom` server is not connected in this session), stop without reviewing: say the Linear tools are missing and ask for the tickets pasted into a file. These tools read only the Darkroom workspace. A bare ID is read there; for a Linear URL, check that the returned issue's `url` is in the same workspace as the one given. A ticket in a client's own workspace (a URL on another workspace, a mismatched `url`, or an ID not found) stops the review the same way: say the reviewer reads only the Darkroom workspace and ask for the tickets pasted into a file. Never review a Linear ticket from its title or ID alone.
+- **A Linear ID** *(Darkroom layer / Linear MCP extension)*: when a Linear MCP server is connected, read the issue, its sub-issues, and relevant comments before reviewing. If no Linear tools are connected (or the ticket belongs to a workspace the server cannot read), stop without reviewing and ask for the tickets pasted into a file. Never review a ticket from its title or ID alone.
 
-The standard is `~/.claude/skills/stories/SKILL.md` and its `references/ticket.md`. Flag each of these, quoting the ticket and the line:
+When the Darkroom layer is enabled, check against `~/.claude/skills/stories/SKILL.md` and its `references/ticket.md`; otherwise apply the general acceptance-criteria anti-patterns below. Flag each of these, quoting the ticket and the line:
 
 | Anti-pattern | How to spot it |
 |---|---|

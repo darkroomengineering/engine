@@ -88,8 +88,12 @@ test("the All Agents table lists every agent with its exact frontmatter model", 
 });
 
 test("Claude model routing matches agent frontmatter", () => {
-  const routing =
-    read("CLAUDE-FULL.md").match(/^## Claude and Codex routing\n([\s\S]*?)(?=^## )/m)?.[1] ?? "";
+  const routing = [
+    read("CLAUDE-FULL.md").match(/^## Claude and Codex routing\n([\s\S]*?)(?=^## )/m)?.[1] ?? "",
+    read("darkroom/CLAUDE.md").match(
+      /^## Linear and Darkroom Delegation\n([\s\S]*?)(?=^## )/m,
+    )?.[1] ?? "",
+  ].join("\n");
   const bullets = routing.matchAll(
     /^- \*\*(Session model|[A-Z][a-z]+ \d+(?:\.\d+)+):\*\* (.*(?:\n {2}.*)*)/gm,
   );

@@ -19,11 +19,11 @@ Run `git branch --show-current`, `git log --oneline -5`, and `git status --porce
 
 ## Workflow
 
-0. **Clarify** - Ask through the host's question tool if an answer materially changes the fix and available evidence cannot resolve it. Follow the `land` skill's "Linear issue" step when issue tracking applies.
+0. **Clarify** - Ask through the host's question tool if an answer materially changes the fix and available evidence cannot resolve it. If the Darkroom layer and a Linear mapping are configured, follow the `land` skill's optional Linear issue step.
 1. **Explore** - Trace the affected code or environment.
 2. **Reproduce** - Capture a focused failure on the reported surface when possible.
    - For browser defects, retry from a known starting state before collecting final evidence. Capture one screenshot for a static defect and annotate the affected control when helpful. For interaction defects, link numbered reproduction steps to captures of the setup, action, and result. Record a short clip when timing or motion is part of the symptom.
-3. **Diagnose** - Analyze findings to identify root cause. Commits named in the bug report are hypotheses, not conclusions — blame the actually-affected file's history before fixing; regressions often ride in earlier on the same branch as the change that got blamed. Before blaming, fetch the team-knowledge index and read any note whose title matches the error's nouns; the fetch command is in docs/knowledge-system.md (fail-open — skip if `gh` is unavailable)
+3. **Diagnose** - Analyze findings to identify root cause. Commits named in the bug report are hypotheses, not conclusions — blame the actually-affected file's history before fixing; regressions often ride in earlier on the same branch as the change that got blamed. If a team-knowledge repo is configured (e.g., via `$KNOWLEDGE_REPO` or the Darkroom layer), check its index for notes matching the error's nouns before blaming (see `docs/knowledge-system.md`; fail-open — skip if unconfigured or `gh` is unavailable).
    - No hypothesis before a signal: a reproducer that checks the exact reported symptom (not "it didn't crash"), returns the same verdict on every run, and finishes unattended in seconds. A flaky failure gets a measured rate instead: failures out of N runs, with the command and seed policy recorded. Without a signal, report what you tried and what would produce one.
    - A prediction must name something not yet looked at (another code path, an observable the first hypothesis did not touch). One that restates the symptom or only re-reads the suspect line is rejected.
    - The user's own uncommitted edits are hypothesis 1. Test them: `git stash push -u -m <unique-tag>`, rerun the reproducer, then restore only the entry this run created: find its `stash@{n}` by the tag in `git stash list`, `git stash apply --index stash@{n}` so staged state comes back too, and `git stash drop stash@{n}` only after the apply succeeds. Never pop other entries. If the push reports nothing to save, restore nothing.
@@ -32,7 +32,7 @@ Run `git branch --show-current`, `git log --oneline -5`, and `git status --porce
    - Tag every temporary debug probe (log line, print, scratch harness) with one unique marker, such as `[DEBUG-a4f2]`. Before reporting, `git grep -n --untracked '\[DEBUG-a4f2\]'` prints nothing.
 4. **Implement** - Apply the smallest fix that addresses the confirmed cause.
 5. **Verify** - Rerun the reproducer during iteration. Run the applicable repository checks on the finished change before committing.
-6. **Learn** - If this was a non-obvious fix, the auto-memory system in `~/.claude/CLAUDE.md` captures it; for team-wide gotchas use `/share-learning` to post to the team-knowledge repo
+6. **Learn** - If this was a non-obvious fix, capture it in auto-memory; for team-wide gotchas, use `/share-learning` if the Darkroom layer is enabled (or record it in your team's knowledge base).
 
 ## Scope Rules
 

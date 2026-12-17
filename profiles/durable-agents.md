@@ -5,7 +5,7 @@ description: Building an agent, bot, assistant, or autonomous job inside a produ
 
 # Durable Agents Profile (Agents Inside Products)
 
-> Darkroom conventions for agents that ship inside a product: webhook bots, cron jobs, Slack assistants, in-app copilots. This profile does not cover the coding assistant's own sessions; `/orchestrate` and `/handoff` cover those.
+> Conventions for agents that ship inside a product: webhook bots, cron jobs, Slack assistants, in-app copilots. This profile does not cover the coding assistant's own sessions; `/orchestrate` and `/handoff` cover those.
 
 ## Posture
 
@@ -42,7 +42,7 @@ Durable behavior is the requirement; the runtime is chosen per project. Pi Durab
 
 - [ ] Each tool is listed as replay-safe or not, with the reason
 - [ ] Each autonomous trigger names its dedupe key
-- [ ] The durable runtime is named. If it is Pi Durable, its exact version is pinned (this profile was checked against 1.3.0; check `bun info @earendil-works/pi-durable`) and the APIs and storage backend used are checked against that version's README and examples. Otherwise the chosen runtime's versioning policy is recorded
+- [ ] The durable runtime is named. If it is Pi Durable, its exact version is pinned (this profile was checked against 1.3.0; check the package registry for the pinned version) and the APIs and storage backend used are checked against that version's README and examples. Otherwise the chosen runtime's versioning policy is recorded
 - [ ] The storage backend and the runtime's concurrency and ownership requirements are documented. When using Pi Durable, name the single process that owns each storage
 - [ ] Approvals and waits are durable, and no agent PR auto-merges on a client or user-facing repo
 

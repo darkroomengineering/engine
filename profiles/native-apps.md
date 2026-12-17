@@ -5,7 +5,7 @@ description: Native apps on iOS, macOS, Windows, and Android that follow each pl
 
 # Native Apps Profile
 
-> Darkroom's design standard for apps that ship on a platform's own UI framework. New native apps start here. The `react-native` and `tauri` profiles are deprecated for new work.
+> Design standard for apps that ship on a platform's own UI framework. New native apps start here. The `react-native` and `tauri` profiles are deprecated for new work.
 
 For agent-driven testing, see the [Swift Profile](swift.md) and [Android Profile](android.md).
 
@@ -60,5 +60,5 @@ not on the list. It needs the user's sign-off and a line on the sheet.
   accent. The app's one accent appears only in its own branded touches, within the
   character budget.
 
-The decision, the sheet template, and a worked example are in the team-knowledge
-note `native-apps-follow-platform-guidelines`.
+If a team-knowledge repo is configured, the decision, sheet template, and worked
+example live in `native-apps-follow-platform-guidelines`.

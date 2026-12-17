@@ -2,14 +2,12 @@
 
 Working reference for the audit skill's SEO mode. Every check is mechanical
 where the surface allows it: a command to run, the output that constitutes a
-finding, and the destination-shape fix. Distilled from shipped Darkroom work —
-satus PRs #348/#405/#413 and darkroomengineering/website PRs #40/#65, which
-independently converged on the same architecture (that convergence is the
-evidence these are destination shapes, not one-off fixes).
+finding, and the destination-shape fix.
 
-`$BASE` below is the site under audit — a local `next build && next start`,
-a preview deploy, or production. Prefer a build over `next dev` (dev skips
-static generation paths that change metadata output).
+`$BASE` below is the site under audit — a local production build (for example
+`next build && next start` or your framework's preview server), a preview
+deploy, or production. Prefer a production build over a dev server (dev servers
+often skip static generation paths that change metadata output).
 
 Checks are ordered by impact within each group. IDs are stable — findings in
 the report cite them.
@@ -33,7 +31,7 @@ done                                            # two routes, same canonical →
 ```
 
 **Fix shape:** one shared helper builds the alternates object per route
-(satus `lib/seo/alternates.ts` `routeAlternates(path)`); the root layout is
+(for example `lib/seo/alternates.ts` `routeAlternates(path)`); the root layout is
 the only caller passing `/`. Never a bare `canonical: '/x'` literal repeated
 by hand.
 
@@ -75,7 +73,7 @@ In source: does sitemap generation and metadata generation import from one
 shared route-enumeration module, or does each keep its own hardcoded path
 list? Two independent lists is the smell.
 
-**Fix shape:** one route module (satus `lib/seo/routes.ts`: `STATIC_ROUTES` +
+**Fix shape:** one route module (for example `lib/seo/routes.ts`: `STATIC_ROUTES` +
 `getCmsRoutes()`) consumed by sitemap, llms.txt, and metadata alike.
 
 ---
@@ -102,7 +100,7 @@ An empty URL list is itself a finding (sitemap unreachable or enumerating
 nothing) — never report "all URLs 200" off zero URLs checked.
 
 **Fix shape:** a catch-all route rendering CMS documents at the exact slug
-shape the enumeration uses (satus `app/(site)/[...slug]/page.tsx`), with the
+shape the enumeration uses (for example `app/(site)/[...slug]/page.tsx`), with the
 catch-all also owning `notFound()` duty.
 
 ### S5. Demo/example/admin routes carry their own noindex
@@ -161,7 +159,7 @@ curl -s "$BASE/sitemap.xml" | grep -i undefined
 ```
 
 **Fix shape:** one exported constant with the fallback chain and
-trailing-slash normalization defined once (satus `lib/seo/site.ts`
+trailing-slash normalization defined once (for example `lib/seo/site.ts`
 `BASE_URL`); every absolute-URL consumer imports it.
 
 ### S9. Empty CMS descriptions fall back to derived, not site-wide
@@ -174,7 +172,7 @@ identical.
 `<meta name="description">` equal to the homepage's → finding.
 
 **Fix shape:** derive from the page's own body/excerpt, truncated ~155 chars
-on a word boundary (satus `lib/utils/metadata.ts` `truncateDescription`),
+on a word boundary (for example `lib/utils/metadata.ts` `truncateDescription`),
 wired as `description || derivedDescription`.
 
 ---
@@ -209,7 +207,7 @@ grep -n "replace(/</g" lib/**/json-ld*              # absence + CMS strings → 
 ```
 
 **Fix shape:** `JSON.stringify(data).replace(/</g, '\\u003c')` into a single
-`<script type="application/ld+json">` (satus `lib/seo/json-ld.tsx`).
+`<script type="application/ld+json">` (for example `lib/seo/json-ld.tsx`).
 
 ### S12. No null/undefined/empty-array JSON-LD values
 
@@ -276,7 +274,7 @@ content-rights choice. Both are owner calls.
 
 WebGL canvases and client-rendered copy give a non-JS-executing crawler
 nothing to cite. The fix is one deliberately plain, server-only route
-(satus `/ai`): semantic elements, entity facts as a `<dl>`, every real page
+(for example `/ai`): semantic elements, entity facts as a `<dl>`, every real page
 linked with bare `<a href>`, and a "for agents" footer linking `/llms.txt`,
 `/sitemap.xml`, `/robots.txt`.
 

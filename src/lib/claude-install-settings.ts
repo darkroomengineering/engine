@@ -9,6 +9,12 @@ import { type EngineDescriptor, ensureEngineInstalled } from "./code-intel-engin
 import { debug, info, progressArrow, progressOk, warn, withProgress } from "./colors.ts";
 import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
 import { composeSettings } from "./compose-settings.ts";
+import {
+  applyDarkroomSettingsFilter,
+  DARKROOM_ENV_KEYS,
+  DARKROOM_PERMISSION_ALLOW_RULES,
+  DARKROOM_PERMISSION_ASK_RULES,
+} from "./darkroom-layer.ts";
 import { runGit } from "./git.ts";
 import { writeFingerprint as writeHooksFingerprint } from "./hooks-fingerprint.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
@@ -20,6 +26,7 @@ import {
   pruneSettingsMcpServers,
   removeManagedMcpServers,
 } from "./mcp.ts";
+import { asRecord, canonicalKey } from "./merge-keyed.ts";
 import { ensureSystemPackage, getInstallHint } from "./packages.ts";
 import { appliedByMerge, appliedOverrides, readPersonalOverrides } from "./personal-overrides.ts";
 import { ensurePinnedTool, TLDR_CODE_TOOL } from "./pinned-tools.ts";
@@ -44,6 +51,83 @@ export function withWorktreeHooks<T extends { hooks?: Record<string, unknown> }>
   const hooks = { ...settings.hooks };
   for (const event of WORKTREE_EVENTS) delete hooks[event];
   return { ...settings, hooks };
+}
+
+/**
+ * Drop Darkroom-only settings keys that a previous `--darkroom` install wrote
+ * (recorded in `baselineSettings`) and the current Core (`--no-darkroom`) team
+ * settings no longer supply. Only removes exact matches against the prior team
+ * baseline so genuine user customizations survive.
+ */
+function pruneDisabledDarkroomSettings(
+  merged: Record<string, unknown>,
+  teamSettings: Record<string, unknown>,
+  baselineSettings: Record<string, unknown> | undefined,
+): { next: Record<string, unknown>; changed: boolean } {
+  if (!baselineSettings) return { next: merged, changed: false };
+  let changed = false;
+  const next = structuredClone(merged);
+
+  for (const key of ["outputStyle", "attribution"] as const) {
+    if (
+      !(key in teamSettings) &&
+      key in baselineSettings &&
+      key in next &&
+      canonicalKey(next[key]) === canonicalKey(baselineSettings[key])
+    ) {
+      delete next[key];
+      changed = true;
+    }
+  }
+
+  const baselineEnv = asRecord(baselineSettings.env);
+  const teamEnv = asRecord(teamSettings.env);
+  if (next.env && typeof next.env === "object" && !Array.isArray(next.env)) {
+    const mergedEnv = next.env as Record<string, unknown>;
+    for (const key of DARKROOM_ENV_KEYS) {
+      if (
+        !(key in teamEnv) &&
+        key in baselineEnv &&
+        key in mergedEnv &&
+        mergedEnv[key] === baselineEnv[key]
+      ) {
+        delete mergedEnv[key];
+        changed = true;
+      }
+    }
+  }
+
+  const baselinePerms = asRecord(baselineSettings.permissions);
+  const teamPerms = asRecord(teamSettings.permissions);
+  if (
+    next.permissions &&
+    typeof next.permissions === "object" &&
+    !Array.isArray(next.permissions)
+  ) {
+    const mergedPerms = next.permissions as Record<string, unknown>;
+    const pruneField = (field: "allow" | "ask", darkroomRules: readonly string[]): void => {
+      const currentList = mergedPerms[field];
+      const baselineList = baselinePerms[field];
+      if (!Array.isArray(currentList) || !Array.isArray(baselineList)) return;
+      const teamSet = new Set(
+        Array.isArray(teamPerms[field]) ? (teamPerms[field] as unknown[]) : [],
+      );
+      const baselineSet = new Set(baselineList);
+      const toDrop = new Set(
+        darkroomRules.filter((rule) => baselineSet.has(rule) && !teamSet.has(rule)),
+      );
+      if (toDrop.size === 0) return;
+      const filtered = currentList.filter((rule) => typeof rule !== "string" || !toDrop.has(rule));
+      if (filtered.length !== currentList.length) {
+        mergedPerms[field] = filtered;
+        changed = true;
+      }
+    };
+    pruneField("allow", DARKROOM_PERMISSION_ALLOW_RULES);
+    pruneField("ask", DARKROOM_PERMISSION_ASK_RULES);
+  }
+
+  return { next, changed };
 }
 
 // --- Settings + MCP install ---------------------------------------------
@@ -72,18 +156,18 @@ export async function installSettings(
   // could merge a rule the source started shipping after the check.
   checkedTeamSettings?: Record<string, unknown>,
   baseline: "file" | "sentinel" = "file",
+  darkroom = true,
 ): Promise<{
   overridden: string[];
   mcpWritten: McpServers | null;
   settingsProvenance?: SettingsBaseline;
 }> {
   const userSettingsPath = join(CLAUDE_DIR, "settings.json");
-  // Compose team settings from config/ fragments (always the full baseline).
-  // composeSettings schema-validates the composed object and throws on a bad
-  // fragment, so everything below can trust the in-memory object.
-  const fullComposed = checkedTeamSettings ?? (await composeSettings(source));
 
   if (profile === "light") {
+    // Compose the unfiltered baseline so switching from a prior --darkroom
+    // full install to light strips every Darkroom setting and MCP server too.
+    const fullComposed = await composeSettings(source);
     // Light = raw Claude Code. Build the target settings:
     //   - Start from the light baseline ($schema + statusLine only).
     //   - If an existing settings.json is present, strip cc-settings' managed
@@ -122,6 +206,12 @@ export async function installSettings(
     // ours to remember having written.
     return { overridden: [], mcpWritten: null };
   }
+
+  // Compose team settings from config/ fragments and apply the Core/Darkroom
+  // filter. composeSettings schema-validates the composed object and throws on
+  // a bad fragment, so everything below can trust the in-memory object.
+  const fullComposed =
+    checkedTeamSettings ?? applyDarkroomSettingsFilter(await composeSettings(source), darkroom);
 
   // Full profile path. MCP servers are installed to ~/.claude.json ONLY.
   //
@@ -193,10 +283,22 @@ export async function installSettings(
   if (mergedReadBack === null) {
     throw new Error("Merged Claude settings disappeared before ownership metadata was written");
   }
-  await fingerprintSettingsHooks(mergedReadBack);
+  let mergedSettings = mergedReadBack as Record<string, unknown>;
+  if (!darkroom) {
+    const pruned = pruneDisabledDarkroomSettings(
+      mergedSettings,
+      settingsForMerge as Record<string, unknown>,
+      baselineSettings,
+    );
+    if (pruned.changed) {
+      mergedSettings = pruned.next;
+      await atomicWriteJson(userSettingsPath, mergedSettings);
+    }
+  }
+  await fingerprintSettingsHooks(mergedSettings);
   const applied = appliedByMerge(
     appliedOverrides(personalOverrides, settingsForMerge),
-    mergedReadBack,
+    mergedSettings,
   );
   // Named on every install so a planted personal-overrides.json cannot take effect unseen.
   const lifted = applied.safetyNet.allow;
@@ -206,13 +308,7 @@ export async function installSettings(
   // Keep the merged restoration snapshot separate from the team's contribution
   // used by the next merge. A failed ownership write must fail the install.
   if (baseline === "file") {
-    await writeSettingsBaseline(
-      CLAUDE_DIR,
-      version,
-      mergedReadBack as Record<string, unknown>,
-      settingsForMerge,
-      applied,
-    );
+    await writeSettingsBaseline(CLAUDE_DIR, version, mergedSettings, settingsForMerge, applied);
   }
   // teamMcp is post-engine-rewrite, so the tldr entry recorded here is the
   // resolved engine's — same value the old tldr-only branch reconstructed.

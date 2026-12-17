@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // PreToolUse hook — remind to fetch docs before installing packages.
-// Port of scripts/check-docs-before-install.sh. Triggers on bun add, npm
-// install, npx add, pnpm add, `bun i`, `npm i`.
+// Triggers on bun add/install/i, npm install/i, npx add, pnpm add/install/i,
+// and yarn add.
 //
 // Reads tool_input.command from the stdin JSON payload. Exits 0 no matter what
 // — a regex/string-handling crash here must never block a package install.
@@ -22,18 +22,22 @@ try {
     // `\s` already supplies the single separator after the verb, same as the
     // long-form alternatives. Including it (as before) required a SECOND
     // whitespace char that a normal single-space invocation never has.
-    const INSTALL = /(bun add|npm install|npx add|pnpm add|bun i|npm i)\s/;
+    const INSTALL =
+      /(bun add|bun install|npm install|npx add|pnpm add|pnpm install|yarn add|bun i|npm i|pnpm i)\s/;
     if (INSTALL.test(cmd)) {
       // Strip everything up to and including the install verb, then take the first
       // arg. Mirrors the `sed | awk | sed` pipeline in the bash version.
-      const stripped = cmd.replace(/.*(bun add|npm install|npx add|pnpm add|bun i|npm i)\s+/, "");
+      const stripped = cmd.replace(
+        /.*(bun add|bun install|npm install|npx add|pnpm add|pnpm install|yarn add|bun i|npm i|pnpm i)\s+/,
+        "",
+      );
       const firstArg = (stripped.split(/\s+/)[0] ?? "").replace(/@[^/]*$/, "");
 
       if (firstArg && !firstArg.startsWith("-")) {
         const message = [
           `[Hook] Installing '${firstArg}' — did you fetch docs first?`,
           `  Run: /docs ${firstArg} (or use context7 MCP to get latest API docs)`,
-          `  Run: bun info ${firstArg} (to check latest version)`,
+          `  Check your lockfile or package manager registry for the pinned/latest version of ${firstArg}`,
         ].join("\n");
         emitAdditionalContext("PreToolUse", message);
       }

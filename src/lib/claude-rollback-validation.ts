@@ -51,6 +51,7 @@ export function normalizeArchiveEntry(raw: string): string {
 export function managedRestoreAllowset(homeRelative: boolean): Set<string> {
   const rels = [
     "settings.json",
+    "darkroom",
     ...MANAGED_TOP_LEVEL_PATHS.map((e) => e.rel),
     ...BACKUP_ONLY_PATHS,
   ];
@@ -350,6 +351,7 @@ export async function captureCurrentClaudeOwnership(): Promise<CurrentClaudeOwne
     CLAUDE_DIR,
     "exact",
     sentinel.managed_files_manifest_version,
+    sentinel.darkroom,
   );
   const managedFiles = Object.fromEntries(
     Object.entries(sentinel.managed_files).map(([path, hash]) => [path, hash.toLowerCase()]),
@@ -480,6 +482,7 @@ export async function validateStagedRestore(
           managedRoot,
           "exact",
           result.data.managed_files_manifest_version,
+          result.data.darkroom,
         );
       } else {
         if (result.data.managed_files_state === "managed-absent") {

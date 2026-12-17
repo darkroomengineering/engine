@@ -10,7 +10,7 @@ First-pass sweep of a repo you didn't build. Output is a report, not a diff.
 
 ## Guardrail (non-negotiable)
 
-If the repo's origin is outside the darkroomengineering org: **read-only. Never commit, never push, never open a PR** (incident 2026-07-07). Findings go in the report; the user decides what crosses the org boundary. Check first:
+If the repo's origin is outside the user's own GitHub user or organizations (for example an external client or third-party repository): **read-only. Never commit, never push, never open a PR**. Findings go in the report; the user decides what crosses the org boundary. Check first:
 
 ```bash
 git remote get-url origin
@@ -27,7 +27,7 @@ and browser evidence. Close the session you opened and report the journeys
 exercised and any you skipped.
 
 1. Record the current state with `git branch --show-current`, `git status --short`, `git log -1 --oneline`, and `git remote get-url origin`. Do not checkout, pull, fetch, reset, stash, or otherwise change an external repository. State that freshness against the remote is unknown unless the current checkout already contains evidence that proves it.
-2. **Farolero coverage check.** Read `package.json` and record whether the repository declares `farolero`. Do not execute repository binaries during read-only triage, including `node_modules/.bin/farolero`: executable project dependencies can mutate state or expose credentials. If coverage is absent, note that `bun add -D farolero && bunx farolero baseline write` is an adoption path for the repository owner to run later. Do not install anything on an external repo.
+2. **Static analysis & baseline coverage check (optional).** Read the project manifest (`package.json`, `pyproject.toml`, etc.) to record configured linters, typecheckers, and baseline tools (such as `farolero` when used). Do not execute repository binaries during read-only triage, including `node_modules/.bin/*`: executable project dependencies can mutate state or expose credentials. Do not install anything on an external repo.
 3. Fan out `explore` agents in ONE message:
    - (a) structure + dependency freshness
    - (b) TypeScript/lint/config hygiene

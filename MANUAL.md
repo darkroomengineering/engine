@@ -1,12 +1,14 @@
 # Engine manual
 
-> **Audience:** people doing daily work with Darkroom's Claude Code, Codex, or Antigravity setup
+> **Audience:** people doing daily work with Engine in Claude Code, Codex, or Antigravity
 > **Purpose:** choose the right workflow from the outcome you want
 > **Status:** canonical task-oriented manual
 
 You do not need to memorize commands. Describe the outcome and let the host choose. Pin a shared
 skill as `/skill-name` in Claude Code and Antigravity, or `$skill-name` in standalone Codex
-when you need an exact workflow.
+when you need an exact workflow. Fresh installs ship **Core** (19 generic workflows); workflows
+marked *(Darkroom layer)* install with `--darkroom` (and stay enabled on bare upgrades of
+pre-split installs). See [Core vs. Darkroom layer](./docs/install.md#core-vs-darkroom-layer).
 
 ## Contents
 
@@ -54,7 +56,7 @@ notification. You can keep using the main conversation. Codex uses its native ag
 the interface may differ even when the outcome contract is the same. See the
 [host parity guide](./docs/claude-vs-codex.md).
 
-Claude's native `/code-review` reviews a diff without the Darkroom checklist. Use `/dr-review` when
+Claude's native `/code-review` reviews a diff without Engine's review checklist. Use `/dr-review` when
 you need that exact workflow.
 
 ## Build and change code
@@ -74,7 +76,7 @@ Say: "build a user dashboard" or "add coupon validation".
 implementation, test, and review. A missing product decision returns to you before the code chooses
 for you.
 
-### Create one known unit
+### Create one known unit *(Darkroom layer)*
 
 - Say "create a Button component" for `component`.
 - Say "start a Darkroom project" for `dr-init`, which asks you to choose satus or novus when the
@@ -109,7 +111,7 @@ Codex falls back to `rg` and native code navigation.
 Say "create our glossary" or "record this decision as an ADR". `context-doc` interviews for the
 real domain terms, then writes `CONTEXT.md` and architecture decision records.
 
-### Turn a client scope into tickets
+### Turn a client scope into tickets *(Darkroom layer)*
 
 Say "write the user stories" or "break this scope into tickets". `stories` writes the scope and
 user stories docs, then stops until the client approves the stories. A later run writes the
@@ -121,7 +123,7 @@ ticket's closing comment, and `/dr-review` flags thin tickets.
 ### Review a diff
 
 Say "review my changes". The Engine `dr-review` skill returns only behavior or risk findings that
-matter under the Darkroom review rules. Formatting and naming taste are not findings.
+matter under Engine's review rules. Formatting and naming taste are not findings.
 
 ### Prove the work is green
 
@@ -218,7 +220,7 @@ Use `harvest` to turn measured, repeated behavior into a reviewed artifact. Use 
 optimize a skill prompt through a controlled Claude loop. `autoresearch` is unsupported in
 standalone Codex until that host has an equivalent measured harness.
 
-### Share a team learning
+### Share a team learning *(Darkroom layer)*
 
 Say "share this gotcha with the team". `share-learning` checks for a duplicate, shows the proposed
 note, asks before posting, and returns the GitHub link. It requires the `gh` CLI, authenticated
@@ -237,7 +239,7 @@ No skill name is required for these behaviors:
 - Re-read the plan, active files, and diff after compaction.
 - Keep external repositories read-only unless the team policy authorizes action.
 - Never fabricate builds, tests, screenshots, performance numbers, or savings.
-- Keep AI fingerprints out of commits and public text.
+- Keep AI fingerprints out of commits and public text *(when `--darkroom` stealth mode is enabled)*.
 
 Lifecycle hooks run around session and tool events. See the [hook reference](./docs/hooks-reference.md)
 for Claude Code and Codex, and [Antigravity hook coverage](./docs/antigravity.md#hook-coverage) for

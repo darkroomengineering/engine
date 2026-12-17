@@ -29,7 +29,7 @@ paths:
 
 Lead with a plain-English **"What this does"** — 2–3 sentences on the real-world
 effect, not the mechanism. Then a technical **Summary** for reviewers, then a
-**Test Plan** of bounded, checkable items ("run `bun test`, expect 0 failures"),
+**Test Plan** of bounded, checkable items ("run the test suite, expect 0 failures"),
 never "tested thoroughly".
 
 **Signal, not spam**: every sentence earns its place; explain the why, not the
@@ -39,11 +39,11 @@ a comprehensive…"). Large diff → number the review order ("start with
 two PRs.
 
 **Screenshots only for visible changes**: when a PR changes what a user sees,
-link the Figma frame or Linear ticket it implements and add a "Screenshots:
-before/after needed" line for the author; agents cannot attach images through
-`gh`. Refactor, logic, API, and tooling PRs get no screenshots.
+link the design frame or issue/ticket it implements (if applicable) and add a
+"Screenshots: before/after needed" line for the author; agents cannot attach images
+through `gh`. Refactor, logic, API, and tooling PRs get no screenshots.
 
-**Open a PR by default** — most Darkroom client projects protect `main`. A
+**Open a PR by default** — most repositories protect `main`. A
 direct push to main or master needs the user's approval in the current
 conversation; a repo's history of direct pushes is not permission, and the
 safety-net hook asks the user through the permission prompt before one runs. Merge only with CI green, review done, no

@@ -1,13 +1,13 @@
 ---
 name: proof-of-work
-description: Run typecheck, tests, lint, browser QA, and native app checks. Triggers "proof of work", "is this review-ready", "prove it is green", "QA this in the browser", "smoke-test localhost", or "use Browsee".
+description: Run typecheck, tests, lint, browser QA, and native app checks. Triggers "proof of work", "is this review-ready", "prove it is green", "QA this in the browser", "smoke-test localhost".
 ---
 
 # Proof of Work
 
 The Amdahl-shrink move from the Orchestration Tax: human review is the serial bottleneck, so don't spend it confirming what a machine can verify. An agent's diff is **review-ready** only when the machine-verifiable battery is green — types, tests, lint (and a screenshot for UI). What a machine can prove shouldn't cost a human's attention.
 
-For browser QA, read [the Browsee guide](references/browsee.md) when Browsee is installed or connected. It also covers authorized browser workflows such as signed-in tabs. For a browser-only request, use the guide directly and run the checks relevant to the request.
+For browser QA, use a configured browser tool (such as Playwright MCP or the `tester` agent's Chrome DevTools MCP). When optional Browsee is installed or connected on macOS, read [the Browsee guide](references/browsee.md) — it also covers authorized browser workflows such as signed-in tabs. For a browser-only request, use the browser guide directly and run the checks relevant to the request.
 
 For native iOS, Android, and macOS app verification, read [the native app guide](references/native.md). Use Drive for simulator and emulator builds, launches, and app logs and agent-device for accessibility checks and screenshots.
 
@@ -21,7 +21,7 @@ PROOF_RUNNER="${CODEX_HOME:-$HOME/.codex}/darkroom/source/src/scripts/proof.ts"
 bun "$PROOF_RUNNER"
 ```
 
-This is the portable installed runner — it works in any repo. (`bun run proof` is a shortcut that only exists inside the Engine repo itself; don't reach for it in a consumer project.) It detects `typecheck` / `test` / `lint` from the project's `package.json`, runs them cheapest-first, and prints one verdict:
+This is the portable installed runner — it works in JS/TS repos with a `package.json`. (`bun run proof` is a shortcut that only exists inside the Engine repo itself; don't reach for it in a consumer project.) It detects `typecheck` / `test` / `lint` from `package.json`, runs them cheapest-first, and prints one verdict (for Python, Rust, Go, Swift, or other stacks without `package.json`, run the repository's own typecheck/build, test, and lint commands directly):
 
 - exit 0 → `review-ready ✓`
 - exit 1 → `NOT review-ready ✗` — fix the failing gate before a human looks
@@ -36,9 +36,9 @@ When iterating on a red gate, pass `--failure-packet --state /tmp/proof-loop.jso
 
 Projects can opt into **advisory** probes by depending on the tool — the gate then runs the project's pinned binary: **react-doctor** (React render/quality score, telemetry off) and/or **deslop** (framework-agnostic cross-file dead-code count). Advisory results are reported but never flip the verdict — deterministic signals alongside the hard gates, not blockers. Silent for projects that don't depend on them.
 
-In a Nulla repo (`AGENTS.md` names Nulla), follow Nulla's `README.md` and run the repo's own zero-framework build, typecheck, lint, and test commands; skip `react-doctor` and framework-specific checks.
+In zero-framework or non-React repos, run the repo's own build, typecheck, lint, and test commands and skip `react-doctor` or framework-specific checks.
 
-For browser UI changes, attach a screenshot as visual proof. Use Browsee MCP in the calling session when connected and appropriate. The Claude `tester` agent can use its pinned Chrome DevTools MCP for isolated browser runs.
+For browser UI changes, attach a screenshot as visual proof. Use an available browser tool — such as Playwright MCP, the Claude `tester` agent's pinned Chrome DevTools MCP, or optional Browsee MCP when connected and appropriate.
 
 ### App verification skill
 
@@ -54,7 +54,7 @@ readiness signal, a doctor check, a feature map with one entry per key flow
 - **It does not exist:** say so, and offer to generate one. With a yes, fill
   `references/verify-app-template.md` from the project's `package.json`
   scripts and its routes (`app/**/page.tsx` for Next.js, `app/routes` for
-  React Router, or the repo's entry pages in Nulla), write it to `.claude/skills/verify-app/SKILL.md`, and run it
+  React Router, or the repo's entry pages), write it to `.claude/skills/verify-app/SKILL.md`, and run it
   once before relying on it. Until then, fall back to the screenshot.
 - **Upkeep:** when a diff adds or changes a route or a key flow, update the
   feature map in the same PR and drive the changed entry once. A map that lags
@@ -72,8 +72,8 @@ When the user is working on the Mac, run and capture a native macOS app on a vir
 
 Follow the [native agent workflow](../README.md#native-agent-workflow) when using native agents.
 
-For browser proof, follow the [Codex MCP guidance](../README.md#mcp-servers) and use Browsee as described above when
-it fits the task. Use native screenshot tooling when appropriate and report
+For browser proof, follow the [Codex MCP guidance](../README.md#mcp-servers) and use a configured browser tool (or optional Browsee when connected) as
+appropriate. Use native screenshot tooling when appropriate and report
 what remains unverified.
 
 ## Independent review

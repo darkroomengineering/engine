@@ -1,20 +1,20 @@
 ---
 name: react-router
-description: React Router 7+ / Novus projects
+description: React Router 7+ projects
 ---
 
 # React Router Profile (v7+)
 
-> Darkroom conventions for React Router 7+ projects with SSR via Vite.
+> Conventions for React Router 7+ projects with SSR via Vite.
 
-## Novus Starter Specifics
+## Optional Starter Notes (`novus`)
 
-Projects started from `novus` have these conventions:
+If the project was scaffolded from the `novus` starter:
 
 - **Path alias.** `~/` resolves to the project root: `import { Button } from '~/components/button'`.
-- **CSS Modules.** Import as `s`, same as satus: `import s from './component.module.css'`.
+- **CSS Modules.** Import as `s`: `import s from './component.module.css'`.
 - **Environment validation.** t3-env + Valibot: `import { env } from '~/env.server'` gives type-safe values validated at build time.
-- **Optional features.** Same idea as satus: feature flags + dynamic imports keep the initial bundle lean.
+- **Optional features.** Feature flags + dynamic imports keep the initial bundle lean.
 
 ## Conventions
 
@@ -26,7 +26,7 @@ Projects started from `novus` have these conventions:
 
 ## What's NOT here (vs Next.js)
 
-If you're coming from satus / Next.js, these don't exist in React Router 7:
+If you're coming from Next.js, these don't exist in React Router 7:
 
 | Next.js | React Router 7 equivalent |
 |---|---|

@@ -10,7 +10,7 @@ export const PLUGIN_PATH = `config/plugins/${ANTIGRAVITY_PLUGIN}`;
 export const RUNTIME_PATH = "config/cc-settings-runtime";
 export const BACKUP_ID = SHARED_BACKUP_ID;
 const UNIT_PATH =
-  /^config\/(?:plugins\/darkroom|cc-settings-runtime|skills\/[a-z0-9-]+|agents\/[a-z0-9-]+\.md|rules\/darkroom-(?:agents|antigravity)\.md)$/;
+  /^config\/(?:plugins\/darkroom|cc-settings-runtime|skills\/[a-z0-9-]+|agents\/[a-z0-9-]+\.md|rules\/darkroom-(?:agents|antigravity|org)\.md)$/;
 
 const OwnedSettings = z.object({
   values: z.record(z.string(), z.json()),
@@ -23,6 +23,7 @@ export const Release = z.object({
   id: z.string().regex(BACKUP_ID),
   version: z.string().regex(/^\d+\.\d+\.\d+$/),
   repo_path: z.string().min(1).optional(),
+  darkroom: z.boolean().optional(),
   files: z.record(z.string().regex(UNIT_PATH), z.string().regex(/^[\da-f]{64}$/)),
   hooks: OwnedSettings,
   mcp: OwnedSettings,
@@ -31,6 +32,11 @@ export const Release = z.object({
 });
 export type Release = z.infer<typeof Release>;
 export type OwnedSettings = z.infer<typeof OwnedSettings>;
+
+/** Whether a persisted Antigravity release enabled the Darkroom layer (pre-split releases did). */
+export function antigravityReleaseDarkroom(release: Release): boolean {
+  return release.darkroom ?? true;
+}
 
 export const Snapshot = z.object({
   release: Release.nullable(),

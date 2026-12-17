@@ -7,7 +7,7 @@ description: "Deprecated: Expo mobile apps; existing projects only"
 
 > Deprecated. Not for new work: new native apps follow `profiles/native-apps.md`. This profile stays for existing React Native (Expo) projects only.
 
-> Darkroom conventions for React Native apps with Expo SDK and Expo Router.
+> Conventions for React Native apps with Expo SDK and Expo Router.
 
 ## Stack
 
@@ -76,7 +76,7 @@ later build under the same string clears in seconds.
    the new identity or have them rejoin via the public link. Removed app
    records are restorable from App Store Connect → Removed Apps.
 
-Full note: team-knowledge `testflight-beta-versioning-and-eas-distribution`.
+If a team-knowledge repo is configured, see `testflight-beta-versioning-and-eas-distribution`.
 
 ---
 

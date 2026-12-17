@@ -18,6 +18,11 @@
 //   --light            Claude: statusLine + share-learning only. Codex: managed
 //                      AGENTS.md + runtime source only; no plugin, native agents,
 //                      or command rule.
+//   --darkroom         Include Darkroom's optional studio layer (stack rules,
+//                      studio skills, Figma MCP, 1Password/Linear hooks, house
+//                      voice). Off by default on fresh installs; preserved on upgrades.
+//   --no-darkroom      Install generic Core only, removing the Darkroom layer if
+//                      previously installed.
 //   --fresh            Reinstall as if from scratch: removes settings.json,
 //                      prior-install state, and the repo's local approvals,
 //                      then installs the full baseline. Login, history, and
@@ -91,6 +96,13 @@ import {
 } from "./lib/colors.ts";
 import { composeSettings } from "./lib/compose-settings.ts";
 import { reportCopilotSync } from "./lib/copilot-instructions.ts";
+import {
+  applyDarkroomSettingsFilter,
+  CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION,
+  CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION,
+  type PriorDarkroomState,
+  resolveDarkroomOption,
+} from "./lib/darkroom-layer.ts";
 import { formatFrontmatterIssues, validateFrontmatters } from "./lib/frontmatter-validate.ts";
 import { FINGERPRINT_FILENAME } from "./lib/hooks-fingerprint.ts";
 import { prepareClaudeCompensation, printHelp } from "./lib/install-cmds.ts";
@@ -141,6 +153,7 @@ import {
   buildVersionDelta,
   compareVersion,
   readDestructiveSentinel,
+  readSentinel,
   readSentinelInfo,
   SentinelSchema,
   sentinelOwnership,
@@ -170,8 +183,12 @@ export function parseArgs(argv: string[]): InstallArgs {
     fresh: false,
     typesafeKey: null,
     acceptOverrides: false,
+    darkroomFlag: undefined,
+    darkroom: false,
     errors: [],
   };
+  let sawDarkroom = false;
+  let sawNoDarkroom = false;
   for (const a of argv) {
     if (a === "--rollback") args.rollback = true;
     else if (a.startsWith("--rollback=")) args.rollback = a.slice("--rollback=".length);
@@ -183,7 +200,13 @@ export function parseArgs(argv: string[]): InstallArgs {
     else if (a === "--help" || a === "-h") args.help = true;
     else if (a.startsWith("--source=")) args.sourceDir = resolve(a.slice("--source=".length));
     else if (a === "--light") args.profile = "light";
-    else if (a === "--fresh") args.fresh = true;
+    else if (a === "--darkroom") {
+      sawDarkroom = true;
+      args.darkroomFlag = true;
+    } else if (a === "--no-darkroom") {
+      sawNoDarkroom = true;
+      args.darkroomFlag = false;
+    } else if (a === "--fresh") args.fresh = true;
     else if (a === "--accept-overrides") args.acceptOverrides = true;
     else if (a.startsWith("--typesafe-key=")) {
       const value = a.slice("--typesafe-key=".length).trim();
@@ -210,7 +233,62 @@ export function parseArgs(argv: string[]): InstallArgs {
   if (args.dryRun && args.rollback !== null) {
     args.errors.push("--dry-run cannot preview --rollback");
   }
+  if (sawDarkroom && sawNoDarkroom) {
+    args.errors.push("--darkroom and --no-darkroom cannot be combined");
+  }
+  if (args.profile === "light" && args.darkroomFlag === true) {
+    args.errors.push("--light and --darkroom cannot be combined");
+  }
+  args.darkroom = args.darkroomFlag ?? false;
   return args;
+}
+
+async function readPriorDarkroomStates(
+  target: ResolvedInstallTarget,
+): Promise<PriorDarkroomState[]> {
+  const states: PriorDarkroomState[] = [];
+  if (includesTarget(target, "claude")) {
+    const claudeSentinel = await readSentinel(CLAUDE_DIR);
+    if (claudeSentinel.version !== undefined) {
+      const isPreSplit =
+        claudeSentinel.darkroom === undefined &&
+        (claudeSentinel.profile ?? "full") === "full" &&
+        (claudeSentinel.managed_files_manifest_version === undefined ||
+          claudeSentinel.managed_files_manifest_version <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION);
+      states.push({ darkroom: claudeSentinel.darkroom, isPreSplit });
+    }
+  }
+  if (includesTarget(target, "codex")) {
+    const rawCodex = await readJsonOrNull(codexInstallPaths().sentinelPath).catch(() => null);
+    if (rawCodex && typeof rawCodex === "object" && !Array.isArray(rawCodex)) {
+      const rec = rawCodex as Record<string, unknown>;
+      if (typeof rec.version === "string") {
+        const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
+        const manifestVersion =
+          typeof rec.runtime_manifest_version === "number"
+            ? rec.runtime_manifest_version
+            : undefined;
+        const profile = rec.profile === "light" ? "light" : "full";
+        const isPreSplit =
+          darkroom === undefined &&
+          profile === "full" &&
+          (manifestVersion === undefined ||
+            manifestVersion <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
+        states.push({ darkroom, isPreSplit });
+      }
+    }
+  }
+  if (includesTarget(target, "antigravity")) {
+    const rawAg = await readJsonOrNull(antigravityPaths().sentinel).catch(() => null);
+    if (rawAg && typeof rawAg === "object" && !Array.isArray(rawAg)) {
+      const rec = rawAg as Record<string, unknown>;
+      if (typeof rec.version === "string") {
+        const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
+        states.push({ darkroom, isPreSplit: darkroom === undefined });
+      }
+    }
+  }
+  return states;
 }
 
 // --- Status --------------------------------------------------------------
@@ -417,6 +495,7 @@ async function main(): Promise<number> {
           ownership,
           args.sourceDir,
           destructiveSentinel.profile ?? "full",
+          destructiveSentinel.darkroom,
         );
       }
     }
@@ -436,11 +515,20 @@ async function main(): Promise<number> {
 
   if (!(await normalInstallVersionGuard(target))) return 1;
 
+  if (args.profile === "light") {
+    args.darkroom = false;
+  } else if (args.fresh && args.darkroomFlag === undefined) {
+    args.darkroom = false;
+  } else {
+    const priorDarkroomStates = await readPriorDarkroomStates(target);
+    args.darkroom = resolveDarkroomOption(args.darkroomFlag, priorDarkroomStates);
+  }
+
   // Validate Claude's packaged source before checking product-specific tools.
   // A broken combined package should report its own defect even when Codex is
   // not installed, and it must still fail before locks or product mutation.
   if (includesTarget(target, "claude")) {
-    if (!args.migrateOnly) preflightInstallSource(args.sourceDir, args.profile);
+    if (!args.migrateOnly) preflightInstallSource(args.sourceDir, args.profile, args.darkroom);
     await composeSettings(args.sourceDir);
   }
 
@@ -463,11 +551,15 @@ async function main(): Promise<number> {
           ),
         );
       } else {
-        await cmdDryRun(args.sourceDir, args.profile, VERSION);
+        await cmdDryRun(args.sourceDir, args.profile, VERSION, args.darkroom);
       }
     }
     if (includesTarget(target, "codex")) {
-      const actions = await dryRunCodex({ sourceDir: args.sourceDir, profile: args.profile });
+      const actions = await dryRunCodex({
+        sourceDir: args.sourceDir,
+        profile: args.profile,
+        darkroom: args.darkroom,
+      });
       if (isCombinedTarget(target)) console.log("");
       heading("Codex dry run:");
       for (const action of actions) console.log(terminalText(`- ${action}`, 2));
@@ -475,7 +567,7 @@ async function main(): Promise<number> {
     if (includesTarget(target, "antigravity")) {
       if (isCombinedTarget(target)) console.log("");
       heading("Antigravity dry run:");
-      for (const action of dryRunAntigravity()) console.log(`  - ${action}`);
+      for (const action of dryRunAntigravity(args.darkroom)) console.log(`  - ${action}`);
     }
     console.log("");
     console.log(terminalText("No files written. Review the plan before removing --dry-run."));
@@ -507,7 +599,11 @@ async function main(): Promise<number> {
   // lifecycle repeats this preflight immediately before its own backup so a
   // source changed concurrently still fails closed.
   if (includesTarget(target, "codex")) {
-    await dryRunCodex({ sourceDir: args.sourceDir, profile: args.profile });
+    await dryRunCodex({
+      sourceDir: args.sourceDir,
+      profile: args.profile,
+      darkroom: args.darkroom,
+    });
   }
   if (includesTarget(target, "claude")) {
     if (isCombinedTarget(target)) {
@@ -521,7 +617,7 @@ async function main(): Promise<number> {
   if (target === "antigravity") {
     const installCode = await underInstallLock(target, async () => {
       if (!(await normalInstallVersionGuard(target))) return 1;
-      await installAntigravity(args.sourceDir, VERSION);
+      await installAntigravity(args.sourceDir, VERSION, undefined, args.darkroom);
       return 0;
     });
     if (installCode !== 0) return installCode;
@@ -542,6 +638,7 @@ async function main(): Promise<number> {
         sourceDir: args.sourceDir,
         version: VERSION,
         profile: args.profile,
+        darkroom: args.darkroom,
       });
       await installRsrc(args.profile, rsrcAnswer, args.fresh, codexHome);
       return 0;
@@ -569,7 +666,10 @@ async function main(): Promise<number> {
     const recorded = args.fresh
       ? undefined
       : (await readSettingsBaseline(CLAUDE_DIR))?.personal_overrides;
-    checkedTeamSettings = await composeSettings(args.sourceDir);
+    checkedTeamSettings = applyDarkroomSettingsFilter(
+      await composeSettings(args.sourceDir),
+      args.darkroom,
+    );
     const applied = appliedOverrides(personalOverrides, checkedTeamSettings);
     // --migrate-only refreshes the fingerprint without copying src/, so an older
     // installed verify-hooks would never show the user the new set.
@@ -622,6 +722,7 @@ async function main(): Promise<number> {
       priorDestructiveSentinel.ownership,
       args.sourceDir,
       priorDestructiveSentinel.profile ?? "full",
+      priorDestructiveSentinel.darkroom,
     );
   }
   const preparedClaudeInstallOwnership = await prepareClaudeInstallOwnership(
@@ -629,6 +730,7 @@ async function main(): Promise<number> {
     args.migrateOnly ? (priorDestructiveSentinel?.profile ?? args.profile) : args.profile,
     priorDestructiveSentinel,
     args.migrateOnly ? { validateTargetCollisions: false, claimManagedAbsentGenerated: false } : {},
+    args.darkroom,
   );
   const sentinel = await readSentinelInfo(CLAUDE_DIR);
   const enrolledRepoPath = await resolveEnrolledRepoPath(args.sourceDir);
@@ -661,7 +763,7 @@ async function main(): Promise<number> {
     ? {}
     : {
         rsrc: await askRsrcUpfront(args.profile, args.fresh),
-        onePassword: await askOnePasswordUpfront(args.profile),
+        onePassword: args.darkroom ? await askOnePasswordUpfront(args.profile) : undefined,
       };
   const retiredAtStart = args.migrateOnly ? [] : await scanRetiredSkills(skillsDir).catch(() => []);
   const removeRetired =
@@ -725,6 +827,7 @@ async function main(): Promise<number> {
               version: VERSION,
               profile: args.profile,
               backupId,
+              darkroom: args.darkroom,
             }),
           });
         }
@@ -732,7 +835,12 @@ async function main(): Promise<number> {
           phase("Antigravity");
           txn.dispatch({
             type: "antigravity",
-            compensation: await installAntigravity(args.sourceDir, VERSION, backupId),
+            compensation: await installAntigravity(
+              args.sourceDir,
+              VERSION,
+              backupId,
+              args.darkroom,
+            ),
           });
         }
         txn.dispatch({
@@ -861,6 +969,7 @@ async function main(): Promise<number> {
             personalOverrides,
             checkedTeamSettings,
             preserveOwnedFootprint && !preserveOwnedBaseline ? "sentinel" : "file",
+            args.darkroom,
           ));
         } catch (err) {
           // JsonParseError is the one we want to surface loudly — see lib/json-io.ts.
@@ -921,6 +1030,7 @@ async function main(): Promise<number> {
           engineExplicit,
           mcpWritten,
           settingsProvenance,
+          args.darkroom,
         );
         return 0;
       },
@@ -929,7 +1039,9 @@ async function main(): Promise<number> {
   if (installCode !== 0) return installCode;
   startPhases(0);
 
-  if (!args.migrateOnly) await showSummary(args.profile, args.sourceDir, mcpOverridden);
+  if (!args.migrateOnly) {
+    await showSummary(args.profile, args.sourceDir, mcpOverridden, args.darkroom);
+  }
   if (includesTarget(target, "claude")) await reportCopilotSync();
   if (includesTarget(target, "codex")) {
     console.log("");

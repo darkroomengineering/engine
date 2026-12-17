@@ -7,7 +7,7 @@ description: "Deprecated: Tauri desktop apps (Rust + Web); existing projects onl
 
 > Deprecated. Not for new work: new native apps follow `profiles/native-apps.md`. This profile stays for existing Tauri projects only.
 
-> Darkroom conventions for Tauri v2 apps with a Rust backend and web frontend.
+> Conventions for Tauri v2 apps with a Rust backend and web frontend.
 
 ## Posture
 
@@ -25,7 +25,7 @@ Secure-by-default, minimal permissions, type-safe IPC. Priorities in order: secu
 - Commands return `Result<T, E>` where `E` is `String` or a `Serialize` error struct (`{ code, message }`).
 - Rust state lives in `tauri::State` behind a `Mutex`; map lock errors with `map_err(|e| e.to_string())`, never `unwrap()`.
 - Platform splits: `#[cfg(target_os = "...")]` in Rust, `@tauri-apps/plugin-os` `platform()` in the frontend.
-- Commands: `bun tauri dev`, `bun tauri build`, `bun tauri icon`; add plugins with `bun add @tauri-apps/plugin-x` plus `cargo add tauri-plugin-x`.
+- Commands (using the project's package manager, e.g. `pnpm`, `npm`, or `bun`): `<pm> tauri dev`, `<pm> tauri build`, `<pm> tauri icon`; add plugins with `<pm> add @tauri-apps/plugin-x` plus `cargo add tauri-plugin-x`.
 
 ## Gotchas
 

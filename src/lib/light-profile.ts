@@ -139,6 +139,8 @@ export function lightProfilePruneTargets(): string[] {
     if (owned) targets.push(...owned.map((f) => `${d}/${f}`));
     else targets.push(d);
   }
+  // Optional Darkroom layer directory — absent on Core installs, present on --darkroom.
+  targets.push("darkroom");
 
   return targets;
 }
@@ -321,12 +323,22 @@ export function stripManagedSettings(
     "$schema",
     "statusLine",
   ]);
-  for (const key of Object.keys(full)) {
+  const managedTopKeys = new Set([
+    ...Object.keys(full),
+    ...(previous ? Object.keys(previous) : []),
+  ]);
+  for (const key of managedTopKeys) {
     if (HANDLED_KEYS.has(key)) continue;
+    if (!(key in out)) continue;
     // canonicalKey (not raw JSON.stringify) so a Claude-Code field-order
     // rewrite of a managed block doesn't masquerade as a user override —
     // matches the identity settings-merge.ts uses for the same class of check.
-    if (key in out && canonicalKey(out[key]) === canonicalKey(full[key])) {
+    const matchesFull = key in full && canonicalKey(out[key]) === canonicalKey(full[key]);
+    const matchesPrevious =
+      previous !== undefined &&
+      key in previous &&
+      canonicalKey(out[key]) === canonicalKey(previous[key]);
+    if (matchesFull || matchesPrevious) {
       delete out[key];
     }
   }

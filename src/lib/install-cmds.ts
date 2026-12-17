@@ -66,6 +66,14 @@ export function printHelp(version: string): void {
     "Claude gets the status line and share-learning. Codex gets managed instructions and runtime source without the plugin, agents or command rule. Antigravity always gets the full package.",
   );
   console.log(terminalText("Run setup again without --light to upgrade to full.", 4));
+  option(
+    "--darkroom",
+    "Add Darkroom's optional studio layer (stack rules, studio skills, Figma MCP, 1Password/Linear hooks, and house voice). Off by default on fresh installs; preserved on upgrades.",
+  );
+  option(
+    "--no-darkroom",
+    "Install generic Core only, removing the Darkroom layer if previously installed.",
+  );
   option("--source=<dir>", "Use a local checkout. Defaults to the parent of src/.");
 
   console.log("");

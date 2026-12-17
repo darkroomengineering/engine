@@ -7,9 +7,9 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { runGit } from "../lib/git.ts";
+import { gitCommands } from "../lib/git-commands.ts";
 import { type HookIO, processIO, runHook } from "../lib/hook-runtime.ts";
 import { matchingPaths, missedTargets, readSyncTargets } from "../lib/sync-targets.ts";
-import { gitCommands } from "./linear-gate.ts";
 
 const VALUE_OPTIONS = new Set([
   "--author",

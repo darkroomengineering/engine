@@ -71,8 +71,8 @@ and uninstall does not remove the system package. Runtime hooks themselves are T
 not shell out to `jq`.
 
 Full Codex installation and lifecycle operations that change plugin enrollment require the `codex`
-executable. A fresh `--target=codex --light` install does not. The full Codex profile includes the
-fixed HTTPS Figma MCP server, which may ask you to authenticate.
+executable. A fresh `--target=codex --light` install does not. When `--darkroom` is enabled, the
+full Codex profile also includes the fixed HTTPS Figma MCP server, which may ask you to authenticate.
 
 MCP means Model Context Protocol, the interface used to connect external tool providers. A
 lifecycle hook is a small program that runs around a product event such as a tool call, push, or
@@ -162,18 +162,40 @@ command. Unknown flags and invalid values fail before any product changes.
 | `claude-antigravity` | Manages Claude Code and Antigravity in one compensated operation. |
 | `all` | Manages Claude Code, Codex, and Antigravity in one compensated operation. |
 
+## Core vs. Darkroom layer
+
+Engine separates portable **Core** infrastructure from the opt-in **Darkroom** studio layer across
+Claude Code, Codex, and Antigravity:
+
+- **Fresh installs default to Core.** You get generic standards (`AGENTS.md`, `CLAUDE-FULL.md`),
+  19 Core skills, 10 Core agents, 16 Core topic rules, 8 Core stack profiles, safety and workflow
+  hooks, statusline, worktrees, Context7, and TLDR — with no Darkroom-only tools or stack assumptions.
+- **`--darkroom` opts into the Darkroom layer.** Adds `darkroom/AGENTS.md` and `darkroom/CLAUDE.md`
+  (or the installed Antigravity org rule under `~/.gemini/config/`), `agents/linear.md`, 7 studio skills (`1password`,
+  `case-study`, `component`, `dr-init`, `fleet`, `share-learning`, `stories`),
+  `rules/{releases,writing}.md`, `profiles/webgl.md`, `output-styles/darkroom.md`, stealth commit
+  attribution, Figma MCP, the `linear-gate`/`knowledge-hint`/`promote-memory` hooks, and Darkroom
+  CLI permission rules.
+- **`--no-darkroom` opts out.** Explicitly disables the Darkroom layer and removes Engine-managed
+  Darkroom-layer files and settings on reinstall.
+- **Pre-split upgrade preservation.** Bare upgrades (neither `--darkroom` nor `--no-darkroom`)
+  check installed sentinels: existing pre-split installs (Claude manifest `<= 89`, Codex manifest
+  `<= 73`) and installs that already recorded `darkroom: true` automatically preserve the Darkroom
+  layer so existing teammates never lose their studio setup on upgrade.
+
 ## Full and light profiles
 
 Full is the default. `--light` selects the smaller profiles for Claude Code and Codex.
-Antigravity uses its full package whenever selected.
+Antigravity uses its full package whenever selected (Core by default, or Core + Darkroom with
+`--darkroom`).
 
-| Surface | Claude light | Claude full | Codex light | Codex full |
+| Surface | Claude light | Claude full (Core / `--darkroom`) | Codex light | Codex full (Core / `--darkroom`) |
 |---|---|---|---|---|
-| Shared skills | `share-learning` only | All 26 | None through plugin | All 26 through plugin |
-| Instructions | Claude defaults | Darkroom instructions, rules, and profiles | Managed Darkroom `AGENTS.md` block | Same managed block |
-| Role agents | None | All Claude roles | None | Native roles except `codex-verifier`, plus `claude-verifier` |
-| Hooks | Statusline only | Full Claude hook set | None through plugin | Compatible user hooks |
-| MCP servers | None | Context7, TLDR, Figma; Chrome DevTools inside the `tester` and `browser` agents | None | Fixed HTTPS Figma only |
+| Shared skills | None (Core); `share-learning` (`--darkroom`) | 19 Core (all 26 with `--darkroom`) | None through plugin | 19 Core through plugin (all 26 with `--darkroom`) |
+| Instructions | Claude defaults | Core instructions, rules, and profiles (`+ darkroom/` with `--darkroom`) | Managed `AGENTS.md` block | Same managed block (`+ darkroom/` with `--darkroom`) |
+| Role agents | None | 10 Core (`+ linear` with `--darkroom`) | None | Core native roles except `codex-verifier`, plus `claude-verifier` (`+ linear` with `--darkroom`) |
+| Hooks | Statusline only | Core Claude hook set (`+ linear-gate`, `knowledge-hint`, `promote-memory` with `--darkroom`) | None through plugin | Compatible user hooks |
+| MCP servers | None | Context7, TLDR (`+ Figma` with `--darkroom`); Chrome DevTools inside `tester` and `browser` | None | None in Core; fixed HTTPS Figma with `--darkroom` |
 | Runtime and sentinel | Yes | Yes | Yes | Yes |
 
 Re-run with or without `--light` to switch tiers. The installer removes only entries recorded as
@@ -196,6 +218,8 @@ Without a terminal (CI, the auto-update job), it prints plain lines and uses the
 | `--source=<dir>` | Use an explicit Engine source checkout. The wrappers normally set this. |
 | `--dry-run` | Print the planned operation without changing product state. |
 | `--light` | Install or switch to the light profile. Omit for full. |
+| `--darkroom` | Enable the optional Darkroom layer (studio skills, `linear` agent, Figma MCP, Darkroom rules/profiles/hooks, stealth mode) across selected targets. |
+| `--no-darkroom` | Disable the Darkroom layer and install generic Core only (also opts a pre-split install out on upgrade). |
 | `--fresh` | Reinstall as if from scratch: removes settings.json, prior-install state, and the repo's local approvals, then installs the full baseline. Login, history, and memory untouched. Recover with --rollback. |
 | `--accept-overrides` | Apply `~/.claude/personal-overrides.json` without asking when its safety-net allow list or dropped rules differ from the last install. Without it a terminal asks first and a non-interactive run stops before changing anything. |
 | `--status` | Report installed versus packaged health for the selected target. |
@@ -220,11 +244,11 @@ outside Engine ownership.
 | System `jq` package | Full Claude install may invoke brew, apt, dnf, yum, pacman, zypper, apk, choco, scoop, winget, or MacPorts. Administrator prompt depends on the manager. | Not owned | Never removed. |
 | Worktree hooks | Full setup enables [copy-on-write worktrees](./hooks-reference.md#worktreecreate--worktreeremove) on macOS and Linux. Windows uses native worktrees. | Managed hooks | Removes the hook entries. |
 | `rsrc` (`~/.local/bin`, or `$UV_TOOL_BIN_DIR`) | Lets agents read X posts, threads and timelines, Reddit threads, Hacker News, YouTube details and transcripts, public LinkedIn posts and App Store reviews through the [`research-sources`](./skills.md) skill. On macOS and Linux, a full Claude, Codex or combined install without rsrc asks once, when uv is present and a terminal is attached, whether to run `uv tool install git+https://github.com/SamuelZ12/research-sources@e8d2b62820f7ce3b137705cf0ac1f47b52b02395`, a reviewed commit of [research-sources](https://github.com/SamuelZ12/research-sources) (MIT, Samuel Zhang); otherwise it prints that command. A no is remembered in `~/.claude/.rsrc-declined` (`$CODEX_HOME/.rsrc-declined` for a Codex-only install), and `CC_RSRC=0` silences the offer. An rsrc that is already installed is left alone, whatever its commit. On Windows, which upstream has not tested, setup prints the command instead of offering it. rsrc can call optional extras that are separate installs Engine does not vet: yt-dlp, deno, vidscribe, Ego Lite and Chrome. Without an X session, X search queries go to FxTwitter, a third party, and Hacker News queries go to Algolia. X search and Reddit search run as your own account; setting up cookies, `rsrc x connect` or Ego Lite is your step. Keep X cookies in the mode-600 `~/.config/rsrc/x.env`, never in an exported `AUTH_TOKEN`, and use the Chrome window `rsrc x connect` opens only for X, since it keeps a loopback debug port open until you quit it (see upstream's [X session guide](https://github.com/SamuelZ12/research-sources/blob/e8d2b62820f7ce3b137705cf0ac1f47b52b02395/docs/x-session.md)). | Not owned | Never removed. Uninstall leaves the `.rsrc-declined` marker. |
-| 1Password app and CLI (`op`) | Lets agents load secrets from 1Password into processes without seeing the values, through the [`1password`](./skills.md) skill. On macOS and Windows, a full Claude install missing either piece asks, when a terminal is attached, whether to run `brew install --cask 1password 1password-cli` (macOS) or `winget install -e --id AgileBits.1Password` and `winget install -e --id AgileBits.1Password.CLI` (Windows); the default is no, and without a terminal (the nightly auto-update) it only prints the command. brew or winget may ask for an administrator password. Linking the CLI stays your step: 1Password app > Settings > Developer > Integrate with 1Password CLI. | Not owned | Never removed. |
+| 1Password app and CLI (`op`) | *(`--darkroom` only)* Lets agents load secrets from 1Password into processes without seeing the values, through the [`1password`](./skills.md) skill. On macOS and Windows, a full Claude `--darkroom` install missing either piece asks, when a terminal is attached, whether to run `brew install --cask 1password 1password-cli` (macOS) or `winget install -e --id AgileBits.1Password` and `winget install -e --id AgileBits.1Password.CLI` (Windows); the default is no, and without a terminal (the nightly auto-update) it only prints the command. brew or winget may ask for an administrator password. Linking the CLI stays your step: 1Password app > Settings > Developer > Integrate with 1Password CLI. | Not owned | Never removed. |
 | `~/.claude/CLAUDE.md`, `AGENTS.md`, `settings.json`, `skills/`, `agents/`, `profiles/`, `rules/`, `src/` | Full or light Claude footprint. A first install refuses an unowned same-path collision, except `CLAUDE.md` and `AGENTS.md`: when either holds bytes Engine did not write, setup saves them to `~/.claude/backups/<name>.user-edit-<timestamp>` and installs its own copy. | Managed files recorded by hash in the Claude sentinel | Rollback restores the backup snapshot. Uninstall removes owned files only. |
 | `~/.claude/personal.md` | Full install creates it once, only when nothing exists at that path. The installed `CLAUDE.md` imports it last, so your own global instructions load in every Claude Code session and subagent. Codex does not read it. | User owned; never recorded in the sentinel | Never replaced, backed up, rolled back, or removed. |
 | `~/.claude/src/node_modules` | Installer runs `bun install --production --frozen-lockfile --ignore-scripts` inside the managed runtime. It is a real directory, not a link to the checkout. Legacy owned source links are replaced during update. | Managed runtime dependencies | Regenerated by install; removed by uninstall. The source checkout can disappear without breaking installed scripts. |
-| `~/.claude.json` | Full Claude install composes the four managed MCP server entries while preserving unrelated user servers. | Only recognized Engine entries | Rollback restores captured state; uninstall removes recognized managed entries. |
+| `~/.claude.json` | Full Claude install composes the managed MCP server entries (Context7 and TLDR in Core; plus Figma with `--darkroom`) while preserving unrelated user servers. | Only recognized Engine entries | Rollback restores captured state; uninstall removes recognized managed entries. |
 | `~/.claude/backups` | Created before destructive Claude changes. | Managed backup store | Rollback reads it. Uninstall leaves backups. |
 | Claude plugin store (`fast-jev-compaction@fast-jev-compaction`, `compaction-trigger@cc-settings`) | Sets `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` in `settings.json` env, registers the `fast-jev-compaction` and `cc-settings` marketplaces, and installs `compaction-trigger`, `context-report` and `drift-fuse` via the `claude` CLI when it's on PATH. It never installs `fast-jev-compaction`: a project authorizes it by first setting `CC_TYPESAFE_PROJECT=1` in its own settings, which also turns on drift scoring, then running `claude plugin install fast-jev-compaction@fast-jev-compaction --scope project` as the last step (see [TypeSafe: what is sent](./hooks-reference.md#typesafe-what-is-sent-and-the-per-project-opt-in)). A TypeSafe key unlocks verbatim Jev compaction: an interactive install prompts for it once (input hidden; Enter skips), `--typesafe-key=<key>` supplies it non-interactively, and either way it is written as `TYPESAFE_API_KEY` into the settings `env` block (mode 600), and stored through the plugin's sensitive `apiKey` option only when `fast-jev-compaction` is already installed and held off at user scope, so the session banner, hooks, and scripts can read it; the plugin store is opaque to everything but the plugin. Before the prompt, and after `--typesafe-key`, the installer lists what a key sends to api.typesafe.ai and that prompt scoring and drift scoring stay off in a project until it sets `CC_TYPESAFE_PROJECT=1` in its settings `env` (see [TypeSafe: what is sent](./hooks-reference.md#typesafe-what-is-sent-and-the-per-project-opt-in)); `fast-jev-compaction` itself is not gated by that variable. A key already present as `TYPESAFE_API_KEY` in the shell or the settings `env` block is used as is. For later setup, use a credential manager to pipe JSON into `claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin` (Claude Code 2.1.285+). Keep the key out of command arguments and shell history. Without a key, both plugins fall back to native behavior. Fail-open: a failed `claude plugin ...` call only warns. Skipped for the light profile, when `claude` is absent, or when `CC_SETTINGS_SKIP_PLUGIN_INSTALL=1`. See [Function hooks](./hooks-reference.md#function-hooks-early-access). | Not owned (product-managed plugin store) | Never removed automatically — uninstall prints `claude plugin remove fast-jev-compaction@fast-jev-compaction && claude plugin remove compaction-trigger@cc-settings`. |
 | `~/Library/LaunchAgents/com.darkroom.cc-settings-autoupdate.plist` and Claude update logs | On macOS, an interactive first install can ask whether to enable a daily 10:00 local update. Explicit `--auto-update` overrides the remembered choice. | Managed scheduler state | Rollback restores the scheduler state captured in that backup. Check or override enrollment afterward. Uninstall and `--auto-update=off` remove the managed job. |
@@ -232,7 +256,7 @@ outside Engine ownership.
 | `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md` | Writes only the marked Darkroom block and preserves surrounding text. | Managed block | Rollback restores the snapshot; uninstall removes only the block. |
 | `$CODEX_HOME/agents/*.toml` and `$CODEX_HOME/rules/darkroom.rules` | Full profile writes native roles and command policy. A first install refuses unowned same-name files. | Files listed in the Codex sentinel | Tier switch, rollback, and uninstall remove only recorded files. |
 | `$CODEX_HOME/darkroom/source` | Copies an allowlisted runtime package and installs production dependencies. | Managed | Restored or removed with Codex lifecycle operations. |
-| `$CODEX_HOME/plugins` enrollment and fixed Figma MCP | Full profile calls the Codex plugin CLI and asks Codex to manage plugin trust. | Managed enrollment, product-owned cache | Rollback restores captured enrollment; uninstall removes Engine enrollment. |
+| `$CODEX_HOME/plugins` enrollment and optional Figma MCP | Full profile calls the Codex plugin CLI and asks Codex to manage plugin trust (adds fixed Figma MCP when `--darkroom` is enabled). | Managed enrollment, product-owned cache | Rollback restores captured enrollment; uninstall removes Engine enrollment. |
 | `$CODEX_HOME/backups/cc-settings` | Stores Codex snapshots. | Managed backup store | Rollback reads it. Uninstall leaves backups. |
 | `~/.agents/skills` and `$CODEX_HOME/config.toml` (or `~/.codex/config.toml`) | Full Codex install and dry-run read direct child names to warn about legacy entries that duplicate plugin skills. The migration reads Desktop's import-sync setting because enabled sync recreates moved directories. It never edits the Codex config. | Not owned | Run `bun run migrate:codex-skills` to preview. If Desktop import sync is enabled, disable it, restart Codex, and preview again; `--apply` otherwise refuses without moving files or creating a backup. A permitted apply writes a timestamped backup and preserves non-overlaps. |
 | `~/.gemini/config/plugins/darkroom` (or `~/.gemini/config/{skills,agents,rules,hooks.json,mcp_config.json,cc-settings-runtime}`) | Antigravity plugin (when `agy` is on `PATH`) or fallback shared files. Skips user-owned entries and stops on a user-owned `darkroom` plugin or runtime directory. | Managed plugin or recorded files | Rollback restores the backup snapshot; uninstall removes owned entries. |

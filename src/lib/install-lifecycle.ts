@@ -223,7 +223,12 @@ async function prepareClaudeUninstall(sourceDir: string): Promise<PreparedClaude
   if (sentinel === null) return null;
   const nodeModulesTarget = await validateClaudeNodeModulesOwnership(sentinel);
   if (sentinel.ownership.kind === "legacy") throw unownedClaudeUninstallError();
-  await validateClaudeManagedFiles(sentinel.ownership, sourceDir, sentinel.profile ?? "full");
+  await validateClaudeManagedFiles(
+    sentinel.ownership,
+    sourceDir,
+    sentinel.profile ?? "full",
+    sentinel.darkroom,
+  );
   const full = await composeSettings(sourceDir);
   const settingsPath = join(CLAUDE_DIR, "settings.json");
   // Parse every config the uninstall may rewrite before another product is
@@ -291,6 +296,7 @@ async function uninstallClaude(
     sentinel.profile ?? "full",
     sentinel.ownership,
     nodeModulesTarget,
+    sentinel.darkroom,
   );
   await schedulerPhase?.before();
   const [, scheduleRemoval] = await Promise.all([
@@ -745,7 +751,7 @@ export async function runFullInstall(
   // config/ fragments compose to a valid settings.json. composeSettings is
   // side-effect-free and runs again inside installSettings; the redundant read
   // of four small JSON files is a deliberate trade for a fail-closed guard.
-  preflightInstallSource(args.sourceDir, args.profile);
+  preflightInstallSource(args.sourceDir, args.profile, args.darkroom);
   await composeSettings(args.sourceDir);
 
   phase("Dependencies");
@@ -753,7 +759,9 @@ export async function runFullInstall(
   await installPinnedTools(args.profile);
   await installRsrc(args.profile, optionalTools.rsrc, args.fresh);
   printPreflightReport(checkCliTools());
-  await onePasswordPreflight(args.profile, optionalTools.onePassword);
+  if (args.darkroom) {
+    await onePasswordPreflight(args.profile, optionalTools.onePassword);
+  }
 
   await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
   if (backup) {
@@ -772,19 +780,19 @@ export async function runFullInstall(
   // allSettled so no copy is still writing into ~/.claude when a failure
   // unwinds into compensation.
   const copies = await Promise.allSettled([
-    installConfigFiles(args.sourceDir, args.profile),
+    installConfigFiles(args.sourceDir, args.profile, args.darkroom),
     installTsSources(args.sourceDir),
   ]);
   for (const copy of copies) if (copy.status === "rejected") throw copy.reason;
   // Content manifest of the just-installed ~/.claude/src tree — the
   // supply-chain layer that catches dropped/patched script content. A failed
   // write aborts because the sentinel must never claim missing metadata.
-  const managedRuntimeFiles = currentClaudeManagedSourceFiles(args.profile)
+  const managedRuntimeFiles = currentClaudeManagedSourceFiles(args.profile, args.darkroom)
     .map(({ destination }) => destination)
     .filter((destination) => destination.startsWith("src/"))
     .map((destination) => destination.slice("src/".length));
   await writeSrcManifest(join(CLAUDE_DIR, "src"), CLAUDE_DIR, managedRuntimeFiles);
-  return await hashInstalledProfileFiles(args.sourceDir, args.profile);
+  return await hashInstalledProfileFiles(args.sourceDir, args.profile, args.darkroom);
 }
 
 function installLockPaths(target: ResolvedInstallTarget): string[] {

@@ -11,13 +11,13 @@ paths:
 
 > Waterfalls, barrels, dynamic imports, and `React.cache` are in `AGENTS.md`. This file holds the forms, thresholds, and frame-loop rules. Implementation reference (resource hints, images, fonts, cache headers, DOM, third-party, CLS debugging): `~/.claude/docs/performance-reference.md` — read it when doing that work.
 
-In a Nulla repo (`AGENTS.md` names Nulla), skip React, GSAP, and Lenis sections and follow Nulla's `README.md`; keep platform-universal frame-loop, DOM, media, and budget rules.
+In non-React or zero-framework projects, skip framework-specific guidance below and keep the platform-universal frame-loop, DOM, media, and budget rules.
 
 ## Forms
 
-- **Dynamic import:** plain `import()` inside an event handler for true on-demand. Never static-import heavy libs (`gsap`, analytics, editors) into the initial bundle.
+- **Dynamic import:** plain `import()` inside an event handler for true on-demand. Never static-import heavy libs (animation engines, analytics, rich editors) into the initial bundle.
 - **Direct imports:** a path import (`lucide-react/dist/esm/icons/check`).
-- **Inline JSX literals are fine under React Compiler:** `<Button style={{ color: 'red' }} onClick={() => doThing()} />` does not cause referential-identity re-renders. The "no object or function literals in JSX" advice is pre-Compiler folklore; do not extract them into `useMemo` / `useCallback`.
+- **Inline JSX literals (when React Compiler is enabled):** `<Button style={{ color: 'red' }} onClick={() => doThing()} />` does not cause referential-identity re-renders. Under React Compiler, do not extract them into `useMemo` / `useCallback`.
 
 ## Streaming
 
@@ -31,14 +31,14 @@ Avoid streaming when layout depends on data dimensions, for above-fold SEO conte
 - **Wrap non-urgent updates in `startTransition`**, e.g. `onScroll={() => startTransition(() => setScrollY(window.scrollY))}`, so scroll state cannot block urgent renders.
 - **Stable subscriptions.** Store the latest handler in a ref (`handlerRef.current = handler` in an effect) and subscribe once with a wrapper that calls `handlerRef.current(e)`; the subscription effect then depends only on the event type.
 
-## Frame loops (rAF, `useFrame`, `useLenis`, ScrollTrigger `onProgress`, pointer handlers)
+## Frame loops (rAF, scroll/animation callbacks, pointer handlers)
 
 - **No layout reads inside a per-frame callback.** `getBoundingClientRect`, `clientWidth`, `offsetHeight`, `scrollTop` after a style write force a synchronous layout, once per read, before the frame can paint. It hides on an M-series laptop and stutters on Intel Macs, 4K externals, and low-end devices. Measure once outside the loop and cache with `ResizeObserver` or equivalent. Rects that truly change every frame (sticky or transformed elements) derive from scroll progress plus the cached initial rect. A comment saying a read "can't be avoided" is a claim to test against the stylesheet, not a waiver; if it survives that test, batch every read before any write so there is at most one forced layout.
 - **Per-frame CSS custom property writes are not free.** `el.style.setProperty("--x", v)` invalidates style on the element and every descendant that consumes the variable, every frame; geometry-affecting consumers reflow too. Prefer `transform` and `opacity` via direct style writes or Web Animations. When a variable is the right tool: quantize to the precision the CSS needs (whole pixels, or the step count a `clamp` resolves to), skip the write when the rounded value is unchanged, scope the variable to the smallest element that needs it, and never layer a CSS `transition` on a per-frame write.
 - **Write `style.transform` / `style.opacity` on the moving node**, not a custom property that only feeds one of them. A variable read by `top`, `left`, `width`, `height`, `padding`, `font-size`, or `line-height` is a layout write every frame.
 - **Budget 8ms per frame**, the 120Hz figure, not 16.7ms.
-- **No `setState` per frame.** A rAF, `pointermove`, or scroll handler that sets React state re-renders every frame; write the node's style through a ref, or hand the animation to GSAP or Web Animations.
-- **Motion that plays while the page is busy** (navigation, hydration, fetching) runs as CSS transitions or Web Animations of `transform`/`opacity`, which the compositor keeps running; a rAF or GSAP tween stalls with the main thread.
+- **No `setState` per frame.** A rAF, `pointermove`, or scroll handler that sets component state re-renders every frame; write the node's style through a ref, or hand the animation to Web Animations or your animation library.
+- **Motion that plays while the page is busy** (navigation, hydration, fetching) runs as CSS transitions or Web Animations of `transform`/`opacity`, which the compositor keeps running; a rAF or JS-driven tween stalls with the main thread.
 - **Animate a shadow with `filter: drop-shadow()`**, not `box-shadow`, and keep any animated `blur()` under 20px (Safari degrades first).
 - **Gate infinite CSS animations and per-frame writes on visibility** (IntersectionObserver). Opacity 0 does not stop the work, and `::after` animations run on the main thread.
 - **No `toDataURL()` images on `style` or custom properties.** The string is inherited and carried through every style recalculation under that element. Ship a static asset, or use a blob URL if it must be dynamic.
