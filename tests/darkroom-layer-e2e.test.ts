@@ -530,12 +530,57 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
     240_000,
   );
 
+  test("bare combined upgrade preserves per-target layer choice and user files under ~/.claude/darkroom", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-e2e-darkroom-pertarget-"));
+    const claudeDir = join(home, ".claude");
+    const codexDir = join(home, ".codex");
+    const env = envWithoutAgy();
+    try {
+      expect((await runInstall(home, ["--darkroom"], "claude", env)).exitCode).toBe(0);
+      expect((await runInstall(home, ["--no-darkroom"], "codex", env)).exitCode).toBe(0);
+
+      const userNote = join(claudeDir, "darkroom", "my-notes.md");
+      await writeFile(userNote, "keep my custom note\n", "utf8");
+
+      // Bare combined reinstall must keep Claude on Darkroom and Codex on Core.
+      const bareBoth = await runInstall(home, [], "both", env);
+      expect(bareBoth.exitCode, `${bareBoth.stdout}\n${bareBoth.stderr}`).toBe(0);
+      expect(
+        (await readJson<{ darkroom?: boolean }>(join(claudeDir, ".cc-settings-version"))).darkroom,
+      ).toBe(true);
+      expect(
+        (await readJson<{ darkroom?: boolean }>(join(codexDir, ".cc-settings-version"))).darkroom,
+      ).toBe(false);
+      expect(existsSync(join(codexDir, "darkroom", "source", "mcp.json"))).toBe(false);
+      expect(await readFile(userNote, "utf8")).toBe("keep my custom note\n");
+
+      // Toggling Claude to --no-darkroom removes only Engine-owned files in ~/.claude/darkroom.
+      const optOut = await runInstall(home, ["--no-darkroom"], "claude", env);
+      expect(optOut.exitCode, `${optOut.stdout}\n${optOut.stderr}`).toBe(0);
+      expect(existsSync(join(claudeDir, "darkroom", "AGENTS.md"))).toBe(false);
+      expect(existsSync(join(claudeDir, "darkroom", "CLAUDE.md"))).toBe(false);
+      expect(await readFile(userNote, "utf8")).toBe("keep my custom note\n");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   test.each([
     ["--light --darkroom", ["--light", "--darkroom"], /--light and --darkroom cannot be combined/i],
     [
       "--darkroom --no-darkroom",
       ["--darkroom", "--no-darkroom"],
       /--darkroom and --no-darkroom cannot be combined/i,
+    ],
+    [
+      "--migrate-only --darkroom",
+      ["--migrate-only", "--darkroom"],
+      /--migrate-only updates settings only/i,
+    ],
+    [
+      "--migrate-only --no-darkroom",
+      ["--migrate-only", "--no-darkroom"],
+      /--migrate-only updates settings only/i,
     ],
   ] as const)(
     "CLI validation rejects conflicting flags (%s) before mutating disk",

@@ -239,14 +239,25 @@ export function parseArgs(argv: string[]): InstallArgs {
   if (args.profile === "light" && args.darkroomFlag === true) {
     args.errors.push("--light and --darkroom cannot be combined");
   }
+  if (args.migrateOnly && args.darkroomFlag !== undefined) {
+    args.errors.push(
+      "--migrate-only updates settings only; omit --darkroom/--no-darkroom or run a full install to change layers",
+    );
+  }
   args.darkroom = args.darkroomFlag ?? false;
   return args;
 }
 
+interface PriorDarkroomByTarget {
+  claude?: PriorDarkroomState;
+  codex?: PriorDarkroomState;
+  antigravity?: PriorDarkroomState;
+}
+
 async function readPriorDarkroomStates(
   target: ResolvedInstallTarget,
-): Promise<PriorDarkroomState[]> {
-  const states: PriorDarkroomState[] = [];
+): Promise<PriorDarkroomByTarget> {
+  const states: PriorDarkroomByTarget = {};
   if (includesTarget(target, "claude")) {
     const claudeSentinel = await readSentinel(CLAUDE_DIR);
     if (claudeSentinel.version !== undefined) {
@@ -255,7 +266,7 @@ async function readPriorDarkroomStates(
         (claudeSentinel.profile ?? "full") === "full" &&
         (claudeSentinel.managed_files_manifest_version === undefined ||
           claudeSentinel.managed_files_manifest_version <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION);
-      states.push({ darkroom: claudeSentinel.darkroom, isPreSplit });
+      states.claude = { darkroom: claudeSentinel.darkroom, isPreSplit };
     }
   }
   if (includesTarget(target, "codex")) {
@@ -274,7 +285,7 @@ async function readPriorDarkroomStates(
           profile === "full" &&
           (manifestVersion === undefined ||
             manifestVersion <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
-        states.push({ darkroom, isPreSplit });
+        states.codex = { darkroom, isPreSplit };
       }
     }
   }
@@ -284,7 +295,7 @@ async function readPriorDarkroomStates(
       const rec = rawAg as Record<string, unknown>;
       if (typeof rec.version === "string") {
         const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
-        states.push({ darkroom, isPreSplit: darkroom === undefined });
+        states.antigravity = { darkroom, isPreSplit: darkroom === undefined };
       }
     }
   }
@@ -515,14 +526,25 @@ async function main(): Promise<number> {
 
   if (!(await normalInstallVersionGuard(target))) return 1;
 
-  if (args.profile === "light") {
-    args.darkroom = false;
-  } else if (args.fresh && args.darkroomFlag === undefined) {
-    args.darkroom = false;
-  } else {
-    const priorDarkroomStates = await readPriorDarkroomStates(target);
-    args.darkroom = resolveDarkroomOption(args.darkroomFlag, priorDarkroomStates);
-  }
+  const priorDarkroom = await readPriorDarkroomStates(target);
+  const claudeDarkroom =
+    args.profile === "light"
+      ? false
+      : args.fresh && args.darkroomFlag === undefined
+        ? false
+        : resolveDarkroomOption(
+            args.darkroomFlag,
+            priorDarkroom.claude ? [priorDarkroom.claude] : [],
+          );
+  const codexDarkroom =
+    args.profile === "light"
+      ? false
+      : resolveDarkroomOption(args.darkroomFlag, priorDarkroom.codex ? [priorDarkroom.codex] : []);
+  const antigravityDarkroom = resolveDarkroomOption(
+    args.darkroomFlag,
+    priorDarkroom.antigravity ? [priorDarkroom.antigravity] : [],
+  );
+  args.darkroom = claudeDarkroom;
 
   // Validate Claude's packaged source before checking product-specific tools.
   // A broken combined package should report its own defect even when Codex is
@@ -558,7 +580,7 @@ async function main(): Promise<number> {
       const actions = await dryRunCodex({
         sourceDir: args.sourceDir,
         profile: args.profile,
-        darkroom: args.darkroom,
+        darkroom: codexDarkroom,
       });
       if (isCombinedTarget(target)) console.log("");
       heading("Codex dry run:");
@@ -567,7 +589,7 @@ async function main(): Promise<number> {
     if (includesTarget(target, "antigravity")) {
       if (isCombinedTarget(target)) console.log("");
       heading("Antigravity dry run:");
-      for (const action of dryRunAntigravity(args.darkroom)) console.log(`  - ${action}`);
+      for (const action of dryRunAntigravity(antigravityDarkroom)) console.log(`  - ${action}`);
     }
     console.log("");
     console.log(terminalText("No files written. Review the plan before removing --dry-run."));
@@ -602,7 +624,7 @@ async function main(): Promise<number> {
     await dryRunCodex({
       sourceDir: args.sourceDir,
       profile: args.profile,
-      darkroom: args.darkroom,
+      darkroom: codexDarkroom,
     });
   }
   if (includesTarget(target, "claude")) {
@@ -617,7 +639,7 @@ async function main(): Promise<number> {
   if (target === "antigravity") {
     const installCode = await underInstallLock(target, async () => {
       if (!(await normalInstallVersionGuard(target))) return 1;
-      await installAntigravity(args.sourceDir, VERSION, undefined, args.darkroom);
+      await installAntigravity(args.sourceDir, VERSION, undefined, antigravityDarkroom);
       return 0;
     });
     if (installCode !== 0) return installCode;
@@ -638,7 +660,7 @@ async function main(): Promise<number> {
         sourceDir: args.sourceDir,
         version: VERSION,
         profile: args.profile,
-        darkroom: args.darkroom,
+        darkroom: codexDarkroom,
       });
       await installRsrc(args.profile, rsrcAnswer, args.fresh, codexHome);
       return 0;
@@ -827,7 +849,7 @@ async function main(): Promise<number> {
               version: VERSION,
               profile: args.profile,
               backupId,
-              darkroom: args.darkroom,
+              darkroom: codexDarkroom,
             }),
           });
         }
@@ -839,7 +861,7 @@ async function main(): Promise<number> {
               args.sourceDir,
               VERSION,
               backupId,
-              args.darkroom,
+              antigravityDarkroom,
             ),
           });
         }

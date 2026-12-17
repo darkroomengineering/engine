@@ -133,7 +133,7 @@ When the user asks to review tickets or user stories ("review these tickets", "a
 
 - **A file** (`tickets.md` or a path they name): read it.
 - **A GitHub issue:** `gh issue view <n> --json title,body,comments`.
-- **A Linear ID** *(Darkroom layer / Linear MCP extension)*: when a Linear MCP server is connected, read the issue, its sub-issues, and relevant comments before reviewing. If no Linear tools are connected (or the ticket belongs to a workspace the server cannot read), stop without reviewing and ask for the tickets pasted into a file. Never review a ticket from its title or ID alone.
+- **A Linear ID** *(Darkroom layer / Linear MCP extension)*: when a Linear MCP server is connected, read the issue, its sub-issues, and relevant comments before reviewing. For a Linear URL, verify the returned issue's `url` belongs to the requested workspace; if a bare ID matches multiple workspaces, stop and ask which workspace to check. If no Linear tools are connected (or the ticket belongs to a workspace the server cannot read), stop without reviewing and ask for the tickets pasted into a file. Never review a ticket from its title or ID alone.
 
 When the Darkroom layer is enabled, check against `~/.claude/skills/stories/SKILL.md` and its `references/ticket.md`; otherwise apply the general acceptance-criteria anti-patterns below. Flag each of these, quoting the ticket and the line:
 

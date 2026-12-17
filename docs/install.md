@@ -179,9 +179,10 @@ Claude Code, Codex, and Antigravity:
 - **`--no-darkroom` opts out.** Explicitly disables the Darkroom layer and removes Engine-managed
   Darkroom-layer files and settings on reinstall.
 - **Pre-split upgrade preservation.** Bare upgrades (neither `--darkroom` nor `--no-darkroom`)
-  check installed sentinels: existing pre-split installs (Claude manifest `<= 89`, Codex manifest
-  `<= 73`) and installs that already recorded `darkroom: true` automatically preserve the Darkroom
-  layer so existing teammates never lose their studio setup on upgrade.
+  check each target's installed sentinel independently: existing pre-split installs (Claude manifest
+  `<= 91`, Codex manifest `<= 75`, or an Antigravity release predating the `darkroom` field) and
+  installs that already recorded `darkroom: true` preserve the Darkroom layer, while targets that
+  explicitly opted out (`darkroom: false`) stay on Core.
 
 ## Full and light profiles
 
@@ -191,7 +192,7 @@ Antigravity uses its full package whenever selected (Core by default, or Core + 
 
 | Surface | Claude light | Claude full (Core / `--darkroom`) | Codex light | Codex full (Core / `--darkroom`) |
 |---|---|---|---|---|
-| Shared skills | None (Core); `share-learning` (`--darkroom`) | 19 Core (all 26 with `--darkroom`) | None through plugin | 19 Core through plugin (all 26 with `--darkroom`) |
+| Shared skills | `share-learning` only | 19 Core (all 26 with `--darkroom`) | None through plugin | 19 Core through plugin (all 26 with `--darkroom`) |
 | Instructions | Claude defaults | Core instructions, rules, and profiles (`+ darkroom/` with `--darkroom`) | Managed `AGENTS.md` block | Same managed block (`+ darkroom/` with `--darkroom`) |
 | Role agents | None | 10 Core (`+ linear` with `--darkroom`) | None | Core native roles except `codex-verifier`, plus `claude-verifier` (`+ linear` with `--darkroom`) |
 | Hooks | Statusline only | Core Claude hook set (`+ linear-gate`, `knowledge-hint`, `promote-memory` with `--darkroom`) | None through plugin | Compatible user hooks |

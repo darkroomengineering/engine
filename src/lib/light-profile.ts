@@ -139,8 +139,10 @@ export function lightProfilePruneTargets(): string[] {
     if (owned) targets.push(...owned.map((f) => `${d}/${f}`));
     else targets.push(d);
   }
-  // Optional Darkroom layer directory — absent on Core installs, present on --darkroom.
-  targets.push("darkroom");
+  // Optional Darkroom layer files — prune only Engine-owned files so unrelated
+  // user files in ~/.claude/darkroom/ survive a full -> light downgrade.
+  const darkroomOwned = sharedDirOwnedFiles("darkroom");
+  if (darkroomOwned) targets.push(...darkroomOwned.map((f) => `darkroom/${f}`));
 
   return targets;
 }
