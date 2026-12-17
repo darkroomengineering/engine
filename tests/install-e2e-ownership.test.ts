@@ -838,6 +838,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/prose-question.ts",
             "src/lib/review-reuse.ts",
             "src/lib/rsrc.ts",
+            "src/lib/run-attempts.ts",
             "src/lib/run-ledger-replay.ts",
             "src/lib/run-ledger.ts",
             "src/lib/swiftlint-default.yml",
