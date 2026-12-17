@@ -171,13 +171,18 @@ jobs:
       - run: bun test tests/safety-net.test.ts -t 'protects repo metadata'
       - run: bun test tests/darkroom-layer-hooks.test.ts
       # pwsh fails a step on its last exit code only, so each run is its own step.
-      - name: Verify blueprint evidence and revision checks on Windows
+      - name: Verify blueprint lifecycle checks on Windows
         env:
           HOME: ${{ runner.temp }}/blueprint-checks-home
           USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
         run: |
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          bun test tests/blueprint-evidence.test.ts
+          bun test tests/blueprints.test.ts
+      - name: Verify blueprint evidence and revision checks on Windows
+        env:
+          HOME: ${{ runner.temp }}/blueprint-checks-home
+          USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
+        run: bun test tests/blueprint-evidence.test.ts
       - name: Compare quoted failure packet shell commands with explicit argv
         env:
           HOME: ${{ runner.temp }}/blueprint-checks-home

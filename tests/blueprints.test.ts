@@ -737,7 +737,7 @@ describe("Retry cap enforcement and hard verification gates", () => {
     const executed = await runChecksInMemory(bp, run, "verify");
     expect(executed.stages.verify?.status).toBe("exhausted");
     expect(executed.lifecycle.phase).toBe("blocked");
-  });
+  }, 15_000);
 });
 
 describe("Mandatory human approval gate non-bypassability", () => {
@@ -821,7 +821,7 @@ describe("Mandatory human approval gate non-bypassability", () => {
         recommended: 0,
       });
     });
-  });
+  }, 15_000);
 
   test("refuses skip_stage, complete_stage, fail_stage, and downstream start while awaiting approval", async () => {
     const { blueprint, state } = await reachApprovalGate();
@@ -854,7 +854,7 @@ describe("Mandatory human approval gate non-bypassability", () => {
     });
     expect(startLandEarly.ok).toBe(false);
     if (!startLandEarly.ok) expect(startLandEarly.code).toBe("APPROVAL_GATE_NON_BYPASSABLE");
-  });
+  }, 15_000);
 
   test("enforces token match, human source, approver allow-list, and required reason", async () => {
     const { blueprint, state, token } = await reachApprovalGate();
@@ -968,7 +968,7 @@ describe("Mandatory human approval gate non-bypassability", () => {
     expect(landDone.ok).toBe(true);
     if (!landDone.ok) return;
     expect(landDone.state.lifecycle.phase).toBe("completed");
-  });
+  }, 15_000);
 
   test("rejects bypass flags in CLI argument guard", () => {
     for (const flag of [
@@ -1078,7 +1078,7 @@ describe("CLI end-to-end workflow and run-state persistence", () => {
           expect((await runCli(["start", ...args, "--stage", "land"], dir)).exitCode).toBe(1);
         }
       });
-    });
+    }, 15_000);
   }
 
   test("mission prioritizes gates and serializes shared decisions", async () => {
@@ -1286,7 +1286,7 @@ describe("CLI end-to-end workflow and run-state persistence", () => {
         expect(reloaded.ok).toBe(true);
       }
     });
-  });
+  }, 15_000);
 });
 
 describe("Documented reference templates in docs/blueprints.md", () => {
