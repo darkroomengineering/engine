@@ -1,7 +1,7 @@
 {
-  "lastScan": "2026-12-11T00:00:00.000Z",
-  "cliVersion": "1.5.29",
-  "changelogLastScan": "2026-12-08",
+  "lastScan": "2026-12-16T00:00:00.000Z",
+  "cliVersion": "1.5.32",
+  "changelogLastScan": "2026-12-15",
   "knownConfigSurfaces": [
     "plugin.json ($schema https://antigravity.google/schemas/v1/plugin.json, name, displayName, version, description, author, repository)",
     "rules/AGENTS.md and rules/darkroom-antigravity.md (trigger: always_on, 24000-byte rule size limit)",
@@ -18,6 +18,7 @@
     "changelogLastScan is the date /cc sync last triaged https://antigravity.google/docs/changelog/ for Antigravity App and Antigravity IDE entries. Those products have no npm or GitHub release feed, so upstream:scan parses the Antigravity App and Antigravity IDE panels on that page and reports entries dated after this date as drift; `bun src/upstream/scan.ts --antigravity-entries` prints them for /cc sync to triage.",
     "knownConfigSurfaces is reference-only. cc-settings has no upstream zod schema for Antigravity plugin/hook/settings files, so the scanner cannot diff this list against code; it exists so /cc sync knows which Antigravity surfaces to cross-reference when a release note names one. Update it by hand when the installer starts writing or reading a new Antigravity surface.",
     "Baseline 2026-12-08 at Antigravity CLI 1.5.26, Antigravity App v2.39.0, and Antigravity IDE v2.10.0. Earlier Antigravity support (plugin builder, fallback installer, hook adapter, CLI permission deny merge, and docs/antigravity.md) was landed without an upstream manifest.",
-    "v1.5.27\u20131.5.28 sync (2026-12-10; App/IDE changelog had 0 newer entries after 2026-12-08). Docs only: documented top-level agy login/logout subcommands, opt-in usageIndicators in /config (settings.json), and PreToolUse deny/ask enforcement on tools without static permission resources in docs/antigravity.md. Verified antigravity-package.ts bundles no dot-prefixed or __pycache__ paths (1.5.28 validate warning), repo has no /codesearch references, and src/hooks/statusline.ts reads none of the changed Antigravity-only statusLine payload fields. Skipped: agy acp multimodal and per-turn forking, OSC 9;4, GOMAXPROCS cap, /swarm board remote-agent, MCP OAuth/PLUGIN_DATA/force_ask/run_workflow fixes."
+    "v1.5.27\u20131.5.28 sync (2026-12-10; App/IDE changelog had 0 newer entries after 2026-12-08). Docs only: documented top-level agy login/logout subcommands, opt-in usageIndicators in /config (settings.json), and PreToolUse deny/ask enforcement on tools without static permission resources in docs/antigravity.md. Verified antigravity-package.ts bundles no dot-prefixed or __pycache__ paths (1.5.28 validate warning), repo has no /codesearch references, and src/hooks/statusline.ts reads none of the changed Antigravity-only statusLine payload fields. Skipped: agy acp multimodal and per-turn forking, OSC 9;4, GOMAXPROCS cap, /swarm board remote-agent, MCP OAuth/PLUGIN_DATA/force_ask/run_workflow fixes.",
+    "1.5.30\u20131.5.32 sync (2026-12-16) plus Antigravity App 2.40.0\u20132.41.2. No Engine surface changed: statusLine context percentage alignment, POSIX permission hardening for hijacking env vars, wildcard-grant refusals, browser URL validation, ACP /usage, /swarm model switching, MDM admin_settings.json governance (enterprise), Remote Control and Esc changes. App entries are UI, disk-write and partner-plugin items."
   ]
 }
