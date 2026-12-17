@@ -1,6 +1,6 @@
 ---
 title: "Privacy policy · Engine"
-description: "Engine has no analytics and no server of its own. It installs configuration on your machine; the services it connects to are the ones you choose."
+description: "Engine runs on your computer without analytics or a Darkroom server. See what the installer downloads and which services can receive your data."
 url: "https://engine.darkroom.engineering/privacy"
 ---
 
@@ -8,18 +8,18 @@ url: "https://engine.darkroom.engineering/privacy"
 
 # Engine privacy policy
 
-Engine is configuration that runs on your machine. It has no analytics, and Darkroom Engineering runs no server for it and receives nothing from it.
+Engine runs on your computer. It has no analytics. Darkroom Engineering runs no server for Engine and receives no data from it.
 
-**Installing and updating.** The installer downloads Engine from its GitHub repository, and `npx` first downloads the small installer package from the npm registry. If you turn on auto-update on macOS, a daily job does the same check against GitHub.
+**Installing and updating.** If you use `npx`, it downloads the installer from the npm registry. The installer downloads Engine from GitHub. If you turn on automatic updates on macOS, Engine checks GitHub once a day.
 
-**On your machine.** Hooks keep logs, backups and install state under your home folder, such as `~/.claude`. They stay there.
+**On your machine.** Hooks store logs, backups and installation records in your home folder, including `~/.claude`. These files stay on your computer.
 
-**Claude Code, Codex, and Antigravity.** These tools may send prompts and code to Anthropic, OpenAI, or Google under their own terms. Engine does not change where they send data.
+**Claude Code, Codex and Antigravity.** These tools may send prompts and code to Anthropic, OpenAI or Google under their own terms. Engine doesn’t change where they send data.
 
-**Connected tools.** Engine configures MCP servers that you sign in to: Context7 receives the library documentation questions an agent asks, and Figma receives requests for the files you point it at. Team notes you share with `/share-learning` go to a GitHub repository through your own GitHub CLI sign-in.
+**Connected tools.** Engine sets up MCP servers that you sign in to. Context7 receives your agent’s questions about library documentation. Figma receives requests for the files you specify. When you use `/share-learning`, the GitHub CLI sends your team notes to a GitHub repository through your account.
 
-**Optional services.** If you add a TypeSafe key, verbatim compaction and the drift check send session content to TypeSafe's API to score it; without a key nothing goes there. The Codex bridge hands work to your own Codex CLI only when you have installed and signed in to it.
+**Optional services.** The drift check and Jev’s verbatim compaction can send session content to TypeSafe’s API for scoring. Both require a TypeSafe key. If you enable Jev, it can use a saved key even after you remove the project’s consent setting. The Codex bridge sends work to your Codex CLI only if you’ve installed it and signed in.
 
-Questions: [open an issue on GitHub](https://github.com/darkroomengineering/engine/issues).
+For privacy questions, [open an issue on GitHub](https://github.com/darkroomengineering/engine/issues).
 
-Last updated: November 12, 2026.
+Last updated November 12, 2026.
