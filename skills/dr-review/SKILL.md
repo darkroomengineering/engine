@@ -117,7 +117,7 @@ Remedial order, earliest first: delete the animation, reduce it, fix the easing,
 
 ## Generic Copy & UI Checklist
 
-For user-facing text in a diff, use **Review or edit copy** above. For page markup and styles, check the visual patterns below. Consult `rules/writing.md` and `rules/design.md` when available. Style suggestions never block a change. Invented testimonials, customer logos, quotes or stats presented as real are Critical.
+For user-facing text in a diff, use **Review or edit copy** above. For page markup and styles, check the visual patterns below. Consult `rules/design.md` (and `rules/writing.md` when the Darkroom layer is enabled) when available. Style suggestions never block a change. Invented testimonials, customer logos, quotes or stats presented as real are Critical.
 
 - **Templated landing page:** three or more pieces of the pattern in `rules/design.md` together. Report it once, list the pieces, and name what the page should lead with instead.
 - **Visual reflex:** gradient headline text, purple or neon glow, blurred blobs, accent bars on one side of cards, cards in cards, Zap/Shield/Sparkles or emoji feature icons, fade-in-up on every section, the unmodified component-kit look.
@@ -133,9 +133,9 @@ When the user asks to review tickets or user stories ("review these tickets", "a
 
 - **A file** (`tickets.md` or a path they name): read it.
 - **A GitHub issue:** `gh issue view <n> --json title,body,comments`.
-- **A Linear ID** (`OSS-123`): call `mcp__linear-darkroom__get_issue` with `includeRelations: true`, then `mcp__linear-darkroom__list_issues` with `parentId` set to that issue to get its sub-issues, and `get_issue` on each sub-issue the review needs in full. Call `mcp__linear-darkroom__list_comments` on an issue when a finding depends on its discussion, such as the closing comment of a ticket marked done. If these tools are not available (the `linear-darkroom` server is not connected in this session), stop without reviewing: say the Linear tools are missing and ask for the tickets pasted into a file. These tools read only the Darkroom workspace. A bare ID is read there; for a Linear URL, check that the returned issue's `url` is in the same workspace as the one given. A ticket in a client's own workspace (a URL on another workspace, a mismatched `url`, or an ID not found) stops the review the same way: say the reviewer reads only the Darkroom workspace and ask for the tickets pasted into a file. Never review a Linear ticket from its title or ID alone.
+- **A Linear ID** *(Darkroom layer / Linear MCP extension)*: when a Linear MCP server is connected, read the issue, its sub-issues, and relevant comments before reviewing. For a Linear URL, verify the returned issue's `url` belongs to the requested workspace; if a bare ID matches multiple workspaces, stop and ask which workspace to check. If no Linear tools are connected (or the ticket belongs to a workspace the server cannot read), stop without reviewing and ask for the tickets pasted into a file. Never review a ticket from its title or ID alone.
 
-The standard is `~/.claude/skills/stories/SKILL.md` and its `references/ticket.md`. Flag each of these, quoting the ticket and the line:
+When the Darkroom layer is enabled, check against `~/.claude/skills/stories/SKILL.md` and its `references/ticket.md`; otherwise apply the general acceptance-criteria anti-patterns below. Flag each of these, quoting the ticket and the line:
 
 | Anti-pattern | How to spot it |
 |---|---|

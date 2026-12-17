@@ -1,6 +1,6 @@
-# Darkroom Engineering
+# Engine Engineering Standards
 
-> Portable coding standards for Claude Code, Codex, Cursor, Copilot, Windsurf, and other AGENTS.md-aware tools.
+> Portable coding standards and agent guardrails for Claude Code, Codex, Antigravity, Cursor, Copilot, Windsurf, and other AGENTS.md-aware tools.
 
 ## Response Calibration
 
@@ -143,69 +143,6 @@ The user decides changes to their stated direction. Recommend the change, explai
 
 Fix reported bugs immediately without asking whether to proceed.
 
-## Tech Stack
-
-These defaults apply to Darkroom web clients. A project's config and lockfile win; departures in new work say why in the PR. Tooling and non-web repositories, including this one, inherit only Bun, Biome, and TypeScript unless their profiles say otherwise. Framework details live in `profiles/`.
-
-In a repository whose `AGENTS.md` names Nulla, follow Nulla's `README.md` instead of this section, External Libraries, and the Laziness Ladder's preference for less code: code volume is not a cost there. Every other section still applies.
-
-### Core
-
-- **TypeScript:** strict mode.
-- **Next.js 16+:** App Router only.
-- **React 19+:** Server Components by default; Client Components only when needed.
-- **Tailwind CSS v4:** use CSS Modules for complex components.
-- **Biome:** linting and formatting, not ESLint/Prettier.
-- **React Compiler:** on.
-
-### Animation & Graphics
-
-- **Lenis:** smooth scroll.
-- **GSAP:** complex animations.
-- **Tempus:** RAF management.
-- **Hamo:** performance hooks.
-
-### Package Manager: Bun Only
-
-`bun add`, `bun run`, `bunx`, `bunx tsc --noEmit`; never `npm`, `pnpm`, `yarn`, or `npx`, except `npx expo ...` and the pinned probes `npx react-doctor` and `npx deslop`. Switching package managers mid-session causes lockfile drift.
-
-## Coding Standards
-
-### TypeScript
-
-- No `any`; use `unknown` and narrow it.
-- Prefer `interface` over `type` for objects.
-
-### Web: React
-
-- With React Compiler, do not use `useMemo`, `useCallback`, or `React.memo`.
-- Use `useRef` for object instantiation to prevent infinite loops.
-
-### Performance
-
-- Eliminate waterfalls with `Promise.all` for independent fetches.
-- Avoid barrel imports; import directly.
-- Dynamically import heavy components.
-- Use `React.cache()` for server-side deduplication.
-- Native iOS/macOS animation: springs, built-in animatable modifiers, no timer-driven motion; full bar in `rules/swift-animation.md`.
-
-### Web: Accessibility
-
-- Images require `alt` text.
-- Icon-only buttons require `aria-label`.
-- Inputs require `<label>` or `aria-label`.
-- Use semantic elements, never `<div onClick>`.
-- Touch targets: min 44x44px.
-- Color contrast: min 4.5:1.
-
-### Web: UI
-
-- Use `h-svh`, not `h-screen`.
-- Never block paste in inputs.
-- Animate only compositor properties: `transform` and `opacity`.
-- Interaction feedback: maximum 200ms.
-- Honor `prefers-reduced-motion`.
-
 ## Git
 
 - Use conventional commits: `feat:`, `fix:`, `refactor:`, `docs:`, `chore:`.
@@ -215,16 +152,6 @@ In a repository whose `AGENTS.md` names Nulla, follow Nulla's `README.md` instea
 ### History Belongs in Git, Not in Code
 
 Code and docs read as if the current state is the only one that ever existed. Remove, don't annotate: text describing what changed ("replaces X", "no longer", "previously", "renamed from", "current violations: 0") gets deleted or reworded to present tense, and the repo swept for the same pattern in one pass. Delete artifact files (a "Fixed Violations" ledger, a "moved to X" tombstone) and whatever enforced them. Keep "why" comments that prevent a bad future edit, minus the historical framing. History lives in `CHANGELOG.md`.
-
-### Stealth Mode
-
-Git history, PRs, and descriptions contain no AI fingerprints:
-
-- No `Co-Authored-By` naming Claude, Anthropic, or any AI.
-- No "Generated with Claude Code" or equivalent.
-- No robot emoji, "AI-assisted," or "automated by" language.
-- No AI badges in PR descriptions; see `rules/git.md` for the PR template.
-- Commit messages contain only the conventional message.
 
 ## Code Review Rules
 
@@ -246,7 +173,7 @@ Use one review on the finished diff when landing, for risky changes, or on reque
 
 ### Review Findings
 
-AGENTS.md-aware reviewers use this scope. Report only behavior or risk; skip formatting, import order, naming taste, comment density, and anything Biome catches.
+AGENTS.md-aware reviewers use this scope. Report only behavior or risk; skip formatting, import order, naming taste, comment density, and anything the repo's linter catches.
 
 **P0 — block the merge:**
 
@@ -259,7 +186,6 @@ AGENTS.md-aware reviewers use this scope. Report only behavior or risk; skip for
 
 **P1 — fix before merge:**
 
-- Touched code that breaks Performance, Accessibility, or React above: waterfalls, barrel imports, missing `alt`/labels, `<div onClick>`, sub-44x44px targets, manual memoization.
 - New dependencies when stdlib, platform, or an installed dependency suffices.
 - Scope creep in a bug-fix diff.
 
@@ -268,7 +194,7 @@ AGENTS.md-aware reviewers use this scope. Report only behavior or risk; skip for
 After the Laziness Ladder, before using any external library:
 
 1. Fetch current documentation; do not rely on remembered APIs.
-2. Research the version the lockfile pins, not the latest `bun info <package>` shows. Sources in order: installed code in `node_modules`, that version's official docs, then upstream source. Blogs and Q&A are leads, never sources.
+2. Research the version the lockfile pins, not whatever the registry lists as latest. Sources in order: installed code in dependencies, that version's official docs, then upstream source. Blogs and Q&A are leads, never sources.
 
 ## Context Hygiene
 
@@ -290,13 +216,10 @@ Prompt caches need an exact prefix match. Keep stable content before volatile co
 - Put API keys in environment variables.
 - Seek approval only for destructive or irreversible changes.
 
-## Knowledge Routing
+## Memory Routing
 
 | Situation | Destination |
 |---|---|
 | Personal workflow preference | auto-memory: `user` or `feedback` |
 | Active project state, deadline, blocker | auto-memory: `project` |
 | External-system pointer or URL | auto-memory: `reference` |
-| Team decision, convention, library gotcha, incident postmortem | team-knowledge repo via `/share-learning` |
-
-If another team member's agent benefits, use the team-knowledge repo; otherwise use auto-memory. Matching notes surface before Bash and Edit calls; `docs/knowledge-system.md` has the read and post commands.

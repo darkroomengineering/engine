@@ -1,3 +1,4 @@
+import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { CODEX_RUNTIME_MANIFEST_RECORDS } from "./generated/current-manifests.ts";
 import {
   AUDIT_PERFORMANCE_RESOURCES,
@@ -516,67 +517,86 @@ const RUNTIME_SOURCE_FILES_V5 = RUNTIME_SOURCE_FILES_V6.filter(
   (path) => !ADDED_IN_V6.includes(path),
 );
 
-const SUPPORTED_RUNTIME_MANIFESTS = new Map<number, readonly string[]>([
-  [1, RUNTIME_SOURCE_FILES_V1],
-  [2, RUNTIME_SOURCE_FILES_V2],
-  [3, RUNTIME_SOURCE_FILES_V3],
-  [4, RUNTIME_SOURCE_FILES_V4],
-  [5, RUNTIME_SOURCE_FILES_V5],
-  [6, RUNTIME_SOURCE_FILES_V6],
-  [7, RUNTIME_SOURCE_FILES_V7],
-  [8, RUNTIME_SOURCE_FILES_V8],
-  [9, RUNTIME_SOURCE_FILES_V9],
-  [10, RUNTIME_SOURCE_FILES_V10],
-  [11, RUNTIME_SOURCE_FILES_V11],
-  [12, RUNTIME_SOURCE_FILES_V12],
-  [13, RUNTIME_SOURCE_FILES_V13],
-  [14, RUNTIME_SOURCE_FILES_V14],
-  [15, RUNTIME_SOURCE_FILES_V15],
-  [16, RUNTIME_SOURCE_FILES_V16],
-  [17, RUNTIME_SOURCE_FILES_V17],
-  [18, RUNTIME_SOURCE_FILES_V18],
-  [19, RUNTIME_SOURCE_FILES_V19],
-  [20, RUNTIME_SOURCE_FILES_V20],
-  [21, RUNTIME_SOURCE_FILES_V21],
-  [22, RUNTIME_SOURCE_FILES_V22],
-  [23, RUNTIME_SOURCE_FILES_V23],
-  [24, RUNTIME_SOURCE_FILES_V24],
-  [25, RUNTIME_SOURCE_FILES_V25],
-  [26, RUNTIME_SOURCE_FILES_V26],
-  [27, RUNTIME_SOURCE_FILES_V27],
-  [28, RUNTIME_SOURCE_FILES_V28],
-  [29, RUNTIME_SOURCE_FILES_V29],
-  [30, RUNTIME_SOURCE_FILES_V30],
-  [31, RUNTIME_SOURCE_FILES_V31],
-  [32, RUNTIME_SOURCE_FILES_V32],
-  [33, RUNTIME_SOURCE_FILES_V33],
-  [34, RUNTIME_SOURCE_FILES_V34],
-  [35, RUNTIME_SOURCE_FILES_V35],
-  [36, RUNTIME_SOURCE_FILES_V36],
-  [37, RUNTIME_SOURCE_FILES_V37],
-  [38, RUNTIME_SOURCE_FILES_V38],
-  [LAST_HAND_WRITTEN_VERSION, RUNTIME_SOURCE_FILES_V39],
+interface RuntimeManifestEntry {
+  core: readonly string[];
+  darkroom: readonly string[];
+}
+
+const SUPPORTED_RUNTIME_MANIFESTS = new Map<number, RuntimeManifestEntry>([
+  [1, { core: RUNTIME_SOURCE_FILES_V1, darkroom: [] }],
+  [2, { core: RUNTIME_SOURCE_FILES_V2, darkroom: [] }],
+  [3, { core: RUNTIME_SOURCE_FILES_V3, darkroom: [] }],
+  [4, { core: RUNTIME_SOURCE_FILES_V4, darkroom: [] }],
+  [5, { core: RUNTIME_SOURCE_FILES_V5, darkroom: [] }],
+  [6, { core: RUNTIME_SOURCE_FILES_V6, darkroom: [] }],
+  [7, { core: RUNTIME_SOURCE_FILES_V7, darkroom: [] }],
+  [8, { core: RUNTIME_SOURCE_FILES_V8, darkroom: [] }],
+  [9, { core: RUNTIME_SOURCE_FILES_V9, darkroom: [] }],
+  [10, { core: RUNTIME_SOURCE_FILES_V10, darkroom: [] }],
+  [11, { core: RUNTIME_SOURCE_FILES_V11, darkroom: [] }],
+  [12, { core: RUNTIME_SOURCE_FILES_V12, darkroom: [] }],
+  [13, { core: RUNTIME_SOURCE_FILES_V13, darkroom: [] }],
+  [14, { core: RUNTIME_SOURCE_FILES_V14, darkroom: [] }],
+  [15, { core: RUNTIME_SOURCE_FILES_V15, darkroom: [] }],
+  [16, { core: RUNTIME_SOURCE_FILES_V16, darkroom: [] }],
+  [17, { core: RUNTIME_SOURCE_FILES_V17, darkroom: [] }],
+  [18, { core: RUNTIME_SOURCE_FILES_V18, darkroom: [] }],
+  [19, { core: RUNTIME_SOURCE_FILES_V19, darkroom: [] }],
+  [20, { core: RUNTIME_SOURCE_FILES_V20, darkroom: [] }],
+  [21, { core: RUNTIME_SOURCE_FILES_V21, darkroom: [] }],
+  [22, { core: RUNTIME_SOURCE_FILES_V22, darkroom: [] }],
+  [23, { core: RUNTIME_SOURCE_FILES_V23, darkroom: [] }],
+  [24, { core: RUNTIME_SOURCE_FILES_V24, darkroom: [] }],
+  [25, { core: RUNTIME_SOURCE_FILES_V25, darkroom: [] }],
+  [26, { core: RUNTIME_SOURCE_FILES_V26, darkroom: [] }],
+  [27, { core: RUNTIME_SOURCE_FILES_V27, darkroom: [] }],
+  [28, { core: RUNTIME_SOURCE_FILES_V28, darkroom: [] }],
+  [29, { core: RUNTIME_SOURCE_FILES_V29, darkroom: [] }],
+  [30, { core: RUNTIME_SOURCE_FILES_V30, darkroom: [] }],
+  [31, { core: RUNTIME_SOURCE_FILES_V31, darkroom: [] }],
+  [32, { core: RUNTIME_SOURCE_FILES_V32, darkroom: [] }],
+  [33, { core: RUNTIME_SOURCE_FILES_V33, darkroom: [] }],
+  [34, { core: RUNTIME_SOURCE_FILES_V34, darkroom: [] }],
+  [35, { core: RUNTIME_SOURCE_FILES_V35, darkroom: [] }],
+  [36, { core: RUNTIME_SOURCE_FILES_V36, darkroom: [] }],
+  [37, { core: RUNTIME_SOURCE_FILES_V37, darkroom: [] }],
+  [38, { core: RUNTIME_SOURCE_FILES_V38, darkroom: [] }],
+  [LAST_HAND_WRITTEN_VERSION, { core: RUNTIME_SOURCE_FILES_V39, darkroom: [] }],
 ]);
 assertSequentialRecords(CODEX_RUNTIME_MANIFEST_RECORDS, LAST_HAND_WRITTEN_VERSION, "Codex runtime");
-let latest = RUNTIME_SOURCE_FILES_V39;
+let latest: RuntimeManifestEntry = { core: RUNTIME_SOURCE_FILES_V39, darkroom: [] };
 for (const record of CODEX_RUNTIME_MANIFEST_RECORDS) {
-  latest = applyManifestDelta(latest, record);
+  latest = {
+    core: applyManifestDelta(latest.core, record),
+    darkroom: record.darkroom
+      ? applyManifestDelta(latest.darkroom, record.darkroom)
+      : latest.darkroom,
+  };
   SUPPORTED_RUNTIME_MANIFESTS.set(record.version, latest);
 }
 
-export const RUNTIME_SOURCE_FILES: readonly string[] = latest;
+export const RUNTIME_SOURCE_FILES: readonly string[] = [...latest.core, ...latest.darkroom];
 export const CURRENT_RUNTIME_MANIFEST_VERSION =
   CODEX_RUNTIME_MANIFEST_RECORDS.at(-1)?.version ?? LAST_HAND_WRITTEN_VERSION;
 
-export function runtimePathsForVersion(value: unknown, source: string): readonly string[] {
+export function runtimePathsForVersion(
+  value: unknown,
+  source: string,
+  darkroom = true,
+): readonly string[] {
   if (typeof value !== "number" || !Number.isInteger(value)) {
     throw new Error(
       `Missing Codex runtime manifest version in ${source}. Reinstall cc-settings once to establish versioned ownership.`,
     );
   }
-  const paths = SUPPORTED_RUNTIME_MANIFESTS.get(value);
-  if (!paths) {
+  const entry = SUPPORTED_RUNTIME_MANIFESTS.get(value);
+  if (!entry) {
     throw new Error(`Unsupported Codex runtime manifest version ${value} in ${source}`);
   }
-  return paths;
+  if (value <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION) return entry.core;
+  return darkroom ? [...entry.core, ...entry.darkroom] : entry.core;
+}
+
+export function runtimeSourceFiles(darkroom = true): readonly string[] {
+  return runtimePathsForVersion(CURRENT_RUNTIME_MANIFEST_VERSION, "current installer", darkroom);
 }

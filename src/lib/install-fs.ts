@@ -25,6 +25,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { currentClaudeManagedSourceFiles } from "./claude-managed-file-manifests.ts";
 import { validateClaudeManagedFileOwnership } from "./claude-managed-files.ts";
 import { error, withProgress } from "./colors.ts";
+import { renderClaudeMd } from "./darkroom-layer.ts";
 import type { Profile } from "./light-profile.ts";
 import { MANAGED_TOP_LEVEL_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";
 import { CLAUDE_DIR, getTimestamp, sha256 } from "./platform.ts";
@@ -69,9 +70,9 @@ function assertSelectedSourceFile(sourceDir: string, relativePath: string): void
   }
 }
 
-export function preflightInstallSource(sourceDir: string, profile: Profile): void {
+export function preflightInstallSource(sourceDir: string, profile: Profile, darkroom = true): void {
   const required = [
-    ...currentClaudeManagedSourceFiles(profile).map(({ source }) => source),
+    ...currentClaudeManagedSourceFiles(profile, darkroom).map(({ source }) => source),
     "config/10-core.json",
     "config/20-mcp.json",
     "config/30-permissions.json",
@@ -198,6 +199,7 @@ async function createBackup(
       CLAUDE_DIR,
       "exact",
       sentinel.managed_files_manifest_version,
+      sentinel.darkroom,
     );
   }
   const backupManagedFiles = options.managedAbsent
@@ -437,14 +439,26 @@ async function copySelectedSourceFile(
  * single source of truth for what the light path removes from a prior full
  * install (full-minus-light).
  */
-async function installConfigFiles(source: string, profile: Profile): Promise<void> {
-  const files = currentClaudeManagedSourceFiles(profile).filter(
+async function installConfigFiles(
+  source: string,
+  profile: Profile,
+  darkroom = true,
+): Promise<void> {
+  const files = currentClaudeManagedSourceFiles(profile, darkroom).filter(
     ({ destination }) => !destination.startsWith("src/"),
   );
   await Promise.all(
-    files.map(({ source: sourcePath, destination }) =>
-      copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination)),
-    ),
+    files.map(async ({ source: sourcePath, destination }) => {
+      if (destination === "CLAUDE.md") {
+        assertSelectedSourceFile(source, sourcePath);
+        const content = await readFile(join(source, sourcePath), "utf8");
+        const targetPath = join(CLAUDE_DIR, destination);
+        await mkdir(dirname(targetPath), { recursive: true });
+        await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
+        return;
+      }
+      await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
+    }),
   );
 }
 

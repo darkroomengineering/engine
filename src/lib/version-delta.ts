@@ -58,6 +58,7 @@ export const SentinelSchema = z.looseObject({
   managed_files_manifest_version: z.number().int().positive().optional().catch(undefined),
   managed_files_state: z.enum(["managed-absent"]).optional().catch(undefined),
   auto_update: z.boolean().optional().catch(undefined),
+  darkroom: z.boolean().optional().catch(undefined),
 });
 
 export type Sentinel = z.infer<typeof SentinelSchema>;
@@ -95,6 +96,7 @@ export const DestructiveSentinelSchema = SentinelSchema.extend({
   managed_files: StrictManagedFilesSchema.optional(),
   managed_files_manifest_version: z.number().int().positive().optional(),
   managed_files_state: z.enum(["managed-absent"]).optional(),
+  darkroom: z.boolean().optional(),
 }).superRefine((sentinel, context) => {
   if (
     sentinel.managed_files_state === "managed-absent" &&

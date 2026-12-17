@@ -187,10 +187,14 @@ export interface ClaudeManifestRecord {
   version: number;
   full: ManifestDelta;
   light: ManifestDelta;
+  /** Optional additive Darkroom-only delta tracked separately from Core `full` (v90+). */
+  darkroom?: ManifestDelta;
 }
 
 export interface RuntimeManifestRecord extends ManifestDelta {
   version: number;
+  /** Optional additive Darkroom-only delta tracked separately from Core runtime (v74+). */
+  darkroom?: ManifestDelta;
 }
 
 export function applyManifestDelta(paths: readonly string[], delta: ManifestDelta): string[] {

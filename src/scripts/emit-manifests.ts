@@ -14,10 +14,16 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type {
-  ClaudeManifestRecord,
-  ManifestDelta,
-  RuntimeManifestRecord,
+import {
+  CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION,
+  isDarkroomCodexPath,
+  isDarkroomManagedPath,
+} from "../lib/darkroom-layer.ts";
+import {
+  applyManifestDelta,
+  type ClaudeManifestRecord,
+  type ManifestDelta,
+  type RuntimeManifestRecord,
 } from "../lib/install-source-inventory.ts";
 import { LIGHT_SKILLS } from "../lib/light-profile.ts";
 
@@ -38,6 +44,7 @@ const CLAUDE_FULL_RENAMED_SOURCES = ["CLAUDE.md"];
 const CLAUDE_FULL_ROOT_FILES = ["AGENTS.md"];
 const CLAUDE_FULL_TREES = [
   "agents/",
+  "darkroom/",
   "docs/",
   "output-styles/",
   "profiles/",
@@ -58,7 +65,7 @@ const CODEX_ROOT_FILES = [
   "plugin.json",
   "tsconfig.json",
 ];
-const CODEX_TREES = ["skills/", "src/"];
+const CODEX_TREES = ["darkroom/", "skills/", "src/"];
 // The platform audit and native verification workflows read these profiles and rules.
 const CODEX_EXTRAS = [
   "profiles/android.md",
@@ -71,6 +78,7 @@ const CODEX_EXTRAS = [
 // Hooks and scripts only Claude Code runs (dispatcher handlers, Claude-only hooks such as the
 // worktree hook, the browser sign-in helper, the /audit grader); Codex never calls them.
 const CLAUDE_ONLY_SOURCES = [
+  "darkroom/CLAUDE.md",
   "src/hooks/agent-priority.ts",
   "src/hooks/ask-gate.ts",
   "src/hooks/browser-close.ts",
@@ -235,7 +243,7 @@ async function main(): Promise<void> {
   const srcFiles = tracked.filter(under(["src/"]));
 
   const claudeExcluded = new Set(CLAUDE_EXCLUDED);
-  const full = new Set([
+  const allClaudeFull = [
     ...CLAUDE_INSTALLER_WRITTEN,
     ...CLAUDE_FULL_INSTALLER_WRITTEN,
     ...CLAUDE_RENAMED_SOURCES,
@@ -245,7 +253,9 @@ async function main(): Promise<void> {
         (CLAUDE_FULL_ROOT_FILES.includes(path) || under(CLAUDE_FULL_TREES)(path)) &&
         !claudeExcluded.has(path),
     ),
-  ]);
+  ];
+  const claudeCore = new Set(allClaudeFull.filter((path) => !isDarkroomManagedPath(path)));
+  const claudeDarkroom = new Set(allClaudeFull.filter((path) => isDarkroomManagedPath(path)));
   const light = new Set([
     ...CLAUDE_INSTALLER_WRITTEN,
     ...CLAUDE_RENAMED_SOURCES,
@@ -254,16 +264,18 @@ async function main(): Promise<void> {
   ]);
 
   const claudeOnly = new Set(CLAUDE_ONLY_SOURCES);
-  const codexSet = new Set(
-    tracked.filter(
-      (path) =>
-        CODEX_ROOT_FILES.includes(path) ||
-        CODEX_EXTRAS.includes(path) ||
-        (under(CODEX_TREES)(path) && !claudeOnly.has(path)),
-    ),
+  const allCodex = tracked.filter(
+    (path) =>
+      CODEX_ROOT_FILES.includes(path) ||
+      CODEX_EXTRAS.includes(path) ||
+      (under(CODEX_TREES)(path) && !claudeOnly.has(path)),
   );
+  const codexCore = new Set(allCodex.filter((path) => !isDarkroomCodexPath(path)));
+  const codexDarkroom = new Set(allCodex.filter((path) => isDarkroomCodexPath(path)));
   const indexed = new Set(tracked);
-  const absent = [...new Set([...full, ...light, ...codexSet])]
+  const absent = [
+    ...new Set([...claudeCore, ...claudeDarkroom, ...light, ...codexCore, ...codexDarkroom]),
+  ]
     .filter((path) => indexed.has(path) && !existsSync(join(ROOT, path)))
     .sort();
   if (absent.length > 0) {
@@ -272,7 +284,7 @@ async function main(): Promise<void> {
         "Restore them, or `git rm` them to drop them from the install.",
     );
   }
-  const missing = await missingLocalImports(ROOT, [...codexSet]);
+  const missing = await missingLocalImports(ROOT, [...codexCore, ...codexDarkroom]);
   if (missing.length > 0) {
     throw new Error(
       `The Codex runtime would omit files its sources import: ${missing.join(", ")}. ` +
@@ -282,26 +294,60 @@ async function main(): Promise<void> {
 
   const claudeRecords: ClaudeManifestRecord[] = [...generated.CLAUDE_MANIFEST_RECORDS];
   const claudeVersion = claude.CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION;
-  const fullDelta = delta(claude.claudeManagedManifestPaths(claudeVersion, "full", OUTPUT), full);
+  const fullDelta = delta(
+    claude.claudeManagedManifestPaths(claudeVersion, "full", OUTPUT, false),
+    claudeCore,
+  );
   const lightDelta = delta(
     claude.claudeManagedManifestPaths(claudeVersion, "light", OUTPUT),
     light,
   );
-  if (changed(fullDelta) || changed(lightDelta)) {
-    claudeRecords.push({ version: claudeVersion + 1, full: fullDelta, light: lightDelta });
+  const darkroomDelta = delta(
+    claude.claudeManagedDarkroomManifestPaths(claudeVersion, OUTPUT),
+    claudeDarkroom,
+  );
+  if (changed(fullDelta) || changed(lightDelta) || changed(darkroomDelta)) {
+    claudeRecords.push({
+      version: claudeVersion + 1,
+      full: fullDelta,
+      light: lightDelta,
+      ...(changed(darkroomDelta) ? { darkroom: darkroomDelta } : {}),
+    });
     console.log(`Claude manifest ${claudeVersion + 1}:`);
     console.log(`  full\n  ${summary(fullDelta) || "(unchanged)"}`);
     console.log(`  light\n  ${summary(lightDelta) || "(unchanged)"}`);
+    if (changed(darkroomDelta)) {
+      console.log(`  darkroom\n  ${summary(darkroomDelta)}`);
+    }
   } else {
     console.log(`Claude manifest unchanged at ${claudeVersion}.`);
   }
 
   const codexRecords: RuntimeManifestRecord[] = [...generated.CODEX_RUNTIME_MANIFEST_RECORDS];
   const codexVersion = codex.CURRENT_RUNTIME_MANIFEST_VERSION;
-  const codexDelta = delta(codex.RUNTIME_SOURCE_FILES, codexSet);
-  if (changed(codexDelta)) {
-    codexRecords.push({ version: codexVersion + 1, ...codexDelta });
-    console.log(`Codex runtime manifest ${codexVersion + 1}:\n  ${summary(codexDelta)}`);
+  const codexPreSplitVersion = Math.min(codexVersion, CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
+  let prevCodexCore: readonly string[] = codex.runtimePathsForVersion(codexPreSplitVersion, OUTPUT);
+  let prevCodexDarkroom: readonly string[] = [];
+  for (const record of generated.CODEX_RUNTIME_MANIFEST_RECORDS) {
+    if (record.version <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION) continue;
+    prevCodexCore = applyManifestDelta(prevCodexCore, record);
+    if (record.darkroom) {
+      prevCodexDarkroom = applyManifestDelta(prevCodexDarkroom, record.darkroom);
+    }
+  }
+  const codexCoreDelta = delta(prevCodexCore, codexCore);
+  const codexDarkroomDelta = delta(prevCodexDarkroom, codexDarkroom);
+  if (changed(codexCoreDelta) || changed(codexDarkroomDelta)) {
+    codexRecords.push({
+      version: codexVersion + 1,
+      ...codexCoreDelta,
+      ...(changed(codexDarkroomDelta) ? { darkroom: codexDarkroomDelta } : {}),
+    });
+    console.log(`Codex runtime manifest ${codexVersion + 1}:`);
+    console.log(`  core\n  ${summary(codexCoreDelta) || "(unchanged)"}`);
+    if (changed(codexDarkroomDelta)) {
+      console.log(`  darkroom\n  ${summary(codexDarkroomDelta)}`);
+    }
   } else {
     console.log(`Codex runtime manifest unchanged at ${codexVersion}.`);
   }

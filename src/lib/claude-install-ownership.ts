@@ -56,8 +56,9 @@ export async function regularFileHash(path: string): Promise<string | null> {
 async function profileFileMappings(
   sourceDir: string,
   profile: Profile,
+  darkroom = true,
 ): Promise<Array<readonly [source: string, destination: string]>> {
-  return currentClaudeManagedSourceFiles(profile).map(({ source, destination }) => [
+  return currentClaudeManagedSourceFiles(profile, darkroom).map(({ source, destination }) => [
     join(sourceDir, source),
     destination,
   ]);
@@ -365,7 +366,7 @@ export async function validateClaudeInstallBoundaries(): Promise<void> {
   const managedFiles =
     sentinel?.ownership.kind === "owned" ? Object.keys(sentinel.ownership.files) : [];
   const fileDestinations = new Set([
-    ...currentClaudeManagedSourceFiles("full").map(({ destination }) => destination),
+    ...currentClaudeManagedSourceFiles("full", true).map(({ destination }) => destination),
     ...managedFiles,
     "settings.json",
     ".cc-settings-version",
@@ -374,6 +375,7 @@ export async function validateClaudeInstallBoundaries(): Promise<void> {
   await Promise.all([
     ...[
       "agents",
+      "darkroom",
       "skills",
       "rules",
       "profiles",
@@ -611,6 +613,7 @@ export async function prepareClaudeInstallOwnership(
   profile: Profile,
   sentinel: Awaited<ReturnType<typeof readDestructiveSentinel>>,
   options: { validateTargetCollisions?: boolean; claimManagedAbsentGenerated?: boolean } = {},
+  darkroom = true,
 ): Promise<PreparedClaudeInstallOwnership> {
   const nodeModulesTarget = await validateClaudeNodeModulesOwnership(sentinel);
   let files: Record<string, string> = {};
@@ -663,7 +666,7 @@ export async function prepareClaudeInstallOwnership(
   if (options.validateTargetCollisions !== false) await adoptUserEditedClaudeFiles(files);
 
   const targetPaths = new Set([
-    ...currentClaudeManagedSourceFiles(profile).map(({ destination }) => destination),
+    ...currentClaudeManagedSourceFiles(profile, darkroom).map(({ destination }) => destination),
     ".cc-settings-hooks-fingerprint",
     ".cc-settings-src-manifest",
     ...(profile === "full" ? [".cc-settings-baseline.json"] : []),
@@ -697,9 +700,14 @@ export async function prepareClaudeInstallOwnership(
 export async function hashInstalledProfileFiles(
   sourceDir: string,
   profile: Profile,
+  darkroom = true,
 ): Promise<Record<string, string>> {
   const managed: Record<string, string> = {};
-  for (const [source, relativeDestination] of await profileFileMappings(sourceDir, profile)) {
+  for (const [source, relativeDestination] of await profileFileMappings(
+    sourceDir,
+    profile,
+    darkroom,
+  )) {
     if ((await regularFileHash(source)) === null) continue;
     const installedHash = await regularFileHash(claudeManagedPath(relativeDestination));
     if (installedHash !== null) managed[relativeDestination] = installedHash;
@@ -738,6 +746,7 @@ export async function validateClaudeManagedFiles(
   ownership: Ownership,
   sourceDir: string,
   profile: Profile,
+  darkroom?: boolean,
 ): Promise<void> {
   switch (ownership.kind) {
     case "legacy":
@@ -749,6 +758,7 @@ export async function validateClaudeManagedFiles(
         sourceDir,
         profile,
         ownership.manifestVersion,
+        darkroom,
       );
   }
 }
@@ -758,6 +768,7 @@ async function validateOwnedClaudeFiles(
   sourceDir: string,
   profile: Profile,
   manifestVersion: number | undefined,
+  darkroom?: boolean,
 ): Promise<void> {
   const inferredLegacy = manifestVersion === undefined;
   await validateClaudeManagedFileOwnership(
@@ -767,6 +778,7 @@ async function validateOwnedClaudeFiles(
     CLAUDE_DIR,
     inferredLegacy ? "exact" : "upgrade",
     manifestVersion ?? 1,
+    darkroom,
   );
   if (inferredLegacy) {
     for (const [relativePath, expectedHash] of Object.entries(managedFiles)) {
@@ -785,17 +797,22 @@ export async function removeOwnedClaudeFiles(
   profile: Profile,
   ownership: Ownership,
   nodeModulesTarget: string | null = null,
+  darkroom?: boolean,
 ): Promise<void> {
   const candidates = new Map<string, string>();
   switch (ownership.kind) {
     case "owned":
-      await validateClaudeManagedFiles(ownership, sourceDir, profile);
+      await validateClaudeManagedFiles(ownership, sourceDir, profile, darkroom);
       for (const [relativePath, hash] of Object.entries(ownership.files)) {
         candidates.set(relativePath, hash.toLowerCase());
       }
       break;
     case "legacy":
-      for (const [source, relativeDestination] of await profileFileMappings(sourceDir, profile)) {
+      for (const [source, relativeDestination] of await profileFileMappings(
+        sourceDir,
+        profile,
+        darkroom ?? true,
+      )) {
         const sourceHash = await regularFileHash(source);
         if (sourceHash !== null) candidates.set(relativeDestination, sourceHash);
       }
@@ -938,6 +955,7 @@ export async function writeVersionSentinel(
   // Null on a light install or when no MCP block was installed.
   mcpWritten?: McpServers | null,
   settingsProvenance?: SettingsBaseline,
+  darkroom?: boolean,
 ): Promise<void> {
   const footprint = install.kind === "owned" ? install.footprint : null;
   const installed = install.kind === "legacy" ? install.prior : footprint;
@@ -955,6 +973,7 @@ export async function writeVersionSentinel(
     // the repo and compare the installed version against the packaged one.
     repo_path: sourceDir,
     profile: installed?.profile ?? settingsProfile,
+    darkroom: (installed?.profile ?? settingsProfile) === "light" ? false : (darkroom ?? false),
     // Resolved code-intel engine id — read back by resolveEngine() so every
     // surface (hooks, next install) agrees on which engine backs `tldr`.
     engine: engine.id,

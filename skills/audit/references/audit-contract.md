@@ -51,7 +51,7 @@ session already receiving that content cannot retroactively isolate it.
    stages and missing evidence. Exclude all material contributors from independent
    advice. Pin an eligible independent provider with `--provider` to prevent
    automatic fallback. Skip unauthorized external calls and report gaps, including
-   team-knowledge lookups. Recompute the preview if policy or capacity changes.
+   optional team-knowledge lookups. Recompute the preview if policy or capacity changes.
 
 ## 1. Independent advice on audit findings
 
@@ -63,15 +63,15 @@ After initial findings exist, use `ask` via the [independent review route](../..
 
 Check the advice against the evidence and disclose disagreements. Record the provider used, or report that the independent pass was unavailable and continue synthesizing the audit.
 
-## 2. team-knowledge reconciliation — gated, fails open
+## 2. Team-knowledge reconciliation (optional — gated, fails open)
 
-Structure-blind auditing means deliberate design reads as debt. Reconcile findings against the `team-knowledge` corpus — the record of "we decided to do it this way" and "this bites you."
+Structure-blind auditing means deliberate design reads as debt. When a team-knowledge repo is configured (via `$KNOWLEDGE_REPO` or the Darkroom layer), reconcile findings against it — the record of "we decided to do it this way" and "this bites you."
 
 **Reconcile AFTER the findings exist, never before.** Feeding the corpus in first biases the critic into rubber-stamping "the way we do things" — the exact independence the audit exists to protect. Generate blind, cross-reference after.
 
 ```bash
-REPO="${KNOWLEDGE_REPO:-darkroomengineering/team-knowledge}"
-gh api repos/$REPO/contents/INDEX.md --jq .content | base64 -d
+# Run only when a team-knowledge repo is configured (e.g., via KNOWLEDGE_REPO)
+[ -n "${KNOWLEDGE_REPO:-}" ] && gh api "repos/$KNOWLEDGE_REPO/contents/INDEX.md" --jq .content | base64 -d
 ```
 
 Read any note a finding plausibly touches, then reclassify each finding — **reclassify severity, never delete the finding**:
@@ -82,7 +82,7 @@ Read any note a finding plausibly touches, then reclassify each finding — **re
 
 The invariant is absolute: team-knowledge **reclassifies** a finding's severity; it never **suppresses** one. If documented decisions became a silent veto, the codebase ossifies — challenging "the way we do things" is the whole point of an audit. Notes are falsifiable priors, not gospel — verify a note is still current before treating it as binding; a stale decision is itself a finding.
 
-Gated, fails open: if the corpus is unreachable (no `$KNOWLEDGE_REPO`, no network, non-Darkroom repo), proceed with unreconciled findings. This skill must not hard-depend on a private repo.
+Gated, fails open: if no `$KNOWLEDGE_REPO` is configured or the corpus is unreachable, skip this step and proceed with unreconciled findings. This skill must not hard-depend on a private repo.
 
 ## 3. Finding contract
 

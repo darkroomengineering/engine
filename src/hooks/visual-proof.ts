@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
 import {
   parseShellCommand,
   SUBSTITUTION,
@@ -583,8 +584,10 @@ export async function verdict(command: string, cwd: string): Promise<string | nu
             : null;
       }
       if (body === null) continue;
-      const wording = bodyWording(body);
-      if (wording) return wording;
+      if (isDarkroomLayerEnabled()) {
+        const wording = bodyWording(body);
+        if (wording) return wording;
+      }
       // An edit naming a PR can target any branch; the local diff says nothing about it.
       if (
         group !== "pr" ||

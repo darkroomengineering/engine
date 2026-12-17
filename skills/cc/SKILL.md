@@ -242,26 +242,25 @@ If any fail: fix before moving on. Tests must pass.
 git add <changed paths>
 git commit -F "$MSG_FILE" -- <changed paths>
 git push -u origin HEAD
-gh pr create --base main --title "<commit subject> (<Linear ID>)" --body-file "$BODY_FILE"
+gh pr create --base main --title "<commit subject>" --body-file "$BODY_FILE"
 ```
 
-Before the commit, spawn the `linear` agent with event `start`, the repo, the
-branch and a one-line summary of the sync, and wait for its issue ID: every
-sync PR carries a Linear issue, created without asking when none exists. Put
-the ID at the end of the PR title and `Fixes <ID>` on its own line in the
-body. After `gh pr create`, spawn `linear` again with event `pr-opened` and
-the PR URL, and do not wait for it. Report the issue link with the PR link.
-With no Linear MCP server connected, follow the `land` skill's "Linear issue"
-step yourself. The `linear-gate` hook blocks a PR without an issue in a mapped
-repo.
+**Optional Darkroom / Linear step:** if the Darkroom layer is enabled and the
+repo has a Linear mapping, spawn the `linear` agent with event `start` (passing
+the repo, branch, and one-line summary) before committing, include the returned
+issue ID in the PR title (`(<Linear ID>)`) and `Fixes <ID>` in the body, and
+spawn `linear` with event `pr-opened` after `gh pr create` without waiting.
+(With the Darkroom layer active, `linear-gate` requires a Linear issue in mapped
+repos; without Linear MCP, follow the `land` skill's optional Linear step.)
 
 `$MSG_FILE` holds `feat(v<new-version>): sync with Claude Code v<B>, Codex v<D>, and Antigravity v<F>` (naming only drifted upstreams),
 a one-paragraph summary, and Adopted / Deletions lists. Commit and PR mechanics
 follow `~/.claude/rules/git.md`; read it first if present.
 
-Work on a branch: main rejects direct pushes and requires the org `ci-gate`
-workflow, which runs only on a PR, plus one approving review. Merge the PR once
-both are in; `darky/review` is not required. Do not push if Phase 7 fails.
+Work on a branch: `main` rejects direct pushes and requires the repository's
+configured CI checks (on the upstream Engine repo, the org `ci-gate` workflow)
+and an approving review. Merge the PR once checks and review pass. Do not push
+if Phase 7 fails.
 
 ### What this mode does NOT do
 

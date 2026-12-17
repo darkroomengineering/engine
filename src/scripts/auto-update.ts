@@ -386,7 +386,7 @@ async function repairCheckout(): Promise<number> {
       throw new Error("Expected a managed and enabled Claude updater at this checkout.");
     }
     const { validateClaudeManagedFiles } = await import("../lib/claude-install-ownership.ts");
-    await validateClaudeManagedFiles(ownership, repo, record.profile);
+    await validateClaudeManagedFiles(ownership, repo, record.profile, record.darkroom);
     const script = "src/scripts/auto-update.ts";
     const updater = await readOwnedFile(join(CLAUDE_DIR, script));
     if (sha256(updater.bytes) !== ownership.files[script]?.toLowerCase()) {

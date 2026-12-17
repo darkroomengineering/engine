@@ -1,7 +1,7 @@
 # Test audit checklist
 
 Reference for `/audit tests` and for the `tester` agent's authoring gate. The
-ideas come from openclaw's `test-audit` skill, rewritten for Darkroom repos.
+ideas come from openclaw's `test-audit` skill, adapted for general repositories.
 
 ## Junk patterns (T1–T19)
 

@@ -14,6 +14,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { runtimePathsForVersion } from "./codex-runtime-manifests.ts";
+import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { isPlainObject } from "./merge-keyed.ts";
 import { sha256, whichCommand } from "./platform.ts";
 
@@ -75,6 +76,7 @@ export interface CodexInstallOptions {
   sourceDir: string;
   version: string;
   profile: CodexProfile;
+  darkroom?: boolean;
   backupId?: string;
   homeDir?: string;
 }
@@ -104,6 +106,7 @@ export interface CodexStatusOptions {
 export interface CodexDryRunOptions {
   sourceDir: string;
   profile: CodexProfile;
+  darkroom?: boolean;
   homeDir?: string;
 }
 
@@ -112,6 +115,7 @@ export interface CodexStatus {
   packagedVersion: string | null;
   versionWarning: string | null;
   installedProfile: CodexProfile | null;
+  darkroom: boolean | null;
   instructionBlockPresent: boolean;
   pluginInstalled: boolean | null;
   nativeAgentCount: number;
@@ -129,6 +133,7 @@ interface CodexOwnershipCore {
   managed_source_hashes?: Record<string, string>;
   managed_instructions_hash?: string;
   runtime_manifest_version: number;
+  darkroom?: boolean;
 }
 
 export interface CodexSentinel extends CodexOwnershipCore {
@@ -171,8 +176,15 @@ export interface BackupManifest {
   nextManagedAgents: string[];
   pluginState: BackupPluginState | null;
   restoredProfile: CodexProfile | null;
+  restoredDarkroom?: boolean;
   payloadHashes: Record<string, string>;
   runtimeManifestVersion: number | null;
+}
+
+export function codexSentinelDarkroom(sentinel: CodexSentinel): boolean {
+  return (
+    sentinel.darkroom ?? sentinel.runtime_manifest_version <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION
+  );
 }
 
 export interface CodexPluginState {
@@ -494,8 +506,16 @@ export async function readSentinel(path: string): Promise<CodexSentinel | null> 
       throw new Error(`Invalid Codex sentinel: ${path}`);
     }
     const managedAgents = validatedAgentNames(value.managed_agents, path);
+    const darkroom = value.darkroom;
+    if (darkroom !== undefined && typeof darkroom !== "boolean") {
+      throw new Error(`Invalid darkroom flag in ${path}`);
+    }
     const runtimeManifestVersion = value.runtime_manifest_version;
-    const runtimePaths = runtimePathsForVersion(runtimeManifestVersion, path);
+    const effectiveDarkroom =
+      darkroom ??
+      (typeof runtimeManifestVersion === "number" &&
+        runtimeManifestVersion <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
+    const runtimePaths = runtimePathsForVersion(runtimeManifestVersion, path, effectiveDarkroom);
     const managedAgentHashes = validatedAgentHashes(
       value.managed_agent_hashes,
       managedAgents,
@@ -545,6 +565,7 @@ export async function readSentinel(path: string): Promise<CodexSentinel | null> 
       profile: value.profile,
       repo_path: value.repo_path,
       runtime_manifest_version: runtimeManifestVersion as number,
+      ...(typeof darkroom === "boolean" ? { darkroom } : {}),
       managed_agents: managedAgents,
       ...(managedAgentHashes ? { managed_agent_hashes: managedAgentHashes } : {}),
       ...(typeof managedRuleHash === "string" ? { managed_rule_hash: managedRuleHash } : {}),
@@ -565,9 +586,14 @@ export async function readSentinel(path: string): Promise<CodexSentinel | null> 
   }
 }
 
+/** Read the installed Codex sentinel from the filesystem. */
+export async function readCodexSentinel(homeDir?: string): Promise<CodexSentinel | null> {
+  return await readSentinel(codexInstallPaths(homeDir).sentinelPath);
+}
+
 /** Read only the installed Codex version from the filesystem sentinel. */
 export async function readCodexInstalledVersion(homeDir?: string): Promise<string | null> {
-  const sentinel = await readSentinel(codexInstallPaths(homeDir).sentinelPath);
+  const sentinel = await readCodexSentinel(homeDir);
   return sentinel?.version ?? null;
 }
 

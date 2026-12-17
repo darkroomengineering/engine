@@ -19,7 +19,7 @@ Button("Save", action: save)
     .accessibilityIdentifier("settings.save")
 ```
 
-At startup, apply the launch arguments to the app's model. NoCam uses this pattern with `-scene` for a fixture and `-looks` to open its Looks sheet.
+At startup, apply the launch arguments to the app's model (for example `-scene` for a fixture or `-showSettings` to open a specific sheet).
 
 ```swift
 #if DEBUG

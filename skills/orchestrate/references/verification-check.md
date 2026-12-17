@@ -4,13 +4,13 @@ Behavioral guideline for verifying work before claiming completion. Ensures no a
 
 ## 5-Level Verification Stack
 
-| Level | Check | Command | When Required |
+| Level | Check | Command (use the repo's configured tool) | When Required |
 |-------|-------|---------|---------------|
-| 1 | **Compile** | `bunx tsc --noEmit` | Always (TypeScript projects) |
-| 2 | **Lint** | `bunx biome check [files]` | Always |
-| 3 | **Test** | `bun test --filter="[pattern]"` | When tests exist for modified code |
+| 1 | **Compile / Typecheck** | e.g., `typecheck` script, `tsc --noEmit`, `cargo check`, `go vet ./...` | Always (statically typed projects) |
+| 2 | **Lint** | e.g., `lint` script, `biome check`, `eslint`, `ruff check`, `cargo clippy` | Always (when configured) |
+| 3 | **Test** | e.g., repo test command scoped to affected tests (`vitest`, `bun test`, `pytest`, `cargo test`) | When tests exist for modified code |
 | 4 | **UI Screenshot** | `tester` agent (`mcp__chrome-devtools__take_screenshot`) | After visual component changes |
-| 5 | **Integration** | `bun test:e2e` | Before PR, after major features |
+| 5 | **Integration / E2E** | e.g., repo `test:e2e` / integration test command | Before PR, after major features |
 
 Levels 1-2 are mandatory. Levels 3-5 depend on context.
 
@@ -20,8 +20,8 @@ After ALL verification passes, output:
 
 ```markdown
 ## Verification Summary
-- [x] TypeScript compiles
-- [x] Biome lint passes
+- [x] Compile / typecheck passes
+- [x] Lint passes
 - [x] Related tests pass (N/N)
 - [x] [other checks as applicable]
 

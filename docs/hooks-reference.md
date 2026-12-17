@@ -193,7 +193,7 @@ The Bash hook recognizes `next build`, `vite build`, `bun run build`, `bun test`
 | Event | Matcher | `if` filter | Async | Timeout | Source and arguments | `onFailure` | Purpose |
 |---|---|---|---|---|---|---|---|
 | `PreToolUse` | `Bash` | None | No | 3630 s | `src/hooks/agent-priority.ts` `cap` | None | Waits for a build slot before a matching Bash command. |
-| `PreToolUse` | None | `Bash(bun add*) Bash(bun install*) Bash(npm install*)` | No | Default | `src/scripts/check-docs-before-install.ts` | None | Reminds the agent to fetch docs before installing packages. |
+| `PreToolUse` | None | `Bash(bun add*) Bash(bun install*) Bash(npm install*) Bash(pnpm add*) Bash(pnpm install*) Bash(yarn add*)` | No | Default | `src/scripts/check-docs-before-install.ts` | None | Reminds the agent to fetch docs before installing packages. |
 
 | Event | Handler matcher | Handler source | Purpose |
 |---|---|---|---|

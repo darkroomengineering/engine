@@ -124,7 +124,7 @@ Before spawning scanners in team mode, call `mcp__tldr__status`; if code intel i
    - Exact: `grep -r "function.*sameName"` and repeated patterns across `*.ts`/`*.tsx`.
    - Lexical (BM25, opt-in `tldr-code` CLI only; not embedding-based, so it matches shared vocabulary, not paraphrases): `~/.claude/code-intel/tldr-code/0.4.0/tldr search "date formatting" .`
    - Copy-paste indicators: similar variable names with slight variations, identical comment blocks, the same magic numbers or strings.
-   - Config and markdown repos: compare parallel lists that should agree (for example skill directories against `MANAGED_SKILLS` in `src/lib/managed-skills.ts`) and claimed counts against reality (`ls agents/*.md | wc -l`).
+   - Config and markdown repos: compare parallel lists that should agree (for example route files against a route manifest, or directory inventories against an exported registry) and claimed counts against reality.
 
 6. **Evaluate candidates** with `mcp__tldr__context` and `mcp__tldr__impact`; weigh effort against benefit.
 

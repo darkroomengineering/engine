@@ -220,7 +220,7 @@ exit $rc
     const home = await mkdtemp(join(tmpdir(), "cc-e2e-v3-rules-readme-"));
     const claudeDir = join(home, ".claude");
     try {
-      expect((await runInstall(home)).exitCode).toBe(0);
+      expect((await runInstall(home, ["--darkroom"])).exitCode).toBe(0);
       const readmePath = join(claudeDir, "rules", "README.md");
       const readmeBytes = "# Rules\n\nhistorical rules README bytes\n";
       await writeFile(readmePath, readmeBytes);
@@ -228,7 +228,9 @@ exit $rc
       const sentinel = JSON.parse(await readFile(sentinelPath, "utf8")) as {
         managed_files: Record<string, string>;
         managed_files_manifest_version: number;
+        darkroom?: boolean;
       };
+      delete sentinel.darkroom;
       sentinel.managed_files["rules/README.md"] = new Bun.CryptoHasher("sha256")
         .update(readmeBytes)
         .digest("hex");
@@ -296,7 +298,7 @@ exit $rc
     const home = await mkdtemp(join(tmpdir(), "cc-e2e-v2-knowledge-plan-"));
     const claudeDir = join(home, ".claude");
     try {
-      expect((await runInstall(home)).exitCode).toBe(0);
+      expect((await runInstall(home, ["--darkroom"])).exitCode).toBe(0);
       const retired = "docs/plans/knowledge-repo-migration.md";
       const retiredPath = join(claudeDir, retired);
       const retiredBytes = "historical knowledge-repo migration plan bytes\n";
@@ -316,7 +318,9 @@ exit $rc
       const sentinel = JSON.parse(await readFile(sentinelPath, "utf8")) as {
         managed_files: Record<string, string>;
         managed_files_manifest_version: number;
+        darkroom?: boolean;
       };
+      delete sentinel.darkroom;
       const version2Paths = await claudeManagedAllowedPaths(REPO, "full", 2);
       version2Paths.add(retired);
       await Promise.all(

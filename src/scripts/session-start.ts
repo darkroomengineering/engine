@@ -28,6 +28,7 @@ import {
   readConsentLayers,
   resolveCompactionConsent,
 } from "../lib/compaction-consent.ts";
+import { isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
 import { runGit } from "../lib/git.ts";
 import { gitTransportAwareness } from "../lib/git-transport.ts";
 import { getClaudeMdMonitor } from "../lib/hook-config.ts";
@@ -51,6 +52,7 @@ import {
 
 const PROJECT_DIR = process.cwd();
 const PROJECT_NAME = basename(PROJECT_DIR);
+const darkroomEnabled = isDarkroomLayerEnabled();
 
 // Resolve the active code-intel engine once (env > explicit sentinel >
 // default). Drives the daemon/warm helpers and the status line below. See
@@ -361,7 +363,7 @@ async function compactRecoveryLines(): Promise<string[]> {
 
 // --- Phase 1: background tasks --------------------------------------------
 
-const projectLines = linearMapAwareness();
+const projectLines = darkroomEnabled ? linearMapAwareness() : Promise.resolve<string[]>([]);
 
 // Remove retired per-session counters and markers left by older installs.
 // Keep the seven-day sweep so upgrades do not strand existing files.
@@ -375,7 +377,7 @@ await Promise.all([
   // Older skills also wrote this marker without a session suffix.
   unlink(join(tmpDir, "heavy-skill-active")).catch(() => {}),
   // Keep private project mappings out of shared runtime storage.
-  unlink(join(tmpDir, "linear-map.json")).catch(() => {}),
+  ...(darkroomEnabled ? [unlink(join(tmpDir, "linear-map.json")).catch(() => {})] : []),
   ...staleSessionFiles.map((f) => unlink(f).catch(() => {})),
   sweepStaleWorktreeTmp(tmpDir, 7).catch(() => {}),
 ]);
@@ -391,7 +393,7 @@ const mcpPrune = Bun.spawn(
 );
 mcpPrune.unref?.();
 
-if (KNOWLEDGE_REPO) {
+if (darkroomEnabled && KNOWLEDGE_REPO) {
   const knowledgeRefresh = Bun.spawn(
     [...hookBunArgv(), join(CLAUDE_DIR, "src", "scripts", "refresh-knowledge-index.ts")],
     {
@@ -454,24 +456,26 @@ if (startSource === "resume") {
   for (const l of await consumeUpdateResume(tmpDir, PROJECT_DIR).catch(() => [])) console.log(l);
 }
 
-// The project lookup runs alongside startup work. Note hints stay local.
-for (const l of await teamKnowledgeAwareness()) console.log(l);
-for (const l of await projectLines) console.log(l);
+if (darkroomEnabled) {
+  // The project lookup runs alongside startup work. Note hints stay local.
+  for (const l of await teamKnowledgeAwareness()) console.log(l);
+  for (const l of await projectLines) console.log(l);
 
-// Fleet worker tier awareness — silent unless fleet is installed locally.
-if (
-  existsSync(join(homedir(), ".config", "fleet", "fleet.env")) &&
-  existsSync(join(homedir(), ".local", "share", "fleet", "bin", "fleet-run.ts"))
-) {
-  console.log(
-    "Fleet: installed (~/.local/share/fleet) — offer /fleet for well-scoped multi-file tasks",
-  );
+  // Fleet worker tier awareness — silent unless fleet is installed locally.
+  if (
+    existsSync(join(homedir(), ".config", "fleet", "fleet.env")) &&
+    existsSync(join(homedir(), ".local", "share", "fleet", "bin", "fleet-run.ts"))
+  ) {
+    console.log(
+      "Fleet: installed (~/.local/share/fleet) — offer /fleet for well-scoped multi-file tasks",
+    );
+  }
 }
 
 // Whether agents can load secrets from 1Password: CLI, app, Darkroom account.
 // Reads the account list only, never an item; silent off macOS and Windows.
 // Started first so its probe runs alongside the git one; it never rejects.
-const onePassword = onePasswordAwareness();
+const onePassword = darkroomEnabled ? onePasswordAwareness() : Promise.resolve<string[]>([]);
 
 // How an agent can push to this repo's GitHub origin (loaded SSH key or gh login).
 // Probes exit codes only, never a credential; silent outside a GitHub repo.

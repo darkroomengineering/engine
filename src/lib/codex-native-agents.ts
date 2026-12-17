@@ -7,10 +7,12 @@ import {
   CODEX_ONLY_AGENT_SOURCE_FILES,
   type CodexInstallPaths,
   type CodexSentinel,
+  codexSentinelDarkroom,
   contentHash,
   EXCLUDED_AGENT_SOURCE_FILES,
   INSTRUCTIONS_END,
   INSTRUCTIONS_START,
+  lstatOrNull,
   MANAGED_AGENT_NAME,
   MANAGED_AGENT_SOURCE_FILES,
   MANAGED_RULE_NAME,
@@ -25,9 +27,17 @@ import { runtimePathsForVersion } from "./codex-runtime-manifests.ts";
 import { parseFrontmatter } from "./frontmatter.ts";
 import { isPlainObject } from "./merge-keyed.ts";
 
-function instructionsBlock(repoAgents: string, codexAppend: string): string {
-  const body = `${repoAgents.trimEnd()}\n\n${codexAppend.trim()}\n`;
-  return `${INSTRUCTIONS_START}\n${body}${INSTRUCTIONS_END}`;
+function instructionsBlock(
+  repoAgents: string,
+  codexAppend: string,
+  darkroomAgents?: string,
+): string {
+  const sections = [
+    repoAgents.trimEnd(),
+    codexAppend.trim(),
+    ...(darkroomAgents?.trim() ? [darkroomAgents.trim()] : []),
+  ];
+  return `${INSTRUCTIONS_START}\n${sections.join("\n\n")}\n${INSTRUCTIONS_END}`;
 }
 
 export interface BlockMarkers {
@@ -235,7 +245,11 @@ export function assertSentinelAgentOwnership(
   const sourceHashes = sentinel.managed_source_hashes ?? {};
   const sourcePaths = Object.keys(sourceHashes).sort();
   const expectedSourcePaths = [
-    ...runtimePathsForVersion(sentinel.runtime_manifest_version, source),
+    ...runtimePathsForVersion(
+      sentinel.runtime_manifest_version,
+      source,
+      codexSentinelDarkroom(sentinel),
+    ),
   ].sort();
   if (
     JSON.stringify(sourcePaths) !== JSON.stringify(expectedSourcePaths) ||
@@ -259,14 +273,24 @@ export function assertSentinelAgentOwnership(
 export async function writeManagedInstructions(
   sourceDir: string,
   paths: CodexInstallPaths,
+  darkroom = true,
 ): Promise<string> {
-  const [repoAgents, codexAppend, existing] = await Promise.all([
+  const darkroomAgentsPath = join(sourceDir, "darkroom", "AGENTS.md");
+  const hasDarkroomAgents = darkroom && (await lstatOrNull(darkroomAgentsPath)) !== null;
+  if (hasDarkroomAgents) {
+    await assertRuntimeSourceFile(sourceDir, "darkroom/AGENTS.md");
+  }
+  const [repoAgents, codexAppend, darkroomAgents, existing] = await Promise.all([
     readFile(join(sourceDir, "AGENTS.md"), "utf8"),
     readFile(join(sourceDir, "codex", "AGENTS.append.md"), "utf8"),
+    hasDarkroomAgents ? readFile(darkroomAgentsPath, "utf8") : Promise.resolve(undefined),
     readFile(paths.globalInstructionsPath, "utf8").catch(() => ""),
   ]);
   await mkdir(dirname(paths.globalInstructionsPath), { recursive: true });
-  const merged = mergeInstructions(existing, instructionsBlock(repoAgents, codexAppend));
+  const merged = mergeInstructions(
+    existing,
+    instructionsBlock(repoAgents, codexAppend, darkroomAgents),
+  );
   await writeFile(paths.globalInstructionsPath, merged);
   const range = managedBlockRange(merged);
   if (!range) throw new Error("Managed Codex instructions block was not written");

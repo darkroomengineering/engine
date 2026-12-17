@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { NATIVE_DEFAULT_SUMMARY, PLUGIN_INSTALL_COMMANDS } from "./claude-install-settings.ts";
 import { heading, palette, progressOk, success, terminalText, warn } from "./colors.ts";
 import { describeCompactionConsent } from "./compaction-consent.ts";
+import { isDarkroomMcpServer } from "./darkroom-layer.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { LIGHT_SKILLS, PROFILE_MANIFEST } from "./light-profile.ts";
 import { ACTIVE_SKILLS } from "./managed-skills.ts";
@@ -88,8 +89,9 @@ export async function showSummary(
   profile: "full" | "light",
   sourceDir?: string,
   mcpOverridden: readonly string[] = [],
+  darkroom = false,
 ): Promise<void> {
-  const profileLabel = profile === "light" ? " [light]" : "";
+  const profileLabel = profile === "light" ? " [light]" : darkroom ? " [darkroom]" : " [core]";
   console.log("");
   heading(`Installed${profileLabel}`);
   if (profile === "light") {
@@ -112,15 +114,18 @@ export async function showSummary(
     }
     progressOk("settings.json (TS hooks)");
     progressOk("~/.claude.json (MCP servers)");
+    const dirs = darkroom
+      ? [...manifest.dirs, "darkroom"]
+      : manifest.dirs.filter((d) => d !== "output-styles");
     const counts = await Promise.all(
-      manifest.dirs.map((d) => {
+      dirs.map((d) => {
         const full = join(CLAUDE_DIR, d);
         if (d === "skills") return countSkillDirs(full);
         if (d === "docs") return countEntriesRecursive(full, /\.md$/);
         return countEntries(full, /\.md$/);
       }),
     );
-    manifest.dirs.forEach((d, i) => {
+    dirs.forEach((d, i) => {
       const n = counts[i] ?? 0;
       progressOk(n > 0 ? `${d}/ (${n})` : `${d}/`);
     });
@@ -152,7 +157,8 @@ export async function showSummary(
     // write carries one — reading it back only ever found residue from a
     // pre-strip install, which left every currently-shipped server (tldr,
     // context7) mislabelled as "user-added".
-    const shipped = profile === "light" ? new Set<string>() : await readShippedMcpNames(sourceDir);
+    const shipped =
+      profile === "light" ? new Set<string>() : await readShippedMcpNames(sourceDir, darkroom);
     const { managed, userAdded } = classifyMcpServers(installed, shipped);
     const overridden = new Set(mcpOverridden);
     if (managed.length > 0) {
@@ -192,12 +198,16 @@ export async function showSummary(
  * Returns an empty set when `sourceDir` is unknown or the fragment is missing,
  * which degrades to listing everything as user-added rather than guessing.
  */
-export async function readShippedMcpNames(sourceDir?: string): Promise<Set<string>> {
+export async function readShippedMcpNames(
+  sourceDir?: string,
+  darkroom = true,
+): Promise<Set<string>> {
   if (!sourceDir) return new Set();
   const fragment = (await readJsonOrNull(join(sourceDir, "config", "20-mcp.json"))) as {
     mcpServers?: Record<string, unknown>;
   } | null;
-  return new Set(Object.keys(fragment?.mcpServers ?? {}));
+  const names = Object.keys(fragment?.mcpServers ?? {});
+  return new Set(darkroom ? names : names.filter((name) => !isDarkroomMcpServer(name)));
 }
 
 /**
@@ -247,9 +257,11 @@ export async function cmdDryRun(
   source: string,
   profile: "full" | "light",
   version: string,
+  darkroom = false,
 ): Promise<void> {
   heading(`Engine installer v${version} — dry-run`);
-  console.log(`Claude Code • ${profile} profile`);
+  const layerNote = profile === "light" ? "" : darkroom ? " • darkroom layer" : " • core";
+  console.log(`Claude Code • ${profile} profile${layerNote}`);
   console.log(`source: ${source}`);
   console.log(`target: ${CLAUDE_DIR}`);
   console.log("");
@@ -291,6 +303,9 @@ export async function cmdDryRun(
     heading("Would install:");
     // Rendered from PROFILE_MANIFEST so the dry-run table can't drift from
     // what installConfigFiles actually copies.
+    const dirs = darkroom
+      ? [...PROFILE_MANIFEST.full.dirs, "darkroom"]
+      : PROFILE_MANIFEST.full.dirs.filter((d) => d !== "output-styles");
     previewFiles([
       ...PROFILE_MANIFEST.full.rootFiles.map(([src, dest]): [string, string] => [
         src,
@@ -298,8 +313,16 @@ export async function cmdDryRun(
       ]),
       ["config/", "→ ~/.claude/settings.json (composed); MCP block → ~/.claude.json"],
       ["src/", "→ ~/.claude/src/ (TypeScript)"],
-      ...PROFILE_MANIFEST.full.dirs.map((d): [string, string] => [`${d}/`, `→ ~/.claude/${d}/`]),
+      ...dirs.map((d): [string, string] => [`${d}/`, `→ ~/.claude/${d}/`]),
     ]);
+    if (!darkroom) {
+      console.log("");
+      console.log(
+        terminalText(
+          "Core install only. Pass --darkroom to include Darkroom's studio layer (stack rules, studio skills, Figma MCP, and house voice).",
+        ),
+      );
+    }
 
     // Plugins (installPlugins in claude-install-settings.ts) — same command
     // list, so this can't drift from what a real install actually runs.
@@ -335,8 +358,9 @@ export function printStatus(data: StatusData): void {
   // Installed version
   if (data.sentinel.version) {
     const profileLabel = data.sentinel.profile ? ` [${data.sentinel.profile}]` : "";
+    const layerLabel = data.darkroom ? " [darkroom]" : " [core]";
     console.log(
-      `  installed: v${data.sentinel.version}${profileLabel}  (${data.sentinel.installedAt ?? "unknown"})`,
+      `  installed: v${data.sentinel.version}${profileLabel}${layerLabel}  (${data.sentinel.installedAt ?? "unknown"})`,
     );
   } else {
     console.log(`  installed: ${palette.yellow}none${palette.reset}`);

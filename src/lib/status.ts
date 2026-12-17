@@ -16,6 +16,11 @@ import {
   readConsentLayers,
   resolveCompactionConsent,
 } from "./compaction-consent.ts";
+import {
+  CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION,
+  isDarkroomMcpServer,
+  isDarkroomSkill,
+} from "./darkroom-layer.ts";
 import { runGit } from "./git.ts";
 import { readState } from "./hook-runtime.ts";
 import { readJsonOrNull } from "./json-io.ts";
@@ -86,6 +91,7 @@ export async function gatherStatus(
     version: parsedSentinel.version ?? null,
     installedAt: parsedSentinel.installed_at ?? null,
     profile: parsedSentinel.profile,
+    darkroom: parsedSentinel.darkroom,
   };
   const sentinelAutoUpdate = parsedSentinel.auto_update;
 
@@ -98,8 +104,17 @@ export async function gatherStatus(
   // --- Skills ---
   // For a light install, compare against LIGHT_SKILLS (share-learning only)
   // rather than MANAGED_SKILLS — otherwise all intentionally absent skills
-  // would be reported as "missing".
+  // would be reported as "missing". For a Core full install (darkroom: false),
+  // exclude Darkroom-only skills so they are not reported as missing.
   const effectiveProfile = sentinel.profile ?? "full";
+  const isPreSplitSentinel =
+    parsedSentinel.version !== undefined &&
+    parsedSentinel.darkroom === undefined &&
+    effectiveProfile === "full" &&
+    (parsedSentinel.managed_files_manifest_version === undefined ||
+      parsedSentinel.managed_files_manifest_version <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION);
+  const darkroom =
+    effectiveProfile === "light" ? false : (parsedSentinel.darkroom ?? isPreSplitSentinel);
   const skillsDir = join(claudeDir, "skills");
   const installedSkills = existsSync(skillsDir)
     ? new Set(await readdir(skillsDir).catch(() => []))
@@ -107,7 +122,9 @@ export async function gatherStatus(
   const candidateSkills =
     effectiveProfile === "light"
       ? [...LIGHT_SKILLS]
-      : MANAGED_SKILLS.filter((s) => existsSync(join(sourceDir, "skills", s)));
+      : MANAGED_SKILLS.filter(
+          (s) => (darkroom || !isDarkroomSkill(s)) && existsSync(join(sourceDir, "skills", s)),
+        );
   // For light, only count skills that actually exist in the source repo.
   const shippedSkills =
     effectiveProfile === "light"
@@ -155,7 +172,19 @@ export async function gatherStatus(
   const claudeJson = (await readJsonOrNull(paths.claudeJsonPath)) as {
     mcpServers?: Record<string, unknown>;
   } | null;
-  const mcp: McpData = { servers: Object.keys(claudeJson?.mcpServers ?? {}) };
+  const mcpFragment = (await readJsonOrNull(join(sourceDir, "config", "20-mcp.json")).catch(
+    () => null,
+  )) as { mcpServers?: Record<string, unknown> } | null;
+  const expectedMcpServers =
+    effectiveProfile === "light"
+      ? []
+      : Object.keys(mcpFragment?.mcpServers ?? {}).filter(
+          (name) => darkroom || !isDarkroomMcpServer(name),
+        );
+  const mcp: McpData = {
+    servers: Object.keys(claudeJson?.mcpServers ?? {}),
+    expected: expectedMcpServers,
+  };
 
   // --- Third-party compaction ---
   const consent = resolveCompactionConsent(await readConsentLayers(claudeDir, projectDir));
@@ -205,6 +234,7 @@ export async function gatherStatus(
   return {
     packagedVersion,
     sentinel,
+    darkroom,
     git,
     skills,
     hooks,

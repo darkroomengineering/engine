@@ -15,6 +15,7 @@ import {
   type CodexSentinel,
   codexCliAvailable,
   codexInstallPaths,
+  codexSentinelDarkroom,
   contentHash,
   copyIfPresent,
   errorDetail,
@@ -58,6 +59,7 @@ import {
   runtimeManifestHashes,
 } from "./codex-runtime.ts";
 import { RUNTIME_SOURCE_FILES, runtimePathsForVersion } from "./codex-runtime-manifests.ts";
+import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { isPlainObject } from "./merge-keyed.ts";
 import { getTimestamp } from "./platform.ts";
 
@@ -77,6 +79,9 @@ function backupManifestForCapture(capture: BackupCapture): BackupManifest {
     nextManagedAgents: payload?.nextManagedAgents ?? [],
     pluginState: payload?.pluginState ?? null,
     restoredProfile: payload?.restoredProfile ?? null,
+    ...(payload?.restoredDarkroom !== undefined
+      ? { restoredDarkroom: payload.restoredDarkroom }
+      : {}),
     runtimeManifestVersion: payload?.runtimeManifestVersion ?? null,
     payloadHashes: payload?.payloadHashes ?? {},
   };
@@ -167,7 +172,11 @@ export async function createCodexBackup(
       }
       if (expectsDirectory) {
         const artifacts = previous
-          ? runtimePathsForVersion(previous.runtime_manifest_version, paths.sentinelPath)
+          ? runtimePathsForVersion(
+              previous.runtime_manifest_version,
+              paths.sentinelPath,
+              codexSentinelDarkroom(previous),
+            )
           : RUNTIME_SOURCE_FILES;
         await copyRuntimeManifest(source, join(backup, "files", rel), artifacts);
         present.push(rel);
@@ -187,6 +196,7 @@ export async function createCodexBackup(
             nextManagedAgents,
             pluginState,
             restoredProfile: previous?.profile ?? null,
+            ...(previous ? { restoredDarkroom: codexSentinelDarkroom(previous) } : {}),
             runtimeManifestVersion: previous?.runtime_manifest_version ?? null,
             payloadHashes: Object.fromEntries(
               await Promise.all(
@@ -288,9 +298,17 @@ export async function readBackupManifest(
   }
   const present = parsed.present as string[];
   const pluginState = parseBackupPluginState(parsed.pluginState, backup);
+  const rawRestoredDarkroom = parsed.restoredDarkroom;
+  if (rawRestoredDarkroom !== undefined && typeof rawRestoredDarkroom !== "boolean") {
+    throw new Error(`Invalid Codex backup restoredDarkroom flag: ${backup}`);
+  }
   const runtimeManifestVersion = parsed.runtimeManifestVersion;
   if (runtimeManifestVersion !== null) {
-    runtimePathsForVersion(runtimeManifestVersion, backup);
+    const manifestDarkroom =
+      rawRestoredDarkroom ??
+      (typeof runtimeManifestVersion === "number" &&
+        runtimeManifestVersion <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
+    runtimePathsForVersion(runtimeManifestVersion, backup, manifestDarkroom);
   }
   if (!isPlainObject(parsed.payloadHashes)) {
     throw new Error(`Invalid Codex backup payload hashes: ${backup}`);
@@ -346,6 +364,16 @@ export async function readBackupManifest(
   if ((backedUpSentinel?.runtime_manifest_version ?? null) !== runtimeManifestVersion) {
     throw new Error(`Codex backup runtime manifest version is inconsistent: ${backup}`);
   }
+  if (backedUpSentinel === null) {
+    if (rawRestoredDarkroom !== undefined) {
+      throw new Error(`Codex backup restoredDarkroom is inconsistent: ${backup}`);
+    }
+  } else if (
+    rawRestoredDarkroom !== undefined &&
+    rawRestoredDarkroom !== codexSentinelDarkroom(backedUpSentinel)
+  ) {
+    throw new Error(`Codex backup restoredDarkroom is inconsistent: ${backup}`);
+  }
   if (
     backedUpSentinel?.profile === "full" &&
     (pluginState === null || pluginState.restoreMode !== "managed-restorable")
@@ -381,6 +409,9 @@ export async function readBackupManifest(
     nextManagedAgents,
     pluginState,
     restoredProfile: backedUpSentinel?.profile ?? null,
+    ...(backedUpSentinel !== null
+      ? { restoredDarkroom: codexSentinelDarkroom(backedUpSentinel) }
+      : {}),
     payloadHashes,
     runtimeManifestVersion: runtimeManifestVersion as number | null,
   };
@@ -453,7 +484,11 @@ async function assertBackupManifestConsistency(
   if (!present.includes(managedSourceRel) || !present.includes(instructionsRel)) {
     throw new Error(`Codex backup omits required managed source or instructions: ${backup}`);
   }
-  const runtimePaths = runtimePathsForVersion(sentinel.runtime_manifest_version, backup);
+  const runtimePaths = runtimePathsForVersion(
+    sentinel.runtime_manifest_version,
+    backup,
+    codexSentinelDarkroom(sentinel),
+  );
   await assertRuntimeBackupDirectory(
     join(filesRoot, managedSourceRel),
     managedSourceRel,
@@ -689,10 +724,11 @@ export async function prepareManagedSourceFromBackup(
   backup: string,
   present: Set<string>,
   runtimeManifestVersion: number | null,
+  darkroom = true,
 ): Promise<string | null> {
   const relativePath = backupRelativePath(paths.managedSource, paths);
   if (!present.has(relativePath)) return null;
-  const artifacts = runtimePathsForVersion(runtimeManifestVersion, backup);
+  const artifacts = runtimePathsForVersion(runtimeManifestVersion, backup, darkroom);
   return await prepareManagedSource(join(backup, "files", relativePath), paths, artifacts);
 }
 
@@ -733,6 +769,7 @@ export async function restoreCodexBackupExact(
     backup,
     present,
     manifest.runtimeManifestVersion,
+    manifest.restoredDarkroom ?? true,
   );
   const pluginErrors: unknown[] = [];
   try {

@@ -4,6 +4,7 @@ import {
   CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
   claudeManagedManifestPaths,
 } from "./claude-managed-file-manifests.ts";
+import { CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import type { Profile } from "./light-profile.ts";
 
 const SHA256 = /^[a-f0-9]{64}$/i;
@@ -14,8 +15,13 @@ export async function claudeManagedAllowedPaths(
   sourceDir: string,
   profile: Profile,
   manifestVersion = CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
+  darkroom?: boolean,
 ): Promise<Set<string>> {
-  return new Set(claudeManagedManifestPaths(manifestVersion, profile, sourceDir));
+  const effectiveDarkroom =
+    manifestVersion <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION ? true : (darkroom ?? true);
+  return new Set(
+    claudeManagedManifestPaths(manifestVersion, profile, sourceDir, effectiveDarkroom),
+  );
 }
 
 function managedDestination(root: string, relativePath: string): string {
@@ -37,8 +43,14 @@ export async function validateClaudeManagedFileOwnership(
   installedRoot: string,
   mode: "exact" | "upgrade" = "exact",
   manifestVersion = CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
+  darkroom?: boolean,
 ): Promise<void> {
-  const allowedPaths = await claudeManagedAllowedPaths(sourceDir, profile, manifestVersion);
+  const allowedPaths = await claudeManagedAllowedPaths(
+    sourceDir,
+    profile,
+    manifestVersion,
+    darkroom,
+  );
   const mandatoryGeneratedPaths = [
     ".cc-settings-hooks-fingerprint",
     ".cc-settings-src-manifest",

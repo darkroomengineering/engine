@@ -2,7 +2,7 @@
 name: harvest
 description: Turn proven session behavior into a skill, rule, profile, AGENTS.md diff, or team learning; artifacts seed /autoresearch evals. Triggers "harvest this workflow", "turn this session into a skill", "preserve this behavior".
 context: fork
-argument-hint: "[what to harvest | transcript file | NoteTaker session | Granola meeting ID]"
+argument-hint: "[what to harvest | transcript file | optional meeting MCP ID]"
 ---
 
 # harvest
@@ -10,7 +10,7 @@ argument-hint: "[what to harvest | transcript file | NoteTaker session | Granola
 Extract the repeatable procedure behind an unusually good result and land it as a
 reviewed Engine artifact — with the *evidence measured*, not asserted. The
 output is a concrete file (skill, rule, profile section, AGENTS.md diff, or
-team-knowledge note) plus a filled [harvest contract](./CONTRACT.md) whose verdict
+team-knowledge note when configured) plus a filled [harvest contract](./CONTRACT.md) whose verdict
 (PASS / FAIL / INCONCLUSIVE) decides whether it may be promoted, and to what scope.
 
 This is a **ratchet**: it only tightens shared standards on behavior it can show
@@ -59,8 +59,8 @@ The argument can name a recording instead of the current session:
 | Source | How to read it |
 |---|---|
 | File path (`.txt`, `.md`, `.vtt`) | Read it. In `.vtt`, cue numbers and timing lines are noise; keep speaker labels and timestamps to cite. |
-| NoteTaker session | Find it with `mcp__notetaker__list_sessions` (title or date), then read it with `mcp__notetaker__read_transcript`. |
-| Granola meeting ID | `mcp__claude_ai_Granola__get_meeting_transcript` with the ID. A paid-plan error means there is no transcript: say so. |
+| Optional NoteTaker MCP | If connected, find it with `mcp__notetaker__list_sessions` (title or date), then read it with `mcp__notetaker__read_transcript`. |
+| Optional Granola MCP | If connected, read with `mcp__claude_ai_Granola__get_meeting_transcript` with the ID. A paid-plan error means there is no transcript: say so. |
 
 If the file does not exist or the named tool is not connected, say which, and
 ask for an exported file. Never reconstruct a recording from its title or memory.
@@ -125,7 +125,7 @@ behavior wasn't actually different from the default; go back to Phase 1.
 | An always-on constraint tied to file types | **Rule** | New/edited file in `rules/` with `paths:` frontmatter |
 | A workflow bundle for one project type | **Profile** | Section in the matching `profiles/*.md` |
 | A universal standard every tool should follow | **AGENTS.md** | Targeted diff to the relevant section |
-| A single gotcha, decision, or convention | **Team learning** | Hand off to `/share-learning` |
+| A single gotcha, decision, or convention | **Team learning** | Hand off to `/share-learning` (when the Darkroom layer is enabled) or your team's knowledge base |
 | A deterministic operation agents hand-roll and get wrong | **Script** | A `src/scripts/` or skill-local helper the procedure calls |
 | A recurring tool-call mistake, or an error signature that keeps returning | **Hook** | `PreToolUse` deny whose reason names the fix, or a `PostToolUse` `additionalContext` hint, wired per `docs/hooks-reference.md` "Adding New Hooks", then `bun run audit:hooks` and `setup.sh` (see `SECURITY.md`) |
 
@@ -226,7 +226,7 @@ approval before:**
 
 - Editing `AGENTS.md`, `rules/`, or `profiles/` (shared standards — every teammate
   inherits these; require multi-witness **and** PASS)
-- Posting to the team-knowledge repo via `/share-learning`
+- Posting to a team-knowledge repo (for example via `/share-learning` when enabled)
 - Committing anything
 
 Personal-scope drafts (a new unregistered skill file, a RESEARCH.md seed) may be

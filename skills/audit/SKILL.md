@@ -26,7 +26,7 @@ Codebase mode's structure lens should push to be **ambitious**: do not merely id
 When the operator requests a routed audit or supplies a routing preference, follow
 [audit routing](references/audit-contract.md#routed-audits) before reading project
 content or starting readers. Apply the same project restrictions to every external
-call, including independent advice and team knowledge.
+call, including independent advice and optional team-knowledge lookups.
 
 A request for everything, or one that names two or more verticals ("audit performance, code quality, and security"), routes to Full mode. The bare phrase **"audit the codebase"** routes straight to Codebase mode, whose single pass carries both lenses.
 
@@ -50,7 +50,7 @@ and `/fix` for client performance findings.
 
 **Method.** Per area, state how it SHOULD behave, then read (or run) to confirm or refute; every expectation-vs-reality gap is a finding. Findings follow the finding contract in `references/audit-contract.md` §3 (stable IDs, CONFIRMED/PLAUSIBLE, disprove first, concrete scenario, considered & rejected). CONFIRMED requires one `file:line`; a finding located by a bare file, a glob, or an absence ("no tests") is PLAUSIBLE wherever it is reported, chat included. Performance mode tightens it: PLAUSIBLE does not exist there (see its evidence rule). Where something is sound, say so once and move on; spend effort where it isn't.
 
-**Independent and intent passes.** Follow `references/audit-contract.md` for independent advice on the finding list and team-knowledge reconciliation. Reconcile after findings exist. A documented decision can reclassify a finding's severity, and the finding stays in the report.
+**Independent and intent passes.** Follow `references/audit-contract.md` for independent advice on the finding list and optional team-knowledge reconciliation (when configured). Reconcile after findings exist. A documented decision can reclassify a finding's severity, and the finding stays in the report.
 
 **Output.** First grade the findings: write them as JSON lines to a scratch file, one per line with `id`, `status`, `location`, `issue`, `scenario` and `direction`, then run `bun "$HOME/.claude/src/scripts/grade-findings.ts" <file>`. It relabels any CONFIRMED finding with no `file:line` to PLAUSIBLE and gives the reason; the report uses its labels. To win CONFIRMED back, add the `file:line` and rerun; never relabel by hand. Performance's `measured` findings pass through unchanged. If the script is not installed, apply the same rule yourself. Then write the full report to `docs/audits/[mode]-audit-YYYY-MM-DD.md` (create the dir; leave uncommitted — the maintainer owns git). Structure top-heavy:
 1. Summary table: ID | severity | area | one-line issue | file:line | CONFIRMED/PLAUSIBLE.

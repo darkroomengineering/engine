@@ -7,7 +7,7 @@ description: Read or search X/Twitter, Reddit, Hacker News, YouTube transcripts,
 
 Adapted from [SamuelZ12/research-sources](https://github.com/SamuelZ12/research-sources) at commit `e8d2b62820f7ce3b137705cf0ac1f47b52b02395`, MIT License, copyright (c) 2026 Samuel Zhang. The license text is in `LICENSE` next to this file.
 
-`rsrc` is read-only. For GitHub, use the `gh` CLI. For a signed-in dashboard, use the authorized browser session that holds the sign-in. If that session is in Browsee, use the calling session's Browsee MCP tools and the [Browsee guide](../proof-of-work/references/browsee.md). Use another configured browser tool when it can access the dashboard. Web search covers everything else.
+`rsrc` is read-only. For GitHub, use the `gh` CLI. For a signed-in dashboard, use the authorized browser session that holds the sign-in. If optional Browsee MCP is installed and holds that session, use the calling session's Browsee MCP tools and the [Browsee guide](../proof-of-work/references/browsee.md); otherwise use another configured browser tool. Web search covers everything else.
 
 Run `rsrc …`. If `rsrc` is not on PATH, try `~/.local/bin/rsrc` (or `$UV_TOOL_BIN_DIR/rsrc` when that is set), where uv installs it. If neither exists, ask the user to rerun Engine setup, which offers the install, or to run `uv tool install git+https://github.com/SamuelZ12/research-sources@e8d2b62820f7ce3b137705cf0ac1f47b52b02395`. Do not install it yourself. `rsrc <channel> [<action>] --help` lists every flag.
 

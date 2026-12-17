@@ -117,7 +117,7 @@ Walk the largest files first, then the modules with the most outbound dependenci
 
 Use the shared procedure (`./audit-contract.md` §1) to challenge the largest structural findings and identify simpler alternatives. Include evidence about oversized files, thin wrappers, misplaced logic, or duplicated abstractions where it bears on the question. In Full mode, use the combined pass on the merged findings.
 
-#### Phase 2c — team-knowledge reconciliation (when the corpus is reachable)
+#### Phase 2c — Team-knowledge reconciliation (optional, when configured)
 
 Phases 2 and 2b judge structure intent-blind, so deliberate design reads as debt. Run the shared reconciliation procedure — `./audit-contract.md` §2: generate findings blind FIRST, then cross-reference the corpus; a documented decision **reclassifies severity, never suppresses a finding**; gated, fails open.
 
@@ -135,24 +135,17 @@ When findings turn into code changes, the same pass updates the docs that descri
 
 | Type of change | What to update |
 |---|---|
-| New skill / agent / hook / profile | `docs/skills.md` (skills) or the matching `docs/*-reference.md`, `CHANGELOG.md`, and every stated skill/agent count (`CLAUDE-FULL.md`, the baseline in `src/lib/lint-skills.ts`) |
-| Structural refactor (dedup, extract module, rename across files) | `CHANGELOG.md`: what moved and why |
+| New feature, command, module, or plugin | Relevant reference doc / index, `CHANGELOG.md` (if the repo keeps one), and any documented inventory or count |
+| Structural refactor (dedup, extract module, rename across files) | `CHANGELOG.md` or architecture docs: what moved and why |
 | Dependency upgrade or deprecated-API swap | `CHANGELOG.md`: the package, old vs new pattern, caller-visible behavior |
-| New canonical helper that supersedes inline duplicates | `CHANGELOG.md`, and `rules/*.md` if it is now the project-wide pattern |
-| Type/boundary cleanup at a JSON or external-input boundary | `CHANGELOG.md`, and `docs/security-reference.md` if validation changed |
-| API surface change (exported signature, public schema) | `CHANGELOG.md`, any `docs/*-reference.md` naming the symbol; `bun run schemas:emit` if the zod surface moved |
+| New canonical helper that supersedes inline duplicates | `CHANGELOG.md`, and project rules or contributor docs if it is now the repo-wide pattern |
+| Type/boundary cleanup at a JSON or external-input boundary | `CHANGELOG.md`, and security/API docs if validation changed |
+| API surface change (exported signature, public schema) | `CHANGELOG.md`, reference docs naming the symbol, and any generated schema/client outputs |
 
-- **Follow the repo's CHANGELOG format** (this repo dates entries per version), one short paragraph per entry naming the files changed and why.
-- **Counts must match reality.** Update every reference when a skill, agent, or rule is added or removed.
-- **Regenerate derived docs.** After changing a zod schema in `src/schemas/`, run `bun run schemas:emit` and keep the `schemas/*.schema.json` diff with the source change.
-- **Update `docs/skills.md` and the routing prose in `MANUAL.md`** when a skill's invocation phrasing changes or a skill is added.
-
-Verify the doc pass:
-
-```bash
-bun run lint:skills            # frontmatter sanity
-bun run schemas:check          # derived schemas in sync with sources
-```
+- **Follow the repo's CHANGELOG format** (if present), summarizing what changed and why.
+- **Counts and inventories must match reality.** Update every index or reference when items are added or removed.
+- **Regenerate derived artifacts.** After changing a schema, OpenAPI spec, or codegen input, run the repo's generator command and keep the regenerated output with the source change.
+- **Verify the doc pass** with the repository's configured doc, link, or schema checks.
 
 ### Remedies and approval bar
 

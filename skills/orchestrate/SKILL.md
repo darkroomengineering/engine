@@ -71,8 +71,8 @@ or reporting success:
 6. **Five fix rounds per task, then stop.** A fix round is one fix dispatch
    plus a re-review of the new diff. Rounds 1-3 resume the same implementer
    (item 4) with the open findings verbatim. Rounds 4-5 spawn a fresh
-   implementer with `model: "fable"` (standalone Codex: the strongest model
-   the host offers), carrying the brief, the open findings, and what earlier
+   implementer on a stronger reasoning model (the strongest model tier the
+   host offers), carrying the brief, the open findings, and what earlier
    rounds tried; three failed resumes usually mean the implementer cannot see
    its own mistake. If findings are still open after round 5, stop that task
    and report it `blocked` with each round's attempt and the open findings;

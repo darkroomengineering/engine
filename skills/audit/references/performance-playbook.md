@@ -1,7 +1,7 @@
 # Performance playbook: mobile and slow-connection load
 
-The systematic version of what worked on shield.fi (August 2026, three PRs,
-804 KB to 443 KB cold, Slow 3G load 16.9 s to 8.4 s, Lighthouse mobile 80 to
+Measured fix ladder for mobile and slow-connection load (for example cutting
+an ~800 KB cold load nearly in half and lifting Lighthouse mobile from 80 to
 96). Use it inside `/audit performance` Phase 1 and 3, and when a page-speed
 score gap is bytes rather than execution. Every step names its
 number and its command; that is the whole method.
@@ -55,7 +55,7 @@ Each of these looked like a finding and was not:
 
 ## 3. Fix ladder, with the measured effect of each rung
 
-Ordered by KB per unit of risk on a Next.js 16 / Turbopack marketing site.
+Ordered by KB per unit of risk (example measurements from a Next.js / Turbopack site; adapt steps to your framework).
 Re-measure after every rung; stop when the remaining bytes are framework.
 
 1. **Images to AVIF, sized to the viewport that shows them.** Hero 131 KB
@@ -86,9 +86,9 @@ Re-measure after every rung; stop when the remaining bytes are framework.
    name="faq">` rendered on the server: ~10 KB gz off the route and the
    section left the client bundle. Animate with `::details-content` and
    `interpolate-size: allow-keywords`; degrade to instant open.
-7. **Gate WebGL on the renderer string, not only on WebGL2 support.** See
-   team-knowledge `webgl-software-renderer-hangs-lighthouse`. Without it,
-   GPU-less runners (PageSpeed Insights) report "the page stopped
+7. **Gate WebGL on the renderer string, not only on WebGL2 support.** Software
+   renderers (such as SwiftShader on GPU-less PageSpeed Insights runners) report
+   WebGL2 support and then hang until Lighthouse reports "the page stopped
    responding".
 8. **Scroll libraries on touch devices.** Lenis, hamo, tempus on a phone
    are ~12 KB plus a RAF loop feeding values the browser already has. Gate
@@ -103,7 +103,7 @@ is the floor and no config removes it.
 
 ## 4. Traps found on the way
 
-- `bun test` under CI that exports CMS credentials for another script: the
+- Tests under CI that export CMS credentials for another script: the
   data loaders stop short-circuiting and call `cacheLife()` outside the
   Next runtime. Strip `CMS_*` env in the test preload.
 - Generated CSS (`root.css` from a styles script) silently reverts hand

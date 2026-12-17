@@ -7,7 +7,7 @@ See the [Swift Profile](../../../profiles/swift.md) and [Android Profile](../../
 ## Setup
 
 ```bash
-bun add -g agent-device
+npm install -g agent-device   # or: bun add -g agent-device
 agent-device doctor
 ```
 

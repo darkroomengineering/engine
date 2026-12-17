@@ -64,7 +64,7 @@
 				"hooks": [
 					{
 						"type": "command",
-						"if": "Bash(bun add*) Bash(bun install*) Bash(npm install*)",
+						"if": "Bash(bun add*) Bash(bun install*) Bash(npm install*) Bash(pnpm add*) Bash(pnpm install*) Bash(yarn add*)",
 						"command": "bun --no-env-file --config=\"$HOME/.claude/src/bunfig.toml\" \"$HOME/.claude/src/scripts/check-docs-before-install.ts\""
 					}
 				]

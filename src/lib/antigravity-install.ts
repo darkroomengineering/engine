@@ -453,22 +453,27 @@ export async function uninstallAntigravity(backupId?: string): Promise<string | 
   return id;
 }
 
-export function dryRunAntigravity(): string[] {
+export function dryRunAntigravity(darkroom = true): string[] {
   const { root, sentinel, backups } = antigravityPaths();
+  const layerLabel = darkroom ? "Core + Darkroom" : "Core";
   const surfaces = antigravityCliAvailable()
     ? [
-        `agy plugin validate and install → ${join(root, PLUGIN_PATH)}`,
-        "Plugin includes skills, agents, rules, hooks and MCP servers.",
+        `agy plugin validate and install (${layerLabel}) → ${join(root, PLUGIN_PATH)}`,
+        `Plugin (${layerLabel}) includes skills, agents, rules, hooks and MCP servers.`,
       ]
     : [
-        "config/skills",
-        "config/agents",
-        "config/rules/darkroom-agents.md",
-        "config/rules/darkroom-antigravity.md",
-        "config/hooks.json",
-        "config/mcp_config.json",
-        RUNTIME_PATH,
-      ].map((path) => join(root, path));
+        `layer: ${layerLabel}`,
+        ...[
+          "config/skills",
+          "config/agents",
+          "config/rules/darkroom-agents.md",
+          "config/rules/darkroom-antigravity.md",
+          ...(darkroom ? ["config/rules/darkroom-org.md"] : []),
+          "config/hooks.json",
+          "config/mcp_config.json",
+          RUNTIME_PATH,
+        ].map((path) => join(root, path)),
+      ];
   return [...surfaces, join(root, "antigravity-cli/settings.json"), sentinel, backups];
 }
 
@@ -476,6 +481,7 @@ export async function installAntigravity(
   sourceDir: string,
   version: string,
   backupId = createInstallBackupId(),
+  darkroom = true,
 ): Promise<string> {
   await recoverPendingTransition();
   const current = await captureCurrent();
@@ -484,7 +490,13 @@ export async function installAntigravity(
   await mkdir(dirname(storage), { recursive: true, mode: 0o700 });
   await mkdir(storage, { mode: 0o700 });
   try {
-    const release = await prepareAntigravityRelease(sourceDir, version, backupId, storage);
+    const release = await prepareAntigravityRelease(
+      sourceDir,
+      version,
+      backupId,
+      storage,
+      darkroom,
+    );
     await backedTransition(backupId, current, { release }, false);
   } catch (cause) {
     if (!(cause instanceof AggregateError)) await rm(storage, { recursive: true, force: true });
@@ -498,6 +510,7 @@ async function prepareAntigravityRelease(
   version: string,
   backupId: string,
   storage: string,
+  darkroom = true,
 ): Promise<Release> {
   const usePlugin = antigravityCliAvailable();
   const packagePath = usePlugin ? PLUGIN_PATH : RUNTIME_PATH;
@@ -506,7 +519,7 @@ async function prepareAntigravityRelease(
   let hooks = {};
   let mcp = {};
   const installRoot = join(antigravityPaths().root, packagePath);
-  await buildAntigravityPackage(sourceDir, bundle, version, installRoot);
+  await buildAntigravityPackage(sourceDir, bundle, version, installRoot, undefined, darkroom);
   if (usePlugin) {
     await runAgy(["validate", bundle], true);
   } else {
@@ -539,6 +552,7 @@ async function prepareAntigravityRelease(
     id: backupId,
     version,
     repo_path: resolve(sourceDir),
+    darkroom,
     files: Object.fromEntries(
       await Promise.all(
         files.map(async (path) => [path, await unitDigest(join(storage, path))] as const),

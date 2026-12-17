@@ -13,6 +13,8 @@ export interface VersionSentinelData {
   installedAt: string | null;
   /** Install profile ("full" | "light"). Absent in sentinels written before v11.21.0. */
   profile?: "full" | "light";
+  /** Whether the Darkroom layer is enabled on this install. Absent on pre-split sentinels. */
+  darkroom?: boolean;
 }
 
 export interface GitDriftData {
@@ -55,6 +57,8 @@ export interface PermissionsData {
 export interface McpData {
   /** Names of MCP servers configured in ~/.claude.json. */
   servers: string[];
+  /** Names of MCP servers expected for the installed profile and layer. */
+  expected?: string[];
 }
 
 export interface CompactionStatus {
@@ -78,6 +82,8 @@ export interface StatusData {
   /** Packaged (source) version — the VERSION constant from setup.ts. */
   packagedVersion: string;
   sentinel: VersionSentinelData;
+  /** Resolved Darkroom layer state (false on Core or light; true on --darkroom or pre-split full). */
+  darkroom: boolean;
   /** Git drift info. Null when source dir is not a git checkout. */
   git: GitDriftData | null;
   skills: SkillsData;

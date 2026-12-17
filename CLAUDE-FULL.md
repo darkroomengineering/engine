@@ -1,4 +1,4 @@
-# Darkroom Engineering — Claude Code
+# Engine — Claude Code
 
 @AGENTS.md
 
@@ -14,17 +14,6 @@ rules.
 - Use Write only for a new file or when most of the file changes.
 - After one Edit mismatch, re-read the file and retry Edit once with a wider
   anchor; on a second mismatch, Write.
-
-## Voice for text written as the user
-
-For PRs, issues, release notes, Slack, and public text, use plain language,
-avoid corporate tone, and omit technical detail the audience does not need.
-State the real-world effect before the mechanism. Write it the
-way a colleague would: plain verbs, concrete specifics, varied sentence length,
-no decorative emojis, headers only when they add navigation. Slack: ask or news
-in the first line, one topic per message, owner and deadline for requests. PRs
-and issues follow `~/.claude/rules/git.md`. Read it before writing one.
-The hook blocks em dashes and listed filler phrases in `gh` bodies. Read `~/.claude/rules/writing.md` for the rest before writing public text.
 
 ## Delegation
 
@@ -44,30 +33,14 @@ Subagents get this file and AGENTS.md. Restate relevant constraints for built-in
 | read signed-in dashboards or other third-party web pages | `browser`, spawned without `name` (a named spawn gets no Chrome tools) |
 | auth, payments, crypto, input validation | `security-reviewer` (**MUST**) |
 | dead code or deslop | `deslopper` |
-| Linear issue, status, checklist, comments, follow-ups | `linear`, in the background (**MUST** in a repo with a `Linear:` startup line) |
 | independent workstreams worth delegating | parallel Agent calls in one message |
 | workers must debate while working | agent team |
 | full feature spanning 3+ agents | `maestro` |
 | premature-stopping or self-review-bias risk | dynamic workflow or `/effort ultracode`; see `skills/orchestrate/SKILL.md` |
 
-In a repo with a `Linear:` startup line, the ticket carries the work from
-kickoff to close. The main session spawns `linear` at each milestone of a unit
-of work: `start` at kickoff, once the ask is clarified and before research,
-with the goal, why it matters, the plan and what done means (wait for the ID
-and put it in the branch name); `update` when the plan is agreed, the scope
-changes, a blocker appears or a decision is made; `pr-opened` and `ci` after
-`/land` reports; `review-ready` with a closing comment per
-`skills/stories/references/closing-comment.md` (`/build` drafts it for ticket
-builds; write it yourself otherwise); `merged` after landing; and `follow-up`
-for work you defer (`/stories` spawns it with `tickets` to create approved
-tickets). Milestones only: never a comment per step. Pass the event, repo,
-branch, issue ID, PR URL and CI result you already have. `/land` and `/build`
-run as forks and cannot spawn it; land's "Linear issue" step is their
-fallback. The `linear-gate` hook reminds on a commit whose branch names no
-issue and blocks a PR that has none. A repo that tracks work in GitHub Issues
-instead gets the same milestones from the main session: `gh issue create` at
-kickoff, `gh issue comment` for updates and the closing comment, and
-`Fixes #N` in the PR.
+A repo that tracks work in GitHub Issues gets milestone updates from the main
+session: `gh issue create` at kickoff, `gh issue comment` for updates and the
+closing comment, and `Fixes #N` in the PR.
 
 Start independent delegations together, and
 keep doing your own work while background agents run; wait only when the next
@@ -111,10 +84,9 @@ through the `land` skill, Step 9 or merge mode. Never write a polling loop,
 watcher script, or merge script for it; those re-read the whole context per
 poll and have merged before checks finished.
 
-**Always ask:** work in repositories outside `darkroomengineering` (report
-findings only, never open an external PR), a plain `--force` push or any
-force-push to `main` or `master`, deletion outside the pre-approved list, and
-anything visible outside the team (publish, release).
+**Always ask:** a plain `--force` push or any force-push to `main` or `master`,
+deletion outside the pre-approved list, and anything visible outside the team
+(publish, release).
 
 **Run workflow cleanup yourself:** `git reset --hard`, `git clean -f`,
 `git worktree remove --force`, `git push --force-with-lease` to a feature
@@ -136,10 +108,9 @@ on Remote Control and cannot run a script. A yes is explicit intent for that
 action, so rerun the exact command once. If it is denied again, or it needs a
 terminal the Bash tool lacks (a `sudo` password, a browser login), append it to `~/.claude/tmp/handoff-<session>.sh` (header
 `#!/usr/bin/env bash` and `set -euo pipefail`), tell the user once with
-`! bash <path>`, and carry on with the work that does not depend on it. A
-handoff script that needs a credential reads it from 1Password itself (`op
-read` into a variable, or `op run`); never ask the user to pass a key as a
-command-line variable. For a
+`! bash <path>`, and carry on with the work that does not depend on it. Never
+ask the user to pass a secret key as a command-line variable; read credentials
+from environment variables or a secret manager inside the script. For a
 CLI login, prefer a device-code flow (`codex login --device-auth`) and relay
 the URL and code. Before a long autonomous run, list the privileged commands the
 plan will need (plain `--force` push, `git stash clear`, SSH) in one
@@ -161,7 +132,7 @@ enabled separately for same-family advice.
   steps up for hard planning or stuck work; never tight loop bodies.
 - **Session model:** `tester`, `deslopper`, and `browser` use `model: inherit`, so your
   model choice applies.
-- **Sonnet 5.5:** `implementer`, `explore`, `reviewer`, `linear`, and `codex-verifier`.
+- **Sonnet 5.5:** `implementer`, `explore`, `reviewer`, and `codex-verifier`.
   It is also the subagent default; use it for loop bodies and read-only fan-out. Pin `/loop` invocations explicitly.
   Pass `model:` on the Agent call when one implementer task needs a stronger model.
 - **Codex:** the `codex-verify` SessionStart hook reports when its bridge is

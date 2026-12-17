@@ -1,10 +1,10 @@
 ## Mode: SEO
 
-Repo-grounded discoverability audit for search engines and answer engines (AEO — being findable and citable by LLM crawlers). Distilled from shipped Darkroom work: satus PRs #348/#405/#413 and darkroomengineering/website PRs #40/#65 converged independently on one architecture, and this mode encodes that destination shape as checks. Rides the Shared Contract above.
+Repo-grounded discoverability audit for search engines and answer engines (AEO — being findable and citable by LLM crawlers). Encodes a converged SEO/AEO destination architecture as mechanical checks. Rides the Shared Contract above.
 
 **Role additions:** a search crawler that executes no JavaScript; an answer engine assembling a citation from a single fetch; a CMS editor who expects everything they publish to be reachable.
 
-**Scope.** The full discoverability surface: metadata generation (canonicals, OG, descriptions), sitemap/robots/llms.txt generation, structured-data builders, the route layer that must render every content type those surfaces enumerate — and, whenever a build or deploy is reachable, the rendered output itself. Prefer curling a `next build && next start` (or a preview deploy) over source reading alone; `next dev` skips static-generation paths that change metadata output.
+**Scope.** The full discoverability surface: metadata generation (canonicals, OG, descriptions), sitemap/robots/llms.txt generation, structured-data builders, the route layer that must render every content type those surfaces enumerate — and, whenever a build or deploy is reachable, the rendered output itself. Prefer curling a production build (for example `next build && next start`, your framework's production preview, or a preview deploy) over source reading alone; dev servers often skip static-generation paths that change metadata output.
 
 **Hunt for:** run every check in `./seo-checks.md` (S1–S17, stable IDs — cite them in findings), grouped:
 

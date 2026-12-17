@@ -9,7 +9,7 @@ paths:
 
 > Adapted from emilkowalski/skills (MIT) — `apple-design`, `animation-vocabulary`, `emil-design-eng`.
 >
-> Clip-path recipes, the debugging-feel workflow, and the naming table live in `~/.claude/docs/motion-reference.md` — read that when doing motion work. Per-diff enforcement of these values is `/dr-review`.
+> Clip-path recipes, the debugging-feel workflow, and the naming table live in `~/.claude/docs/motion-reference.md` — read that when doing motion work. Per-diff enforcement of these values runs during code review (`/dr-review`).
 
 ## Should this animate?
 
@@ -63,7 +63,7 @@ up to 500ms.
   transitions instead, so retriggering retargets from the current value instead of
   restarting from zero.
 - Ungated `:hover` motion — gate behind `@media (hover: hover) and (pointer: fine)`
-  (touch fires false hovers on tap). Tailwind v4's `hover:` variant already wraps in `(hover: hover)`; hand-written CSS Module hover motion uses the media query.
+  (touch fires false hovers on tap). Some utilities (such as Tailwind v4's `hover:` variant) already wrap in `(hover: hover)`; hand-written CSS hover motion needs the media query explicitly.
 
 ## Press feedback
 

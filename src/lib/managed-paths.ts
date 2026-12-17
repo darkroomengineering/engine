@@ -79,10 +79,16 @@ function ownedFilesWipe(files: readonly string[]): WipeMode {
 // styles at this exact path, and a broad glob here would delete a personal
 // output style on every install — data loss, not a stale-file prune.
 const OUTPUT_STYLES_OWNED_FILES = ["darkroom.md"] as const;
+const DARKROOM_OWNED_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
 
 export const MANAGED_TOP_LEVEL_PATHS: ManagedTopLevelEntry[] = [
   { rel: "CLAUDE.md", wipe: "recursive" },
   { rel: "AGENTS.md", wipe: "recursive" },
+  {
+    rel: "darkroom",
+    ownedFiles: DARKROOM_OWNED_FILES,
+    wipe: ownedFilesWipe(DARKROOM_OWNED_FILES),
+  },
   { rel: "agents", wipe: { glob: /\.md$/ } },
   { rel: "skills", wipe: { glob: /\.(json|md)$/ } },
   { rel: "rules", wipe: { glob: /\.md$/ } },

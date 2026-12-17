@@ -12,13 +12,13 @@ paths:
 
 # Design
 
-> Interfaces that look like this product, not like the page every generator produces. Copy rules are in `rules/writing.md`; motion values in `rules/motion-physics.md`. Ideas adapted from [deslop-skills](https://github.com/kmaida/deslop-skills).
+> Interfaces that look like this product, not like the page every generator produces. Motion values live in `rules/motion-physics.md` (and house copy rules, when installed, in `rules/writing.md`). Ideas adapted from [deslop-skills](https://github.com/kmaida/deslop-skills).
 
 The test for every element on screen: does it carry information or serve this context? A chevron that opens something, a status pill that maps to a real state, a dark theme for a product used at night: keep them. The same elements added because they "look like a SaaS page" are the problem. Do not strip real affordances to avoid looking generated; a flat ban list applied blindly is its own failure.
 
 ## Building from a design
 
-When the page comes from Figma or Paper frames, build the latest version exactly: its copy, its elements, its order. List the frame's text and elements before you start. Never invent copy, never re-add something the designer removed, and never add a section the frames lack; anything beyond the frames needs the user's OK. The brief and the tells below are for pages with no design. On a designed page, mention a tell to the user once instead of changing the design.
+When the page comes from design files or frames (for example Figma, Paper, or Sketch), build the latest version exactly: its copy, its elements, its order. List the frame's text and elements before you start. Never invent copy, never re-add something the designer removed, and never add a section the frames lack; anything beyond the frames needs the user's OK. The brief and the tells below are for pages with no design. On a designed page, mention a tell to the user once instead of changing the design.
 
 ## Write the brief before the first section
 

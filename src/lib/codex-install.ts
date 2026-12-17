@@ -40,6 +40,7 @@ import {
   captureCodexExplicitStateDrift,
   codexCliAvailable,
   codexInstallPaths,
+  codexSentinelDarkroom,
   commitConfigText,
   contentHash,
   copyIfPresent,
@@ -87,7 +88,7 @@ import {
   prepareManagedSource,
   runtimeManifestHashes,
 } from "./codex-runtime.ts";
-import { CURRENT_RUNTIME_MANIFEST_VERSION } from "./codex-runtime-manifests.ts";
+import { CURRENT_RUNTIME_MANIFEST_VERSION, runtimeSourceFiles } from "./codex-runtime-manifests.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { formatLegacyCodexSkillOverlap, scanLegacyCodexSkills } from "./managed-skills.ts";
 import { isPlainObject } from "./merge-keyed.ts";
@@ -101,6 +102,7 @@ export type {
   CodexProfile,
   CodexRollbackOptions,
   CodexRollbackResult,
+  CodexSentinel,
   CodexStatus,
   CodexStatusOptions,
   CodexUninstallOptions,
@@ -108,9 +110,11 @@ export type {
 export {
   codexCliAvailable,
   codexInstallPaths,
+  codexSentinelDarkroom,
   isCodexCliSkippedForTests,
   looksLikeCodexVersion,
   readCodexInstalledVersion,
+  readCodexSentinel,
   resetCodexCliAvailabilityMemoForTests,
   validateCodexInstallBoundaries,
   validateProductRootDisjointness,
@@ -213,7 +217,8 @@ function withoutAddedBrowsee(
 export async function installCodex(options: CodexInstallOptions): Promise<string> {
   const paths = codexInstallPaths(options.homeDir);
   const sourceDir = resolve(options.sourceDir);
-  const agents = await preflightCodexSource(sourceDir);
+  const effectiveDarkroom = options.profile === "light" ? false : (options.darkroom ?? true);
+  const agents = await preflightCodexSource(sourceDir, effectiveDarkroom);
   if (options.profile === "full" && !isCodexCliSkippedForTests() && !codexCliAvailable()) {
     throw new Error("Codex CLI is required for a full Codex install");
   }
@@ -263,7 +268,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
     options.backupId,
     options.profile === "full" || previous?.profile === "full",
   );
-  const preparedSource = await prepareManagedSource(sourceDir, paths);
+  const runtimeArtifacts = runtimeSourceFiles(effectiveDarkroom);
+  const preparedSource = await prepareManagedSource(sourceDir, paths, runtimeArtifacts);
   await assertCodexSentinelUnchanged(paths, previous);
   if (previous) {
     await assertPreviousManagedContentUnmodified(paths, previous, true);
@@ -290,7 +296,11 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
   try {
     await mkdir(paths.codexHome, { recursive: true });
     await installPreparedManagedSource(paths, preparedSource);
-    const managedInstructionsHash = await writeManagedInstructions(sourceDir, paths);
+    const managedInstructionsHash = await writeManagedInstructions(
+      sourceDir,
+      paths,
+      effectiveDarkroom,
+    );
     operationExplicitState = await refreshOperationOwnedState(
       paths,
       operationExplicitState,
@@ -349,9 +359,10 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
       repo_path: sourceDir,
       managed_agents: nextManagedAgents,
       managed_agent_hashes: managedAgentHashes,
-      managed_source_hashes: await runtimeManifestHashes(paths.managedSource),
+      managed_source_hashes: await runtimeManifestHashes(paths.managedSource, runtimeArtifacts),
       managed_instructions_hash: managedInstructionsHash,
       runtime_manifest_version: CURRENT_RUNTIME_MANIFEST_VERSION,
+      darkroom: effectiveDarkroom,
       ...(managedRuleHash ? { managed_rule_hash: managedRuleHash } : {}),
     };
     await writeCodexSentinel(
@@ -499,6 +510,7 @@ export async function rollbackCodex(options: CodexRollbackOptions): Promise<Code
     backup,
     present,
     manifest.runtimeManifestVersion,
+    manifest.restoredDarkroom ?? true,
   );
   const refreshedManifest = await readBackupManifest(backup, paths);
   if (JSON.stringify(refreshedManifest) !== JSON.stringify(manifest)) {
@@ -696,6 +708,7 @@ export async function gatherCodexStatus(options: CodexStatusOptions = {}): Promi
     packagedVersion,
     versionWarning,
     installedProfile: sentinel?.profile ?? null,
+    darkroom: sentinel ? codexSentinelDarkroom(sentinel) : null,
     instructionBlockPresent:
       instructions.includes(INSTRUCTIONS_START) && instructions.includes(INSTRUCTIONS_END),
     pluginInstalled: await discoverPlugin(paths),
@@ -707,7 +720,8 @@ export async function gatherCodexStatus(options: CodexStatusOptions = {}): Promi
 
 export async function dryRunCodex(options: CodexDryRunOptions): Promise<string[]> {
   const paths = codexInstallPaths(options.homeDir);
-  const agents = await preflightCodexSource(resolve(options.sourceDir));
+  const effectiveDarkroom = options.profile === "light" ? false : (options.darkroom ?? true);
+  const agents = await preflightCodexSource(resolve(options.sourceDir), effectiveDarkroom);
   await assertCodexBoundaries(paths);
   await assertInstructionsMergeable(paths);
   if (options.profile === "full") {
@@ -727,11 +741,13 @@ export async function dryRunCodex(options: CodexDryRunOptions): Promise<string[]
     options.profile === "full"
       ? formatLegacyCodexSkillOverlap(await scanLegacyCodexSkills(paths.homeDir))
       : null;
+  const layerLabel = effectiveDarkroom ? "Core + Darkroom" : "Core";
   return [
     ...(legacySkillWarning ? [legacySkillWarning] : []),
+    `layer: ${layerLabel}`,
     `backup existing Codex-managed files to ${paths.backupsDir}`,
-    `copy managed source to ${paths.managedSource}`,
-    `merge the managed instruction block into ${paths.globalInstructionsPath}`,
+    `copy managed source (${layerLabel}) to ${paths.managedSource}`,
+    `merge the managed instruction block (${layerLabel}) into ${paths.globalInstructionsPath}`,
     ...(options.profile === "full"
       ? [
           `install native role agents in ${paths.agentsDir}`,

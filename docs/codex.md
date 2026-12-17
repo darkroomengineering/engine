@@ -68,11 +68,11 @@ plugin provides:
 
 The plugin loads from the root `plugin.json` and `mcp.json`. Codex 0.175.0 adds native hook
 declarations through `extensions.com.openai.hooks`. The installer loads `codex/hooks.json`
-into `$CODEX_HOME/hooks.json` with absolute paths into `darkroom/source`. User-level hooks
+into `$CODEX_HOME/hooks.json` with absolute paths into `$CODEX_HOME/darkroom/source`. User-level hooks
 support Codex 0.174.0 and earlier and use the installer's absolute Bun path on macOS and
 Linux, including when the app opens from the Dock. `commandWindows` uses bare `bun` in
 PowerShell. The installer tracks ownership by hook group. A group belongs to Engine when every
-handler runs `darkroom/source/src/scripts/codex-hook.ts` from any absolute path, so groups written
+handler runs `$CODEX_HOME/darkroom/source/src/scripts/codex-hook.ts` from any absolute path, so groups written
 under another `CODEX_HOME` still count as its own. Install and reinstall keep every other
 group and top-level key as they are and append its groups after the existing ones in each event, so
 another tool's hooks (Programa, for example) keep their positions. Engine rewrites hooks.json as 2-space JSON, keeping key and group order, so custom whitespace
@@ -113,7 +113,7 @@ The Codex desktop app and IDE extension have their own release notes on
 to compare. The scan reads that page's RSS feed and reports every entry after the manifest's
 `appChangelogLastScan` date, skipping ChatGPT iOS releases; `/cc sync` triages them with the CLI notes.
 
-`darkroom/source` is a runtime allowlist, not a copy of the checkout. It contains only the shared
+`$CODEX_HOME/darkroom/source` is a runtime allowlist, not a copy of the checkout. It contains only the shared
 skills, hooks, runtime `src/` files, and package metadata needed after installation. Native role
 instructions are generated separately in `agents/*.toml`. User-created files, ignored files, and
 unrelated repository content are not copied into the managed runtime.
@@ -280,7 +280,7 @@ Codex light is intentionally different from Claude light.
 | Surface | Codex light | Codex full |
 |---|---|---|
 | Managed Darkroom block in `AGENTS.md` | Yes | Yes |
-| Runtime source in `darkroom/source` | Yes | Yes |
+| Runtime source in `$CODEX_HOME/darkroom/source` | Yes | Yes |
 | Version sentinel and backups | Yes | Yes |
 | `darkroom@cc-settings` plugin | No | Yes |
 | Native role agents | No | Yes |

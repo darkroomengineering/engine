@@ -5,6 +5,7 @@ import {
   assertRuntimeSourceFile,
   type CodexInstallPaths,
   type CodexSentinel,
+  codexSentinelDarkroom,
   contentHash,
   lstatOrNull,
   MANAGED_RULE_NAME,
@@ -17,7 +18,9 @@ import {
   REQUIRED_SOURCE_ARTIFACTS,
   RUNTIME_SOURCE_FILES,
   runtimePathsForVersion,
+  runtimeSourceFiles,
 } from "./codex-runtime-manifests.ts";
+import { isDarkroomCodexPath } from "./darkroom-layer.ts";
 
 async function runtimeSourceFileExists(sourceDir: string, label: string): Promise<boolean> {
   let current = sourceDir;
@@ -131,6 +134,7 @@ export async function assertPreviousManagedContentUnmodified(
     const runtimePaths = runtimePathsForVersion(
       previous.runtime_manifest_version,
       paths.sentinelPath,
+      codexSentinelDarkroom(previous),
     );
     await assertManagedSourceContainsOnlyRuntime(paths.managedSource, runtimePaths);
     const live = await runtimeManifestHashes(paths.managedSource, runtimePaths);
@@ -162,31 +166,38 @@ export async function assertPreviousManagedContentUnmodified(
   }
 }
 
-export async function preflightCodexSource(sourceDir: string): Promise<NativeAgent[]> {
+export async function preflightCodexSource(
+  sourceDir: string,
+  darkroom = true,
+): Promise<NativeAgent[]> {
   const sourceMetadata = await lstat(sourceDir);
   if (sourceMetadata.isSymbolicLink() || !sourceMetadata.isDirectory()) {
     throw new Error(`Codex install source is not a safe directory: ${sourceDir}`);
   }
-  const missing = REQUIRED_SOURCE_ARTIFACTS.filter(
-    (artifact) => !existsSync(join(sourceDir, artifact)),
-  );
+  const required = darkroom
+    ? REQUIRED_SOURCE_ARTIFACTS
+    : REQUIRED_SOURCE_ARTIFACTS.filter((artifact) => !isDarkroomCodexPath(artifact));
+  const missing = required.filter((artifact) => !existsSync(join(sourceDir, artifact)));
   if (missing.length > 0) {
     throw new Error(`Codex install source is incomplete: ${missing.join(", ")}`);
   }
+  const runtimeArtifacts = runtimeSourceFiles(darkroom);
+  const hasDarkroomInstructions =
+    darkroom && (await lstatOrNull(join(sourceDir, "darkroom", "AGENTS.md"))) !== null;
   await Promise.all([
     ...[
       "AGENTS.md",
       "codex/AGENTS.append.md",
+      ...(hasDarkroomInstructions ? ["darkroom/AGENTS.md"] : []),
       `codex/rules/${MANAGED_RULE_NAME}`,
       ".claude-plugin/marketplace.json",
       "plugin.json",
-      ".mcp.json",
-      "mcp.json",
+      ...(darkroom ? [".mcp.json", "mcp.json"] : []),
       "codex/hooks.json",
     ].map((artifact) => assertRuntimeSourceFile(sourceDir, artifact)),
-    ...RUNTIME_SOURCE_FILES.map((artifact) => assertRuntimeSourceFile(sourceDir, artifact)),
+    ...runtimeArtifacts.map((artifact) => assertRuntimeSourceFile(sourceDir, artifact)),
   ]);
-  await assertRuntimeImportClosure(sourceDir);
+  await assertRuntimeImportClosure(sourceDir, runtimeArtifacts);
   return await loadNativeAgents(sourceDir);
 }
 
@@ -212,8 +223,11 @@ export async function missingLocalImports(
   return [...missing].sort();
 }
 
-async function assertRuntimeImportClosure(sourceDir: string): Promise<void> {
-  const missing = await missingLocalImports(sourceDir, RUNTIME_SOURCE_FILES);
+async function assertRuntimeImportClosure(
+  sourceDir: string,
+  artifacts: readonly string[] = RUNTIME_SOURCE_FILES,
+): Promise<void> {
+  const missing = await missingLocalImports(sourceDir, artifacts);
   if (missing.length > 0) {
     throw new Error(`Codex runtime manifest omits transitive local imports: ${missing.join(", ")}`);
   }

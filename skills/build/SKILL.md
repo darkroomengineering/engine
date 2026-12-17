@@ -1,6 +1,6 @@
 ---
 name: build
-description: Build a feature, page, or integration end-to-end. Triggers "build a feature", "implement feature", "add feature", "build integration". Components go to /component.
+description: Build a feature, page, or integration end-to-end. Triggers "build a feature", "implement feature", "add feature", "build integration".
 context: fork
 ---
 
@@ -15,7 +15,7 @@ For native UI, find `profiles/native-apps.md` under `$CODEX_HOME/darkroom/source
 
 Identify the acceptance criteria, project conventions, and verification commands before editing. For a ticket, read its acceptance criteria, scope, open questions, and linked kickoff. Resolve questions from the repo where possible. Ask the user when an answer would change the feature, its data contract, or another material outcome. Report concrete blockers with the evidence.
 
-Check root `AGENTS.md` and the repository's own commands. In Nulla projects, follow Nulla's `README.md`. For web starters, check `package.json` for `next` or `react-router` and for the satus or novus marker. Reuse existing patterns and consult the pinned library documentation where needed. Read relevant team knowledge when it is available. For a product agent or autonomous job in Claude Code, read `~/.claude/profiles/durable-agents.md`. For native UI, read the native-app profile and the app's character sheet.
+Check root `AGENTS.md` and the repository's own commands and manifest. Follow any project-specific rules or stack profiles (including starter or zero-framework conventions when present). Reuse existing patterns and consult the pinned library documentation where needed. Read relevant team knowledge when configured. For a product agent or autonomous job in Claude Code, read `~/.claude/profiles/durable-agents.md`. For native UI, read the native-app profile and the app's character sheet.
 
 A cold reader can reveal gaps when a guess would be expensive to unwind. Give a fresh read-only agent only the short spec (behavior, scope, decisions) and ask which guesses would materially change what gets built. Resolve those questions before the affected work proceeds.
 
@@ -40,7 +40,7 @@ Screen the approach against this table before listing files. The next contributo
 
 ## Implement and verify
 
-**Linear.** Resolve the current team and project using the `land` skill's "Linear issue" step 2. When the repo has a project, use the issue the user named or create one there before the first commit. Start the branch from it (`feat/DR-123-newsletter-form`) so Linear links the PR; `/land` then adds the ID to the PR title and `Fixes DR-123` to the body. No Linear project for the repo: skip this.
+**Issue tracking (optional).** If the Darkroom layer and a Linear project mapping are configured for the repo, resolve the current team and project using the `land` skill's optional Linear issue step and use or create the issue before the first commit (`feat/DR-123-newsletter-form`). Otherwise use the repo's issue tracker (such as GitHub issues) or skip when untracked.
 
 Keep cohesive work in one context. Delegate bounded work when it can proceed independently, needs substantial separate context, or benefits from a fresh perspective. Use focused checks during development. Run the repository's applicable checks on the finished change and apply the shared review policy when independent review is warranted.
 
@@ -48,23 +48,23 @@ If `.claude/sync-targets.json` exists at the repo root, check the implementation
 
 **Workflow blueprints.** If the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill build` before editing. An invalid blueprint blocks the run. Track outer stage transitions through `bun run blueprints init|start|run-checks|complete|fail|status`, honor declared retry caps, and stop whenever `status` exits `2` (`awaiting_approval`) — human approval gates cannot be skipped or auto-approved. See [workflow blueprints](../../docs/blueprints.md).
 
-For satus and novus, use the right primitives for the stack (Nulla repos follow Nulla's `README.md` and native platform primitives):
+When building on Next.js or React Router, match the framework's primitives (and any starter conventions such as `satus` or `novus`, or the project's own conventions for other stacks):
 
-| Concern | satus (Next.js) | novus (React Router) |
+| Concern | Next.js (App Router) | React Router (v7+) |
 |---|---|---|
 | Page | `app/<path>/page.tsx` | `app/routes/<path>.tsx` |
 | Layout | `app/<path>/layout.tsx` | `app/root.tsx` or nested route |
 | Data fetching | Server Component `async function` | `loader()` route export |
 | Mutations | Server Actions (`'use server'`) | `action()` route export |
-| Image | `next/image` | `<img>` (or Vite plugin) |
-| Link | `@/components/link` (project wrapper) | `react-router` `Link` |
+| Image | `next/image` (or project wrapper) | `<img>` (or Vite plugin) |
+| Link | `next/link` (or project wrapper) | `react-router` `Link` |
 
-Use the starter's conventions: CSS modules as `s`, path alias `@/` (satus) or `~/` (novus).
+Follow the repository's existing styling, CSS Modules, and path-alias conventions.
 
 ## Output
 
 Return a concise summary:
-- **Stack detected**: Nulla / satus / novus / other (with evidence — e.g. `AGENTS.md` Nulla declaration or `next ^16.0.0`)
+- **Stack detected**: framework/runtime (with evidence from the manifest or repo docs)
 - **What was built**: feature description
 - **Files created**: list of new files
 - **Files modified**: list of changed files
@@ -73,7 +73,7 @@ Return a concise summary:
 
 ### Ticket builds end with the closing comment
 
-When the work is a ticket (a Linear or GitHub issue), the last block of your final message is this closing comment draft. Write it however small the ticket, when a gate step was shortened, when the build is partial, and when nothing could be run or rendered. A final message without it leaves the build unfinished. Keep these labels and their order; the rules are in `~/.claude/skills/stories/references/closing-comment.md`.
+When the work is a tracked ticket (a GitHub or Linear issue), the last block of your final message is this closing comment draft. Write it however small the ticket, when a gate step was shortened, when the build is partial, and when nothing could be run or rendered. Keep these labels and their order (if the Darkroom layer is installed, full template rules live in `~/.claude/skills/stories/references/closing-comment.md`).
 
 ```markdown
 **US-<n>: preview ready for review**
@@ -96,4 +96,4 @@ When the work is a ticket (a Linear or GitHub issue), the last block of your fin
 - Without a `US-<n>`, the title line uses the issue title.
 - Every acceptance criterion appears exactly once: under What's implemented, in the Verified by logic, not live bullet (implemented and checked by reading code), or in the Not done bullet (not implemented, or not checked at all). What's implemented lists only criteria you saw working; code that is written but was never run, rendered or tested goes in the Verified by logic, not live bullet. That bullet sits under Notes, never as its own heading, and is required whenever any criterion was not seen working. When nothing was seen working, What's implemented says so.
 - Leave out a Notes bullet that does not apply, never one of the bold labels.
-- The main session posts it: Linear through the `linear` agent's `review-ready` event, GitHub with `gh issue comment`. Do not post it or mark the ticket done.
+- The main session posts it: GitHub with `gh issue comment`, or Linear through the `linear` agent's `review-ready` event when the Darkroom layer is enabled. Do not post it or mark the ticket done here.
