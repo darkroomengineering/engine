@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { chmod } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { McpStdioServer } from "../schemas/mcp.ts";
 import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
@@ -584,6 +584,12 @@ export interface ParsedPluginEntry {
   enabled?: boolean;
 }
 
+export interface PluginInventoryEntry extends ParsedPluginEntry {
+  // Only an omitted scope gets the installer's legacy user-wide treatment.
+  scope: string | null | undefined;
+  projectPath?: string;
+}
+
 export interface ParsedMarketplaceEntry {
   name: string;
   repo?: string;
@@ -688,27 +694,45 @@ export function decidePluginCommands(
   return { toRun, skipped };
 }
 
-function parsePluginListJson(result: ClaudeCommandResult): ParsedPluginEntry[] | null {
+/** Installed entries, never proof of which modules a running host has loaded.
+ * A failed probe is null. Keep malformed rows as null and duplicates in order
+ * so neither can be mistaken for an empty inventory. */
+export function parsePluginInventory(
+  result: ClaudeCommandResult,
+): readonly (PluginInventoryEntry | null)[] | null {
   if (result.kind === "timed-out" || result.exitCode !== 0) return null;
   try {
-    const data = JSON.parse(result.stdout);
+    const data: unknown = JSON.parse(result.stdout);
     if (!Array.isArray(data)) return null;
-    return (
-      data
-        .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
-        // The installer installs user-wide. A project or local install of the same
-        // plugin must not make it skip the user install other projects rely on.
-        .filter((e) => e.scope === undefined || e.scope === "user")
-        .map((e) => ({
-          id: typeof e.id === "string" ? e.id : "",
-          version: typeof e.version === "string" ? e.version : undefined,
-          enabled: typeof e.enabled === "boolean" ? e.enabled : undefined,
-        }))
-        .filter((e) => e.id.length > 0)
-    );
+    return data.map((row: unknown) => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const entry = row as Record<string, unknown>;
+      const { id, version, enabled, scope, projectPath } = entry;
+      if (typeof id !== "string" || !id.trim()) return null;
+      return {
+        id,
+        version: typeof version === "string" ? version : undefined,
+        enabled: typeof enabled === "boolean" ? enabled : undefined,
+        scope: typeof scope === "string" || scope === undefined ? scope : null,
+        projectPath:
+          typeof projectPath === "string" && isAbsolute(projectPath) && !projectPath.includes("\0")
+            ? projectPath
+            : undefined,
+      };
+    });
   } catch {
     return null;
   }
+}
+
+function parsePluginListJson(result: ClaudeCommandResult): ParsedPluginEntry[] | null {
+  const inventory = parsePluginInventory(result);
+  if (!inventory) return null;
+  // A project or local install cannot satisfy a user-wide install.
+  return inventory.filter(
+    (entry): entry is PluginInventoryEntry =>
+      entry !== null && (entry.scope === undefined || entry.scope === "user"),
+  );
 }
 
 function parseMarketplaceListJson(result: ClaudeCommandResult): ParsedMarketplaceEntry[] | null {
