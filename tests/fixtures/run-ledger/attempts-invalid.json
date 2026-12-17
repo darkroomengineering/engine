@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-17T12:00:00.000Z",
+  "attempts": [
+    {
+      "order": 1,
+      "retry": 0,
+      "harness": "claude",
+      "model": "claude-opus-5-5",
+      "durationMs": 2100,
+      "outcome": "failed",
+      "evidence": "missing",
+      "stopReason": "timeout",
+      "usage": {
+        "inputTokens": 10002,
+        "outputTokens": 100,
+        "cacheReadTokens": 9000,
+        "cacheWriteTokens": 1000,
+        "reasoningTokens": null,
+        "totalTokens": 10102
+      },
+      "explanation": "Synthetic private command text"
+    },
+    {
+      "order": 2,
+      "retry": 1,
+      "harness": "codex",
+      "model": "gpt-6.3-astra",
+      "durationMs": 412,
+      "outcome": "succeeded",
+      "evidence": "pass",
+      "stopReason": "completed",
+      "usage": {
+        "inputTokens": 80,
+        "outputTokens": 5,
+        "cacheReadTokens": 20,
+        "cacheWriteTokens": null,
+        "reasoningTokens": 2,
+        "totalTokens": 85
+      }
+    }
+  ],
+  "truncated": 0,
+  "totals": {
+    "inputTokens": 10082,
+    "outputTokens": 105,
+    "cacheReadTokens": 9020,
+    "cacheWriteTokens": 1000,
+    "reasoningTokens": 2,
+    "totalTokens": 10187
+  }
+}
