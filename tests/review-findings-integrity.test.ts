@@ -239,7 +239,7 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
         "--author",
         "claude",
         ...extra,
-        "--staged",
+        ...(extra.includes("--commit") ? [] : ["--staged"]),
       ],
       { cwd, env, encoding: "utf8", input: input ? JSON.stringify(input) : "" },
     );
@@ -280,7 +280,7 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
     };
     expect(cli(repo, observation).error).toContain("opt-in");
     git(repo, "config", "--local", "darkroom.reviewReuse", "public");
-    const saved = cli(repo, observation);
+    const saved = cli(repo, { ...observation, sourceRevision: "a".repeat(40) });
     expect(saved.code, saved.error).toBe(0);
     const findingId = JSON.parse(saved.output).findingId;
     const open = cli(other);
@@ -292,6 +292,7 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
     const record = JSON.parse(detail.output);
     expect(record.project).toBe(JSON.parse(open.output).project);
     expect(record.history[0]).toMatchObject({ path: "example.ts", line: 1, refs: ["fixture"] });
+    expect(record.history[0]).not.toHaveProperty("sourceRevision");
     expect(detail.output).not.toMatch(/Local detail|verified by replay/);
     expect(cli(repo, undefined, "--detail", "bad").output).toBe("");
     expect(cli(repo, undefined, "--detail", "0".repeat(64)).output).toBe("");
@@ -314,6 +315,20 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
     expect(unsafe.code).toBe(0);
     expect(cli(repo, undefined, "--detail", JSON.parse(unsafe.output).findingId).output).toBe("");
     expect(cli(repo, undefined, "--detail", findingId, "--detail", findingId).code).toBe(2);
+    git(
+      repo,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "-qm",
+      "sample change",
+    );
+    const sha = git(repo, "rev-parse", "HEAD").toString().trim();
+    expect(cli(repo, observation, "--commit", sha).code).toBe(0);
+    const committed = cli(repo, undefined, "--commit", sha, "--detail", findingId);
+    expect(JSON.parse(committed.output).history.at(-1).sourceRevision).toBe(sha);
     git(repo, "config", "--unset", "darkroom.reviewReuse");
     expect(cli(repo).output).toBe("");
     expect(cli(repo, undefined, "--detail", findingId).output).toBe("");

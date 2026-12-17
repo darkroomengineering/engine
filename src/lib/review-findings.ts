@@ -60,6 +60,10 @@ const EventSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...Base,
     kind: z.literal("observed"),
+    sourceRevision: z
+      .string()
+      .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+      .optional(),
     severity: z.enum(["critical", "warning", "suggestion"]),
     rule: Text,
     path: Text,
@@ -314,6 +318,8 @@ function validationIndex() {
   function accept(event: LedgerEvent): void {
     const observed = observations.get(event.findingId);
     if (event.kind === "observed") {
+      if (event.sourceRevision && event.sourceRevision !== event.revision)
+        throw new LedgerError("Source revision differs from the reviewed commit.");
       if (observed && ruleKey(observed.rule) !== ruleKey(event.rule))
         throw new LedgerError("Finding identity mismatch.");
       const barred = observed?.barred ?? new Set<Family>();

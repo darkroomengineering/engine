@@ -518,7 +518,12 @@ async function localFindings(
       )
         throw new Error("Observations require an anchor, rule and path.");
       const id = findingId({ project, rule, path, anchor });
-      await appendEvent({ ...event, author, excluded, findingId: id });
+      // HEAD names the parent of staged edits, not their contents.
+      const sourceRevision =
+        scope.kind === "commit" || scope.kind === "base" ? revision : undefined;
+      if (scope.kind === "base" && (await repositoryState(scope)).head !== revision)
+        throw new Error("The reviewed commit changed during capture.");
+      await appendEvent({ ...event, author, excluded, findingId: id, sourceRevision });
       console.log(JSON.stringify({ findingId: id }));
     } else {
       const clearing =
@@ -566,7 +571,7 @@ async function localFindings(
           .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
       )
         throw new Error("Review location unavailable.");
-      return { ...common, path: e.path, line: e.line };
+      return { ...common, path: e.path, line: e.line, sourceRevision: e.sourceRevision };
     });
     console.log(
       JSON.stringify({
