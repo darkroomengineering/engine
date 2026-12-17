@@ -273,6 +273,9 @@
         "blockWritesOutsideWorkingDirectories": {
           "type": "boolean"
         },
+        "webFetchAllowRulesSkipAsk": {
+          "type": "boolean"
+        },
         "denyInsteadOfPrompting": {
           "type": "boolean"
         }
@@ -1221,6 +1224,12 @@
         "allowNestedUserNamespaces": {
           "type": "boolean"
         },
+        "allowNewRepositories": {
+          "type": "boolean"
+        },
+        "allowManagedExcludedCommandsOnly": {
+          "type": "boolean"
+        },
         "network": {
           "type": "object",
           "properties": {
@@ -1686,6 +1695,10 @@
     "availableModelsMatch": {
       "type": "string"
     },
+    "disableDirectMcpSkills": {
+      "type": "boolean"
+    },
+    "inferenceIdpOidc": {},
     "deniedModels": {
       "type": "array",
       "items": {
