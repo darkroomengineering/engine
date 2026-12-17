@@ -340,6 +340,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 90,
+    full: { added: ["src/lib/run-attempts.ts"], removed: [] },
+    light: { added: ["src/lib/run-attempts.ts"], removed: [] },
+  },
+  {
+    version: 91,
     full: { added: ["src/lib/review-findings.ts"], removed: [] },
     light: { added: ["src/lib/review-findings.ts"], removed: [] },
   },
@@ -483,5 +488,6 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     ],
     removed: [],
   },
-  { version: 74, added: ["src/lib/review-findings.ts"], removed: [] },
+  { version: 74, added: ["src/lib/run-attempts.ts"], removed: [] },
+  { version: 75, added: ["src/lib/review-findings.ts"], removed: [] },
 ];
