@@ -19,6 +19,10 @@ The lead stages, verifies, and commits once per territory.
 
 Before delegating to agents:
 
+Check the current task, existing PR, worktree and running sessions first. Assign one owner per change and one release owner per product. Resume an existing worker when its scope still matches. Keep blocked work in the tracker with its prerequisite and next action. Start a new worker only when it can make independent progress.
+
+Give each worker a bounded outcome, allowed data and destinations, and a reproducible check. Check the prompt and running processes to distinguish pending permission, idle, running and completed work. A terminal title alone cannot confirm progress. Keep one watcher per run. Before closing a session check for unsent input, active helpers and unsaved work. Never answer a trust prompt as part of cleanup.
+
 1. **Parse requirements** - Break down what needs to happen
 2. **Identify workstreams** - Which are independent? Which have dependencies?
 3. **Assess scope** - Is this actually multi-agent work, or simpler than it looks?
@@ -222,8 +226,9 @@ The task is NOT complete until:
 ```
 1. All phases done
 2. Verification passes (compile + lint + test)
-3. Git is clean (all changes committed)
-4. Summary provided with what was done
+3. The task's changes are accounted for and unrelated work is preserved
+4. For a requested release, follow /land → Verify delivery for each target
+5. Report verified results and any remaining human action
 ```
 
 Only then output:
