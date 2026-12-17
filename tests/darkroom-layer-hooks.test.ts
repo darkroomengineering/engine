@@ -7,7 +7,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { type Handler, runHandlers } from "../src/hooks/dispatch.ts";
 import { verdict } from "../src/hooks/visual-proof.ts";
 import { composeSettings } from "../src/lib/compose-settings.ts";
@@ -190,19 +190,27 @@ describe("safety-net — Core vs Darkroom gating", () => {
     const shipTarget = join(fakeHome, "Library", "Caches", "shipit", "demo");
     await mkdir(shipTarget, { recursive: true });
 
-    const coreRes = await runSafetyNet(`rm -rf "${shipTarget}"`, {
+    // Bash treats backslashes as escapes. Exercise the layer policy with shell separators.
+    const command = `rm -rf "${shipTarget.split(sep).join("/")}"`;
+    const coreRes = await runSafetyNet(command, {
       CC_DARKROOM: "0",
       HOME: fakeHome,
       USERPROFILE: fakeHome,
     });
     expect(coreRes.exit).toBe(2);
 
-    const darkroomRes = await runSafetyNet(`rm -rf "${shipTarget}"`, {
+    const studio = {
       CC_DARKROOM: "1",
       HOME: fakeHome,
       USERPROFILE: fakeHome,
-    });
+    };
+    const darkroomRes = await runSafetyNet(command, studio);
     expect(darkroomRes).toEqual({ exit: 0, stdout: "" });
+    if (sep === "\\") {
+      const unresolved = await runSafetyNet(`rm -rf "${shipTarget}"`, studio);
+      expect(unresolved.exit).toBe(2);
+      expect(JSON.parse(unresolved.stdout).reason).toContain("unresolved target path");
+    }
   });
 
   test("CC_DARKROOM=1 enforces Darkroom-specific policies", async () => {
