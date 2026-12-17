@@ -4,6 +4,12 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.5.0] — 2026-12-17
+
+- Offline routing preview (`audit-route.ts --decide`) filters first by project processing scope (`processing-scope-v1`), author independence, explicit pins, capabilities, opt-in fallback, fresh capacity, failure cooldown, reconciliation state, and budget before ranking eligible alternatives. Adaptive execution remains off by default.
+- Exported route decisions (`exportRouteDecision`, `routeDecisionPatch`) restrict run-ledger and Programa timeline receipts to allowlisted fields and collapse account identifiers.
+- Offline paired comparison tooling (`eval-route-compare.ts`) replays frozen synthetic workloads (`supplied-design`, `retainer-regression`, `independent-review`, `performance`) across five or more alternating pairs, fails loudly on boundary or quality regressions, pauses unknown outcomes for reconciliation, keeps subscription usage separate from dollar spend, and verifies rollback to the approved order with permission checks intact.
+
 ## [17.4.0] — 2026-12-17
 
 - New installations can use Engine without the Darkroom studio layer. Existing studio installations keep their project guidance.
