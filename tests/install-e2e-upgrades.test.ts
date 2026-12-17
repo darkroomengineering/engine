@@ -492,7 +492,14 @@ describe("install E2E — fresh HOME", () => {
           CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
         );
         expect(Object.keys(fullSentinel.managed_files).sort()).toEqual(
-          [...(await claudeManagedAllowedPaths(REPO, "full"))].sort(),
+          [
+            ...(await claudeManagedAllowedPaths(
+              REPO,
+              "full",
+              CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
+              false,
+            )),
+          ].sort(),
         );
         for (const hash of Object.values(fullSentinel.managed_files)) {
           expect(hash).toMatch(/^[a-f0-9]{64}$/);

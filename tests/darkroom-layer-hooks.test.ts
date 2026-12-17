@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Handler, runHandlers } from "../src/hooks/dispatch.ts";
 import { verdict } from "../src/hooks/visual-proof.ts";
@@ -182,7 +182,11 @@ describe("safety-net — Core vs Darkroom gating", () => {
   });
 
   test("CC_DARKROOM=0 does not allowlist Library/Caches/shipit for rm -rf", async () => {
-    const fakeHome = await makeTempDir("cc-sn-home-");
+    // On Linux, tmpdir() is /tmp (which safety-net allows unconditionally), so
+    // create the fake home under homedir() when tmpdir() lives in /tmp.
+    const baseDir = tmpdir() === "/tmp" || tmpdir().startsWith("/tmp/") ? homedir() : tmpdir();
+    const fakeHome = await mkdtemp(join(baseDir, ".cc-sn-home-"));
+    tempDirs.push(fakeHome);
     const shipTarget = join(fakeHome, "Library", "Caches", "shipit", "demo");
     await mkdir(shipTarget, { recursive: true });
 
@@ -231,14 +235,34 @@ describe("visual-proof — Core vs Darkroom gating", () => {
     git(dir, "init", "-q", "-b", "main");
     await writeFile(join(dir, "README.md"), "base\n");
     git(dir, "add", "--", "README.md");
-    git(dir, "commit", "-q", "-m", "chore: init");
+    git(
+      dir,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-q",
+      "-m",
+      "chore: init",
+    );
     git(dir, "update-ref", "refs/remotes/origin/main", "HEAD");
     for (const rel of files) {
       const full = join(dir, rel);
       await mkdir(join(full, ".."), { recursive: true });
       await writeFile(full, `${rel}\n`);
       git(dir, "add", "--", rel);
-      git(dir, "commit", "-q", "-m", `feat: add ${rel}`);
+      git(
+        dir,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-q",
+        "-m",
+        `feat: add ${rel}`,
+      );
     }
     return dir;
   }
