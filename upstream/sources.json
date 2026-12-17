@@ -31,7 +31,7 @@
         "skills/audit/SKILL.md",
         "skills/audit/references/motion.md"
       ],
-      "lastReviewed": { "date": "2026-12-11", "commit": "8191efe18fc813cc77854c0b7dc10960d18130fa" }
+      "lastReviewed": { "date": "2026-12-16", "commit": "2f93ed7588b98677c9c7906ff60f9691dc4dd50a" }
     },
     {
       "repo": "ayghri/i-have-adhd",
@@ -52,7 +52,7 @@
       "kind": "idea",
       "took": "The reuse-what-the-codebase-already-does rung of the Laziness Ladder.",
       "where": ["AGENTS.md", "CHANGELOG.md"],
-      "lastReviewed": { "date": "2026-12-11", "commit": "14f133a35df6c6e629faaec19135c0aa79d05665", "releasedAt": "2026-10-29T03:11:08Z" }
+      "lastReviewed": { "date": "2026-12-16", "commit": "c01848810e995f356b91dfcf5d1d24fa8c5dda67", "releasedAt": "2026-12-12T04:23:21Z" }
     },
     {
       "repo": "google-research/harness2",
@@ -92,7 +92,7 @@
         "skills/poke-holes/SKILL.md",
         "skills/harvest/SKILL.md"
       ],
-      "lastReviewed": { "date": "2026-12-11", "commit": "69cc6836c79e0fe9ec02748f638d76b2caf0f554" }
+      "lastReviewed": { "date": "2026-12-16", "commit": "21fd23b108e61ccfbc99f48a07a3168dbec8e052" }
     },
     {
       "repo": "boldsoftware/meat",
@@ -120,7 +120,7 @@
       "kind": "tool",
       "took": "The rsrc CLI, installed at a pinned commit, and the research-sources skill adapted from its SKILL.md.",
       "where": ["src/lib/rsrc.ts", "skills/research-sources/"],
-      "lastReviewed": { "date": "2026-12-11", "commit": "4aa8ef0c03180cd617283dbb728082055edf2f8c", "releasedAt": "2026-12-09T06:37:11Z" }
+      "lastReviewed": { "date": "2026-12-16", "commit": "9faa9c450fbe6ddc69be2fa59d3aed3297959758", "releasedAt": "2026-12-15T09:52:19Z" }
     },
     {
       "repo": "parcadei/tldr-code",
@@ -139,7 +139,7 @@
         "config/30-permissions.json",
         "skills/proof-of-work/SKILL.md"
       ],
-      "lastReviewed": { "date": "2026-12-03", "commit": "04648c5fbb38e45c3b8f252374ecaae65c241dac", "releasedAt": "2026-11-13T04:17:34Z" }
+      "lastReviewed": { "date": "2026-12-16", "commit": "6477745de287cea9bae6aecf6d8847d280ba5ee3" }
     },
     {
       "repo": "tamaratran/fast-jev-compaction",

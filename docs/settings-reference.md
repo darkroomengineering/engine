@@ -10,7 +10,7 @@ Complete reference for all settings in `settings.json` and related configuration
 |------|-------|----------|
 | `config/*.json` (project repo) | Team-shared, checked into git | Settings fragments (core, mcp, permissions, hooks) composed at install time. The `mcp` fragment is routed to `~/.claude.json`, not `settings.json` |
 | `~/.claude.json` | Per-user, machine-local | **All user-scope MCP servers** — team-installed and personal alike — plus user-specific Claude Code state |
-| `~/.claude/CLAUDE.md` | Per-user, global instructions | Behavioral instructions loaded into every session |
+| `~/.claude/CLAUDE.md` | Per-user, global instructions | Behavioral instructions loaded into every session. Since v2.1.347 they stop loading when `CLAUDE_CONFIG_DIR` is set; to keep them, add `@~/.claude/CLAUDE.md` to that directory's `CLAUDE.md` and link its `rules` to `~/.claude/rules` |
 | `<project>/CLAUDE.md` | Per-project instructions | Project-specific behavioral instructions |
 
 The installer (`setup.sh`) composes the repo's `config/*.json` fragments alphabetically into `~/.claude/settings.json`, making it the global default for all projects. Authoring happens in the individual fragments so PRs touching hooks don't churn permissions diffs. Preview the composed output with `bun run compose`.
@@ -233,6 +233,8 @@ Sandbox configuration for secure command execution. Engine ships with `failIfUna
 | `failIfUnavailable` | boolean | Exit with error when sandbox is enabled but unavailable (default: false) |
 | `enableWeakerNetworkIsolation` | boolean | macOS: weaker network isolation for MITM proxy verification |
 | `allowNestedUserNamespaces` | boolean | Linux: let sandboxed commands create user namespaces, for Chromium or rootless podman. This lets them get around the sandbox's file protections; Engine leaves it unset (v2.1.305) |
+| `allowNewRepositories` | boolean | macOS: let sandboxed commands clone or create git repositories inside the project (v2.1.346) |
+| `allowManagedExcludedCommandsOnly` | boolean | Managed settings only: only admins can exclude commands from the sandbox (v2.1.345) |
 | `filesystem.allowRead` / `allowWrite` | list | Re-allow paths inside `denyRead`/`denyWrite` regions (v2.1.77, v2.1.78) |
 | `filesystem.disabled` | boolean | Skip filesystem isolation entirely while keeping network egress control (v2.1.216) |
 | `network.allowedDomains` | list | Allowlist of domains sandboxed commands may reach (v2.1.113) |
@@ -442,7 +444,7 @@ Whether `!`-prefixed bash command output automatically triggers a Claude respons
 
 ### `changelogUrl`
 
-Override the URL `/release-notes` fetches the changelog from. Useful for enterprise mirrors or third-party gateway deployments.
+Override the URL `/changelog` (v2.1.345; `/release-notes` still works) fetches the changelog from. Useful for enterprise mirrors or third-party gateway deployments.
 
 ```json
 { "changelogUrl": "https://internal.example.com/claude-code/CHANGELOG.md" }
@@ -725,7 +727,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `bashEditDiffEnabled` | boolean | G | Append a diff of the files a Bash command changed to the Bash tool result when Bash handles file edits (v2.1.269) |
 | `bashOutputMaxChars` | integer ≤ 128000 | G | Characters of Bash output the model receives inline before the rest is saved to a file (v2.1.261) |
 | `blockedMarketplaces` | string[] | E | Marketplace IDs users cannot install from |
-| `changelogUrl` | string | G | Override the URL `/release-notes` fetches from |
+| `changelogUrl` | string | G | Override the URL `/changelog` fetches from |
 | `channelsEnabled` | boolean | E | Opt into channel-based plugin distribution (v2.1.128) |
 | `claudeMd` | string | E | Managed system-prompt override (replaces CLAUDE.md lookup) |
 | `claudeMdExcludes` | string[] | G | Glob patterns for CLAUDE.md files to exclude |
@@ -744,6 +746,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `disableBundledSkills` | boolean | G | Hide Anthropic's bundled skills, workflows, and built-in slash commands from the model (v2.1.169; env counterpart `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS`) |
 | `disableBypassPermissionsMode` | `"disable"` | E | Disable bypassPermissions mode (admin-tier) |
 | `disableDeepLinkRegistration` | boolean | G | Disable deep-link URL handler registration on first launch (v2.1.103) |
+| `disableDirectMcpSkills` | boolean | E | Set to `false` to turn on skills from MCP servers (beta) on Bedrock, Vertex, Foundry and other clouds; not in `claude -p` (v2.1.347) |
 | `disableRemoteControl` | boolean | E | Prevent remote-control / programmatic session takeover; remove `disableRemoteControl: true` from settings files to re-enable Remote Control |
 | `disableSkillShellExecution` | boolean | G | Block Skill tool inline shell execution (v2.1.98) |
 | `disableWindowsBashCommandSplit` | boolean | E | Managed settings only. On Windows, set `true` if endpoint tooling matches text in process command lines: Claude Code then passes the Bash command as a single argument instead of splitting it (v2.1.319). |
@@ -774,6 +777,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `idleCompaction` | boolean | G | `false` turns off compacting a 200K+ conversation left idle about 54 minutes (v2.1.299) |
 | `includeCoAuthoredBy` | boolean | G | Deprecated: use `attribution` instead |
 | `includeGitInstructions` | boolean | G | Inject built-in git workflow instructions into the system prompt |
+| `inferenceIdpOidc` | unknown | E | Company sign-in through the identity provider, set together with `ANTHROPIC_BASE_URL`; no `apiKeyHelper` script needed. Shape undocumented, so the schema leaves it open (v2.1.347) |
 | `isolatePeerMachines` | boolean | G | Require explicit approval before `SendMessage` reaches a session on another machine. `true` from any scope wins (v2.1.224) |
 | `keybindingFlavor` | `"classic"` \| `"readline"` | U | Inert since v2.1.261; word-editing keys always match Bash. Still accepted so older files parse |
 | `language` | string | G | UI language/locale override (e.g. `"en"`, `"ja"`) |
@@ -876,6 +880,12 @@ If a tool invocation does not match any rule, Claude Code prompts the user (impl
 `permissions.defaultMode: "bypassPermissions"` is ignored in `.claude/settings.json` and `.claude/settings.local.json` since v2.1.257, like `"auto"`; set it in user or managed settings, or pass `--permission-mode`.
 
 Since v2.1.284, interactive terminal and VS Code sessions start in auto mode when no permission mode is configured, on every plan and provider (v2.1.285 extends this to `claude -p` on third-party providers or with telemetry off). Engine sets no `defaultMode`, so installs get auto mode; set `permissions.defaultMode` in user settings to choose another.
+
+`permissions.webFetchAllowRulesSkipAsk` (v2.1.345, boolean, managed settings only): Claude fetches the sites that WebFetch allow rules name without asking, even when a broader rule asks about every other site.
+
+Since v2.1.347, a Bash allow rule such as `Bash(sed *)` no longer covers that command when `xargs` runs it: the call asks, or is refused in `claude -p`. Deny rules are unaffected, so the `xargs` deny in `config/30-permissions.json` still blocks.
+
+Since v2.1.349, Claude's `git status`, `git diff` and `git log` ask first unless the folder is trusted. In auto mode only a folder inside the repository counts as trusted; trust the repository's top folder, or use `--add-dir ~` when the repository is your home folder.
 
 Starting with v2.1.340, accept-edits mode requires approval for Bash `mv` commands.
 Headless, background, and scheduled runs in that mode need an allow rule that covers the intended command.

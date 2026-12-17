@@ -217,7 +217,7 @@ For an explicit Claude pass, add `--provider claude`. See the
 
 ## Writing for GPT-6 Astra
 
-Codex CLI runs GPT-6 Astra by default. The managed `AGENTS.md` block and the native role agents
+Codex CLI runs GPT-6.3 Astra by default (0.177.3), a GPT-6 Astra model. The managed `AGENTS.md` block and the native role agents
 already carry the adjustments OpenAI recommends for it in
 [Rethinking skills and prompts for GPT-6 Astra](https://developers.openai.com/blog/rethinking-skills-and-prompts-for-gpt-6-astra):
 done is defined before work starts, the local check suite is granted up front, and "ask first"
@@ -329,12 +329,14 @@ tabbed report for the active chat with live usage, rate limits, and confirmed pe
 
 ## Platform boundaries
 
-Codex CLI 0.171.0 adds opt-in MCP status line providers through `/statusline` when
-`tui_extensions_statusline` is enabled. For provider layouts, badges, and a plain-text
+Codex CLI offers MCP status line providers through `/statusline`; since 0.178.0 a custom MCP
+footer needs no experimental setting or restart. For provider layouts, badges, and a plain-text
 fallback for older clients, see the bundled MCP status line guide. Engine reports
 cross-session activity and Claude quotas through its own tools and Claude status line.
 
-The upstream 0.171.0 model catalog defaults to GPT-6.2 Sol and also includes GPT-6.2 Astra.
+The upstream model catalog defaults to GPT-6.3 Astra (0.177.3), also on Amazon Bedrock and
+Google Vertex AI. The skill budget above assumes the 10,000-token cap measured for
+`gpt-6-astra`; check `budget_limit` in the Codex log if descriptions start getting trimmed.
 
 Installed plugins are available in Codex CLI and desktop surfaces that support plugins. The Codex
 IDE extension can use standalone skills, but it does not load installed plugins. IDE users need a
