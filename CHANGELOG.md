@@ -4,6 +4,13 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.4.0] — 2026-12-17
+
+- New installations can use Engine without the Darkroom studio layer. Existing studio installations keep their project guidance.
+- Orchestration checks for a worker already handling the task and protects drafts and active sessions during cleanup.
+- The landing checklist verifies the reviewed revision before merge and checks each requested release against the published build. It records any missing evidence on the existing task.
+- Windows pull requests run the full evidence test file, including checks for stale receipts and changes to the working revision.
+
 ## [17.3.0] — 2026-12-17
 
 - Reviewers can record a finding in an opted-in public repository and reopen its history from another worktree. An independent verification applies only to the reviewed revision, patch and policy. The summary keeps evidence and paths local.
