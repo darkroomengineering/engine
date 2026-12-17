@@ -38,7 +38,8 @@ const Batch = z.strictObject({
   runs: z.array(Trial).min(1),
 });
 
-function distribution(samples: (number | undefined)[]) {
+/** Median and range, or null when any sample is missing: absent data never reads as zero. */
+export function distribution(samples: (number | undefined)[]) {
   const values = samples.filter((n) => n !== undefined).sort((a, b) => a - b);
   if (values.length !== samples.length || !values.length) return null;
   const mid = Math.floor(values.length / 2);
