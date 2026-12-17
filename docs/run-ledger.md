@@ -42,6 +42,36 @@ bun run run-ledger append --run-id oss-405-1 \
 
 Without `--event-type`, every append counts.
 
+## Compare attempts in Programa
+
+Record a single attempt after the native client reports its counters. Use the same attempt ID for redelivery and a new ID and order for each retry. This command owns the `usage` event for that attempt. A second usage patch with different counts conflicts. It leaves the run outcome to the orchestrator.
+
+```bash
+bun run run-ledger attempt --run-id demo --attempt-id build-1 --input - <<'JSON'
+{
+  "order": 1, "retry": 0, "harness": "codex", "model": "gpt-6.3-astra",
+  "durationMs": 412, "stopReason": "completed", "evidence": "pass",
+  "usage": { "input_tokens": 80, "cached_input_tokens": 20,
+             "output_tokens": 5, "reasoning_output_tokens": 2 }
+}
+JSON
+bun run run-ledger attempts --run-id demo --json
+```
+
+The example reports 85 tokens. Both cache reads and reasoning are already included. Send only the counters for the attempt. Do not send a transcript, session total or quota report.
+
+| Harness | How to supply `usage` |
+| --- | --- |
+| `claude` | Supply `input_tokens`, `output_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens`. Input excludes cache reads and writes, so Engine adds both. The two TTL counts in `cache_creation` can supply a missing write total. |
+| `codex` | Use the response fields in the example. Engine adds separately reported `cache_write_input_tokens` to input. |
+| `agy` | Use `current` with `input`, `output`, `cacheRead`, `cacheWrite`, `reasoning` and explicit booleans `inputIncludesCache` and `outputIncludesReasoning`. Omit `current` when the client supplies only `cumulative` counters. Engine ignores cumulative values. |
+
+`order` starts at 1 and `retry` at 0. The stop reason is one of `running`, `approval`, `policy`, `quota`, `timeout`, `error`, `interrupted`, `cancelled`, `unknown` or `completed`. Evidence is `pass`, `fail`, `cannot_tell` or `missing`. Only `completed` with passing evidence and measured input and output can indicate success. This is a caller's report, not permission to execute or proof that a worker is live.
+
+The version 1 summary lists the latest 50 attempts in ascending order. `truncated` counts omitted attempts. Totals include all reported counts, including earlier positive usage in the run. Unknown values are `null`. A measured zero stays zero. Older ledger defaults cannot establish a measured zero. Input includes cache reads and writes. Output includes reasoning. Compare individual receipts before interpreting partial totals.
+
+The CLI stores each normalized receipt in the ledger's reserved `engineAttemptV1.<order>` metadata field. Share only the output of `attempts`. It contains no run or attempt identifiers, prompts, paths, commands, prices or free text. Unrecognized models become `null`. See the [valid summary](../tests/fixtures/run-ledger/attempts-valid.json) and [rejected extra field](../tests/fixtures/run-ledger/attempts-invalid.json).
+
 ## Secret redaction
 
 Before schema validation and persistence, every string field (`trigger`, `branch`, `worktree`, `prUrl`, `steps`, `proofReceipts`, `artifacts`, `usage.models`, `summary`, `sessionId`, `metadata`) passes through `redactLedgerString` in `src/lib/run-ledger.ts`, which reuses `src/lib/redact.ts` and additionally redacts PEM private key blocks, embedded URL credentials, and sensitive metadata keys (`*api_key*`, `*token*`, `*secret*`, `*password*`, `*auth*`, `*credential*`, `*cookie*`, `*private_key*`). `runId` values containing secret prefixes or path-traversal characters are rejected outright.
