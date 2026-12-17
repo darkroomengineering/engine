@@ -13,6 +13,7 @@ import {
   onePasswordLines,
   onePasswordPlatform,
 } from "../src/lib/onepassword.ts";
+import { PromptInterrupted } from "../src/lib/prompts.ts";
 
 const ready: OnePasswordProbe = { platform: "macos", cli: true, app: true, linked: true };
 const lines = (over: Partial<OnePasswordProbe>) => onePasswordLines({ ...ready, ...over });
@@ -228,5 +229,14 @@ describe("1Password setup preflight", () => {
     });
     expect(await askOnePasswordUpfront("full", setup)).toBeUndefined();
     await onePasswordPreflight("full", true, setup);
+  });
+
+  test("an interrupted prompt propagates so setup cancels", async () => {
+    const { setup } = fakeSetup(nothing, {
+      ask: async () => {
+        throw new PromptInterrupted();
+      },
+    });
+    await expect(askOnePasswordUpfront("full", setup)).rejects.toThrow(PromptInterrupted);
   });
 });

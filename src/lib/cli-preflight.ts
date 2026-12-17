@@ -201,16 +201,17 @@ export async function askOnePasswordUpfront(
   setup: OnePasswordSetup = onePasswordSetup,
 ): Promise<boolean | undefined> {
   if (!onePasswordApplies(profile) || !setup.interactive()) return undefined;
+  let missing: ReturnType<typeof missingPieces>;
   try {
     const probe = await setup.probe();
-    const missing = probe && missingPieces(probe);
+    missing = probe && missingPieces(probe);
     if (!probe || !missing || !setup.installer(probe.platform)) return undefined;
-    return await setup.ask(
-      `Install ${missing.what} so agents can load secrets without seeing them (${missing.install})?`,
-    );
   } catch {
     return undefined;
   }
+  return setup.ask(
+    `Install ${missing.what} so agents can load secrets without seeing them (${missing.install})?`,
+  );
 }
 
 /** Dependencies-phase half: installs on a yes, otherwise warns with the
