@@ -140,9 +140,9 @@ There's no third `inherit` value — `context: inherit` is never written anywher
 
 Skills using `fork` (11): `autoresearch`, `build`, `dr-review`, `fix`, `handoff`, `harvest`, `land`, `orchestrate`, `poke-holes`, `retro`, `triage`. All 11 run in the background by default as of v2.1.218 — invoking one hands the result back as a task notification instead of holding up the conversation.
 
-Skills declaring `context: main` explicitly (4): `audit`, `codex`, `freeze`, `stories`.
+Skills declaring `context: main` explicitly (5): `audit`, `codex`, `fleet`, `freeze`, `stories`.
 
-Skills that omit `context` (9, same behavior as `main`): `case-study`, `cc`, `component`, `context-doc`, `dr-init`, `proof-of-work`, `research-sources`, `review-batch`, `share-learning`.
+Skills that omit `context` (10, same behavior as `main`): `1password`, `case-study`, `cc`, `component`, `context-doc`, `dr-init`, `proof-of-work`, `research-sources`, `review-batch`, `share-learning`.
 
 ### Agent Delegation
 

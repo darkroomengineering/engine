@@ -325,6 +325,19 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/compaction-consent.ts"], removed: [] },
     light: { added: ["src/lib/compaction-consent.ts"], removed: [] },
   },
+  {
+    version: 89,
+    full: {
+      added: [
+        "skills/1password/SKILL.md",
+        "skills/1password/scripts/migrate-envs.ts",
+        "skills/1password/scripts/vercel-sync.ts",
+        "src/lib/onepassword.ts",
+      ],
+      removed: [],
+    },
+    light: { added: ["src/lib/onepassword.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -455,4 +468,14 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 70, added: ["src/lib/blueprint-evidence.ts"], removed: [] },
   { version: 71, added: ["src/lib/writer-scope.ts"], removed: [] },
   { version: 72, added: ["src/lib/compaction-consent.ts"], removed: [] },
+  {
+    version: 73,
+    added: [
+      "skills/1password/SKILL.md",
+      "skills/1password/scripts/migrate-envs.ts",
+      "skills/1password/scripts/vercel-sync.ts",
+      "src/lib/onepassword.ts",
+    ],
+    removed: [],
+  },
 ];
