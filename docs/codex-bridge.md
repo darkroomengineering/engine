@@ -140,6 +140,8 @@ Keep the full `findingId` returned by `record`. Use that ID for a later `verdict
 
 `findings` returns a bounded JSON summary for Programa. Exit 1 indicates an open critical finding, failed integrity check or command error. Treat missing or unreadable output as unavailable. Only the local record contains the path, title and evidence. Use short public evidence, never credentials or client material. Records are append-only under `state/review-findings` in the Engine state directory. Withdrawing the repository opt-in disables both commands. The history stays on disk until the owner removes it.
 
+To inspect evidence locally, run `findings --author claude --detail <full-id> --staged` with your actual author, exclusions and scope. This explicit view includes up to 50 events with locations, reviewer families, reasons and evidence references. Keep it on the authorized device. Never run a reference as a command. Match the full project, revision and diff digest to the selected summary before displaying it. A historical location may differ from the current file. A successful lookup means the history was readable. Check the summary for unresolved blockers.
+
 ### `/codex` skill subcommands
 
 ```bash

@@ -25,6 +25,7 @@ import {
 import { PRIVATE_KEY_HEADER, redactReviewText } from "../lib/redact.ts";
 import {
   appendEvent,
+  deriveFindings,
   findingId,
   programaExport,
   projectId,
@@ -48,7 +49,8 @@ interface AuditPin {
 }
 type Request =
   | { kind: "ask"; question: string }
-  | { kind: "findings" | "record"; scope: ReviewScope }
+  | { kind: "findings"; scope: ReviewScope; detail?: string }
+  | { kind: "record"; scope: ReviewScope; detail?: never }
   | { kind: "review"; scope: ReviewScope; fresh: boolean };
 type Result = { output: string; model?: string } | { error: string };
 type ModelChoice = { model: string } | { error: string };
@@ -63,7 +65,7 @@ const USAGE =
   "Usage: independent-review.ts <ask|review|findings|record> --author <claude|codex|gemini> " +
   "[--exclude <family>]... [--provider <family>] " +
   "(ask: -- <question>; review: [--staged | --base <ref> | --commit <sha>] [--fresh])\n" +
-  "findings prints a local summary. record takes one event on stdin. Both use review scope flags.\n" +
+  "findings [--detail <id>] prints local history. record takes one event on stdin. Both use review scope flags.\n" +
   "Stage new files to include them in the Git diff. In a repository opted in with " +
   "`git config darkroom.reviewReuse public`, an identical review from the last " +
   `${REUSE_TTL_MS / 60_000} minutes is reused; --fresh runs a new one.`;
@@ -125,6 +127,14 @@ function parseArgs(args: string[]): Parsed {
     if (rest[0] !== "--" || !question) throw new Error("Pass the question after --.");
     return { request: { kind, question }, ...route };
   }
+  let detail: string | undefined;
+  const indexOfDetail = rest.indexOf("--detail");
+  if (kind === "findings" && indexOfDetail >= 0) {
+    if (rest.lastIndexOf("--detail") !== indexOfDetail) throw new Error("Choose one finding.");
+    detail = rest[indexOfDetail + 1];
+    if (!detail || !/^[0-9a-f]{64}$/.test(detail)) throw new Error("Use the full finding ID.");
+    rest.splice(indexOfDetail, 2);
+  }
   const scopeArgs = rest.filter((arg) => arg !== "--fresh");
   if (rest.length - scopeArgs.length > 1) throw new Error("--fresh can only be set once.");
   const review = parseReviewArgs(scopeArgs);
@@ -133,7 +143,8 @@ function parseArgs(args: string[]): Parsed {
   const fresh = scopeArgs.length !== rest.length;
   if (kind === "findings" || kind === "record") {
     if (fresh || provider) throw new Error("Local history takes no provider or refresh flag.");
-    return { request: { kind, scope: review.scope }, ...route };
+    if (kind === "record") return { request: { kind, scope: review.scope }, ...route };
+    return { request: { kind, scope: review.scope, detail }, ...route };
   }
   return { request: { kind, scope: review.scope, fresh }, ...route };
 }
@@ -443,7 +454,12 @@ async function runProviders(
   return null;
 }
 
-async function localFindings(parsed: Parsed, action: "findings" | "record", scope: ReviewScope) {
+async function localFindings(
+  parsed: Parsed,
+  action: "findings" | "record",
+  scope: ReviewScope,
+  detail?: string,
+) {
   if (!(await reuseApproved()))
     throw new Error("Local history requires repository review reuse opt-in.");
   let input: unknown;
@@ -516,7 +532,58 @@ async function localFindings(parsed: Parsed, action: "findings" | "record", scop
     }
     return 0;
   }
-  const result = programaExport(await readLedger(project), ctx, new Date());
+  const ledger = await readLedger(project);
+  if (detail) {
+    const finding = deriveFindings(ledger.events, ctx).find((f) => f.id === detail);
+    if (ledger.integrity !== "ok" || !finding || !(await reuseApproved()))
+      throw new Error("Review detail unavailable.");
+    const events = ledger.events.filter((e) => e.findingId === detail);
+    const history = events.slice(-50).map((e) => {
+      const common = {
+        kind: e.kind,
+        revision: e.revision,
+        diffDigest: e.diffDigest,
+        at: e.at,
+        family: e.actor.family,
+        refs: e.evidence
+          .slice(0, 8)
+          .map((item) => item.ref)
+          .filter((ref) => ref.length <= 256 && !/[\p{Cc}\p{Cf}]/u.test(ref)),
+      };
+      if (e.kind === "verdict")
+        return {
+          ...common,
+          verdict: e.verdict,
+          reason: e.reason.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 512),
+          supersededBy: e.supersededBy,
+        };
+      if (e.kind !== "observed") return common;
+      if (
+        e.path.length > 512 ||
+        /[\\:\p{Cc}\p{Cf}]/u.test(e.path) ||
+        e.path
+          .split("/")
+          .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
+      )
+        throw new Error("Review location unavailable.");
+      return { ...common, path: e.path, line: e.line };
+    });
+    console.log(
+      JSON.stringify({
+        version: 1,
+        project,
+        revision,
+        diffDigest: ctx.diffDigest,
+        id: detail,
+        status: finding.status,
+        blocking: finding.blocking,
+        history,
+        truncated: events.length - history.length,
+      }),
+    );
+    return 0;
+  }
+  const result = programaExport(ledger, ctx, new Date());
   console.log(JSON.stringify(result));
   return result.pass ? 0 : 1;
 }
@@ -535,7 +602,7 @@ async function main(): Promise<number> {
   }
 
   if (parsed.request.kind === "findings" || parsed.request.kind === "record") {
-    return localFindings(parsed, parsed.request.kind, parsed.request.scope);
+    return localFindings(parsed, parsed.request.kind, parsed.request.scope, parsed.request.detail);
   }
   if (parsed.providers.length === 0) {
     console.error("All eligible model families were excluded.");

@@ -287,6 +287,14 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
     expect(open.code).toBe(1);
     expect(open.output).not.toMatch(/Local detail|example\.ts|verified by replay/);
     expect(JSON.parse(open.output).totals.blocking).toBe(1);
+    const detail = cli(other, undefined, "--detail", findingId);
+    expect(detail.code, detail.error).toBe(0);
+    const record = JSON.parse(detail.output);
+    expect(record.project).toBe(JSON.parse(open.output).project);
+    expect(record.history[0]).toMatchObject({ path: "example.ts", line: 1, refs: ["fixture"] });
+    expect(detail.output).not.toMatch(/Local detail|verified by replay/);
+    expect(cli(repo, undefined, "--detail", "bad").output).toBe("");
+    expect(cli(repo, undefined, "--detail", "0".repeat(64)).output).toBe("");
     expect(cli(other, { kind: "fix-claimed", actor: claim.actor, evidence, findingId }).code).toBe(
       0,
     );
@@ -302,8 +310,13 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
     const result = JSON.parse(cli(other).output);
     expect(result.totals.regressions).toBe(1);
     expect(result.totals.blocking).toBe(1);
+    const unsafe = cli(repo, { ...observation, path: "../outside" });
+    expect(unsafe.code).toBe(0);
+    expect(cli(repo, undefined, "--detail", JSON.parse(unsafe.output).findingId).output).toBe("");
+    expect(cli(repo, undefined, "--detail", findingId, "--detail", findingId).code).toBe(2);
     git(repo, "config", "--unset", "darkroom.reviewReuse");
     expect(cli(repo).output).toBe("");
+    expect(cli(repo, undefined, "--detail", findingId).output).toBe("");
   } finally {
     await rm(home, { recursive: true, force: true });
   }
