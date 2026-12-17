@@ -1,9 +1,9 @@
 # Engine
 
-> Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings.
+> Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine.
 
 ## Pages
 
-- [Engine: Darkroom's setup for Claude Code, Codex, and Antigravity](https://engine.darkroom.engineering/index.md): Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings.
-- [Privacy policy · Engine](https://engine.darkroom.engineering/privacy.md): Engine has no analytics and no server of its own. It installs configuration on your machine; the services it connects to are the ones you choose.
-- [Support · Engine](https://engine.darkroom.engineering/support.md): Get help with Engine on GitHub. Include your operating system, which product you use it with, and what happened.
+- [Engine · Darkroom’s setup for Claude Code, Codex and Antigravity](https://engine.darkroom.engineering/index.md): Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine.
+- [Privacy policy · Engine](https://engine.darkroom.engineering/privacy.md): Engine runs on your computer without analytics or a Darkroom server. See what the installer downloads and which services can receive your data.
+- [Support · Engine](https://engine.darkroom.engineering/support.md): Check your Engine installation from the terminal and report problems on GitHub without sharing private details.

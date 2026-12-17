@@ -21,7 +21,7 @@ for (const button of document.querySelectorAll("[data-copy-command]")) {
       button.textContent = "Retry";
       button.setAttribute("aria-label", initialLabel.replace("Copy", "Retry copying"));
       status.setAttribute("data-error", "");
-      status.textContent = "Could not copy. Copy the selected command manually or retry.";
+      status.textContent = "Couldn’t copy the command. Copy the selected text or choose Retry.";
       window.getSelection()?.selectAllChildren(command);
       return;
     }
