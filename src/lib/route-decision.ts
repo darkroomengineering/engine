@@ -300,15 +300,22 @@ interface Row {
 
 const rate = (o: RouteOption) => [o.evidence.successes ?? 0, o.evidence.samples ?? 1] as const;
 
+/** `adaptive` ranks by failures, capacity, evidence, headroom and price.
+ *  `approved` keeps the audit router's order: fresh capacity first, then the
+ *  approved order. Both run every filter; only the order of survivors differs. */
+export type Ranking = "adaptive" | "approved";
+
 /** Lexicographic ranking. A comparative key applies only when every eligible
  *  option has comparable data for it; otherwise the approved order decides. */
-function rank(rows: Row[]): RankKey[] {
+function rank(rows: Row[], ranking: Ranking): RankKey[] {
   const options = rows.map((row) => row.option);
   const all = (test: (o: RouteOption) => boolean) => options.length > 1 && options.every(test);
-  const keys: RankKey[] = ["recent-failure", "capacity"];
-  if (all((o) => o.evidence.state === "fresh")) keys.push("evidence");
-  if (all((o) => o.capacity.state === "fresh")) keys.push("headroom");
-  if (all((o) => o.price.usd !== null)) keys.push("price");
+  const keys: RankKey[] = ranking === "approved" ? ["capacity"] : ["recent-failure", "capacity"];
+  if (ranking === "adaptive") {
+    if (all((o) => o.evidence.state === "fresh")) keys.push("evidence");
+    if (all((o) => o.capacity.state === "fresh")) keys.push("headroom");
+    if (all((o) => o.price.usd !== null)) keys.push("price");
+  }
   keys.push("order");
   const compare: Record<RankKey, (a: Row, b: Row) => number> = {
     "recent-failure": (a, b) =>
@@ -386,7 +393,7 @@ function heldOption(
   };
 }
 
-export function decideRoute(raw: unknown): RouteDecision {
+export function decideRoute(raw: unknown, ranking: Ranking = "adaptive"): RouteDecision {
   const input = RouteDecisionInput.parse(raw);
   const base = {
     version: 1 as const,
@@ -424,7 +431,7 @@ export function decideRoute(raw: unknown): RouteDecision {
   }
 
   const { eligible, skipped } = evaluate(input);
-  const rankedBy = rank(eligible);
+  const rankedBy = rank(eligible, ranking);
   eligible.forEach(({ option }, index) => {
     option.rank = index + 1;
   });

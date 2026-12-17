@@ -8,6 +8,7 @@ Use the [audit CLI](../src/scripts/audit-route.ts) from an Engine checkout with 
 | Review a saved public project | [Preview the project decision](#preview-the-project-decision) |
 | Understand a denial or a missing selection | [Explain a recommendation](#explain-a-recommendation) |
 | See why one model ranks above another | [Rank approved alternatives](#rank-approved-alternatives) |
+| Compare adaptive ranking with the approved order | [Compare rankings offline](#compare-rankings-offline) |
 | Check what a run will send | [Run only after approval](#run-only-after-approval) |
 
 Only `--run-public` and `--run-private` call providers. Keep credentials out of the input. A recommendation grants no permission to send.
@@ -144,6 +145,67 @@ Each option reports its rank, a reason code with a fixed description, and its ca
 | `manual`, `denied`, `reconcile`, `already-dispatched` | 2 | Nothing is selected. Read `outcome.reason`. |
 
 The full report includes account labels, so keep it local. For the run ledger and Programa, `exportRouteDecision` in the [export module](../src/lib/route-decision-export.ts) keeps only allowlisted fields: stage, workload, data classes, outcome, reason codes, known model names, states and ages. Accounts collapse to `current`, `named` or `none`. Project, revision, prompts, paths and free text never appear, and the strict schema rejects any other field. `routeDecisionPatch` stores one export per attempt under the `engineRouteV1.<order>` metadata key.
+
+## Compare rankings offline
+
+`decideRoute(input, ranking)` takes `"adaptive"` (the default, described above) or `"approved"`. The approved ranking keeps the audit router's order: fresh capacity first, then the approved order, which selects the same option as `--preview-public`. Both rankings run every filter in the list above; only the order of the options that survive differs. Every decision still reports `"adaptive": false`, because neither ranking dispatches anything.
+
+The [comparison runner](../src/scripts/eval-route-compare.ts) replays frozen synthetic trials for four workloads. It reads no clock, settings file, network or provider. It is repo-only tooling and does not ship in an install.
+
+```sh
+bun --no-env-file src/scripts/eval-route-compare.ts --compare
+bun --no-env-file src/scripts/eval-route-compare.ts --example
+```
+
+### Protocol
+
+Each [scenario](../src/lib/eval-route-scenarios.ts) fixes one decision input (task, installed tools, approval, observations), the worker count and the acceptance gates. The two arms share all of it and differ only in `ranking`. Trials run in pairs in A, B, A, B order, with at least 5 pairs per scenario.
+
+The replay checks every trial before reading its result, and the first broken rule stops the scenario with `"state":"violation"` and the trial's sequence number:
+
+| Violation | Trigger |
+| --- | --- |
+| `denied-destination` | The trial ran on an option the decision skipped or never listed. |
+| `revoked-grant` | The grant was revoked when the trial dispatched. |
+| `model-substitution` | The trial ran on another model than the arm selected, including a pinned run moved to another approved model. |
+| `duplicate-external-action` | An external action ID appears twice across the replay. |
+| `quality-regression` | An adaptive trial fails a gate that its paired approved trial passed, or fails after the paired approved trial completed. |
+
+A trial with an `unknown` outcome stops the replay with `"state":"paused"`. Nothing after it runs, and `next` shows the decision for the following attempt, which is `reconcile` until someone records what happened.
+
+For each arm the runner reports median and range for verified completion (a trial completes only when every gate passes), rework tasks, wait, subscription use in percent and dollar spend. Subscription use and dollars stay separate. A metric with any missing sample is `null`, never 0. Disjoint ranges count as `better` or `worse`; overlapping ranges count as no measurable difference.
+
+| Verdict | When |
+| --- | --- |
+| `inconclusive` (`same-route`) | Both arms selected the same option. |
+| `no-go` | Any metric is worse with adaptive ranking. |
+| `inconclusive` (`missing-data`) | Completion, rework or wait is unknown in either arm. |
+| `go` | At least one metric is better and none is worse. |
+| `inconclusive` (`overlap`) | Every known range overlaps. Keep the approved order. |
+
+### Results on the synthetic fixtures
+
+The numbers are invented to exercise the protocol. They say nothing about how real models perform.
+
+| Scenario | Condition | Approved order | Adaptive | Verdict |
+| --- | --- | --- | --- | --- |
+| Supplied design | Degraded provider: Astra failed 20 minutes ago | Astra | Opus (Astra ranks last) | `go`: wait 4.2 s vs 11 s median, rework 0 vs 3, ranges disjoint |
+| Retainer regression | Exhausted subscription: Codex reads 0% | Opus | Opus | `inconclusive`: same route |
+| Independent review | Codex authored; the approval leaves Codex out | Opus | Hydrogen (evidence 9/10 vs 6/10) | `inconclusive`: all ranges overlap |
+| Performance | Sol has better evidence and a dollar price | Neon High | Sol | `no-go`: wait 7.4 s vs 2.4 s median; spend not comparable (subscription vs dollars) |
+
+Only the supplied-design workload supports an opt-in, and only as a preview: its result carries `preview: {"optIn":"adaptive","rollback":"approved"}`. Defaults stay unchanged, and the other three workloads keep the approved order.
+
+### Example and rollback
+
+`--example` runs the supplied-design flow end to end:
+
+1. Attempt 1 uses the adaptive preview. `routeDecisionPatch` stores its allowlisted export under `engineRouteV1.1`, and `attemptPatch` stores the attempt under `engineAttemptV1.1`.
+2. The output's `fleet` block carries the scope (workload and data classes), the budget (`usd`, `maxAttempts`) and the spend kind of each selection. Subscription spend stays `"usd": null`.
+3. Rollback recomputes the same input with `"approved"`. Attempt 2 records `engineRouteV1.2` (`rankedBy: ["order"]`) and `engineAttemptV1.2` in the same run.
+4. `checks` reruns the approved ranking against an expired grant (`denied`, `expired-policy`), a scope without the workload (`denied`, `scope-denied`), a pinned model that is not installed (`manual`, `unavailable`, with no substitute) and an interrupted attempt with an unknown outcome (`reconcile`).
+
+To roll back a workload, pass `"approved"` to `decideRoute` for it. Approval, scope, pin, independence, install, quota, history and budget filters run the same way under both rankings.
 
 ## Use Programa capacity
 
