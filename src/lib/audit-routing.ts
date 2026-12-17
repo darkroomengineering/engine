@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CACHE_STALE_MS } from "./quota.ts";
 
-const Harness = z.enum(["claude", "codex", "agy"]);
+export const Harness = z.enum(["claude", "codex", "agy"]);
 const Harnesses = z.array(Harness);
 
 export const AuditRouteInput = z.strictObject({
@@ -11,7 +11,7 @@ export const AuditRouteInput = z.strictObject({
   exhausted: Harnesses.optional(),
 });
 
-interface Candidate {
+export interface Candidate {
   harness: z.infer<typeof Harness>;
   model: string;
   reason: string;
@@ -31,16 +31,26 @@ const investigators: Candidate[] = [
 
 const Id = z.string().min(1).max(256).regex(/^\S+$/);
 const Timestamp = z.int().nonnegative();
-const Destination = z.strictObject({
+export const Destination = z.strictObject({
   harness: Harness,
   account: Id,
   models: z.array(Id),
 });
-const Reading = z.strictObject({
+export const Reading = z.strictObject({
   pool: z.enum(["codex", "claude", "agy-gemini", "agy-claude"]),
   account: Id,
   observedAt: Timestamp,
   remaining: z.number().min(0).max(100),
+});
+
+export const Policy = z.strictObject({
+  project: Id,
+  revision: Id,
+  profile: z.enum(["approved-cloud", "restricted", "local-only", "disabled"]),
+  effectiveAt: Timestamp.optional(),
+  expiresAt: Timestamp,
+  allowed: z.array(Destination),
+  fallback: z.boolean().optional(),
 });
 
 export const ProjectAuditInput = z.strictObject({
@@ -50,23 +60,13 @@ export const ProjectAuditInput = z.strictObject({
   available: z.array(Destination),
   capacity: z.array(Reading).optional(),
   expectedRevision: Id.optional(),
-  policy: z
-    .strictObject({
-      project: Id,
-      revision: Id,
-      profile: z.enum(["approved-cloud", "restricted", "local-only", "disabled"]),
-      effectiveAt: Timestamp.optional(),
-      expiresAt: Timestamp,
-      allowed: z.array(Destination),
-      fallback: z.boolean().optional(),
-    })
-    .optional(),
+  policy: Policy.optional(),
   requested: z.strictObject({ director: Id.optional(), performance: Id.optional() }).optional(),
 });
 
 type ProjectInput = z.infer<typeof ProjectAuditInput>;
-type Pool = z.infer<typeof Reading>["pool"];
-type Stage = "director" | "performance";
+export type Pool = z.infer<typeof Reading>["pool"];
+export type Stage = "director" | "performance";
 
 interface Selection extends Candidate {
   account: string;
@@ -75,7 +75,7 @@ interface Selection extends Candidate {
   capacity: "fresh" | "stale" | "unknown";
 }
 
-const projectCandidates: Record<Stage, Candidate[]> = {
+export const projectCandidates: Record<Stage, Candidate[]> = {
   director: [
     ...directors,
     { harness: "agy", model: "claude-opus-5-5-medium", reason: "Claude hosted by Antigravity" },
@@ -86,7 +86,12 @@ const projectCandidates: Record<Stage, Candidate[]> = {
   ],
 };
 
-function policyBlock({ project, now, policy, expectedRevision }: ProjectInput) {
+export function policyBlock({
+  project,
+  now,
+  policy,
+  expectedRevision,
+}: Pick<ProjectInput, "project" | "now" | "policy" | "expectedRevision">) {
   if (!policy) return "missing-policy";
   if (policy.project !== project) return "project-mismatch";
   if (expectedRevision !== undefined && policy.revision !== expectedRevision)
@@ -98,17 +103,30 @@ function policyBlock({ project, now, policy, expectedRevision }: ProjectInput) {
   return null;
 }
 
-interface Observation {
+export interface Observation {
   capacity: Selection["capacity"] | "exhausted";
   remaining: number | null;
   observedAt: number | null;
 }
 
-function capacityFor(input: ProjectInput, account: string, pool: Pool): Observation {
+export function seatOf(harness: Candidate["harness"], model: string) {
+  const family: Selection["family"] =
+    harness === "agy" ? (model.startsWith("claude-") ? "claude" : "gemini") : harness;
+  const pool: Pool =
+    harness === "agy" ? (family === "claude" ? "agy-claude" : "agy-gemini") : harness;
+  return { family, pool };
+}
+
+export function capacityFor(
+  readings: readonly z.infer<typeof Reading>[] | undefined,
+  now: number,
+  account: string,
+  pool: Pool,
+): Observation {
   // Use the newest observation per account and pool. A tied exhaustion wins.
   let latest: z.infer<typeof Reading> | undefined;
-  for (const reading of input.capacity ?? []) {
-    if (reading.account !== account || reading.pool !== pool || reading.observedAt > input.now) {
+  for (const reading of readings ?? []) {
+    if (reading.account !== account || reading.pool !== pool || reading.observedAt > now) {
       continue;
     }
     if (
@@ -122,7 +140,7 @@ function capacityFor(input: ProjectInput, account: string, pool: Pool): Observat
   if (!latest) return { capacity: "unknown", remaining: null, observedAt: null };
   const { observedAt, remaining } = latest;
   const capacity =
-    input.now - observedAt > CACHE_STALE_MS ? "stale" : remaining === 0 ? "exhausted" : "fresh";
+    now - observedAt > CACHE_STALE_MS ? "stale" : remaining === 0 ? "exhausted" : "fresh";
   return { capacity, remaining, observedAt };
 }
 
@@ -176,10 +194,7 @@ function projectPlan(input: ProjectInput) {
         blocked.push({ stage, model, reason: "denied" });
         continue;
       }
-      const family =
-        harness === "agy" ? (model.startsWith("claude-") ? "claude" : "gemini") : harness;
-      const pool: Pool =
-        harness === "agy" ? (family === "claude" ? "agy-claude" : "agy-gemini") : harness;
+      const { family, pool } = seatOf(harness, model);
       const reason = requested ? "Explicit model" : "Highest ranked eligible model";
       const before = eligible.length;
       let unavailable = true;
@@ -200,7 +215,7 @@ function projectPlan(input: ProjectInput) {
           continue;
         }
         unavailable = false;
-        const observation = capacityFor(input, account, pool);
+        const observation = capacityFor(input.capacity, input.now, account, pool);
         const { capacity } = observation;
         const entry: Option = {
           ...option,

@@ -7,6 +7,7 @@ Use the [audit CLI](../src/scripts/audit-route.ts) from an Engine checkout with 
 | Try a decision with synthetic data | [Preview available tools](#preview-available-tools) |
 | Review a saved public project | [Preview the project decision](#preview-the-project-decision) |
 | Understand a denial or a missing selection | [Explain a recommendation](#explain-a-recommendation) |
+| See why one model ranks above another | [Rank approved alternatives](#rank-approved-alternatives) |
 | Check what a run will send | [Run only after approval](#run-only-after-approval) |
 
 Only `--run-public` and `--run-private` call providers. Keep credentials out of the input. A recommendation grants no permission to send.
@@ -117,6 +118,32 @@ Keep standard output separate from diagnostics on standard error. Check the prev
 | 0 | All required roles have selections. | Review the destination, account and policy. A `preview-only` result also exits 0. |
 | 2 | JSON is available, but a required role has no selection. | Check `blocked` in the project report. Continue manually. |
 | 1 | No report. | Check arguments, JSON shape and size. For a saved project, verify the settings file and any Programa export. |
+
+## Rank approved alternatives
+
+`--decide` previews one role's decision from a JSON object on standard input. It calls no provider and reads no settings file; you supply the clock and every observation, so the same input always returns the same selection and order. Adaptive execution stays off: the result is a recommendation for review.
+
+```sh
+printf '%s\n' '{"project":"demo","now":1800000000000,"stage":"director","workload":"review","data":["source-code"],"installs":[{"harness":"codex","account":"current","models":["gpt-6.3-astra"]}],"policy":{"project":"demo","revision":"r1","profile":"approved-cloud","expiresAt":1800003600000,"allowed":[{"harness":"codex","account":"current","models":["gpt-6.3-astra"]}],"scope":{"version":1,"workloads":{"review":["source-code"]}}}}' |
+  bun --no-env-file src/scripts/audit-route.ts --decide
+```
+
+The [decision module](../src/lib/route-decision.ts) filters first and ranks only what survives.
+
+1. **Project permission.** A missing, mismatched, expired, disabled or local-only approval denies every option. So does a `policy.scope` that is not a valid Darkroom OS `processing-scope-v1` grant, or one that does not list `workload` with every class in `data`. A denial wins over pins, approvals and dispatch records.
+2. **Dispatch history.** `previous` with `"state":"interrupted"` and `"reconciliation":"unknown"` returns `reconcile` and selects nothing. Reconcile the attempt first: `not-executed` lets the decision proceed, `executed` returns `already-dispatched`. Engine never races providers or repeats an attempt that may have run.
+3. **Option filters**, in order: `pin`, independence from `author` and `coAuthors` (model families), the approval's tool, account and model, `policy.fallback` past the first approved model, installs, required `capabilities`, a fresh zero quota reading, a `rejected` previous attempt, a failure inside the 15-minute cooldown, and `budget`. A pinned model that fails a filter stops the decision with that reason; nothing substitutes for it. `requireApproval` stays on whichever option is selected.
+4. **Ranking.** Recent failures (15 to 60 minutes old) rank last, then fresh capacity before stale or unknown. Workload evidence (`successes` of `samples`, at least 5, under 7 days old), headroom in 20-point bands and known price apply only when every eligible option has that data. Otherwise the approved order decides. `rankedBy` names the keys that decided.
+
+Each option reports its rank, a reason code with a fixed description, and its capacity, evidence, price and failure state with observation age. These states stay distinct: capacity is `fresh`, `stale`, `unknown`, `exhausted` or `unavailable` (not installed); evidence is `fresh`, `stale`, `insufficient` or `unknown`; price uses Fleet's kinds, where `unknown` and `subscription` carry no dollar figure and only `free` means zero. With a `budget`, an unknown price needs `maxAttempts`.
+
+| Outcome | Exit | Meaning |
+| --- | --- | --- |
+| `review` | 0 | An option is selected. Review it before any run. |
+| `needs-approval` | 0 | An option is selected, and the request requires approval first. |
+| `manual`, `denied`, `reconcile`, `already-dispatched` | 2 | Nothing is selected. Read `outcome.reason`. |
+
+The full report includes account labels, so keep it local. For the run ledger and Programa, `exportRouteDecision` in the [export module](../src/lib/route-decision-export.ts) keeps only allowlisted fields: stage, workload, data classes, outcome, reason codes, known model names, states and ages. Accounts collapse to `current`, `named` or `none`. Project, revision, prompts, paths and free text never appear, and the strict schema rejects any other field. `routeDecisionPatch` stores one export per attempt under the `engineRouteV1.<order>` metadata key.
 
 ## Use Programa capacity
 

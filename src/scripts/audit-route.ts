@@ -29,6 +29,7 @@ import {
   readProjectProcessingApproval,
   verifyLedgerApprovalForAudit,
 } from "../lib/processing-approval.ts";
+import { decideRoute } from "../lib/route-decision.ts";
 import { consultPinned } from "./independent-review.ts";
 
 const Settings = ProjectAuditInput.omit({ now: true, expectedRevision: true }).extend({
@@ -377,6 +378,13 @@ if (import.meta.main) {
       if (Buffer.byteLength(json) + 1 > 65536) throw new Error("Report too large");
       console.log(json);
       if (report.outcome === "manual") process.exitCode = 2;
+    } else if (args[0] === "--decide" && args.length === 1) {
+      const decision = decideRoute(JSON.parse(await readInput(65536)));
+      const json = JSON.stringify(decision);
+      if (Buffer.byteLength(json) + 1 > 65536) throw new Error("Report too large");
+      console.log(json);
+      const { kind } = decision.outcome;
+      if (kind !== "review" && kind !== "needs-approval") process.exitCode = 2;
     } else if (
       !args.length ||
       (args.length === 3 && args[0] === "--preview-public" && args[1] && args[2])
