@@ -4,6 +4,12 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.3.0] — 2026-12-17
+
+- Reviewers can record a finding in an opted-in public repository and reopen its history from another worktree. An independent verification applies only to the reviewed revision, patch and policy. The summary keeps evidence and paths local.
+- The run ledger can compare reported usage across attempts. It keeps missing counts distinct from zero and exports a bounded summary for Programa.
+- Copy review points to exact phrases and leaves the draft intact. Ask for an edit to get a minimal suggestion that preserves approved wording, ownership and uncertainty.
+
 ## [17.2.0] — 2026-12-16
 
 Upstream sync with Claude Code v2.1.351 (from v2.1.341), Codex v0.178.0 (from v0.177.1), Antigravity CLI v1.5.32 (from v1.5.29), the Codex and Antigravity app changelogs through 2026-12-15, and five outside sources. The settings schema now accepts five new upstream keys instead of dropping them; shipped config is unchanged.

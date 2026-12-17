@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-17T12:00:00.000Z",
+  "project": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "diffDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "integrity": "ok",
+  "pass": false,
+  "totals": {
+    "findings": 1,
+    "blocking": 1,
+    "regressions": 1,
+    "staleClearance": 0,
+    "conflicted": 0
+  },
+  "findings": [
+    {
+      "id": "1111111111111111111111111111111111111111111111111111111111111111",
+      "severity": "critical",
+      "status": "open",
+      "blocking": true,
+      "regression": true,
+      "pathDigest": "c2367a00abc15282c1e43ae86544aef6825813116411291ec398336737cee78c",
+      "line": 14,
+      "moves": 1,
+      "lastRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "events": 4,
+      "updatedAt": "2026-12-17T12:00:00.000Z"
+    }
+  ],
+  "truncated": 0
+}

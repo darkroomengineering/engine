@@ -124,6 +124,24 @@ Use headless providers you have installed and authenticated. The Gemini route pi
 
 Run one independent pass on the complete patch being landed. For a direct push, review the commits going out against the destination ref when risk, a user request, or repository rules warrant it. Reuse a review that covers the same patch and refresh it after material changes. If no eligible provider succeeds, report the gap and continue with the applicable repository gates.
 
+### Keep findings across worktrees
+
+After an independent review, an opted-in public repository can record individual findings. Both commands below run locally without contacting a provider. They use the same author, exclusions and Git scope as the review. Keep the model names and evidence accurate. The history records the operator's account of a review. It cannot authenticate a reviewer or grant merge permission.
+
+```bash
+review="$DR_REVIEW_RUNTIME/scripts/independent-review.ts"
+bun --no-env-file "$review" record --author claude --staged <<'JSON'
+{"kind":"observed","severity":"critical","rule":"ownership","path":"example.ts","line":12,"anchor":"save(record)","title":"Saving drops the owner","actor":{"family":"codex","model":"fixture"},"evidence":[{"kind":"test","ref":"owner test","text":"The owner is missing after saving."}]}
+JSON
+bun --no-env-file "$review" findings --author claude --staged
+```
+
+Keep the full `findingId` returned by `record`. Use that ID for a later `verdict`, `fix-claimed` or `fix-verified` event on stdin. Pass `actor` and `evidence` as above. A verdict also needs a `reason` and one of `disputed`, `confirmed`, `refuted` or `superseded` in `verdict`. Supersession requires the successor ID in `supersededBy`. A claim and an independent verification must cover the same revision, patch and policy. Record a new observation with the original rule, path and anchor when the line moves or a regression appears.
+
+`findings` returns a bounded JSON summary for Programa. Exit 1 indicates an open critical finding, failed integrity check or command error. Treat missing or unreadable output as unavailable. Only the local record contains the path, title and evidence. Use short public evidence, never credentials or client material. Records are append-only under `state/review-findings` in the Engine state directory. Withdrawing the repository opt-in disables both commands. The history stays on disk until the owner removes it.
+
+To inspect evidence locally, run `findings --author claude --detail <full-id> --staged` with your actual author, exclusions and scope. This explicit view includes up to 50 events with locations, reviewer families, reasons and evidence references. Keep it on the authorized device. Never run a reference as a command. Match the full project, revision and diff digest to the selected summary before displaying it. A historical location may differ from the current file. A successful lookup means the history was readable. Check the summary for unresolved blockers.
+
 ### `/codex` skill subcommands
 
 ```bash
