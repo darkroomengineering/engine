@@ -19,7 +19,7 @@
 import { lstatSync, writeFileSync } from "node:fs";
 
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const TARGET = /^[a-z0-9]+(?:-[a-z0-9]+)*-envs$/;
+const TARGET = /^[a-z0-9]+(?:-[a-z0-9]+)+-envs$/;
 const USAGE =
   'usage: bun migrate-envs.ts --vault <vault> --to <project>-<environment>-envs --from "<item>" [--from "<item>=<KEY>"] [--env-op <path>] [--apply]';
 
@@ -67,7 +67,7 @@ export function parseArgs(argv: string[]): Options {
   for (let i = 0; i < argv.length; i++) {
     const [flag, attached] = (argv[i] as string).split(/=(.*)/s);
     const next = () => attached ?? argv[++i] ?? "";
-    if (flag === "--apply") apply = true;
+    if (argv[i] === "--apply") apply = true;
     else if (flag === "--vault") vault = next();
     else if (flag === "--to") to = next();
     else if (flag === "--env-op") envOp = next();
@@ -178,18 +178,18 @@ export function extract(item: OpItem, source: Source): Parsed {
   const notes = fields.find(isNotes)?.value ?? "";
   const valued = fields.filter((f) => !isNotes(f) && (f.value ?? "") !== "");
   if (source.key) {
-    if (valued.length === 1) {
+    const lines = notes.split(/\r?\n/).filter((l) => l.trim() !== "");
+    if (valued.length === 1 && lines.length === 0) {
       return { entries: new Map([[source.key, valued[0]?.value as string]]), problems: [] };
     }
-    if (valued.length === 0) {
-      const lines = notes.split(/\r?\n/).filter((l) => l.trim() !== "");
-      if (lines.length === 1) return singleValue(lines[0] as string, source.key);
+    if (valued.length === 0 && lines.length === 1) {
+      return singleValue(lines[0] as string, source.key);
     }
     const labels = valued.map((f) => f.label ?? f.id ?? "?").join(", ") || "none";
     return {
       entries: new Map(),
       problems: [
-        `expected one value, found fields [${labels}] and ${notes.split(/\r?\n/).filter((l) => l.trim()).length} note line(s); move it by hand`,
+        `expected one value, found fields [${labels}] and ${lines.length} note line(s); move it by hand`,
       ],
     };
   }

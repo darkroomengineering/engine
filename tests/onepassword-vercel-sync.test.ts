@@ -30,6 +30,9 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--env-file", "x", "--environment", "preview", "extra"])).toThrow(
       "unknown argument extra",
     );
+    expect(() =>
+      parseArgs(["--env-file", "x", "--environment", "production", "--apply=false"]),
+    ).toThrow("unknown argument --apply=false");
   });
 });
 
@@ -62,6 +65,12 @@ describe("parseEnvOp", () => {
 
   test("a line that is not KEY=value fails", () => {
     expect(() => parseEnvOp("not a variable")).toThrow("line 1");
+  });
+
+  test("duplicate keys fail before sync", () => {
+    expect(() => parseEnvOp("API_KEY=op://v/i/API_KEY\nAPI_KEY=op://v/other/API_KEY")).toThrow(
+      "line 2 (API_KEY): duplicate key",
+    );
   });
 });
 

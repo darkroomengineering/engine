@@ -48,7 +48,7 @@ export function parseArgs(argv: string[]): Options {
   let apply = false;
   for (let i = 0; i < argv.length; i++) {
     const [flag, attached] = (argv[i] as string).split(/=(.*)/s);
-    if (flag === "--apply") apply = true;
+    if (argv[i] === "--apply") apply = true;
     else if (flag === "--env-file") envFile = attached ?? argv[++i] ?? "";
     else if (flag === "--environment") environment = attached ?? argv[++i] ?? "";
     else throw new Error(`unknown argument ${argv[i]}\n${USAGE}`);
@@ -63,12 +63,17 @@ export function parseArgs(argv: string[]): Options {
 /** `KEY=op://...` lines. An error names the line and key, never the value. */
 export function parseEnvOp(text: string): EnvRef[] {
   const refs: EnvRef[] = [];
+  const seen = new Set<string>();
   for (const [n, raw] of text.split(/\r?\n/).entries()) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#")) continue;
     const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
     if (!match) throw new Error(`line ${n + 1}: expected KEY=op://<vault>/<item>/<field>`);
     const key = match[1] as string;
+    if (seen.has(key)) {
+      throw new Error(`line ${n + 1} (${key}): duplicate key`);
+    }
+    seen.add(key);
     let value = (match[2] as string).trim();
     const quote = value[0];
     if ((quote === '"' || quote === "'") && value.endsWith(quote) && value.length > 1) {

@@ -23,6 +23,14 @@ describe("parseArgs", () => {
     expect(() =>
       parseArgs(["--vault", "X", "--to", "Lightfield - Production envs", "--from", "a"]),
     ).toThrow("lowercase");
+    expect(() => parseArgs(["--vault", "X", "--to", "lightfield-envs", "--from", "a"])).toThrow(
+      "<project>-<environment>-envs",
+    );
+  });
+  test("rejects --apply with an attached value", () => {
+    expect(() =>
+      parseArgs(["--vault", "X", "--to", "x-production-envs", "--from", "a", "--apply=false"]),
+    ).toThrow("unknown argument --apply=false");
   });
   test("reads repeated --from", () => {
     const o = parseArgs(["--vault=X", "--to", "x-production-envs", "--from", "a", "--from=b=KEY"]);
@@ -108,9 +116,15 @@ describe("extract", () => {
     expect(extract(item, { title: "t", key: "TOKEN" }).entries.get("TOKEN")).toBe(SECRET);
   });
   test("an ambiguous single-value item is a problem", () => {
-    const r = extract(note("a\nb"), { title: "t", key: "TOKEN" });
-    expect(r.entries.size).toBe(0);
-    expect(r.problems[0]).toContain("move it by hand");
+    for (const item of [
+      note("a\nb"),
+      note(SECRET, [{ type: "STRING", label: "Owner", value: "Franco" }]),
+    ]) {
+      const r = extract(item, { title: "t", key: "TOKEN" });
+      expect(r.entries.size).toBe(0);
+      expect(r.problems[0]).toContain("move it by hand");
+      expect(r.problems[0]).not.toContain(SECRET);
+    }
   });
 });
 
