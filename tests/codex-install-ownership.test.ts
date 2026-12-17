@@ -193,7 +193,7 @@ describe("Codex installer lifecycle", () => {
         ),
       ]);
 
-      expectSuccess(await runCodex(home, [], "codex", {}, source));
+      expectSuccess(await runCodex(home, ["--darkroom"], "codex", {}, source));
       const installed = join(home, ".codex", "darkroom", "source");
       for (const excluded of [
         ".env.local",
@@ -276,7 +276,7 @@ describe("Codex installer lifecycle", () => {
         await unlink(join(source, artifact));
         await symlink(outside, join(source, artifact));
 
-        const result = await runCodex(home, [], target, {}, source);
+        const result = await runCodex(home, ["--darkroom"], target, {}, source);
         expect(result.exitCode).not.toBe(0);
         expect(existsSync(join(home, ".claude"))).toBe(false);
         expect(existsSync(join(home, ".codex", ".cc-settings-version"))).toBe(false);

@@ -562,9 +562,9 @@ console.log(JSON.stringify({
       const home = await mkdtemp(join(tmpdir(), "cc-backup-declared-missing-"));
       const extracted = await mkdtemp(join(tmpdir(), "cc-backup-rebuild-"));
       try {
-        expect((await run(home)).exitCode).toBe(0);
+        expect((await run(home, ["--darkroom"])).exitCode).toBe(0);
         const beforeNames = new Set(await readdir(join(home, ".claude", "backups")));
-        expect((await run(home)).exitCode).toBe(0);
+        expect((await run(home, ["--darkroom"])).exitCode).toBe(0);
         const archiveName = (await readdir(join(home, ".claude", "backups"))).find(
           (name) => /^backup-.*\.tar\.gz$/.test(name) && !beforeNames.has(name),
         );

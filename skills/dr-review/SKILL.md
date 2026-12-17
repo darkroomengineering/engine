@@ -1,12 +1,6 @@
 ---
 name: dr-review
-<<<<<<< HEAD
-description: Review the local diff against the repo checklist, or address feedback on the active PR. Triggers "review my changes", "check this diff", "address PR feedback", "review these tickets". Native /code-review handles a diff or PR without the checklist.
-||||||| 97345f9a
-description: Review the local diff against Darkroom's checklist, or address feedback on the active PR. Triggers "review my changes", "check this diff", "address PR feedback", "review these tickets". Native /code-review handles a diff or PR without the checklist.
-=======
 description: Review a diff, draft or ticket, suggest copy edits, or address PR feedback. Triggers "review my changes", "check this diff", "review this copy", "edit this copy", "address PR feedback", "review these tickets".
->>>>>>> origin/main
 context: fork
 agent: reviewer
 ---

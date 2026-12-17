@@ -424,7 +424,7 @@ describe("install E2E — uninstall ownership", () => {
         await writeFile(join(claudeDir, "settings.json"), `${JSON.stringify(userSettings)}\n`);
         await writeFile(join(home, ".claude.json"), `${JSON.stringify(userClaudeJson)}\n`);
 
-        const install = await runInstall(home);
+        const install = await runInstall(home, ["--darkroom"]);
         if (install.exitCode !== 0) {
           throw new Error(
             `full installer failed (${install.exitCode})\nstdout:\n${install.stdout}\nstderr:\n${install.stderr}`,
@@ -632,7 +632,7 @@ describe("install E2E — uninstall ownership", () => {
         [absentHome, true, "claude"],
         [liveHome, false, "both"],
       ] as const) {
-        expect((await runInstall(home, [], target)).exitCode).toBe(0);
+        expect((await runInstall(home, ["--darkroom"], target)).exitCode).toBe(0);
         const claudeDir = join(home, ".claude");
         const sentinelPath = join(claudeDir, ".cc-settings-version");
         const sentinel = JSON.parse(await readFile(sentinelPath, "utf8")) as {
@@ -646,6 +646,8 @@ describe("install E2E — uninstall ownership", () => {
           [
             "agents/browser.md",
             "agents/linear.md",
+            "darkroom/AGENTS.md",
+            "darkroom/CLAUDE.md",
             "docs/README.md",
             "docs/antigravity.md",
             "docs/blueprints.md",
@@ -818,8 +820,10 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/compaction-consent.ts",
             "src/lib/copilot-instructions.ts",
             "src/lib/cow-worktree.ts",
+            "src/lib/darkroom-layer.ts",
             "src/lib/failure-packet.ts",
             "src/lib/generated/current-manifests.ts",
+            "src/lib/git-commands.ts",
             "src/lib/git-transport.ts",
             "src/lib/hook-frequency.ts",
             "src/lib/hooks-block.ts",
@@ -880,6 +884,7 @@ describe("install E2E — uninstall ownership", () => {
         );
         for (const path of newlyManaged) delete sentinel.managed_files[path];
         (sentinel as Record<string, unknown>).managed_files_manifest_version = 1;
+        delete (sentinel as Record<string, unknown>).darkroom;
         const sentinelBytes = `${JSON.stringify(sentinel, null, 2)}\n`;
         await writeFile(sentinelPath, sentinelBytes);
         const omittedPaths = newlyManaged.map((path) => join(claudeDir, path));

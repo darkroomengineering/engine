@@ -41,7 +41,7 @@ describe("output styles — a user's own style survives an install", () => {
   test("re-install fails closed when darkroom.md changed and preserves both styles", async () => {
     const home = await mkdtemp(join(tmpdir(), "cc-outputstyle-"));
     try {
-      expect(await install(home)).toBe(0);
+      expect(await install(home, ["--darkroom"])).toBe(0);
 
       const stylesDir = join(home, ".claude", "output-styles");
       expect(existsSync(join(stylesDir, "darkroom.md"))).toBe(true);
@@ -81,9 +81,10 @@ describe("output styles — a user's own style survives an install", () => {
   test("full -> light downgrade removes only darkroom.md, not the user's style", async () => {
     const home = await mkdtemp(join(tmpdir(), "cc-outputstyle-light-"));
     try {
-      expect(await install(home)).toBe(0);
+      expect(await install(home, ["--darkroom"])).toBe(0);
 
       const stylesDir = join(home, ".claude", "output-styles");
+      expect(existsSync(join(stylesDir, "darkroom.md"))).toBe(true);
       const mine = join(stylesDir, "rico-personal.md");
       await writeFile(mine, "---\nname: Rico\n---\n\nplain words only.\n");
 
@@ -111,10 +112,10 @@ describe("output styles — a user's own style survives an install", () => {
     try {
       // Install 1: creates darkroom.md, and gives install 2's createBackup
       // something to snapshot.
-      expect(await install(home)).toBe(0);
+      expect(await install(home, ["--darkroom"])).toBe(0);
       // Install 2: this run's createBackup fires before cleanOldConfig wipes
       // install 1's content, so it backs up darkroom.md as it stood then.
-      expect(await install(home)).toBe(0);
+      expect(await install(home, ["--darkroom"])).toBe(0);
 
       const stylesDir = join(home, ".claude", "output-styles");
       // The user hand-writes their own style AFTER the last backup was taken.
