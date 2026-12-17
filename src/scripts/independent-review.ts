@@ -24,11 +24,21 @@ import {
 } from "../lib/process-tree.ts";
 import { PRIVATE_KEY_HEADER, redactReviewText } from "../lib/redact.ts";
 import {
+  appendEvent,
+  findingId,
+  programaExport,
+  projectId,
+  readLedger,
+} from "../lib/review-findings.ts";
+import {
   FAMILIES,
   type Family,
   formatReport,
+  policyDigest,
   REUSE_TTL_MS,
   type ReviewResult,
+  repositoryState,
+  reuseApproved,
   reviewOnce,
 } from "../lib/review-reuse.ts";
 
@@ -38,6 +48,7 @@ interface AuditPin {
 }
 type Request =
   | { kind: "ask"; question: string }
+  | { kind: "findings" | "record"; scope: ReviewScope }
   | { kind: "review"; scope: ReviewScope; fresh: boolean };
 type Result = { output: string; model?: string } | { error: string };
 type ModelChoice = { model: string } | { error: string };
@@ -49,9 +60,10 @@ interface Parsed {
 }
 
 const USAGE =
-  "Usage: independent-review.ts <ask|review> --author <claude|codex|gemini> " +
+  "Usage: independent-review.ts <ask|review|findings|record> --author <claude|codex|gemini> " +
   "[--exclude <family>]... [--provider <family>] " +
   "(ask: -- <question>; review: [--staged | --base <ref> | --commit <sha>] [--fresh])\n" +
+  "findings prints a local summary. record takes one event on stdin. Both use review scope flags.\n" +
   "Stage new files to include them in the Git diff. In a repository opted in with " +
   "`git config darkroom.reviewReuse public`, an identical review from the last " +
   `${REUSE_TTL_MS / 60_000} minutes is reused; --fresh runs a new one.`;
@@ -78,7 +90,8 @@ function isFamily(value: string | undefined): value is Family {
 
 function parseArgs(args: string[]): Parsed {
   const [kind, ...flags] = args;
-  if (kind !== "ask" && kind !== "review") throw new Error("Choose ask or review.");
+  if (kind !== "ask" && kind !== "review" && kind !== "findings" && kind !== "record")
+    throw new Error("Choose ask, review, findings or record.");
 
   let author: Family | undefined;
   let provider: Family | undefined;
@@ -102,7 +115,9 @@ function parseArgs(args: string[]): Parsed {
     throw new Error("The selected provider is an author or was excluded.");
   }
 
-  const providers = provider ? [provider] : ROUTES[kind][author].filter((p) => !excluded.has(p));
+  const providers = provider
+    ? [provider]
+    : ROUTES[kind === "ask" ? "ask" : "review"][author].filter((p) => !excluded.has(p));
   const route = { author, excluded: [...excluded].sort(), providers };
   const rest = flags.slice(index);
   if (kind === "ask") {
@@ -116,6 +131,10 @@ function parseArgs(args: string[]): Parsed {
   if (!review.ok) throw new Error(review.error);
   if (review.force || review.model) throw new Error("Choose a provider with --provider.");
   const fresh = scopeArgs.length !== rest.length;
+  if (kind === "findings" || kind === "record") {
+    if (fresh || provider) throw new Error("Local history takes no provider or refresh flag.");
+    return { request: { kind, scope: review.scope }, ...route };
+  }
   return { request: { kind, scope: review.scope, fresh }, ...route };
 }
 
@@ -300,7 +319,7 @@ async function runGemini(
 }
 
 /** The model a provider would run, from the pin or its environment override. */
-function providerModel(provider: Family, kind: Request["kind"], pinned?: string): ModelChoice {
+function providerModel(provider: Family, kind: "ask" | "review", pinned?: string): ModelChoice {
   if (provider === "gemini") {
     const model = pinned ?? (process.env.AGY_REVIEW_MODEL?.trim() || AGY_MODEL);
     return /^gemini-[0-9][a-z0-9.-]*$/.test(model)
@@ -333,7 +352,7 @@ async function providerEligible(provider: Family): Promise<boolean> {
 
 async function consult(
   provider: Family,
-  kind: Request["kind"],
+  kind: "ask" | "review",
   prompt: string,
   cwd: string,
   pin?: AuditPin,
@@ -395,7 +414,7 @@ export async function consultPinned(
 /** Try each eligible provider in order and return the first non-empty answer. */
 async function runProviders(
   providers: Family[],
-  kind: Request["kind"],
+  kind: "ask" | "review",
   prompt: string,
 ): Promise<ReviewResult | null> {
   const cwd = await mkdtemp(join(tmpdir(), "darkroom-independent-"));
@@ -424,6 +443,84 @@ async function runProviders(
   return null;
 }
 
+async function localFindings(parsed: Parsed, action: "findings" | "record", scope: ReviewScope) {
+  if (!(await reuseApproved()))
+    throw new Error("Local history requires repository review reuse opt-in.");
+  let input: unknown;
+  if (action === "record") {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const bytes of Bun.stdin.stream()) {
+      size += bytes.byteLength;
+      if (size > 65536) throw new Error("Review event exceeds 64 KiB.");
+      chunks.push(bytes);
+    }
+    try {
+      input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      throw new Error("Expected one JSON review event.");
+    }
+    if (!isPlainObject(input)) throw new Error("Expected a review object.");
+  }
+  const project = await projectId(process.cwd());
+  const state = await repositoryState(scope);
+  const revision =
+    scope.kind === "commit"
+      ? await runGit(["rev-parse", "--verify", "--end-of-options", `${scope.sha}^{commit}`], {
+          throwOnFailure: true,
+        })
+      : state.head;
+  const snapshot = await reviewSnapshot(
+    scope.kind === "commit" ? { kind: "commit", sha: revision } : scope,
+  );
+  const policy = await policyDigest([
+    import.meta.path,
+    join(import.meta.dir, "../lib/review-findings.ts"),
+  ]);
+  const { author, excluded } = parsed;
+  const ctx = { project, revision, diffDigest: snapshot.digest, policy, author, excluded };
+  if (!(await reuseApproved())) throw new Error("Review reuse withdrawn.");
+  if (isPlainObject(input)) {
+    if (!snapshot.text) throw new Error("Select a nonempty diff to record a finding.");
+    const { anchor, ...fields } = input;
+    const event = {
+      ...fields,
+      v: 1,
+      at: new Date().toISOString(),
+      project,
+      revision,
+      diffDigest: ctx.diffDigest,
+      policy,
+    };
+    if (fields.kind === "observed") {
+      const { rule, path } = fields;
+      if (
+        typeof anchor !== "string" ||
+        !anchor.trim() ||
+        typeof rule !== "string" ||
+        typeof path !== "string"
+      )
+        throw new Error("Observations require an anchor, rule and path.");
+      const id = findingId({ project, rule, path, anchor });
+      await appendEvent({ ...event, author, excluded, findingId: id });
+      console.log(JSON.stringify({ findingId: id }));
+    } else {
+      const clearing =
+        fields.kind === "fix-verified" ||
+        fields.verdict === "refuted" ||
+        fields.verdict === "superseded";
+      const reviewer = isPlainObject(fields.actor) ? fields.actor.family : undefined;
+      if (clearing && !parsed.providers.some((family) => family === reviewer))
+        throw new Error("The reviewer is not independent for this revision.");
+      await appendEvent(event);
+    }
+    return 0;
+  }
+  const result = programaExport(await readLedger(project), ctx, new Date());
+  console.log(JSON.stringify(result));
+  return result.pass ? 0 : 1;
+}
+
 async function main(): Promise<number> {
   if (process.env.CC_SETTINGS_INDEPENDENT_REVIEW) {
     console.error("Independent review cannot call another model bridge.");
@@ -437,6 +534,9 @@ async function main(): Promise<number> {
     return 2;
   }
 
+  if (parsed.request.kind === "findings" || parsed.request.kind === "record") {
+    return localFindings(parsed, parsed.request.kind, parsed.request.scope);
+  }
   if (parsed.providers.length === 0) {
     console.error("All eligible model families were excluded.");
     return 1;
@@ -479,7 +579,7 @@ async function main(): Promise<number> {
     result = outcome.result;
     if (result) console.log(formatReport(result, outcome.reused));
   } else {
-    result = await runProviders(parsed.providers, request.kind, prompt);
+    result = await runProviders(parsed.providers, "ask", prompt);
     if (result) console.log(formatReport(result));
   }
   if (result) return 0;
