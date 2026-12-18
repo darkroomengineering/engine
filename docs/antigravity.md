@@ -56,7 +56,7 @@ independently.
 Describe the task in ordinary language to let Antigravity select a skill. Type `/skill-name`
 to select a specific workflow. For plugin installs, use the `darkroom:` prefix when Antigravity
 lists the skill with that prefix. In the CLI, `/skills reload` refreshes available skills.
-Use `/agents` to see roles the host can invoke as subagents. Tools and integrations described
+Use `/agents` to see roles the host can invoke as subagents. Since Antigravity CLI 1.6.0, subagents run non-interactively by default, omitting interactive prompt tools such as `ask_question` and `update_steps` unless explicitly configured. Tools and integrations described
 in shared skills depend on the host and your account. [Antigravity skills](https://antigravity.google/docs/skills/)
 [Antigravity subagents](https://antigravity.google/docs/subagents/)
 

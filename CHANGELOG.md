@@ -4,6 +4,29 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.6.0] — 2026-12-18
+
+Upstream sync with Claude Code v2.1.352 (from v2.1.351), Codex v0.179.0 (from v0.178.0), Antigravity CLI v1.6.0 (from v1.5.32), the Codex and Antigravity app changelogs through 2026-12-17, and two outside sources. The settings schema now accepts three new upstream keys (`sandbox.network.allowLocalPorts`, `pluginRedirects`, and top-level `autoCompactWindow`); shipped config is unchanged.
+
+**Adopted:**
+- `sandbox.network.allowLocalPorts` (Claude Code v2.1.352, macOS) in `src/schemas/settings.ts` and `docs/settings-reference.md`: validates localhost port allowlists for sandboxed commands without stripping them on parse. Engine leaves it unset.
+- Managed `pluginRedirects` (Claude Code v2.1.352) in `src/schemas/settings.ts`, `upstream/claude-code-manifest.json`, and `docs/settings-reference.md`: accepts organization-managed plugin redirects (`z.unknown()` until upstream documents its shape).
+- Top-level `autoCompactWindow` (Claude Code v2.1.352) in `src/schemas/settings.ts`, `upstream/claude-code-manifest.json`, and `docs/settings-reference.md`: validates integer or `k`/`M`-suffixed auto-compaction thresholds in user, project, or managed settings.
+- `OTEL_LOG_TOOL_NAMES` (Claude Code v2.1.352) tracked in `upstream/claude-code-manifest.json` `knownEnvVars` (left unset).
+- `docs/settings-reference.md`: MCP tool parameter `deny`/`ask` rules (v2.1.352), `wheelScrollAccelerationEnabled` off by default in Terminal.app, Ghostty, and Rex (v2.1.352), and auto mode blocking flagged recursive deletes even under an `ask` rule (v2.1.352).
+- `docs/hooks-reference.md`: `PostToolUse` hooks receive an empty success with no output when a >1m command moves to the background on a subagent message on Bedrock, Vertex, Foundry, or with telemetry off (v2.1.352).
+- `docs/antigravity.md`: subagents run non-interactively by default since Antigravity CLI v1.6.0, omitting `ask_question` and `update_steps` unless explicitly configured.
+
+**Deletions / Native-now-redundant:** none. Auto mode's recursive-delete block still allows a retry and applies only in auto mode (`safety-net.ts` hard-blocks in every mode); Antigravity 1.6.0's credential protection covers Antigravity OAuth/Remote Control files rather than SSH/cloud/`.env` paths.
+
+**Skipped:** Removed `CLAUDE_CODE_ENABLE_XAA` (never tracked), Claude Code 2.1.352 CLI/UI/provider/self-hosted-runner/VSCode/web/Windows items and bug fixes; Codex CLI 0.179.0 and app feed (no `knownConfigSurfaces` change); Antigravity CLI 1.6.0 runtime/UI features and App v2.42.0; `emilkowalski/skills` (new standalone `/ui-research` skill, adapted rules unchanged) and `cursor/plugins` (third-party hosted MCP catalog additions).
+
+**Files changed:**
+- src/schemas/settings.ts, schemas/settings.schema.json
+- upstream/claude-code-manifest.json, upstream/codex-manifest.json, upstream/antigravity-manifest.json, upstream/sources.json
+- docs/settings-reference.md, docs/hooks-reference.md, docs/antigravity.md
+- package.json, .claude-plugin/plugin.json, plugin.json, src/setup.ts, CHANGELOG.md
+
 ## [17.5.0] — 2026-12-17
 
 - Offline routing preview (`audit-route.ts --decide`) filters first by project processing scope (`processing-scope-v1`), author independence, explicit pins, capabilities, opt-in fallback, fresh capacity, failure cooldown, reconciliation state, and budget before ranking eligible alternatives. Adaptive execution remains off by default.
