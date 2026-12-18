@@ -8,7 +8,7 @@ context: main
 
 One pipeline so every person and agent writes, works and closes client tickets the same way. It works for Linear and GitHub Issues; the content is identical, only the call that creates the ticket differs.
 
-The ticket template in `references/ticket.md` is also the format for every ticket outside a client build: internal products, follow-ups and bug reports. Only steps 1 to 3 and the client approval stop are specific to client builds. With no stories doc to number from, the title drops the number: `US: <what the person gets> (<where>)`.
+The ticket template in `references/ticket.md` is also the format for every ticket outside a client build: internal products, follow-ups and bug reports. They share its core and add the sections for their kind; only steps 1 to 3, the client approval stop and the client sections are specific to client builds.
 
 ## Where the files live
 
