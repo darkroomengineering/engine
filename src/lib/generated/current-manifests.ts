@@ -528,6 +528,28 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/ruff-default.toml"], removed: [] },
     light: { added: ["src/lib/ruff-default.toml"], removed: [] },
   },
+  {
+    version: 95,
+    full: {
+      added: [
+        "docs/swarm.md",
+        "src/lib/swarm-exec.ts",
+        "src/lib/swarm-probe.ts",
+        "src/lib/swarm-routing.ts",
+        "src/scripts/swarm-run.ts",
+      ],
+      removed: [],
+    },
+    light: {
+      added: [
+        "src/lib/swarm-exec.ts",
+        "src/lib/swarm-probe.ts",
+        "src/lib/swarm-routing.ts",
+        "src/scripts/swarm-run.ts",
+      ],
+      removed: [],
+    },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -825,4 +847,14 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     removed: [],
   },
   { version: 78, added: ["src/lib/ruff-default.toml"], removed: [] },
+  {
+    version: 79,
+    added: [
+      "src/lib/swarm-exec.ts",
+      "src/lib/swarm-probe.ts",
+      "src/lib/swarm-routing.ts",
+      "src/scripts/swarm-run.ts",
+    ],
+    removed: [],
+  },
 ];
