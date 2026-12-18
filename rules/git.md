@@ -85,6 +85,7 @@ action per step. One problem per issue; file tangents separately. Planned work
 gets bounded, verifiable tasks: one action each, with a check that proves it done.
 
 Every ticket, internal or client, bug or feature, uses the template in
-`skills/stories/references/ticket.md`, so a reviewer who was not in the session
-can decide from it alone. A decision ticket names who decides, the options and the
-default under Open questions.
+`~/.claude/skills/stories/references/ticket.md`: one core, plus the sections for
+its kind (client build story, internal feature, bug), so a reviewer who was not in
+the session can decide from it alone. A decision ticket names who decides, the
+options and the default under Open questions.
