@@ -847,6 +847,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/route-decision.ts",
             "src/lib/route-reasons.ts",
             "src/lib/rsrc.ts",
+            "src/lib/ruff-default.toml",
             "src/lib/run-attempts.ts",
             "src/lib/run-ledger-replay.ts",
             "src/lib/run-ledger.ts",
