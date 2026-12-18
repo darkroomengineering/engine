@@ -161,6 +161,8 @@ export const Sandbox = z.looseObject({
       // reachable. allowAllUnixSockets skips the Linux seccomp filter entirely.
       allowUnixSockets: z.array(z.string()).optional(),
       allowAllUnixSockets: z.boolean().optional(),
+      // 2.1.352 — macOS: let sandboxed commands connect to specific localhost ports
+      allowLocalPorts: z.array(z.number().int().min(1).max(65535)).optional(),
     })
     .optional(),
   filesystem: z
@@ -362,6 +364,7 @@ export const Settings = z.looseObject({
   advisorModel: z.string().optional(), // 2.1.98 — stronger model the session consults mid-turn via the advisor server tool; `/advisor <model>` persists here. Alias or full ID; pairing (advisor ≥ executor capability) is validated at runtime, and Fable-as-advisor needs 2.1.170+. See docs/agent-models.md "Advisor".
   agent: z.string().optional(), // default agent name for subagent invocations
   alwaysThinkingEnabled: z.boolean().optional(), // always show extended thinking even on short turns
+  autoCompactWindow: z.union([z.number().int().positive(), z.string()]).optional(), // 2.1.352 — token threshold for auto-compaction (user, project, or managed; accepts integers or k/M suffixes)
   autoMemoryEnabled: z.boolean().optional(), // enable/disable the auto-memory system
   autoMode: z.looseObject({}).optional(), // auto-mode configuration object (shape evolving)
   autoUpdatesChannel: z.enum(["stable", "latest"]).optional(), // which release channel to track for updates
@@ -424,6 +427,7 @@ export const Settings = z.looseObject({
   httpHookAllowedEnvVars: z.array(z.string()).optional(), // env vars forwarded to HTTP hooks
   lockedEffortLevel: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(), // 2.1.340 — managed: lock the effort level for the organization
   minimumVersion: z.string().optional(), // minimum Claude Code version required; older clients are blocked
+  pluginRedirects: z.unknown().optional(), // 2.1.352 — managed: move users from a plugin to a vetted copy in a managed marketplace; shape undocumented, left open
   pluginTrustMessage: z.string().optional(), // custom trust-confirmation message shown when installing plugins
   policyHelper: z.looseObject({}).optional(), // policy-helper configuration object (enterprise)
   requiredMaximumVersion: z.string().optional(), // 2.1.163 — managed: refuse to start if the version is above this

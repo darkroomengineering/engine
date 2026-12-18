@@ -31,7 +31,7 @@
         "skills/audit/SKILL.md",
         "skills/audit/references/motion.md"
       ],
-      "lastReviewed": { "date": "2026-12-16", "commit": "2f93ed7588b98677c9c7906ff60f9691dc4dd50a" }
+      "lastReviewed": { "date": "2026-12-18", "commit": "82d613b20ae1ef6e8c1951232d8f8edabf784f95" }
     },
     {
       "repo": "ayghri/i-have-adhd",
@@ -92,7 +92,7 @@
         "skills/poke-holes/SKILL.md",
         "skills/harvest/SKILL.md"
       ],
-      "lastReviewed": { "date": "2026-12-16", "commit": "21fd23b108e61ccfbc99f48a07a3168dbec8e052" }
+      "lastReviewed": { "date": "2026-12-18", "commit": "6ddd43568b1b1629fa4a51a7e834324e8fae88eb" }
     },
     {
       "repo": "boldsoftware/meat",

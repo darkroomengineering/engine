@@ -250,6 +250,7 @@ Sandbox configuration for secure command execution. Engine ships with `failIfUna
 | `credentials.sigv4` | object | What to do with SigV4 request kinds that cannot be re-signed — `streaming`, `presigned`, `sigv4a`, each `"deny"` (default) or `"passthrough"` (v2.1.224) |
 | `network.allowUnixSockets` | list | Unix socket paths a sandboxed command may connect to |
 | `network.allowAllUnixSockets` | boolean | Allow every Unix socket (on Linux this skips the seccomp filter entirely) |
+| `network.allowLocalPorts` | integer[] | macOS: localhost ports sandboxed commands may connect to (v2.1.352) |
 | `bwrapPath` | string | Linux/WSL: managed override for the bubblewrap binary location (v2.1.133) |
 | `socatPath` | string | Linux/WSL: managed override for the socat binary location (v2.1.133) |
 
@@ -713,6 +714,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `apiKeyHelper` | string | A | Shell command that emits an Anthropic API key |
 | `attribution` | object \| `false` | G | AI attribution in git commits/PRs (`commit`, `pr` string fields; `sessionUrl` boolean — `false` omits the claude.ai session link, v2.1.183); `false` hides all attribution (v2.1.281) |
 | `attributionProject` | string | G | Session billing group for Claude apps gateways that configure `admin.billing_group_tag` (v2.1.327) |
+| `autoCompactWindow` | integer \| string | G | Token threshold for automatic compaction in user, project, or managed settings; accepts integers or `k`/`M` suffixes (v2.1.352) |
 | `autoMemoryDirectory` | string | G | Custom directory for auto-memory storage (v2.1.101) |
 | `autoMemoryEnabled` | boolean | G | Enable/disable the auto-memory system |
 | `autoMode` | object | G | Auto-mode classifier rules: `environment`, `allow`, `soft_deny`, `hard_deny` prose arrays (see [`autoMode`](#automode)) |
@@ -799,6 +801,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `permissions` | object | G | Allow/deny/ask permission rules for tool invocations |
 | `plansDirectory` | string | G | Directory where plan output files are written |
 | `pluginConfigs` | object | G | Per-plugin `userConfig` values, keyed `"<plugin>@<marketplace>"`, each an object with an `options` map |
+| `pluginRedirects` | unknown | E | Managed: move users from a plugin to a vetted copy in a marketplace the organization manages, keeping its enabled state and non-secret options. Shape undocumented, so the schema leaves it open (v2.1.352) |
 | `pluginTrustMessage` | string | E | Custom trust-confirmation message shown when installing plugins |
 | `policyHelper` | object | E | Policy-helper configuration object (enterprise) |
 | `prUrlTemplate` | string | G | Custom PR badge URL template; substitutes `{host}`, `{owner}`, `{repo}`, `{number}`, `{url}` (v2.1.119) |
@@ -840,7 +843,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `vimInsertModeRemaps` | object | U | Vim mode: map two-key insert-mode sequences (e.g. `"jj"`) to `"<Esc>"` (v2.1.208) |
 | `voice` | object | U | Voice input/output configuration object |
 | `voiceEnabled` | boolean | U | Enable the voice interface |
-| `wheelScrollAccelerationEnabled` | boolean | U | Toggle mouse-wheel scroll acceleration in fullscreen mode (v2.1.174) |
+| `wheelScrollAccelerationEnabled` | boolean | U | Toggle mouse-wheel scroll acceleration in fullscreen mode (v2.1.174); off by default in Terminal.app, Ghostty and Rex since v2.1.352 |
 | `workflowSizeGuideline` | string | G | Advisory ceiling on how many agents a dynamic workflow spawns; upstream default `"medium"` (aim for under 10 since v2.1.271, previously 15; Pro plans default to `"small"`). Settings-file counterpart of `/config`'s "Dynamic workflow size" (v2.1.219) |
 | `worktree` | object | G | Git worktree configuration (`baseRef`, `bgIsolation` fields) (v2.1.133) |
 | `wslInheritsWindowsSettings` | boolean | E | WSL sessions inherit the Windows-side managed settings |
@@ -909,7 +912,7 @@ The `:*` suffix means "followed by anything". Without it, the match is exact.
 
 MCP rules match the whole normalized server name (v2.1.299): `mcp__a` covers only server `a`, not `a__b` or `a_`. Write `mcp__<server>__*` for a server whose name contains `__`; the same applies to an agent's `tools:` list.
 
-As of v2.1.178, rules can also match a tool's input parameters with `Tool(param:value)` syntax, where `value` supports the `*` wildcard — e.g. `Agent(model:opus)` matches subagent spawns requesting an Opus model. Engine does not yet ship any param-matched rules (`config/30-permissions.json` uses command/path patterns only), but the schema accepts them since permission rules are plain strings.
+As of v2.1.178, rules can also match a tool's input parameters with `Tool(param:value)` syntax, where `value` supports the `*` wildcard — e.g. `Agent(model:opus)` matches subagent spawns requesting an Opus model. Since v2.1.352, `deny` and `ask` rules also support matching one parameter of an MCP tool, such as `mcp__github__create_pull_request(repo:acme*)`. Engine does not yet ship any param-matched rules (`config/30-permissions.json` uses command/path patterns only), but the schema accepts them since permission rules are plain strings.
 
 ### Configured Allow / Deny Rules
 
@@ -1208,7 +1211,7 @@ Bash(curl *--output ~/.bash_profile*)
 
 Top-level key (not under `permissions`) that tells the auto-mode classifier what counts as routine. The classifier reads it only from user settings (`~/.claude/settings.json`), managed settings, and `--settings`; a project's `.claude/settings.json` is ignored. Engine ships team entries in `config/10-core.json`. Setup merges each array as a union, so entries the user adds to `~/.claude/settings.json` (a home server, personal repos) survive a rerun. `claude auto-mode config` prints the effective rules; see the [auto mode config docs](https://code.claude.com/docs/en/auto-mode-config).
 
-A matching `permissions.allow`, `ask`, or `deny` rule resolves before the classifier runs, except that auto mode blocks browser and simulator actions from MCP servers (such as Playwright clicks) when its safety check flags them even if a rule allows them. An `ask` rule always prompts, even in auto mode, and Remote Control forwards that prompt to the phone. Claude Code 2.1.336 broadens the set of Bash and PowerShell commands the classifier reviews. If the classifier is unavailable in VS Code, the Claude Desktop Code tab, or a background agent, Claude asks for approval for most actions. An explicit classifier block has no prompt fallback.
+A matching `permissions.allow`, `ask`, or `deny` rule resolves before the classifier runs, except that auto mode blocks browser and simulator actions from MCP servers (such as Playwright clicks) when its safety check flags them even if a rule allows them, and since v2.1.352 blocks a flagged recursive delete even if an `ask` rule covers it (the rule's prompt opens once you allow a retry). Otherwise an `ask` rule prompts, even in auto mode, and Remote Control forwards that prompt to the phone. Claude Code 2.1.336 broadens the set of Bash and PowerShell commands the classifier reviews. If the classifier is unavailable in VS Code, the Claude Desktop Code tab, or a background agent, Claude asks for approval for most actions. An explicit classifier block has no prompt fallback.
 
 When auto mode cannot check an action in `claude -p` or an Agent SDK run, the run ends with `is_error: true` and exit code 1. Set `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1` to opt out.
 
