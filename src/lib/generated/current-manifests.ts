@@ -523,6 +523,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
       removed: [],
     },
   },
+  {
+    version: 94,
+    full: { added: ["src/lib/ruff-default.toml"], removed: [] },
+    light: { added: ["src/lib/ruff-default.toml"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -819,4 +824,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     ],
     removed: [],
   },
+  { version: 78, added: ["src/lib/ruff-default.toml"], removed: [] },
 ];

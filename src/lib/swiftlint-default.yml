@@ -7,6 +7,7 @@ only_rules:
   - force_cast
   - force_try
   - implicitly_unwrapped_optional
+  - custom_rules
 file_length:
   warning: 500
   error: 800
@@ -20,3 +21,14 @@ function_body_length:
 cyclomatic_complexity:
   warning: 10
   error: 20
+custom_rules:
+  empty_catch:
+    name: "Empty or Silent Catch"
+    regex: 'catch\b[^{]*\{\s*(return\s+nil\s*)?\}'
+    message: "Handle or log errors instead of swallowing them in an empty or return-nil catch block."
+    severity: warning
+  no_task_detached:
+    name: "No Detached Task"
+    regex: '\bTask\.detached\b'
+    message: "Prefer structured concurrency or a stored Task handle over Task.detached."
+    severity: warning

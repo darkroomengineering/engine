@@ -38,6 +38,18 @@
       }
     }
   },
+  "overrides": [
+    {
+      "includes": ["src/**/*.ts"],
+      "linter": {
+        "rules": {
+          "nursery": {
+            "noFloatingPromises": "error"
+          }
+        }
+      }
+    }
+  ],
   "assist": {
     "actions": {
       "source": {
