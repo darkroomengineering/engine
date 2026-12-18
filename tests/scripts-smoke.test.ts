@@ -648,9 +648,12 @@ describe("post-edit.ts", () => {
       try {
         mkdirSync(join(sandbox, "bin"));
         const stub = join(sandbox, "bin", "ruff");
-        writeFileSync(stub, '#!/bin/sh\necho "cwd=$PWD args=$*"\n');
+        writeFileSync(
+          stub,
+          '#!/bin/sh\nif [ "$RUFF_STUB_CLEAN" = "1" ]; then echo "All checks passed!"; exit 0; fi\necho "cwd=$PWD args=$*"\nexit 1\n',
+        );
         chmodSync(stub, 0o755);
-        for (const repo of ["plain", "configured", "pyproject-ruff"]) {
+        for (const repo of ["plain", "configured", "pyproject-ruff", "monorepo"]) {
           mkdirSync(join(sandbox, repo, ".git"), { recursive: true });
           mkdirSync(join(sandbox, repo, "pkg"));
           writeFileSync(join(sandbox, repo, "pkg", "a.py"), "x = 1\n");
@@ -660,6 +663,16 @@ describe("post-edit.ts", () => {
           join(sandbox, "pyproject-ruff", "pyproject.toml"),
           '[tool.ruff.lint]\nselect = ["E"]\n',
         );
+        // Monorepo: root has [tool.ruff], nested package has pyproject.toml without it.
+        writeFileSync(
+          join(sandbox, "monorepo", "pyproject.toml"),
+          '[tool.ruff.lint]\nselect = ["E"]\n',
+        );
+        writeFileSync(
+          join(sandbox, "monorepo", "pkg", "pyproject.toml"),
+          '[project]\nname = "pkg"\n# [tool.ruff]\n[tool.ruff-lsp]\nenabled = true\n',
+        );
+
         const env = { PATH: `${join(sandbox, "bin")}:${process.env.PATH ?? ""}` };
         const context = async (repo: string): Promise<string> => {
           const r = await run("post-edit.ts", {
@@ -676,15 +689,28 @@ describe("post-edit.ts", () => {
 
         const configured = await context("configured");
         expect(configured).toContain(`cwd=${join(sandbox, "configured")} `);
+        expect(configured).toContain("--quiet");
         expect(configured).not.toContain("--config");
 
         const pyproj = await context("pyproject-ruff");
         expect(pyproj).toContain(`cwd=${join(sandbox, "pyproject-ruff")} `);
         expect(pyproj).not.toContain("--config");
 
+        const monorepo = await context("monorepo");
+        expect(monorepo).toContain(`cwd=${join(sandbox, "monorepo")} `);
+        expect(monorepo).not.toContain("--config");
+
         const plain = await context("plain");
         expect(plain).toContain("--config");
         expect(plain).toContain("ruff-default.toml");
+
+        const clean = await run("post-edit.ts", {
+          env: { ...env, RUFF_STUB_CLEAN: "1" },
+          cwd: sandbox,
+          stdin: toolInput({ file_path: join(sandbox, "plain", "pkg", "a.py") }),
+        });
+        expect(clean.exit).toBe(0);
+        expect(clean.stdout.trim()).toBe("");
       } finally {
         rmSync(sandbox, { recursive: true, force: true });
       }

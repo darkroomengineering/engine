@@ -525,8 +525,8 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 94,
-    full: { added: ["src/lib/clippy-default.toml", "src/lib/ruff-default.toml"], removed: [] },
-    light: { added: ["src/lib/clippy-default.toml", "src/lib/ruff-default.toml"], removed: [] },
+    full: { added: ["src/lib/ruff-default.toml"], removed: [] },
+    light: { added: ["src/lib/ruff-default.toml"], removed: [] },
   },
 ];
 
@@ -824,5 +824,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     ],
     removed: [],
   },
-  { version: 78, added: ["src/lib/clippy-default.toml", "src/lib/ruff-default.toml"], removed: [] },
+  { version: 78, added: ["src/lib/ruff-default.toml"], removed: [] },
 ];

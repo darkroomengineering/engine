@@ -43,15 +43,22 @@ const RUFF_TIMEOUT_MS = 10_000;
 const RUFF_MAX_LINES = 20;
 
 function hasProjectRuffConfig(filePath: string): string | null {
-  const direct = configDir(filePath, ["ruff.toml", ".ruff.toml"]);
-  if (direct) return direct;
-  const pyprojDir = configDir(filePath, ["pyproject.toml"]);
-  if (!pyprojDir) return null;
-  try {
-    const text = readFileSync(join(pyprojDir, "pyproject.toml"), "utf8");
-    return /\[tool\.ruff\b/.test(text) ? pyprojDir : null;
-  } catch {
-    return null;
+  let dir = dirname(resolve(filePath));
+  while (true) {
+    if (existsSync(join(dir, "ruff.toml")) || existsSync(join(dir, ".ruff.toml"))) return dir;
+    const pyproj = join(dir, "pyproject.toml");
+    if (existsSync(pyproj)) {
+      try {
+        const text = readFileSync(pyproj, "utf8");
+        if (/^\s*\[tool\.ruff(\.|\])/m.test(text)) return dir;
+      } catch {
+        // Unreadable pyproject.toml: keep walking up.
+      }
+    }
+    if (existsSync(join(dir, ".git"))) return null;
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
   }
 }
 
@@ -60,7 +67,7 @@ async function ruff(filePath: string): Promise<string> {
   const root = hasProjectRuffConfig(file);
   const config = root ? [] : ["--config", RUFF_DEFAULT_CONFIG];
   const proc = Bun.spawn(
-    ["ruff", "check", "--output-format", "concise", "--no-fix", ...config, file],
+    ["ruff", "check", "--quiet", "--output-format", "concise", "--no-fix", ...config, file],
     {
       cwd: root ?? dirname(file),
       stdout: "pipe",
@@ -69,7 +76,8 @@ async function ruff(filePath: string): Promise<string> {
       killSignal: "SIGKILL",
     },
   );
-  const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (exitCode === 0) return "";
   const lines = stdout.split(/\r?\n/).filter(Boolean);
   if (lines.length <= RUFF_MAX_LINES) return lines.join("\n");
   return `${lines.slice(0, RUFF_MAX_LINES).join("\n")}\n...${lines.length - RUFF_MAX_LINES} more`;

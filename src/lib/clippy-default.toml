@@ -1,6 +1,0 @@
-# Default Clippy thresholds for Rust repos.
-# Pair with [lints.clippy] in Cargo.toml:
-#   let_underscore_future = "deny"
-#   await_holding_lock = "deny"
-#   struct_excessive_bools = "warn"
-max-struct-bools = 2

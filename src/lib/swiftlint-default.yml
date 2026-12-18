@@ -24,9 +24,9 @@ cyclomatic_complexity:
 custom_rules:
   empty_catch:
     name: "Empty or Silent Catch"
-    regex: 'catch\s*\{\s*(return\s+nil\s*)?\}'
+    regex: 'catch\b[^{]*\{\s*(return\s+nil\s*)?\}'
     message: "Handle or log errors instead of swallowing them in an empty or return-nil catch block."
-    severity: error
+    severity: warning
   no_task_detached:
     name: "No Detached Task"
     regex: '\bTask\.detached\b'
