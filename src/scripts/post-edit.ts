@@ -38,6 +38,43 @@ const SWIFTLINT_DEFAULT_CONFIG = join(import.meta.dir, "..", "lib", "swiftlint-d
 const SWIFTLINT_TIMEOUT_MS = 10_000;
 const SWIFTLINT_MAX_LINES = 20;
 
+const RUFF_DEFAULT_CONFIG = join(import.meta.dir, "..", "lib", "ruff-default.toml");
+const RUFF_TIMEOUT_MS = 10_000;
+const RUFF_MAX_LINES = 20;
+
+function hasProjectRuffConfig(filePath: string): string | null {
+  const direct = configDir(filePath, ["ruff.toml", ".ruff.toml"]);
+  if (direct) return direct;
+  const pyprojDir = configDir(filePath, ["pyproject.toml"]);
+  if (!pyprojDir) return null;
+  try {
+    const text = readFileSync(join(pyprojDir, "pyproject.toml"), "utf8");
+    return /\[tool\.ruff\b/.test(text) ? pyprojDir : null;
+  } catch {
+    return null;
+  }
+}
+
+async function ruff(filePath: string): Promise<string> {
+  const file = resolve(filePath);
+  const root = hasProjectRuffConfig(file);
+  const config = root ? [] : ["--config", RUFF_DEFAULT_CONFIG];
+  const proc = Bun.spawn(
+    ["ruff", "check", "--output-format", "concise", "--no-fix", ...config, file],
+    {
+      cwd: root ?? dirname(file),
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: RUFF_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    },
+  );
+  const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  const lines = stdout.split(/\r?\n/).filter(Boolean);
+  if (lines.length <= RUFF_MAX_LINES) return lines.join("\n");
+  return `${lines.slice(0, RUFF_MAX_LINES).join("\n")}\n...${lines.length - RUFF_MAX_LINES} more`;
+}
+
 // A project's own .swiftlint.yml wins, and SwiftLint runs from its directory so
 // the `baseline` and `excluded` paths in it resolve. A repo with no config gets
 // the shipped size and force-unwrap limits. SwiftLint lints a file named on the
@@ -121,6 +158,16 @@ export async function main(io: HookIO = processIO): Promise<void> {
       if (violations) io.context("PostToolUse", `[swiftlint]\n${violations}`);
     } catch {
       // SwiftLint failed to start: skip.
+    }
+  }
+
+  // 5. Ruff violations for the edited Python file.
+  if (ext === ".py" && existsSync(filePath) && hasCommand("ruff")) {
+    try {
+      const violations = await ruff(filePath);
+      if (violations) io.context("PostToolUse", `[ruff]\n${violations}`);
+    } catch {
+      // Ruff failed to start: skip.
     }
   }
 

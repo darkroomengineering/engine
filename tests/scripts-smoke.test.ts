@@ -637,6 +637,60 @@ describe("post-edit.ts", () => {
     },
     30_000,
   );
+
+  test.skipIf(process.platform === "win32")(
+    "lints an edited Python file from the project ruff config directory, or with the shipped config when the repo has none",
+    async () => {
+      const { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } =
+        await import("node:fs");
+      const { join } = await import("node:path");
+      const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "cc-postedit-ruff-test-")));
+      try {
+        mkdirSync(join(sandbox, "bin"));
+        const stub = join(sandbox, "bin", "ruff");
+        writeFileSync(stub, '#!/bin/sh\necho "cwd=$PWD args=$*"\n');
+        chmodSync(stub, 0o755);
+        for (const repo of ["plain", "configured", "pyproject-ruff"]) {
+          mkdirSync(join(sandbox, repo, ".git"), { recursive: true });
+          mkdirSync(join(sandbox, repo, "pkg"));
+          writeFileSync(join(sandbox, repo, "pkg", "a.py"), "x = 1\n");
+        }
+        writeFileSync(join(sandbox, "configured", "ruff.toml"), '[lint]\nselect = ["E"]\n');
+        writeFileSync(
+          join(sandbox, "pyproject-ruff", "pyproject.toml"),
+          '[tool.ruff.lint]\nselect = ["E"]\n',
+        );
+        const env = { PATH: `${join(sandbox, "bin")}:${process.env.PATH ?? ""}` };
+        const context = async (repo: string): Promise<string> => {
+          const r = await run("post-edit.ts", {
+            env,
+            cwd: sandbox,
+            stdin: toolInput({ file_path: join(sandbox, repo, "pkg", "a.py") }),
+          });
+          expect(r.exit).toBe(0);
+          const parsed = JSON.parse(r.stdout) as {
+            hookSpecificOutput: { additionalContext: string };
+          };
+          return parsed.hookSpecificOutput.additionalContext;
+        };
+
+        const configured = await context("configured");
+        expect(configured).toContain(`cwd=${join(sandbox, "configured")} `);
+        expect(configured).not.toContain("--config");
+
+        const pyproj = await context("pyproject-ruff");
+        expect(pyproj).toContain(`cwd=${join(sandbox, "pyproject-ruff")} `);
+        expect(pyproj).not.toContain("--config");
+
+        const plain = await context("plain");
+        expect(plain).toContain("--config");
+        expect(plain).toContain("ruff-default.toml");
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });
 
 describe("log-bash.ts", () => {

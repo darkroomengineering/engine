@@ -1,0 +1,4 @@
+# Default Ruff rules for Python repos without a project Ruff config.
+# Catches fire-and-forget asyncio tasks and blanket exception swallowing.
+[lint]
+select = ["RUF006", "BLE001", "S110", "S112"]
