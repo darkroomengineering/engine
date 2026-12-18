@@ -29,8 +29,8 @@ Give each worker a bounded outcome, allowed data and destinations, and a reprodu
 4. **Sort into two piles** (maestro principle 3): *delegate-async* work (isolated, well-specified) fans out; *hold-the-lock* work (the judgment is the work) stays with you, serially.
 
 **GO/NO-GO Verdict**:
-- **GO** - 3+ *delegate-async* workstreams, clear boundaries, agents work independently. Proceed — fan out the first pile only.
-- **SIMPLIFY** - <3 workstreams, OR the work is mostly *hold-the-lock* regardless of size. Delegate the isolated bits with direct Agent() calls and keep the judgment-heavy parts yourself.
+- **GO** - 3+ *delegate-async* workstreams, OR 2+ independent lanes with distinct model/role strengths (e.g. `explore`/`perf` on Gemini + `implement`/`test` on Codex or Sonnet), clear boundaries, agents work independently. Proceed — fan out the first pile only.
+- **SIMPLIFY** - A single workstream, OR the work is mostly *hold-the-lock* regardless of size. Delegate isolated bits with direct subagent calls and keep the judgment-heavy parts yourself.
 - **NO-GO** - Requirements unclear, scope too large, or high risk of file conflicts. Report and stop.
 
 Do not proceed past this gate without an explicit verdict.
@@ -104,6 +104,7 @@ Use full parallel team fan-out instead of sequential subagent delegation when:
 Two different mechanisms get confused here, so be explicit about which one you want:
 
 - **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what Engine actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
+- **Multi-provider fan-out** (`swarm-run.ts`) routes parallel lanes across whichever CLIs (`claude`, `codex`, `agy`) are installed, healthy, and allowed for the repository. Run `probe` → `plan` → `run --allow-providers=...` for cross-CLI lanes, and dispatch any `delegate-native` MCP lanes (`mcp:browsee`, `mcp:figma`, `mcp:linear`, `mcp:tldr`) with the current host's native subagent tool. Write lanes run in isolated detached worktrees with disjoint path fencing and out-of-scope checks; run `swarm-run.ts cleanup <worktreeRoot>` after landing. See [multi-provider swarm](../../docs/swarm.md).
 - **Agent teams** (teammates that message each other and share a task list) are available but not automatic. Pick a team over plain fan-out only when workers must challenge each other mid-flight; to collect N results, fan-out is cheaper. Rules and feasibility gates: `CLAUDE-FULL.md` → "Agent teams". For split panes, `config/10-core.json` pins `teammateMode: "auto"` (tmux, or iTerm2 with the `it2` CLI).
 
 ### Alternative: dynamic workflows (research preview)

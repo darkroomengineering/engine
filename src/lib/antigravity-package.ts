@@ -174,7 +174,7 @@ export async function buildAntigravityPackage(
   await copyRuntimeManifest(sourceDir, destination, artifacts);
   // Antigravity packages have no dependency tree. Resolve Zod from the installer
   // so offline routing, workflow decisions and receipts never need a registry.
-  const scripts = ["audit-route.ts", "blueprints.ts", "run-ledger.ts"];
+  const scripts = ["audit-route.ts", "blueprints.ts", "run-ledger.ts", "swarm-run.ts"];
   const entrypoints = scripts.map((script) => join(destination, "src/scripts", script));
   const bundle = await Bun.build({
     entrypoints,
