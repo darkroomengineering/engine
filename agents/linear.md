@@ -50,7 +50,7 @@ For `merged`, the GitHub integration often sets Done on merge before you run, so
 
 For `review-ready`, never move the issue to Done: a closing comment with "Verified by logic, not live" items means someone still has to see it work.
 
-For `follow-up`, create one issue per deferred item in the same team and project, assigned to the user, `relatedTo` the parent. Write each title and description per `~/.claude/rules/git.md` "Issue descriptions": the observed effect first, with bounded tasks.
+For `follow-up`, create one issue per deferred item in the same team and project, assigned to the user, `relatedTo` the parent. Write each one from the ticket template in `~/.claude/skills/stories/references/ticket.md`, internal and client work alike: every section present, "None" where a section has nothing, the title in its `US: <what the person gets> (<where>)` form, and the observed effect first under the story per `~/.claude/rules/git.md` "Issue descriptions". Fill each section from what the spawner sent; when it leaves a section thin, say what is missing under Open questions instead of shortening the ticket.
 
 **Idempotence.** Read the issue, its description and its last comments before writing. Never post a comment that repeats the latest one, never move a status backward (Done stays Done, except the `merged` revert of an automatic Done above), and never add a second `## Progress` section.
 
