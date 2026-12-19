@@ -92,7 +92,7 @@ Bash-matched hooks also receive commands started by Monitor. A Claude Code 2.1.3
 
 Set `matcher` on the group to select an event's matcher values, such as tool names. Set `if` on the action next to `command` to match permission rule patterns such as `Bash(bun add*) Bash(npm install*)`. Space-separated rules match any listed pattern. Claude Code ignores a group-level `if`, and CLI plugin commands can strip it when rewriting settings.
 
-With `onFailure: "block"`, Claude Code blocks when a hook cannot start, times out, or exits unexpectedly. In Code Mode, an unexpected PreToolUse error lets the action through by default. The dispatcher needs the explicit setting for Bash so its safety checks fail closed.
+With `onFailure: "block"`, Claude Code blocks when a hook cannot start, times out, or exits unexpectedly. In Code Mode, an unexpected PreToolUse error lets the action through by default. The dispatcher needs the explicit setting for Bash so its safety checks fail closed. Since Claude Code v2.1.353, `mcp_tool` hooks may block the guarded action when their server's connection or session is lost; set `onFailure: "continue"` on the hook to let the action proceed.
 
 A `PreModelSwitch` timeout blocks the switch, even if the guard itself would allow it. `PostModelSwitch` is display-only and ignores decisions.
 

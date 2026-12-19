@@ -66,9 +66,10 @@ const HookCommon = {
   // v2.1.139 — PostToolUse only. When the hook returns a block signal, the
   // turn continues anyway (the block surfaces in context but doesn't abort).
   continueOnBlock: z.boolean().optional(),
-  // Command, HTTP (v2.1.295) and MCP tool hooks (v2.1.328). "block" turns a hook that cannot start,
-  // times out, or exits with an unexpected code into a block instead of a pass.
-  onFailure: z.literal("block").optional(),
+  // Command, HTTP (v2.1.295) and MCP tool hooks (v2.1.328; "continue" added v2.1.353).
+  // "block" turns a hook that cannot start, times out, or exits unexpectedly into a block;
+  // "continue" lets an action proceed when an mcp_tool hook's server connection or session is lost.
+  onFailure: z.enum(["block", "continue"]).optional(),
 };
 
 // v2.1.139 — `args` opts a command hook into exec form: CC spawns the binary

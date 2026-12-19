@@ -80,10 +80,12 @@ cannot start, exits nonzero, or returns invalid JSON. Plugin hook support is doc
 the desktop app and CLI. Check your IDE's active hook discovery for your installation.
 [Antigravity hooks](https://antigravity.google/docs/hooks/)
 
-Claude Code's `UserPromptSubmit`, `PreCompact`, `PostCompact`, `Notification`,
-`PreModelSwitch`, `PostToolUseFailure`, `PostToolBatch`, `SubagentStart`, `SubagentStop`,
-`TaskCreated`, `TaskCompleted`, `WorktreeCreate`, `WorktreeRemove`, and `SessionEnd` have
-no direct equivalent event. Prompt-time model routing, automatic compaction handoffs, and
+Claude Code's `PreCompact`, `PostCompact`, `Notification`, `PreModelSwitch`,
+`PostToolUseFailure`, `PostToolBatch`, `SubagentStart`, `SubagentStop`, `TaskCreated`,
+`TaskCompleted`, `WorktreeCreate`, `WorktreeRemove`, and `SessionEnd` have no direct equivalent
+event. Antigravity CLI 1.6.1 added Agent Plugins 1.1.0 portable `hooks.json` support (including
+`UserPromptSubmit` in local sessions, not `--remote-agent`), while Engine's native Antigravity
+plugin wires `PreToolUse` only. Prompt-time model routing, automatic compaction handoffs, and
 worktree cleanup remain host-specific. Freeze, Linear Gate, and the agent-scoped Browser
 Guard depend on Claude Code settings or agent tooling. Native multi-edit validation stays
 with Antigravity. [Engine hook reference](./hooks-reference.md)

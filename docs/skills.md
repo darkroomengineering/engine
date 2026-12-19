@@ -5,7 +5,7 @@
 > **Status:** canonical human skill inventory
 
 You do not need to memorize names. Describe the outcome and let the host match a workflow. Pin a
-skill when you need an exact boundary: `/skill-name` in Claude Code or Antigravity (or `/darkroom:skill-name` in an Antigravity plugin install) and `$skill-name` in standalone Codex. Skills that an MCP server provides (Claude Code beta, v2.1.332) show in the `/` menu as
+skill when you need an exact boundary: `/skill-name` in Claude Code or Antigravity (or `/darkroom:skill-name` in an Antigravity plugin install) and `$skill-name` in standalone Codex. Skills that an MCP server provides (Claude Code, GA as of v2.1.353) show in the `/` menu as
 `server:skill`; they are not part of this library.
 
 The executable procedure remains in each linked `SKILL.md`. This guide explains the human contract.

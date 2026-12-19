@@ -379,7 +379,10 @@
                       },
                       "onFailure": {
                         "type": "string",
-                        "const": "block"
+                        "enum": [
+                          "block",
+                          "continue"
+                        ]
                       }
                     },
                     "required": [
@@ -436,7 +439,10 @@
                       },
                       "onFailure": {
                         "type": "string",
-                        "const": "block"
+                        "enum": [
+                          "block",
+                          "continue"
+                        ]
                       }
                     },
                     "required": [
@@ -481,7 +487,10 @@
                       },
                       "onFailure": {
                         "type": "string",
-                        "const": "block"
+                        "enum": [
+                          "block",
+                          "continue"
+                        ]
                       }
                     },
                     "required": [
@@ -526,7 +535,10 @@
                       },
                       "onFailure": {
                         "type": "string",
-                        "const": "block"
+                        "enum": [
+                          "block",
+                          "continue"
+                        ]
                       }
                     },
                     "required": [
@@ -579,7 +591,10 @@
                       },
                       "onFailure": {
                         "type": "string",
-                        "const": "block"
+                        "enum": [
+                          "block",
+                          "continue"
+                        ]
                       }
                     },
                     "required": [

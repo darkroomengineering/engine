@@ -412,7 +412,7 @@ export const Settings = z.looseObject({
   allowManagedPermissionRulesOnly: z.boolean().optional(), // block user-defined permission rules
   availableModels: z.array(z.string()).optional(), // restrict the model picker to this list
   availableModelsMatch: z.string().optional(), // 2.1.283 — managed: "exact" makes an availableModels entry allow only the version it names, so new releases stay blocked until listed; only "exact" is documented, so kept a bare string
-  disableDirectMcpSkills: z.boolean().optional(), // 2.1.347 — managed: false turns on skills from MCP servers on Bedrock, Vertex, Foundry and other clouds (beta; not in `claude -p`)
+  disableDirectMcpSkills: z.boolean().optional(), // 2.1.347 — managed: false turns on skills from MCP servers on Bedrock, Vertex, Foundry and other clouds (GA in v2.1.353; not in `claude -p`)
   inferenceIdpOidc: z.unknown().optional(), // 2.1.347 — managed: company sign-in through the identity provider, set with ANTHROPIC_BASE_URL; value shape undocumented, so left open
   deniedModels: z.array(z.string()).optional(), // 2.1.283 — managed: block these models even when availableModels allows them
   allowedProviders: z.array(z.string()).optional(), // 2.1.285 — managed: API providers this machine may use (Anthropic API, custom endpoint, Bedrock, Mantle, Vertex AI, Foundry, Claude Platform on AWS, Cloud gateway); value spellings are undocumented, so kept bare strings

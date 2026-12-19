@@ -56,7 +56,7 @@ The table shows values the full install writes from `config/*.json` into the use
 
 Claude Code also sets `CLAUDE_CODE_SESSION_ID` at runtime; the freeze script reads it to scope its lock to the current session.
 
-Optional upstream environment overrides tracked in `upstream/claude-code-manifest.json` but left unset include `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` (suppresses the cross-account session dialog and lets `claude -p` continue another account's or API key's session, equivalent to `--allow-account-switch`) and `CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS` (allowlists a custom Vertex token service host).
+Optional upstream environment overrides tracked in `upstream/claude-code-manifest.json` but left unset include `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` (suppresses the cross-account session dialog and lets `claude -p` continue another account's or API key's session, equivalent to `--allow-account-switch`), `CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS` (allowlists a custom Vertex token service host), and v2.1.353 fullscreen display opt-outs `CLAUDE_CODE_IMAGE_THUMBNAILS=0`, `CLAUDE_CODE_DIM_BEHIND_DIALOGS=0`, and `CLAUDE_CODE_SHOW_HIDDEN_CHARACTERS=0`.
 
 See the [Claude Code environment variables reference](https://code.claude.com/docs/en/env-vars) for other variables and how settings files apply them.
 
@@ -743,14 +743,14 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `desktopSessionCleanupPeriodDays` | integer ≥ 1 | G | Caps the retention exemption for Claude Desktop/Cowork-written sessions (v2.1.248) |
 | `dialogExpiry` | `"60s"` \| `"5m"` \| `"10m"` \| `"never"` | U | How long an unanswered approval dialog stays open before Claude Code drops it (default `"5m"`) (v2.1.224) |
 | `disableAgentView` | boolean | E | Hide the agent-activity panel in the TUI |
-| `disableAllHooks` | boolean | G | Master kill-switch for the entire hooks subsystem |
+| `disableAllHooks` | boolean | G | Master kill-switch for the entire hooks subsystem; user setting wins over project `.claude/settings.json` but not `settings.local.json` (v2.1.353) |
 | `disableAutoMode` | `"disable"` | E | Disable auto-mode entirely (admin-tier) |
 | `disableBundledSkills` | boolean | G | Hide Anthropic's bundled skills, workflows, and built-in slash commands from the model (v2.1.169; env counterpart `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS`) |
 | `disableBypassPermissionsMode` | `"disable"` | E | Disable bypassPermissions mode (admin-tier) |
 | `disableDeepLinkRegistration` | boolean | G | Disable deep-link URL handler registration on first launch (v2.1.103) |
-| `disableDirectMcpSkills` | boolean | E | Set to `false` to turn on skills from MCP servers (beta) on Bedrock, Vertex, Foundry and other clouds; not in `claude -p` (v2.1.347) |
+| `disableDirectMcpSkills` | boolean | E | Set to `false` to turn on skills from MCP servers on Bedrock, Vertex, Foundry and other clouds; GA as of v2.1.353, not in `claude -p` (v2.1.347) |
 | `disableRemoteControl` | boolean | E | Prevent remote-control / programmatic session takeover; remove `disableRemoteControl: true` from settings files to re-enable Remote Control |
-| `disableSkillShellExecution` | boolean | G | Block Skill tool inline shell execution (v2.1.98) |
+| `disableSkillShellExecution` | boolean | G | Block Skill tool inline shell execution (v2.1.98); user setting wins over project `.claude/settings.json` but not `settings.local.json` (v2.1.353) |
 | `disableWindowsBashCommandSplit` | boolean | E | Managed settings only. On Windows, set `true` if endpoint tooling matches text in process command lines: Claude Code then passes the Bash command as a single argument instead of splitting it (v2.1.319). |
 | `disabledMcpjsonServers` | string[] | G | Blocklist for project .mcp.json server names |
 | `editorMode` | `"normal"` \| `"vim"` | U | Input editor keybindings |
@@ -820,7 +820,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `skillListingBudgetFraction` | number | G | Fraction of context budget reserved for skill listings |
 | `skillOverrides` | Record\<string,enum\> | G | Hide or trim individual skills from model/picker (v2.1.129) |
 | `skipDangerousModePermissionPrompt` | boolean | G | Skip bypass-permissions confirmation prompt (ignored in project settings) |
-| `skipWebFetchPreflight` | boolean | G | Skip preflight check before web-fetch tool calls |
+| `skipWebFetchPreflight` | boolean | G | Skip preflight check before web-fetch tool calls; `false` in user settings wins over project `.claude/settings.json` but not `settings.local.json` (v2.1.353) |
 | `spellcheck` | boolean \| object | G | Underline misspelled prompt words via installed aspell/hunspell/ispell; shape not pinned upstream (v2.1.235) |
 | `spinnerTipsEnabled` | boolean | U | Show tips in the thinking spinner |
 | `spinnerTipsOverride` | object | U | Suppress built-in spinner tips or add your own (`excludeDefault`, `tips`, `tipsFile`, `label`) (v2.1.122; entries v2.1.247) |
