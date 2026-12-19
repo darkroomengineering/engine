@@ -141,7 +141,7 @@ When the Darkroom layer is enabled, check against `~/.claude/skills/stories/SKIL
 |---|---|
 | Container parent | A parent with sub-issues whose own Acceptance criteria are missing or only say it is done when the sub-issues are done |
 | Implementation detail in criteria | A criterion that names a file, function, event, interval, API or library, so the client cannot sign it off; it belongs in Implementation notes |
-| Bare design node ID | A design link or ID with no frame name, position or on-frame text next to it, or a front-end ticket missing its desktop or mobile reference |
+| Bare design node ID | A design link or ID with no frame name, position or on-frame text next to it, or a client build front-end ticket missing its desktop or mobile reference |
 | Copied boilerplate | The same Verify, QA or rules block repeated across three or more tickets; it belongs once in the kickoff |
 | Done from a reasoned check | A ticket marked done whose closing comment lists "verified by logic, not live" items, or has no closing comment, or validates only by reading code |
 
