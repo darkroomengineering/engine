@@ -92,7 +92,7 @@
         "skills/poke-holes/SKILL.md",
         "skills/harvest/SKILL.md"
       ],
-      "lastReviewed": { "date": "2026-12-18", "commit": "6ddd43568b1b1629fa4a51a7e834324e8fae88eb" }
+      "lastReviewed": { "date": "2026-12-19", "commit": "37a77f767cd0a409a746e00bff005f6a9166d218" }
     },
     {
       "repo": "boldsoftware/meat",

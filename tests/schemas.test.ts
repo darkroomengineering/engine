@@ -144,6 +144,25 @@ test("HooksBlock accepts a MessageDisplay command hook", () => {
   ).toBe(true);
 });
 
+describe("HooksBlock — onFailure values", () => {
+  for (const onFailure of ["block", "continue"] as const) {
+    test(`accepts onFailure: "${onFailure}" on mcp_tool hooks`, () => {
+      expect(
+        HooksBlock.safeParse({
+          PreToolUse: [{ hooks: [{ type: "mcp_tool", server: "s", tool: "t", onFailure }] }],
+        }).success,
+      ).toBe(true);
+    });
+  }
+  test("rejects unknown onFailure value", () => {
+    expect(
+      HooksBlock.safeParse({
+        PreToolUse: [{ hooks: [{ type: "command", command: "true", onFailure: "ignore" }] }],
+      }).success,
+    ).toBe(false);
+  });
+});
+
 describe("HooksBlock — PreSkillShellCommand hook types", () => {
   const block = (hook: Record<string, unknown>) => ({
     PreSkillShellCommand: [{ matcher: "Bash", hooks: [hook] }],

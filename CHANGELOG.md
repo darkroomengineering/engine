@@ -4,6 +4,26 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.7.0] — 2026-12-19
+
+Upstream sync with Claude Code v2.1.353 (from v2.1.352), Antigravity CLI v1.6.1 (from v1.6.0), and `cursor/plugins`; Codex CLI (`0.179.0`) and both app/IDE changelogs had no newer entries. The hook schema now accepts `"onFailure": "continue"`, and Engine also includes the multi-provider swarm runner (`swarm-run.ts`) landed since v17.6.0.
+
+**Adopted:**
+- `onFailure: "continue"` on hooks (Claude Code v2.1.353) in `src/schemas/hooks.ts`, `schemas/settings.schema.json`, `tests/schemas.test.ts`, and `docs/hooks-reference.md`: widens `HookCommon.onFailure` from `"block"` to `"block" | "continue"` so `mcp_tool` hooks that opt into continuing on lost server connections validate cleanly. Shipped `config/40-hooks.json` keeps `"block"` on `safety-net`.
+- `CLAUDE_CODE_IMAGE_THUMBNAILS`, `CLAUDE_CODE_DIM_BEHIND_DIALOGS`, and `CLAUDE_CODE_SHOW_HIDDEN_CHARACTERS` (Claude Code v2.1.353) tracked in `upstream/claude-code-manifest.json` `knownEnvVars` and `docs/settings-reference.md` (left unset).
+- `docs/skills.md`, `docs/settings-reference.md`, and `src/schemas/settings.ts`: updated MCP server skills from beta to GA (Claude Code v2.1.353) and documented user-over-project precedence for `disableAllHooks`, `disableSkillShellExecution`, and `skipWebFetchPreflight: false` (v2.1.353).
+- `docs/antigravity.md`: documented Antigravity CLI v1.6.1 Agent Plugins 1.1.0 portable `hooks.json` support (including `UserPromptSubmit` in local sessions, not `--remote-agent`) while noting Engine's native Antigravity plugin continues wiring `PreToolUse`.
+
+**Deletions / Native-now-redundant:** none. Claude Code 2.1.353's `find -prune -delete` refusal is narrower than `safety-net.ts`, and Antigravity 1.6.1's print-mode pipe/process cleanup does not replace `stopTimedOutProvider` across CLIs.
+
+**Skipped:** Claude Code 2.1.353 `earlier_results` in JSON output, `ctrl+x d`, fullscreen UI/thumbnails/tooltips/Reduce Motion/notifications, Mods `$.mcp.call` `asApp`, Opus 4.1 retirement notices, `claude doctor` checks, `claude plugin disable --all`, `/claude-api` updates, `x-api-key` header change, folder trust dialog, `autoMode` block-rules visibility, self-hosted runner, VSCode, Remote Control, screen readers, Windows, and bug fixes; Antigravity CLI 1.6.1 multimodal `read_file` / omitted line prefixes, media-only prompts, `Shift+Backspace`, OSC 9;4/7501, Agent View, subagent labels, `/upgrade` UI, `run-workflow` `with_budget` doc, security hardening, macOS Keychain retry, headless `/dev/tty` and print-mode pipe fixes, and ACP/Windows/Web UI/audio fixes; `cursor/plugins` (`x-money` card fallback docs, unrelated to Engine's adapted skills).
+
+**Files changed:**
+- src/schemas/hooks.ts, src/schemas/settings.ts, schemas/settings.schema.json, tests/schemas.test.ts
+- upstream/claude-code-manifest.json, upstream/antigravity-manifest.json, upstream/sources.json
+- docs/hooks-reference.md, docs/settings-reference.md, docs/skills.md, docs/antigravity.md
+- package.json, .claude-plugin/plugin.json, plugin.json, src/setup.ts, CHANGELOG.md
+
 ## [17.6.0] — 2026-12-18
 
 Upstream sync with Claude Code v2.1.352 (from v2.1.351), Codex v0.179.0 (from v0.178.0), Antigravity CLI v1.6.0 (from v1.5.32), the Codex and Antigravity app changelogs through 2026-12-17, and two outside sources. The settings schema now accepts three new upstream keys (`sandbox.network.allowLocalPorts`, `pluginRedirects`, and top-level `autoCompactWindow`); shipped config is unchanged.
