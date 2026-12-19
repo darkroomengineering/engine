@@ -2,7 +2,7 @@
 	"name": "engine",
 	"version": "17.7.0",
 	"private": true,
-	"packageManager": "bun@1.4.4",
+	"packageManager": "bun@1.5.0",
 	"type": "module",
 	"engines": {
 		"bun": ">=1.2.21"
