@@ -596,6 +596,37 @@ describe("probeAgy — verified quota measurement and unknown fallback", () => {
     expect(parseAgyUsageQuotaBand(makePayload(0.8, 0.02))).toBe("exhausted");
   });
 
+  test("parseAgyUsageQuotaBand ignores another provider's buckets inside a mixed group", () => {
+    const mixedGroup = (buckets: readonly Record<string, unknown>[]) =>
+      JSON.stringify({
+        status: "SUCCESS",
+        command: { name: "usage", data: { groups: [{ name: "All models", buckets }] } },
+      });
+    const exhaustedThirdParty = [
+      { id: "3p-weekly", window: "weekly", remaining_fraction: 0 },
+      { id: "3p-5h", window: "5h", remaining_fraction: 0 },
+    ];
+
+    expect(
+      parseAgyUsageQuotaBand(
+        mixedGroup([
+          { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.71 },
+          { id: "gemini-5h", window: "5h", remaining_fraction: 0.98 },
+          ...exhaustedThirdParty,
+        ]),
+      ),
+    ).toBe("normal");
+    // Unnamed buckets count only when the group itself is Gemini's.
+    expect(
+      parseAgyUsageQuotaBand(
+        mixedGroup([
+          { id: "gemini-5h", window: "5h", remaining_fraction: 0.98 },
+          { window: "weekly", remaining_fraction: 0 },
+        ]),
+      ),
+    ).toBe("normal");
+  });
+
   test("parseAgyUsageQuotaBand returns unknown whenever usage data is missing, failed, or invalid", () => {
     expect(parseAgyUsageQuotaBand("")).toBe("unknown");
     expect(parseAgyUsageQuotaBand("not json")).toBe("unknown");
@@ -676,13 +707,21 @@ describe("probeAgy — verified quota measurement and unknown fallback", () => {
         expect(emptyEnv.harnesses.agy.quotaBand).toBe("unknown");
 
         // 3. Timed-out usage command must report "unknown".
-        await writeFile(agyPath, "#!/bin/sh\nsleep 5\n");
+        // PATH holds only the stub, so the script names /bin/sleep and writes the
+        // marker with a shell builtin. A marker after the timeout means the probe
+        // stopped waiting without stopping the command.
+        const finishedMarker = join(binDir, "usage-finished");
+        await writeFile(agyPath, `#!/bin/sh\n/bin/sleep 1\n: > "${finishedMarker}"\n`);
         await chmod(agyPath, 0o755);
+        const timeoutStartedAt = performance.now();
         const timedOutEnv = await probeSwarmEnvironment({
           env: { PATH: binDir },
           agyUsageTimeoutMs: 150,
         });
         expect(timedOutEnv.harnesses.agy.quotaBand).toBe("unknown");
+        expect(performance.now() - timeoutStartedAt).toBeLessThan(1_000);
+        await Bun.sleep(1_500);
+        expect(await Bun.file(finishedMarker).exists()).toBe(false);
 
         // 4. Verified `agy usage --json` measurement (without spawning any model) reports measured band.
         const measuredPayload = JSON.stringify({

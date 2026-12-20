@@ -217,8 +217,14 @@ export function parseAgyUsageQuotaBand(stdout: string): SwarmQuotaBand {
 
   let fiveHourUsed: number | undefined;
   let sevenDayUsed: number | undefined;
+  const groupNamedGemini =
+    typeof geminiGroup.name === "string" && /\bgemini\b/i.test(geminiGroup.name);
   for (const bucket of geminiGroup.buckets) {
     if (!isPlainObject(bucket)) continue;
+    const id = typeof bucket.id === "string" ? bucket.id.toLowerCase() : "";
+    // A group can mix providers: count a bucket only when its id names Gemini,
+    // or when it has no id and the group itself is Gemini's.
+    if (id ? !id.startsWith("gemini-") : !groupNamedGemini) continue;
     const remaining = bucket.remaining_fraction;
     if (
       typeof remaining !== "number" ||
@@ -230,7 +236,6 @@ export function parseAgyUsageQuotaBand(stdout: string): SwarmQuotaBand {
     }
     const usedPct = (1 - remaining) * 100;
     const window = typeof bucket.window === "string" ? bucket.window.toLowerCase() : "";
-    const id = typeof bucket.id === "string" ? bucket.id.toLowerCase() : "";
     if (window === "5h" || id === "gemini-5h") {
       fiveHourUsed = fiveHourUsed === undefined ? usedPct : Math.max(fiveHourUsed, usedPct);
     } else if (window === "weekly" || window === "7d" || id === "gemini-weekly") {
