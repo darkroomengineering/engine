@@ -6,6 +6,15 @@ import { findPathOverlaps, normalizeRepoPaths, type RepoContext } from "./writer
 export type SwarmHarness = z.infer<typeof Harness>;
 export type CurrentHost = SwarmHarness | "standalone";
 export type SwarmFamily = "claude" | "codex" | "gemini";
+export type SwarmQuotaBand = QuotaBand | "unknown";
+export type AllowedProviders = "all" | readonly SwarmHarness[];
+
+export interface SwarmPlanOptions {
+  /** Authoritative provider allowlist from CLI (`--allow-providers`).
+   *  When omitted, routing stays confined to `env.currentHost` (or none in standalone),
+   *  and manifest provider fields (`allowedHarnesses`, `allowAllInstalled`) cannot widen it. */
+  readonly allowProviders?: AllowedProviders;
+}
 
 export const SwarmRole = z.enum([
   "plan",
@@ -299,7 +308,7 @@ export interface HarnessProbeStatus {
   readonly installed: boolean;
   readonly binaryPath: string | null;
   readonly available: boolean;
-  readonly quotaBand: QuotaBand;
+  readonly quotaBand: SwarmQuotaBand;
   readonly reason: string;
   readonly capabilities: readonly SwarmCapability[];
 }
@@ -373,22 +382,35 @@ function requiresMcpCapability(capabilities: readonly SwarmCapability[]): SwarmC
   return capabilities.filter((cap) => cap.startsWith("mcp:"));
 }
 
-function effectiveAllowedHarnesses(batch: SwarmBatchSpec, env: SwarmEnvironment): SwarmHarness[] {
+function effectiveAllowedHarnesses(
+  batch: SwarmBatchSpec,
+  env: SwarmEnvironment,
+  allowProviders?: AllowedProviders,
+): SwarmHarness[] {
+  // Without explicit CLI/caller --allow-providers authorization, routing stays
+  // confined to the current host regardless of manifest provider requests.
+  if (allowProviders === undefined) {
+    return env.currentHost !== "standalone" ? [env.currentHost] : [];
+  }
+  const ceiling: SwarmHarness[] =
+    allowProviders === "all" ? ["claude", "codex", "agy"] : [...new Set(allowProviders)];
+  // A manifest can only narrow what --allow-providers allows; it can never widen it.
   if (batch.allowedHarnesses !== undefined) {
-    return [...new Set(batch.allowedHarnesses)];
+    const requested = new Set(batch.allowedHarnesses);
+    return ceiling.filter((harness) => requested.has(harness));
   }
-  if (batch.allowAllInstalled) {
-    return ["claude", "codex", "agy"];
+  if (batch.allowAllInstalled === false) {
+    return env.currentHost !== "standalone" && ceiling.includes(env.currentHost)
+      ? [env.currentHost]
+      : [];
   }
-  if (env.currentHost !== "standalone") {
-    return [env.currentHost];
-  }
-  return [];
+  return ceiling;
 }
 
-function quotaWeight(band: QuotaBand): number {
+function quotaWeight(band: SwarmQuotaBand): number {
   switch (band) {
     case "normal":
+    case "unknown":
       return 0;
     case "elevated":
       return 1;
@@ -470,9 +492,10 @@ export function planSwarmBatch(
   rawBatch: SwarmBatchSpec,
   env: SwarmEnvironment,
   repoContext?: RepoContext,
+  options?: SwarmPlanOptions,
 ): SwarmPlan {
   const batch = SwarmBatchSpecSchema.parse(rawBatch);
-  const allowed = effectiveAllowedHarnesses(batch, env);
+  const allowed = effectiveAllowedHarnesses(batch, env, options?.allowProviders);
   const allowedSet = new Set<SwarmHarness>(allowed);
   const spread = batch.spread ?? true;
   const maxConcurrency = batch.maxConcurrency ?? 4;

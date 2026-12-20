@@ -29,7 +29,7 @@ From an installed runtime outside an Engine checkout, run `bun --no-env-file --c
 
 ## Role routing
 
-Each lane declares a `role`. The router filters candidates by policy (`allowedHarnesses`), author independence (for `review` and `security`), installed binaries, preflight/rate-limit health, quota bands (`exhausted` excluded, `critical` deprioritized), and required capabilities. When multiple healthy providers are eligible and `spread` is on (default), repeated same-role lanes spread across installed CLIs instead of hammering one subscription pool.
+Each lane declares a `role`. The router filters candidates by policy (`--allow-providers`, optionally narrowed by manifest `allowedHarnesses`), author independence (for `review` and `security`), installed binaries, preflight/rate-limit health, quota bands (`normal`, `elevated`, `critical`, `exhausted`, or `unknown` when live usage is unavailable — `exhausted` is excluded and `critical`/`elevated` are deprioritized), and required capabilities. When multiple healthy providers are eligible and `spread` is on (default), repeated same-role lanes spread across installed CLIs instead of hammering one subscription pool.
 
 | Role | Default mode | Preference order | Native subagent |
 |---|---|---|---|
@@ -44,7 +44,8 @@ Each lane declares a `role`. The router filters candidates by policy (`allowedHa
 
 ## Guardrails
 
-- **Data policy stays opt-in:** Without `--allow-providers` (or `allowedHarnesses` / `allowAllInstalled: true` in the manifest), routing stays confined to the current host so client repositories are never silently sent to another provider just because its CLI is on `PATH`.
+- **Data policy stays opt-in:** Without `--allow-providers`, routing stays confined to the current host so client repositories are never silently sent to another provider just because its CLI is on `PATH`. The CLI `--allow-providers` flag is authoritative: manifest provider fields (`allowedHarnesses`, `allowAllInstalled`) can only narrow what `--allow-providers` allows and can never widen it.
+- **Model-free probing:** `swarm-run.ts probe` checks installed CLIs, current host, and quota bands without spawning models (`claude` reads cached rate limits, `codex` reads cached verdicts, and `agy` reads `agy usage --json` and reports `unknown` whenever live usage is unavailable).
 - **Interactive MCP lanes stay native:** Any lane declaring `mcp:browsee`, `mcp:figma`, `mcp:linear`, or `mcp:tldr` routes to `delegate-native` on the current host so the lead spawns it with native subagent tools instead of an isolated headless CLI.
 - **Disjoint worktree fencing:** When 2+ `write` lanes run in parallel, every write lane must declare disjoint `paths`. Overlapping or escaping paths fail `plan` and `run` before any worktree or worker starts. After each write lane exits, `swarm-run.ts` inspects changed files against `paths` and flags any out-of-scope edit as `scope-violation`.
 - **No recursive swarms:** Every spawned worker receives `ENGINE_SWARM_DEPTH=1`. Any nested call to `swarm-run.ts run` fails immediately.

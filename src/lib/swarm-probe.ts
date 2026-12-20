@@ -1,9 +1,12 @@
 import { probeProviderAccount } from "./audit-account.ts";
 import { preflightClaudeBridge } from "./claude-bridge.ts";
 import { checkCodexAvailability, readCodexVerdict } from "./codex.ts";
-import { whichCommand } from "./platform.ts";
+import { isPlainObject } from "./merge-keyed.ts";
+import { isWindows, whichCommand } from "./platform.ts";
+import { independentReviewEnv, settlesWithin, stopTimedOutProvider } from "./process-tree.ts";
 import {
   CACHE_STALE_MS,
+  computeBand,
   effectiveBand,
   type QuotaBand,
   readRateLimitsCache,
@@ -14,13 +17,23 @@ import {
   type HarnessProbeStatus,
   HEADLESS_CAPABILITIES,
   type SwarmEnvironment,
+  type SwarmQuotaBand,
 } from "./swarm-routing.ts";
+
+const DEFAULT_AGY_USAGE_TIMEOUT_MS = 10_000;
+const MAX_AGY_USAGE_BYTES = 64 * 1024;
 
 export interface SwarmProbeOptions {
   readonly env?: Record<string, string | undefined>;
   /** When true, also verify live signed-in accounts via CLI status commands (slower). */
   readonly verifyAuth?: boolean;
   readonly now?: number;
+  /** Maximum time to wait for `agy usage --json` before falling back to `"unknown"`. */
+  readonly agyUsageTimeoutMs?: number;
+}
+
+function resolveCommand(cmd: string, env: Record<string, string | undefined>): string | null {
+  return env.PATH !== undefined ? Bun.which(cmd, { PATH: env.PATH }) : whichCommand(cmd);
 }
 
 /** Detect which coding host owns the current process. */
@@ -53,7 +66,7 @@ async function probeClaude(
   verifyAuth: boolean,
   now: number,
 ): Promise<HarnessProbeStatus> {
-  const binaryPath = whichCommand("claude");
+  const binaryPath = resolveCommand("claude", env);
   if (!binaryPath) {
     return {
       harness: "claude",
@@ -106,8 +119,11 @@ async function probeClaude(
   };
 }
 
-async function probeCodex(verifyAuth: boolean): Promise<HarnessProbeStatus> {
-  const binaryPath = whichCommand("codex");
+async function probeCodex(
+  env: Record<string, string | undefined>,
+  verifyAuth: boolean,
+): Promise<HarnessProbeStatus> {
+  const binaryPath = resolveCommand("codex", env);
   if (!binaryPath) {
     return {
       harness: "codex",
@@ -167,15 +183,145 @@ async function probeCodex(verifyAuth: boolean): Promise<HarnessProbeStatus> {
   };
 }
 
-async function probeAgy(verifyAuth: boolean): Promise<HarnessProbeStatus> {
-  const binaryPath = whichCommand("agy");
+/** Parse `agy usage --json` output into a verified quota band for Gemini models.
+ *  Returns `"unknown"` whenever usage cannot be verified from structured buckets. */
+export function parseAgyUsageQuotaBand(stdout: string): SwarmQuotaBand {
+  const trimmed = stdout.trim();
+  if (!trimmed) return "unknown";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return "unknown";
+  }
+  if (!isPlainObject(parsed)) return "unknown";
+  if (parsed.status !== "SUCCESS") return "unknown";
+  if (!isPlainObject(parsed.command) || parsed.command.name !== "usage") return "unknown";
+  const data = parsed.command.data;
+  if (!isPlainObject(data) || !Array.isArray(data.groups)) return "unknown";
+
+  const geminiGroup = data.groups.find((group) => {
+    if (!isPlainObject(group) || !Array.isArray(group.buckets)) return false;
+    const hasGeminiBucket = group.buckets.some(
+      (bucket) =>
+        isPlainObject(bucket) &&
+        typeof bucket.id === "string" &&
+        bucket.id.toLowerCase().startsWith("gemini-"),
+    );
+    if (hasGeminiBucket) return true;
+    return typeof group.name === "string" && /\bgemini\b/i.test(group.name);
+  });
+  if (!isPlainObject(geminiGroup) || !Array.isArray(geminiGroup.buckets)) {
+    return "unknown";
+  }
+
+  let fiveHourUsed: number | undefined;
+  let sevenDayUsed: number | undefined;
+  for (const bucket of geminiGroup.buckets) {
+    if (!isPlainObject(bucket)) continue;
+    const remaining = bucket.remaining_fraction;
+    if (
+      typeof remaining !== "number" ||
+      !Number.isFinite(remaining) ||
+      remaining < 0 ||
+      remaining > 1
+    ) {
+      continue;
+    }
+    const usedPct = (1 - remaining) * 100;
+    const window = typeof bucket.window === "string" ? bucket.window.toLowerCase() : "";
+    const id = typeof bucket.id === "string" ? bucket.id.toLowerCase() : "";
+    if (window === "5h" || id === "gemini-5h") {
+      fiveHourUsed = fiveHourUsed === undefined ? usedPct : Math.max(fiveHourUsed, usedPct);
+    } else if (window === "weekly" || window === "7d" || id === "gemini-weekly") {
+      sevenDayUsed = sevenDayUsed === undefined ? usedPct : Math.max(sevenDayUsed, usedPct);
+    }
+  }
+
+  if (fiveHourUsed === undefined && sevenDayUsed === undefined) {
+    return "unknown";
+  }
+  return computeBand(fiveHourUsed, sevenDayUsed);
+}
+
+async function probeAgyQuotaBand(
+  binaryPath: string,
+  env: Record<string, string | undefined>,
+  timeoutMs: number,
+): Promise<SwarmQuotaBand> {
+  const probeEnv: Record<string, string | undefined> = {
+    ...independentReviewEnv(env),
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    BROWSER: isWindows() ? "cmd /c exit 1" : "false",
+  };
+  const startedAt = Date.now();
+  let proc: Bun.Subprocess<"ignore", "pipe", "ignore">;
+  try {
+    proc = Bun.spawn([binaryPath, "usage", "--json"], {
+      env: probeEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+  } catch {
+    return "unknown";
+  }
+
+  const reader = proc.stdout.getReader();
+  const decoder = new TextDecoder();
+  let stdout = "";
+  let totalBytes = 0;
+  let exceeded = false;
+  let resolveLimit: (() => void) | undefined;
+  const limitSignal = new Promise<void>((resolve) => {
+    resolveLimit = resolve;
+  });
+
+  const readDone = (async () => {
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        totalBytes += chunk.value.byteLength;
+        if (totalBytes > MAX_AGY_USAGE_BYTES) {
+          exceeded = true;
+          resolveLimit?.();
+          reader.cancel().catch(() => {});
+          break;
+        }
+        stdout += decoder.decode(chunk.value, { stream: true });
+      }
+      if (!exceeded) stdout += decoder.decode();
+    } catch {
+      // Stream cancelled on timeout or byte limit.
+    }
+  })();
+
+  const finished = Promise.all([proc.exited, readDone]);
+  const settled = await settlesWithin(Promise.race([finished, limitSignal]), timeoutMs);
+  if (!settled || exceeded) {
+    await stopTimedOutProvider(proc, finished, startedAt);
+    reader.cancel().catch(() => {});
+    return "unknown";
+  }
+  const [exit] = await finished;
+  if (exit !== 0) return "unknown";
+  return parseAgyUsageQuotaBand(stdout);
+}
+
+async function probeAgy(
+  env: Record<string, string | undefined>,
+  verifyAuth: boolean,
+  timeoutMs: number,
+): Promise<HarnessProbeStatus> {
+  const binaryPath = resolveCommand("agy", env);
   if (!binaryPath) {
     return {
       harness: "agy",
       installed: false,
       binaryPath: null,
       available: false,
-      quotaBand: "normal",
+      quotaBand: "unknown",
       reason: "agy not found on PATH",
       capabilities: HEADLESS_CAPABILITIES.agy,
     };
@@ -188,19 +334,20 @@ async function probeAgy(verifyAuth: boolean): Promise<HarnessProbeStatus> {
         installed: auth.status !== "not-installed",
         binaryPath,
         available: false,
-        quotaBand: "normal",
+        quotaBand: "unknown",
         reason: auth.status,
         capabilities: HEADLESS_CAPABILITIES.agy,
       };
     }
   }
+  const quotaBand = await probeAgyQuotaBand(binaryPath, env, timeoutMs);
   return {
     harness: "agy",
     installed: true,
     binaryPath,
     available: true,
-    quotaBand: "normal",
-    reason: "ready",
+    quotaBand,
+    reason: quotaBand === "normal" ? "ready" : `ready (quota ${quotaBand})`,
     capabilities: HEADLESS_CAPABILITIES.agy,
   };
 }
@@ -212,10 +359,14 @@ export async function probeSwarmEnvironment(
   const env = options.env ?? process.env;
   const verifyAuth = options.verifyAuth ?? false;
   const now = options.now ?? Date.now();
+  const agyUsageTimeoutMs =
+    options.agyUsageTimeoutMs && options.agyUsageTimeoutMs > 0
+      ? options.agyUsageTimeoutMs
+      : DEFAULT_AGY_USAGE_TIMEOUT_MS;
   const [claude, codex, agy] = await Promise.all([
     probeClaude(env, verifyAuth, now),
-    probeCodex(verifyAuth),
-    probeAgy(verifyAuth),
+    probeCodex(env, verifyAuth),
+    probeAgy(env, verifyAuth, agyUsageTimeoutMs),
   ]);
   return {
     currentHost: detectCurrentHost(env),
