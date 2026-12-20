@@ -708,10 +708,15 @@ describe("probeAgy — verified quota measurement and unknown fallback", () => {
 
         // 3. Timed-out usage command must report "unknown".
         // PATH holds only the stub, so the script names /bin/sleep and writes the
-        // marker with a shell builtin. A marker after the timeout means the probe
-        // stopped waiting without stopping the command.
+        // markers with a shell builtin. The start marker proves the usage command
+        // ran; a finish marker after the timeout means the probe stopped waiting
+        // without stopping the command.
+        const startedMarker = join(binDir, "usage-started");
         const finishedMarker = join(binDir, "usage-finished");
-        await writeFile(agyPath, `#!/bin/sh\n/bin/sleep 1\n: > "${finishedMarker}"\n`);
+        await writeFile(
+          agyPath,
+          `#!/bin/sh\nif [ "$1" = "usage" ] && [ "$2" = "--json" ]; then\n  : > "${startedMarker}"\n  /bin/sleep 1\n  : > "${finishedMarker}"\nfi\n`,
+        );
         await chmod(agyPath, 0o755);
         const timeoutStartedAt = performance.now();
         const timedOutEnv = await probeSwarmEnvironment({
@@ -720,6 +725,7 @@ describe("probeAgy — verified quota measurement and unknown fallback", () => {
         });
         expect(timedOutEnv.harnesses.agy.quotaBand).toBe("unknown");
         expect(performance.now() - timeoutStartedAt).toBeLessThan(1_000);
+        expect(await Bun.file(startedMarker).exists()).toBe(true);
         await Bun.sleep(1_500);
         expect(await Bun.file(finishedMarker).exists()).toBe(false);
 
