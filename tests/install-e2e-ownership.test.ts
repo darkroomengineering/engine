@@ -767,6 +767,7 @@ describe("install E2E — uninstall ownership", () => {
             "skills/research-sources/references/hn.md",
             "skills/research-sources/references/linkedin.md",
             "skills/research-sources/references/reddit.md",
+            "skills/research-sources/references/rednote.md",
             "skills/research-sources/references/x.md",
             "skills/research-sources/references/youtube.md",
             "skills/retro/references/prs.md",

@@ -1,7 +1,7 @@
-// rsrc (github.com/SamuelZ12/research-sources) reads X, Reddit, Hacker News,
-// YouTube, LinkedIn and App Store pages for agents; the research-sources skill
-// drives it. Setup offers a uv install pinned to a reviewed commit, and moves a
-// uv install from any other commit to it.
+// rsrc (github.com/SamuelZ12/research-sources) reads X, Reddit, RedNote,
+// Hacker News, YouTube, LinkedIn and App Store pages for agents; the
+// research-sources skill drives it. Setup offers a uv install pinned to a
+// reviewed commit, and moves a uv install from any other commit to it.
 
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
@@ -16,11 +16,11 @@ import { isInteractive, promptYn } from "./prompts.ts";
 // The upstream commit a security review approved. Bumping it needs a fresh
 // security review of the new commit. skills/research-sources/ and
 // docs/install.md repeat it; tests/rsrc.test.ts fails when they disagree.
-export const RSRC_COMMIT = "e8d2b62820f7ce3b137705cf0ac1f47b52b02395";
+export const RSRC_COMMIT = "9faa9c450fbe6ddc69be2fa59d3aed3297959758";
 const REPO = "https://github.com/SamuelZ12/research-sources";
 export const RSRC_INSTALL = ["uv", "tool", "install", `git+${REPO}@${RSRC_COMMIT}`] as const;
 const INSTALL_LINE = RSRC_INSTALL.join(" ");
-const READS = "X, Reddit, Hacker News, YouTube, LinkedIn and App Store pages";
+const READS = "X, Reddit, RedNote, Hacker News, YouTube, LinkedIn and App Store pages";
 const QUESTION = `Install rsrc so agents can read ${READS}?`;
 
 /** Where `uv tool install` puts executables, which a hook's PATH often lacks. */
