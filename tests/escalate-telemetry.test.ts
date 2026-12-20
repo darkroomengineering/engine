@@ -5,7 +5,7 @@
 // Sandboxed-HOME spawn pattern matches tests/escalate-model.test.ts and
 // tests/session-model.test.ts.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,6 +23,9 @@ const DELEGATION_DETECTOR = resolve(
   "delegation-detector.ts",
 );
 const SESSION_ID = "sess-telemetry-1";
+
+// Each case spawns two or more bun hooks in sequence. A cold Windows process can stall past the 5 s default.
+if (process.platform === "win32") setDefaultTimeout(30_000);
 
 interface SignatureMapFixture {
   [key: string]: { count: number; tool: string; sample: string };
