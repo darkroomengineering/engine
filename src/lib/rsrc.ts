@@ -1,13 +1,15 @@
 // rsrc (github.com/SamuelZ12/research-sources) reads X, Reddit, Hacker News,
 // YouTube, LinkedIn and App Store pages for agents; the research-sources skill
-// drives it. Setup offers a uv install pinned to a reviewed commit.
+// drives it. Setup offers a uv install pinned to a reviewed commit, and moves a
+// uv install from any other commit to it.
 
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { info, progressOk, warn } from "./colors.ts";
 import type { Profile } from "./light-profile.ts";
+import { isPlainObject } from "./merge-keyed.ts";
 import { CLAUDE_DIR, isWindows } from "./platform.ts";
 import { isInteractive, promptYn } from "./prompts.ts";
 
@@ -15,30 +17,54 @@ import { isInteractive, promptYn } from "./prompts.ts";
 // security review of the new commit. skills/research-sources/ and
 // docs/install.md repeat it; tests/rsrc.test.ts fails when they disagree.
 export const RSRC_COMMIT = "e8d2b62820f7ce3b137705cf0ac1f47b52b02395";
-export const RSRC_INSTALL = [
-  "uv",
-  "tool",
-  "install",
-  `git+https://github.com/SamuelZ12/research-sources@${RSRC_COMMIT}`,
-] as const;
+const REPO = "https://github.com/SamuelZ12/research-sources";
+export const RSRC_INSTALL = ["uv", "tool", "install", `git+${REPO}@${RSRC_COMMIT}`] as const;
 const INSTALL_LINE = RSRC_INSTALL.join(" ");
-const QUESTION =
-  "Install rsrc so agents can read X, Reddit, Hacker News, YouTube, LinkedIn and App Store pages?";
+const READS = "X, Reddit, Hacker News, YouTube, LinkedIn and App Store pages";
+const QUESTION = `Install rsrc so agents can read ${READS}?`;
 
 /** Where `uv tool install` puts executables, which a hook's PATH often lacks. */
 function uvToolBinDir(home: string): string {
   return process.env.UV_TOOL_BIN_DIR || join(home, ".local", "bin");
 }
 
-// SHORTCUT: any installed rsrc counts as current, so setup never reinstalls it.
-// ceiling: a machine stays on the commit it first installed after RSRC_COMMIT moves.
-// upgrade: when RSRC_COMMIT moves, read the installed commit from
-// `uv tool list --show-version-specifiers` or uv's receipt and offer the reinstall.
 export function findRsrc(
   path: string = process.env.PATH ?? "",
   home: string = homedir(),
 ): string | null {
   return Bun.which("rsrc", { PATH: path }) ?? Bun.which(join(uvToolBinDir(home), "rsrc"));
+}
+
+async function rsrcState(): Promise<"missing" | "current" | "outdated" | "unknown"> {
+  const executable = findRsrc();
+  if (!executable) return "missing";
+  const data = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+  const tools = process.env.UV_TOOL_DIR || join(data, "uv", "tools");
+  try {
+    // A receipt can outlive its link or belong to a tool shadowed on PATH.
+    const dir = join(tools, "research-sources");
+    const [active, managed] = await Promise.all([
+      realpath(executable),
+      realpath(join(dir, "bin", "rsrc")),
+    ]);
+    if (active !== managed) return "unknown";
+    const receipt = join(dir, "uv-receipt.toml");
+    const parsed: unknown = Bun.TOML.parse(await readFile(receipt, "utf8"));
+    if (!isPlainObject(parsed)) return "unknown";
+    const tool = parsed.tool ?? parsed;
+    if (!isPlainObject(tool) || !Array.isArray(tool.requirements)) return "unknown";
+    const requirement: unknown = tool.requirements.find(
+      (entry: unknown) => isPlainObject(entry) && entry.name === "research-sources",
+    );
+    if (!isPlainObject(requirement) || typeof requirement.git !== "string") return "unknown";
+    const prefix = `${REPO}?rev=`;
+    if (!requirement.git.startsWith(prefix)) return "unknown";
+    const commit = requirement.git.slice(prefix.length);
+    if (!/^[0-9a-f]{40}$/.test(commit)) return "unknown";
+    return commit === RSRC_COMMIT ? "current" : "outdated";
+  } catch {
+    return "unknown";
+  }
 }
 
 /** uv on PATH, or in ~/.local/bin where its standalone installer puts it. */
@@ -68,7 +94,15 @@ export async function askRsrcUpfront(
   stateDir: string = CLAUDE_DIR,
 ): Promise<boolean | undefined> {
   if (!offerApplies(profile) || isWindows() || offerSilenced(fresh, stateDir)) return undefined;
-  if (findRsrc() !== null || !isInteractive() || findUv() === null) return undefined;
+  if (!isInteractive() || findUv() === null) return undefined;
+  const state = await rsrcState();
+  if (state === "current" || state === "unknown") return undefined;
+  if (state === "outdated") {
+    return promptYn(
+      `Reinstall rsrc at Engine's reviewed commit ${RSRC_COMMIT.slice(0, 7)}?`,
+      false,
+    );
+  }
   return promptYn(QUESTION, false);
 }
 
@@ -86,7 +120,15 @@ export async function installRsrc(
     info(`rsrc is offered on macOS and Linux only; \`${INSTALL_LINE}\` installs it untested here.`);
     return;
   }
-  if (findRsrc() !== null) return;
+  if (offerSilenced(fresh, stateDir)) return;
+  const state = await rsrcState();
+  if (state === "current") return;
+  if (state === "unknown") {
+    info(
+      `Installed rsrc commit is unknown. Leaving it untouched. Reviewed install: \`${INSTALL_LINE}\``,
+    );
+    return;
+  }
   if (answer === false) {
     // A first install reaches this phase before stateDir exists.
     const declined = declinedFile(stateDir);
@@ -103,12 +145,13 @@ export async function installRsrc(
       );
     return;
   }
-  if (offerSilenced(fresh, stateDir)) return;
   const uv = findUv();
   if (answer !== true || uv === null) {
-    info(
-      `Optional: \`${INSTALL_LINE}\` lets agents read X, Reddit, Hacker News, YouTube, LinkedIn and App Store pages.`,
-    );
+    const effect =
+      state === "outdated"
+        ? "reinstalls rsrc at Engine's reviewed commit"
+        : `lets agents read ${READS}`;
+    info(`Optional: \`${INSTALL_LINE}\` ${effect}.`);
     return;
   }
   try {
