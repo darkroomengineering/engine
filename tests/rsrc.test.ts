@@ -6,7 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { findRsrc, RSRC_COMMIT, RSRC_INSTALL } from "../src/lib/rsrc.ts";
@@ -148,6 +148,23 @@ describe("rsrc detection", () => {
 
 describe.skipIf(!posix)("the rsrc install offer", () => {
   const declined = () => join(home, ".claude", ".rsrc-declined");
+  const tools = () => join(home, ".local", "share", "uv", "tools");
+  const otherCommit = "a".repeat(40);
+
+  async function installed(commit: string, dir = tools()): Promise<string> {
+    const bin = join(home, ".local", "bin", "rsrc");
+    const target = join(dir, "research-sources", "bin", "rsrc");
+    await writeExe(target, "");
+    await mkdir(dirname(bin), { recursive: true });
+    await symlink(target, bin);
+    const receipt = join(dir, "research-sources", "uv-receipt.toml");
+    await writeFile(
+      receipt,
+      `[tool]
+requirements = [{ name = "research-sources", git = "https://github.com/SamuelZ12/research-sources?rev=${commit}" }]`,
+    );
+    return receipt;
+  }
 
   test("asks nothing when not interactive, even with uv present", async () => {
     expect(
@@ -215,10 +232,58 @@ describe.skipIf(!posix)("the rsrc install offer", () => {
     expect(await readFile(shimLog, "utf8")).toBe(`${RSRC_INSTALL.slice(1).join(" ")}\n`);
   });
 
-  test("leaves an installed rsrc alone", async () => {
-    await writeExe(join(home, ".local", "bin", "rsrc"), "");
+  test("leaves an installed rsrc at the reviewed commit alone", async () => {
+    await installed(RSRC_COMMIT);
     expect(await offer('await installRsrc("full", true, false);', { withUv: true })).toBe("");
     expect(await offer('await installRsrc("full", undefined, false);')).toBe("");
     expect(existsSync(shimLog)).toBe(false);
+  });
+
+  test("a different uv commit needs consent to reinstall, including with UV_TOOL_DIR", async () => {
+    const dir = join(tmp, "custom-tools");
+    await installed(otherCommit, dir);
+    const options = { withUv: true, env: { UV_TOOL_DIR: dir } };
+    const hint = await offer('await installRsrc("full", undefined, false);', options);
+    expect(hint).toContain(INSTALL_LINE);
+    expect(hint).toContain("reinstalls");
+    expect(existsSync(shimLog)).toBe(false);
+    await offer('await installRsrc("full", true, false);', options);
+    expect(await readFile(shimLog, "utf8")).toBe(`${RSRC_INSTALL.slice(1).join(" ")}\n`);
+  });
+
+  test("CC_RSRC=0 and a remembered no silence reinstalls", async () => {
+    await installed(otherCommit);
+    const yes = 'await installRsrc("full", true, false);';
+    expect(await offer(yes, { withUv: true, env: { CC_RSRC: "0" } })).toBe("");
+    expect(await offer('await installRsrc("full", false, false);')).toContain("won't ask again");
+    expect(existsSync(declined())).toBe(true);
+    expect(await offer(yes, { withUv: true })).toBe("");
+    expect(existsSync(shimLog)).toBe(false);
+  });
+
+  test("never replaces an unknown, unreadable or shadowed install", async () => {
+    const check = async () => {
+      const out = await offer('await installRsrc("full", true, false);', { withUv: true });
+      expect(out).toContain("commit is unknown");
+      expect(out.split(INSTALL_LINE)).toHaveLength(2);
+      expect(existsSync(shimLog)).toBe(false);
+    };
+    const receipt = await installed("main");
+    await check();
+    await writeFile(receipt, "[tool]\nrequirements = [");
+    await check();
+    await writeFile(receipt, '[tool]\nrequirements = [{ name = "other" }]');
+    await check();
+    await rm(receipt);
+    await check();
+    const bin = join(home, ".local", "bin", "rsrc");
+    await rm(bin);
+    await installed(otherCommit);
+    await writeExe(join(shimDir, "rsrc"), "");
+    await check();
+    await rm(join(shimDir, "rsrc"));
+    await rm(bin);
+    await writeExe(bin, "");
+    await check();
   });
 });

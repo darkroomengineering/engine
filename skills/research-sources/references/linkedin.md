@@ -1,8 +1,8 @@
 # LinkedIn
 
-`rsrc linkedin read URL` reads a public post permalink or feed update URL. It works without setup and makes one logged-out HTTPS request. LinkedIn's terms restrict automated access. Never switch to a signed-in route.
+`RSRC_NO_UPDATE_CHECK=1 rsrc linkedin read URL` reads a public post permalink or feed update URL. It works without setup and makes one logged-out HTTPS request. LinkedIn's terms restrict automated access. Never switch to a signed-in route.
 
-Item one contains the post text and available counts. Later items are public comments.
+The envelope’s `input` is `{"url": ...}` except on `usage`, when it is `null`. Item one contains the post text and available counts. Later items are public comments.
 
 - Quote the page's `published_at` when present.
 - Check `meta.notes` for a missing publication time and for the number of comments returned out of the reported total.

@@ -4,6 +4,11 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.8.0] — 2026-12-19
+
+- The research-sources skill supports Reddit top posts and explicit RedNote requests with rsrc v0.5.0. It explains compact JSON, partial results and the shared X and Reddit Chrome profile (OSS-424).
+- Setup offers to move uv installs to the reviewed commit `9faa9c450fbe6ddc69be2fa59d3aed3297959758` with the same consent rules as a first install. Engine disables rsrc's daily PyPI check through Claude settings and the command prefix for Codex and Antigravity.
+
 ## [17.7.0] — 2026-12-19
 
 Upstream sync with Claude Code v2.1.353 (from v2.1.352), Antigravity CLI v1.6.1 (from v1.6.0), and `cursor/plugins`; Codex CLI (`0.179.0`) and both app/IDE changelogs had no newer entries. The hook schema now accepts `"onFailure": "continue"`, and Engine also includes the multi-provider swarm runner (`swarm-run.ts`) landed since v17.6.0.

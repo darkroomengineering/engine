@@ -28,7 +28,7 @@ Exit `0` does not mean there is a transcript. Before you quote transcript words,
 
 Two of the other statuses need an action:
 
-- `incomplete_metadata` means yt-dlp printed a warning, quoted in `meta.notes`. It is usually a setup fault that repeats on every video. Run `rsrc check youtube` once and pass the result to the user.
+- `incomplete_metadata` means yt-dlp printed a warning, quoted in `meta.notes`. It is usually a setup fault that repeats on every video. Run `RSRC_NO_UPDATE_CHECK=1 rsrc check youtube` once and pass the result to the user.
 - `source_blocked`, `timeout` and `upstream_error` come with `error` set. Act on `error.code`.
 
 ## Errors on YouTube

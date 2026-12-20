@@ -1,8 +1,14 @@
 # Reddit
 
-`reddit` loads real reddit.com pages in a background tab of the user's own Ego Lite browser. Ego Lite must be running, and only the user opens it or signs in to it. The commands act as the Reddit account signed in to Ego Lite when there is one, so keep volume low: per question, at most 3 searches and 5 thread reads.
+Live searches, top posts and reads use Ego Lite when installed, otherwise the Chrome connection the user configured for Reddit. Select either with `--backend ego-browser` or `--backend reddit-chrome`. Check the envelope's `backend`. Both browsers can act as the user's signed-in Reddit account. Per question, count searches and top listings toward a combined limit of 3 and use at most 5 thread reads.
+
+Only the user runs `rsrc reddit connect`. Success returns one item with both `id` and `source` set to `reddit-chrome`. The dedicated Chrome profile is shared with X and keeps a loopback debug port open. Never use `--cdp` with everyday Chrome. `RSRC_NO_UPDATE_CHECK=1 rsrc check reddit` can include `raw.reddit_chrome` with `configured` and `reachable`. A stopped managed window can reopen on a live request. A block, login wall or rate limit stops Reddit across both browsers and the archive for the session.
 
 Cite thread or comment URLs from `items` only. A comment's `url` is its permalink.
+
+## Top posts
+
+`RSRC_NO_UPDATE_CHECK=1 rsrc reddit top [SUBREDDIT] [--time RANGE] [--limit N] [--backend BACKEND]` returns posts in Reddit's Top tab order. Give the community name without `r/` or omit it for `popular` across communities. The default time range is `day`. Choices are `hour`, `day`, `week`, `month`, `year` and `all`. The limit defaults to 25 and accepts 1–100. Check `meta.notes` for short listings and `meta.rejected` for community mismatches. Read a thread separately for comments.
 
 ## Search
 
@@ -30,9 +36,9 @@ A share link (`reddit.com/r/…/s/…`) costs one extra request, which finds the
 
 Missing threads return `not_found`. Private or banned communities and login walls return `blocked`. A removed thread can still have a post record. Check `meta.notes` for the removal notice.
 
-## Archive reads without Ego Lite
+## Archive reads
 
-When `ego-browser` is not installed, `reddit read` answers from the public Arctic Shift archive (`backend: arctic-shift`). Search and share links then return `config` or `usage`. `--backend arctic-shift` selects the archive on any machine and sends nothing to Reddit.
+Without Ego Lite or a configured Reddit Chrome connection, `reddit read` answers from the public Arctic Shift archive (`backend: arctic-shift`). Search, top and share links then return `config` or `usage`. `--backend arctic-shift` selects the archive on any machine and sends nothing to Reddit.
 
 An archive answer is a snapshot. Before you quote a score or comment count, read `meta.notes` for the capture time and say the figure is as of then.
 

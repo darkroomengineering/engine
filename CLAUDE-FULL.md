@@ -29,7 +29,7 @@ Subagents get this file and AGENTS.md. Restate relevant constraints for built-in
 | build, change, fix across files | `implementer` |
 | plan or architecture | `planner` |
 | new test files | `tester` |
-| read X, Reddit, Hacker News, YouTube, LinkedIn or App Store content | `research-sources` skill (`rsrc`) |
+| read X, Reddit, RedNote on request, Hacker News, YouTube, LinkedIn or App Store content | `research-sources` skill (`rsrc`) |
 | read signed-in dashboards or other third-party web pages | `browser`, spawned without `name` (a named spawn gets no Chrome tools) |
 | auth, payments, crypto, input validation | `security-reviewer` (**MUST**) |
 | dead code or deslop | `deslopper` |
