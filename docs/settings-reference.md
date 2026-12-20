@@ -53,6 +53,7 @@ The table shows values the full install writes from `config/*.json` into the use
 | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` | `1` | Strips credentials from subprocess environments. |
 | `ENABLE_TOOL_SEARCH` | `auto:2` | Defers MCP tool definitions when their token cost exceeds the configured share of the context window. |
 | `MCP_NEEDS_AUTH_PRUNE_KEEP` | `claude.ai Granola` | Lists comma-separated server names whose entries the MCP auth cache pruner keeps. |
+| `RSRC_NO_UPDATE_CHECK` | `1` | Stops the rsrc CLI from asking PyPI once a day for a newer version. Engine pins rsrc to a reviewed commit, so its upgrade notes don't apply. |
 
 Claude Code also sets `CLAUDE_CODE_SESSION_ID` at runtime; the freeze script reads it to scope its lock to the current session.
 
