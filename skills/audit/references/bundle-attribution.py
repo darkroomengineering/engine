@@ -20,6 +20,7 @@ code).
 """
 
 import collections
+import functools
 import gzip
 import json
 import os
@@ -49,6 +50,8 @@ def attribute(js_path):
     smap = json.load(open(os.path.join(os.path.dirname(js_path), m.group(1).decode())))
     lines, srcs = js.split(b"\n"), smap["sources"]
     per, sidx = collections.Counter(), 0
+    # Deltas repeat within a chunk. Cache short segments, never absolute positions.
+    decode = functools.lru_cache(maxsize=256)(vlq)
     for li, seg_line in enumerate(smap["mappings"].split(";")):
         if li >= len(lines):
             break
@@ -56,7 +59,7 @@ def attribute(js_path):
         for seg in seg_line.split(","):
             if not seg:
                 continue
-            f = vlq(seg)
+            f = decode(seg) if len(seg) <= 32 else vlq(seg)
             gcol += f[0]
             if len(f) > 1:
                 sidx += f[1]
