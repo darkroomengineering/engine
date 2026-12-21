@@ -168,7 +168,7 @@ test("withdrawal reaches the next compaction without a reload", { plugins: [rece
 
 test("withdrawal mid-batch stops the compactions that read after it", { plugins: [receiver] }, async ($, on) => {
   const reports: string[] = [];
-  const parked: (() => void)[] = [];
+  let park: (release: () => void) => void = () => {};
   let layer: Record<string, unknown> = grant;
   on("ui.log", (_$, event) => {
     reports.push(event.text);
@@ -178,20 +178,27 @@ test("withdrawal mid-batch stops the compactions that read after it", { plugins:
   on("session.compact", () => ({ skip: "offline" }));
   on("settings.read", async (_$, event) => {
     // Hold the first read of each compaction so the batch is in flight.
-    if (event.source === "local") await new Promise<void>((release) => parked.push(release));
+    if (event.source === "local") await new Promise<void>((release) => park(release));
     return { value: event.source === "project" ? layer : {} };
   });
   await $.session.start({ cwd: "/fixtures/alpha", surface: null, isInteractive: false });
 
-  const batch = triggers.map((trigger) => $.session.compact({ trigger, messages: [] }));
-  for (let tick = 0; tick < 200 && parked.length < triggers.length; tick++) await Promise.resolve();
-  expect(parked).toHaveLength(triggers.length);
+  // One at a time, each waiting until its read is held, so every release
+  // belongs to a known compaction.
+  const batch: { done: Promise<unknown>; release: () => void }[] = [];
+  for (const trigger of triggers) {
+    const held = new Promise<() => void>((resolve) => {
+      park = resolve;
+    });
+    const done = $.session.compact({ trigger, messages: [] });
+    batch.push({ done, release: await held });
+  }
   // The first two read the grant. The project then withdraws; the rest read it.
-  for (const release of parked.slice(0, 2)) release();
-  await Promise.all(batch.slice(0, 2));
+  for (const { release } of batch.slice(0, 2)) release();
+  await Promise.all(batch.slice(0, 2).map(({ done }) => done));
   layer = {};
-  for (const release of parked.slice(2)) release();
-  await Promise.all(batch);
+  for (const { release } of batch.slice(2)) release();
+  await Promise.all(batch.map(({ done }) => done));
   expect(reports.sort()).toEqual(["receive auto", "receive manual"]);
 });
 
