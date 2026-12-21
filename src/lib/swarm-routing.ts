@@ -149,7 +149,7 @@ export const ROLE_CANDIDATES: Readonly<Record<SwarmRole, readonly RoleCandidate[
     },
     {
       harness: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       reason: "Fast, high-accuracy Claude implementation tier",
     },
     {
@@ -166,7 +166,7 @@ export const ROLE_CANDIDATES: Readonly<Record<SwarmRole, readonly RoleCandidate[
     },
     {
       harness: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       reason: "Cost-efficient Claude fan-out tier",
     },
     {
@@ -183,7 +183,7 @@ export const ROLE_CANDIDATES: Readonly<Record<SwarmRole, readonly RoleCandidate[
     },
     {
       harness: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       reason: "High-volume Claude codebase exploration tier",
     },
     {
@@ -205,7 +205,7 @@ export const ROLE_CANDIDATES: Readonly<Record<SwarmRole, readonly RoleCandidate[
     },
     {
       harness: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       reason: "Claude performance analysis fallback",
     },
   ],
@@ -222,14 +222,14 @@ export const ROLE_CANDIDATES: Readonly<Record<SwarmRole, readonly RoleCandidate[
     },
     {
       harness: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       reason: "Independent Claude Opus reviewer",
     },
   ],
   security: [
     {
       harness: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       reason: "Preferred deep security audit model",
     },
     {
@@ -251,7 +251,7 @@ export const ROLE_CANDIDATES: Readonly<Record<SwarmRole, readonly RoleCandidate[
     },
     {
       harness: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       reason: "Claude test authoring fallback",
     },
     {
@@ -629,7 +629,7 @@ export function planSwarmBatch(
               lane.pin.model ??
               ROLE_CANDIDATES[lane.role].find((c) => c.harness === lane.pin?.harness)?.model ??
               ROLE_CANDIDATES[lane.role][0]?.model ??
-              "claude-sonnet-5-5",
+              "claude-sonnet-5-6",
             reason: `Pinned to ${lane.pin.harness}`,
           },
         ]

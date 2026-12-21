@@ -251,7 +251,7 @@ async function auditChild(
 
 const AUDIT_PROVIDERS = [
   ["codex", "gpt-6.3-astra"],
-  ["claude", "claude-opus-5-5"],
+  ["claude", "claude-opus-5-6"],
   ["agy", "gemini-4-hydrogen-medium"],
 ] as const;
 
@@ -268,7 +268,7 @@ const AUDIT_FIXTURE = (harness: string, model: string) => `
 
 test.each([
   ["codex", "gpt-6.3-astra"],
-  ["claude", "claude-opus-5-5"],
+  ["claude", "claude-opus-5-6"],
 ] as const)(
   "public audit still reaches a single approved %s harness while approval stands",
   async (harness, model) => {
@@ -747,7 +747,7 @@ test.each(AUDIT_PROVIDERS)(
 
 test.each([
   ["codex", "codex", "gpt-6.3-astra"],
-  ["claude", "claude", "claude-opus-5-5"],
+  ["claude", "claude", "claude-opus-5-6"],
   ["gemini", "agy", "gemini-4-hydrogen-medium"],
 ] as const)(
   "signed-out and hung %s stand-in probes kill cleanly and block launch",

@@ -19,7 +19,7 @@ const NOW = 1_800_000_000_000;
 const MINUTE = 60_000;
 const MODELS = {
   codex: ["gpt-6.3-astra", "gpt-6.2-sol"],
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
+  claude: ["claude-opus-5-6", "claude-sonnet-5-6"],
   agy: ["gemini-4-hydrogen-medium", "gemini-4-neon-high", "claude-opus-5-5-medium"],
 } as const;
 type Harness = keyof typeof MODELS;
@@ -59,11 +59,11 @@ const selected = (decision: RouteDecision) =>
 describe("install combinations", () => {
   test.each([
     [[], null, null],
-    [["claude"], "claude-opus-5-5", "claude-sonnet-5-5"],
+    [["claude"], "claude-opus-5-6", "claude-sonnet-5-6"],
     [["codex"], "gpt-6.3-astra", "gpt-6.2-sol"],
     [["agy"], "gemini-4-hydrogen-medium", "gemini-4-neon-high"],
     [["claude", "codex"], "gpt-6.3-astra", "gpt-6.2-sol"],
-    [["claude", "agy"], "claude-opus-5-5", "gemini-4-neon-high"],
+    [["claude", "agy"], "claude-opus-5-6", "gemini-4-neon-high"],
     [["codex", "agy"], "gpt-6.3-astra", "gemini-4-neon-high"],
     [["codex", "claude", "agy"], "gpt-6.3-astra", "gemini-4-neon-high"],
   ] as const)(
@@ -99,12 +99,12 @@ describe("inputs stay distinguishable", () => {
     );
     expect(option(decision, "gpt-6.3-astra")?.capacity.state).toBe("unavailable");
     expect(option(decision, "gpt-6.3-astra")?.reason).toBe("unavailable");
-    expect(option(decision, "claude-opus-5-5")?.capacity).toEqual({
+    expect(option(decision, "claude-opus-5-6")?.capacity).toEqual({
       state: "exhausted",
       remaining: 0,
       ageMs: MINUTE,
     });
-    expect(option(decision, "claude-opus-5-5")?.reason).toBe("exhausted");
+    expect(option(decision, "claude-opus-5-6")?.reason).toBe("exhausted");
     expect(option(decision, "gemini-4-hydrogen-medium")?.capacity.state).toBe("stale");
     expect(option(decision, "claude-opus-5-5-medium")?.capacity).toEqual({
       state: "unknown",
@@ -117,12 +117,12 @@ describe("inputs stay distinguishable", () => {
   test("unknown price is never zero or free", () => {
     const prices = [
       { model: "gpt-6.3-astra", kind: "measured", usd: 0.4 },
-      { model: "claude-opus-5-5", kind: "subscription", usd: null },
+      { model: "claude-opus-5-6", kind: "subscription", usd: null },
       { model: "gemini-4-hydrogen-medium", kind: "free", usd: 0 },
     ];
     const decision = decideRoute(input({ prices }));
     expect(option(decision, "gpt-6.3-astra")?.price).toEqual({ state: "measured", usd: 0.4 });
-    expect(option(decision, "claude-opus-5-5")?.price).toEqual({
+    expect(option(decision, "claude-opus-5-6")?.price).toEqual({
       state: "subscription",
       usd: null,
     });
@@ -135,7 +135,7 @@ describe("inputs stay distinguishable", () => {
     const bounded = decideRoute(input({ prices, budget: { usd: 0.1 } }));
     expect(option(bounded, "gpt-6.3-astra")?.reason).toBe("over-budget");
     expect(option(bounded, "claude-opus-5-5-medium")?.reason).toBe("price-unknown");
-    expect(selected(bounded)).toBe("claude-opus-5-5");
+    expect(selected(bounded)).toBe("claude-opus-5-6");
     const attempts = decideRoute(input({ prices, budget: { usd: 0.1, maxAttempts: 1 } }));
     expect(option(attempts, "claude-opus-5-5-medium")?.status).toBe("eligible");
   });
@@ -152,7 +152,7 @@ describe("inputs stay distinguishable", () => {
       },
       {
         harness: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         workload: "review",
         observedAt: NOW - 8 * 24 * 60 * MINUTE,
         samples: 9,
@@ -177,7 +177,7 @@ describe("inputs stay distinguishable", () => {
     ];
     const decision = decideRoute(input({ evidence }));
     expect(option(decision, "gpt-6.3-astra")?.evidence.state).toBe("fresh");
-    expect(option(decision, "claude-opus-5-5")?.evidence.state).toBe("stale");
+    expect(option(decision, "claude-opus-5-6")?.evidence.state).toBe("stale");
     expect(option(decision, "gemini-4-hydrogen-medium")?.evidence.state).toBe("insufficient");
     expect(option(decision, "claude-opus-5-5-medium")?.evidence.state).toBe("unknown");
     expect(decision.rankedBy).toEqual(["order"]);
@@ -270,7 +270,7 @@ describe("project permission", () => {
 
     const strict = decideRoute(input({ installs: seats(["claude"]) }, { fallback: false }));
     expect(option(strict, "gpt-6.3-astra")?.reason).toBe("unavailable");
-    expect(option(strict, "claude-opus-5-5")?.reason).toBe("fallback-off");
+    expect(option(strict, "claude-opus-5-6")?.reason).toBe("fallback-off");
     expect(strict.outcome).toEqual({ kind: "manual", reason: "no-eligible" });
   });
 });
@@ -288,11 +288,11 @@ describe("ranking", () => {
       ageMs: 5 * MINUTE,
       retryInMs: FAILURE_COOLDOWN_MS - 5 * MINUTE,
     });
-    expect(selected(cooling)).toBe("claude-opus-5-5");
+    expect(selected(cooling)).toBe("claude-opus-5-6");
 
     const recovering = decideRoute(input({ failures: failed(30 * MINUTE) }));
     expect(option(recovering, "gpt-6.3-astra")?.status).toBe("eligible");
-    expect(selected(recovering)).toBe("claude-opus-5-5");
+    expect(selected(recovering)).toBe("claude-opus-5-6");
     expect(recovering.rankedBy).toContain("recent-failure");
 
     expect(selected(decideRoute(input({ failures: failed(61 * MINUTE) })))).toBe("gpt-6.3-astra");
@@ -311,7 +311,7 @@ describe("ranking", () => {
       },
       {
         harness: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         workload: "review",
         observedAt: NOW,
         samples: 10,
@@ -319,14 +319,14 @@ describe("ranking", () => {
       },
     ];
     const ranked = decideRoute(input({ installs, evidence }));
-    expect(selected(ranked)).toBe("claude-opus-5-5");
+    expect(selected(ranked)).toBe("claude-opus-5-6");
     expect(ranked.rankedBy).toEqual(["evidence"]);
 
     const capacity = [
       { pool: "codex", account: "current", observedAt: NOW, remaining: 15 },
       { pool: "claude", account: "current", observedAt: NOW, remaining: 90 },
     ];
-    expect(selected(decideRoute(input({ installs, capacity })))).toBe("claude-opus-5-5");
+    expect(selected(decideRoute(input({ installs, capacity })))).toBe("claude-opus-5-6");
     // Without a reading for both, headroom does not apply: a fresh reading keeps priority.
     const partial = decideRoute(input({ installs, capacity: capacity.slice(0, 1) }));
     expect(selected(partial)).toBe("gpt-6.3-astra");
@@ -339,9 +339,9 @@ describe("ranking", () => {
 
     const prices = [
       { model: "gpt-6.3-astra", kind: "estimated", usd: 0.5 },
-      { model: "claude-opus-5-5", kind: "estimated", usd: 0.2 },
+      { model: "claude-opus-5-6", kind: "estimated", usd: 0.2 },
     ];
-    expect(selected(decideRoute(input({ installs, prices })))).toBe("claude-opus-5-5");
+    expect(selected(decideRoute(input({ installs, prices })))).toBe("claude-opus-5-6");
     expect(selected(decideRoute(input({ installs, prices: prices.slice(0, 1) })))).toBe(
       "gpt-6.3-astra",
     );
@@ -353,7 +353,7 @@ describe("ranking", () => {
         { pool: "agy-gemini", account: "current", observedAt: NOW - MINUTE, remaining: 50 },
       ],
       failures: failed(20 * MINUTE),
-      prices: [{ model: "claude-opus-5-5", kind: "measured", usd: 0.3 }],
+      prices: [{ model: "claude-opus-5-6", kind: "measured", usd: 0.3 }],
     });
     const first = JSON.stringify(decideRoute(raw));
     for (let i = 0; i < 5; i++)
@@ -376,7 +376,7 @@ describe("ranking", () => {
 
 describe("pins, approvals and dispatch", () => {
   test("a pinned model is never silently substituted", () => {
-    const pin = "claude-opus-5-5";
+    const pin = "claude-opus-5-6";
     const failures = [{ harness: "claude", model: pin, account: "current", at: NOW - MINUTE }];
     const decision = decideRoute(input({ pin, failures }));
     expect(decision.outcome).toEqual({ kind: "manual", reason: "cooling-down" });
@@ -395,7 +395,7 @@ describe("pins, approvals and dispatch", () => {
     ];
     const decision = decideRoute(input({ requireApproval: true, failures }));
     expect(decision.outcome.kind).toBe("needs-approval");
-    expect(selected(decision)).toBe("claude-opus-5-5");
+    expect(selected(decision)).toBe("claude-opus-5-6");
   });
 
   test("a rejected alternative is skipped and the next approved option is offered", () => {
@@ -407,7 +407,7 @@ describe("pins, approvals and dispatch", () => {
     };
     const decision = decideRoute(input({ previous }));
     expect(option(decision, "gpt-6.3-astra")?.reason).toBe("rejected");
-    expect(selected(decision)).toBe("claude-opus-5-5");
+    expect(selected(decision)).toBe("claude-opus-5-6");
   });
 
   test("an interrupted dispatch needs reconciliation before anything is chosen", () => {
@@ -430,7 +430,7 @@ describe("pins, approvals and dispatch", () => {
 describe("safe export", () => {
   test("exports only allowlisted decision fields", () => {
     const named = [
-      { harness: "claude", account: "alice@client.example", models: ["claude-opus-5-5"] },
+      { harness: "claude", account: "alice@client.example", models: ["claude-opus-5-6"] },
     ];
     const decision = decideRoute(
       input(
@@ -442,7 +442,7 @@ describe("safe export", () => {
     const text = JSON.stringify(exported);
     for (const secret of ["client-secret-project", "rev-private", "alice@client.example"])
       expect(text).not.toContain(secret);
-    expect(exported.options.find((entry) => entry.model === "claude-opus-5-5")?.seat).toBe("named");
+    expect(exported.options.find((entry) => entry.model === "claude-opus-5-6")?.seat).toBe("named");
     const { metadata } = RunLedgerPatchSchema.parse(routeDecisionPatch(decision, 1));
     expect(Object.keys(metadata ?? {})).toEqual(["engineRouteV1.1"]);
   });
@@ -536,7 +536,7 @@ describe("CLI", () => {
     expect(option(atSevenDays, "gpt-6.3-astra")?.evidence.state).toBe("stale");
 
     const unapprovedPin = decideRoute(
-      input({ pin: "claude-opus-5-5", installs: seats(["codex"]) }, { allowed: seats(["codex"]) }),
+      input({ pin: "claude-opus-5-6", installs: seats(["codex"]) }, { allowed: seats(["codex"]) }),
     );
     expect(unapprovedPin.outcome).toEqual({ kind: "manual", reason: "denied" });
 

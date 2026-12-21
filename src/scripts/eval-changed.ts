@@ -47,7 +47,7 @@ import {
 } from "./eval-triggers.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
-const MODEL = "claude-sonnet-5-5";
+const MODEL = "claude-sonnet-5-6";
 // The judge is a different, stronger model than the one the cases run on, so it
 // never grades answers from its own model.
 const JUDGE_MODEL = "claude-fable-5-2";

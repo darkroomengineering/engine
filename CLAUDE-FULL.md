@@ -127,12 +127,12 @@ overrides. Follow AGENTS.md's Code Review Rules for independent advice and
 review, including when Codex authored the work. Claude's native advisor can be
 enabled separately for same-family advice.
 
-- **Opus 5.5:** the session, `maestro`, and `security-reviewer`.
+- **Opus 5.6:** the session, `maestro`, and `security-reviewer`.
 - **Fable 5.2:** `planner`; `/model claude-fable-5-2`
   steps up for hard planning or stuck work; never tight loop bodies.
 - **Session model:** `tester`, `deslopper`, and `browser` use `model: inherit`, so your
   model choice applies.
-- **Sonnet 5.5:** `implementer`, `explore`, `reviewer`, and `codex-verifier`.
+- **Sonnet 5.6:** `implementer`, `explore`, `reviewer`, and `codex-verifier`.
   It is also the subagent default; use it for loop bodies and read-only fan-out. Pin `/loop` invocations explicitly.
   Pass `model:` on the Agent call when one implementer task needs a stronger model.
 - **Codex:** the `codex-verify` SessionStart hook reports when its bridge is
@@ -142,7 +142,7 @@ enabled separately for same-family advice.
 
 Never export `CLAUDE_CODE_EFFORT_LEVEL`: while set, it overrides `/effort`.
 Thinking tokens are output-priced and every inheriting agent spends them, so the
-default Opus 5.5 session stays at `/effort medium` for routine work. Raise
+default Opus 5.6 session stays at `/effort medium` for routine work. Raise
 deliberately: `/effort high` for hard non-coding reasoning, `/effort xhigh` for
 audits, migrations, and hard debugging, `ultrathink` for one xhigh turn. Agent
 frontmatter pins effort where depth is non-negotiable (`security-reviewer`,

@@ -28,7 +28,12 @@ import {
 } from "./claude-install-ownership.ts";
 import { installDependencies, installPinnedTools } from "./claude-install-settings.ts";
 import { currentClaudeManagedSourceFiles } from "./claude-managed-file-manifests.ts";
-import { checkCliTools, onePasswordPreflight, printPreflightReport } from "./cli-preflight.ts";
+import {
+  checkCliTools,
+  onePasswordPreflight,
+  printPreflightReport,
+  warnOnOldClaudeCode,
+} from "./cli-preflight.ts";
 import type { EngineDescriptor } from "./code-intel-engine.ts";
 import {
   codexInstallPaths,
@@ -759,6 +764,8 @@ export async function runFullInstall(
   await installPinnedTools(args.profile);
   await installRsrc(args.profile, optionalTools.rsrc, args.fresh);
   printPreflightReport(checkCliTools());
+  // Light installs set no model, so any Claude Code version works there.
+  if (args.profile === "full") warnOnOldClaudeCode();
   if (args.darkroom) {
     await onePasswordPreflight(args.profile, optionalTools.onePassword);
   }

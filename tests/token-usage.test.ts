@@ -116,6 +116,12 @@ describe("costOf", () => {
     });
   });
 
+  test("prices the 5.6 models at their published rates", () => {
+    const t = { ...zero(), input: 1e6, cacheRead: 1e6, output: 1e6 };
+    expect(costOf("claude-opus-5-6", t)).toMatchObject({ input: 4, cacheRead: 0.2, output: 20 });
+    expect(costOf("claude-sonnet-5-6", t)).toMatchObject({ input: 2, cacheRead: 0.1, output: 10 });
+  });
+
   test("prices a [1m] model id as its base model and unknown models at zero", () => {
     const t = { ...zero(), output: 1e6 };
     expect(costOf("claude-opus-5-5[1m]", t).output).toBe(20);

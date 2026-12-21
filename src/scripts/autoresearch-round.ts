@@ -63,7 +63,7 @@ Options:
                         bounded by the calls already in flight
   -h, --help            show this text
 
-The model is AUTORESEARCH_MODEL, else RESEARCH.md \`model\`, else claude-sonnet-5-5.`;
+The model is AUTORESEARCH_MODEL, else RESEARCH.md \`model\`, else claude-sonnet-5-6.`;
 
 function git(cwd: string, args: string[]): { ok: boolean; out: string } {
   const proc = Bun.spawnSync({ cmd: ["git", ...args], cwd, stdout: "pipe", stderr: "pipe" });

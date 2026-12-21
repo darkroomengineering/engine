@@ -13,7 +13,7 @@ import { FRONTMATTER_RE } from "./frontmatter.ts";
 import { atomicWriteJson, atomicWriteString } from "./json-io.ts";
 import { CHECKLIST_ITEM_RE, INPUT_HEADING_RE, parseSections, SETTING_RE } from "./lint-research.ts";
 
-export const DEFAULT_MODEL = "claude-sonnet-5-5";
+export const DEFAULT_MODEL = "claude-sonnet-5-6";
 export const HEADROOM_CEILING = 0.95;
 export const GUARDRAIL_BAND = 0.1;
 export const MUTATION_TYPES = ["a", "b", "c", "d", "e", "f", "g"] as const;

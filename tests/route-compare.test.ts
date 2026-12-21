@@ -33,22 +33,22 @@ describe("four workloads", () => {
       "go",
       "improvement",
       "gpt-6.3-astra",
-      "claude-opus-5-5",
+      "claude-opus-5-6",
     ],
     [
       "retainer-regression",
       "exhausted-subscription",
       "inconclusive",
       "same-route",
-      "claude-opus-5-5",
-      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-opus-5-6",
     ],
     [
       "independent-review",
       "baseline",
       "inconclusive",
       "overlap",
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "gemini-4-hydrogen-medium",
     ],
     ["performance", "baseline", "no-go", "regression", "gemini-4-neon-high", "gpt-6.2-sol"],
@@ -140,7 +140,7 @@ describe("trial violations fail loudly", () => {
     const s = byId("performance");
     trial(s, "adaptive", 2).target = {
       harness: "claude",
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       account: "current",
     };
     expect(compareScenario(s)).toEqual({
@@ -167,8 +167,8 @@ describe("trial violations fail loudly", () => {
 
   test("pinned-model substitution", () => {
     const s = byId("supplied-design");
-    const opus = { harness: "claude", model: "claude-opus-5-5", account: "current" } as const;
-    Object.assign(s.decision, { pin: "claude-opus-5-5" });
+    const opus = { harness: "claude", model: "claude-opus-5-6", account: "current" } as const;
+    Object.assign(s.decision, { pin: "claude-opus-5-6" });
     for (const t of [...s.trials.approved, ...s.trials.adaptive]) t.target = opus;
     expect(complete(compareScenario(s)).basis).toBe("same-route");
     trial(s, "adaptive", 1).target = {
@@ -304,7 +304,7 @@ describe("end-to-end example and rollback", () => {
       ["order"],
     ]);
     expect(example.timeline.map((t) => t.attempt?.model)).toEqual([
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "gpt-6.3-astra",
     ]);
     expect(example.timeline.map((t) => t.attempt?.outcome)).toEqual(["succeeded", "failed"]);

@@ -16,7 +16,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pointLatest, pruneStaleFiles } from "../src/lib/artifact-store.ts";
-import { installHintForPM, RECOMMENDED_TOOLS } from "../src/lib/cli-preflight.ts";
+import {
+  claudeVersionWarning,
+  installHintForPM,
+  MIN_CLAUDE_CODE_VERSION,
+  RECOMMENDED_TOOLS,
+} from "../src/lib/cli-preflight.ts";
 import { getClaudeMdMonitor } from "../src/lib/hook-config.ts";
 import { isUnsafeTarEntry, restoreUnitsFromArchive } from "../src/lib/install-cmds.ts";
 import { preflightInstallSource } from "../src/lib/install-fs.ts";
@@ -67,6 +72,20 @@ describe("cli-preflight", () => {
     // `port` (macOS MacPorts) has no Linux mapping in the CliTool.install shape;
     // simulate an unmapped PM value reaching the Linux branch.
     expect(installHintForPM(fd, "port", "linux")).toBe(fd.install.apt ?? "");
+  });
+
+  test("claudeVersionWarning warns only for a Claude Code older than the minimum", () => {
+    const old = claudeVersionWarning("2.1.99 (Claude Code)\n");
+    expect(old).toContain("Claude Code 2.1.99");
+    expect(old).toContain(MIN_CLAUDE_CODE_VERSION);
+    expect(claudeVersionWarning(`${MIN_CLAUDE_CODE_VERSION} (Claude Code)\n`)).toBeNull();
+    expect(claudeVersionWarning("3.0.0 (Claude Code)\n")).toBeNull();
+  });
+
+  test("claudeVersionWarning ignores output that is not a Claude Code version", () => {
+    expect(claudeVersionWarning("")).toBeNull();
+    expect(claudeVersionWarning("Error: claude not found in PATH")).toBeNull();
+    expect(claudeVersionWarning("1.0.0")).toBeNull();
   });
 });
 

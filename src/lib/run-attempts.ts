@@ -10,6 +10,8 @@ import { promptSize } from "./token-usage.ts";
 
 const Count = z.int().nonnegative();
 const Model = z.enum([
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
   "claude-fable-5-2",

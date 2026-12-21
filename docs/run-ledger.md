@@ -93,7 +93,7 @@ bun run run-ledger append \
   --run-id oss-397-1 \
   --receipt-gate typecheck --receipt-verdict pass --receipt-command "bun run typecheck" \
   --artifact-kind report --artifact-path reports/proof.md --artifact-summary "All gates passed" \
-  --usage '{"inputTokens":12000,"outputTokens":2400,"cachedTokens":8000,"wallClockMs":42000,"costUsd":0.18,"models":[{"provider":"anthropic","model":"claude-opus-5-5","inputTokens":12000,"outputTokens":2400,"cachedTokens":8000,"costUsd":0.18}]}' \
+  --usage '{"inputTokens":12000,"outputTokens":2400,"cachedTokens":8000,"wallClockMs":42000,"costUsd":0.18,"models":[{"provider":"anthropic","model":"claude-opus-5-6","inputTokens":12000,"outputTokens":2400,"cachedTokens":8000,"costUsd":0.18}]}' \
   --outcome succeeded
 
 # Query one run, list filtered runs, or compute a rollup summary

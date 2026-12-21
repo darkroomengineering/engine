@@ -17,7 +17,7 @@ The hook blocks em dashes and listed filler phrases in `gh` bodies. Read `~/.cla
 |---|---|
 | Linear issue, status, checklist, comments, follow-ups | `linear`, in the background (**MUST** in a repo with a `Linear:` startup line) |
 
-- **Sonnet 5.5:** `linear` runs on Sonnet 5.5.
+- **Sonnet 5.6:** `linear` runs on Sonnet 5.6.
 
 In a repo with a `Linear:` startup line, the ticket carries the work from
 kickoff to close. The main session spawns `linear` at each milestone of a unit

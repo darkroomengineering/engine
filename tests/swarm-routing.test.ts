@@ -93,7 +93,7 @@ describe("planSwarmBatch — role routing and fallback", () => {
     expect(byId.get("s")).toMatchObject({
       kind: "cli",
       harness: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
     });
     expect(byId.get("r")).toMatchObject({ kind: "cli", harness: "codex", model: "gpt-6.3-astra" });
   });
@@ -318,7 +318,7 @@ describe("planSwarmBatch — policy, MCP capabilities, and write-scope fencing",
             id: "rev-mcp-pinned",
             role: "review",
             capabilities: ["mcp:tldr"],
-            pin: { model: "claude-opus-5-5" },
+            pin: { model: "claude-opus-5-6" },
             prompt: "Review Claude diff",
           },
         ],

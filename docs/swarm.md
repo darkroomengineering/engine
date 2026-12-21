@@ -34,13 +34,13 @@ Each lane declares a `role`. The router filters candidates by policy (`--allow-p
 | Role | Default mode | Preference order | Native subagent |
 |---|---|---|---|
 | `plan` | `read` | `claude:claude-fable-5-2` → `codex:gpt-6.3-astra` → `agy:gemini-4-neon-high` | `planner` |
-| `implement` | `write` | `codex:gpt-6.3-astra` → `claude:claude-sonnet-5-5` → `agy:gemini-4-neon-high` | `implementer` |
-| `bulk` | `write` | `codex:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `agy:gemini-4-flash` | `implementer` |
-| `explore` | `read` | `agy:gemini-4-neon-high` → `claude:claude-sonnet-5-5` → `codex:gpt-6.2-sol` | `explore` |
-| `perf` | `read` | `agy:gemini-4-neon-high` → `codex:gpt-6.2-sol` → `claude:claude-sonnet-5-5` | `explore` |
-| `review` | `read` | `codex:gpt-6.3-astra` → `agy:gemini-4-hydrogen-medium` → `claude:claude-opus-5-5` | `reviewer` |
-| `security` | `read` | `claude:claude-opus-5-5` → `codex:gpt-6.3-astra` → `agy:gemini-4-neon-high` | `security-reviewer` |
-| `test` | `write` | `codex:gpt-6.3-astra` → `claude:claude-sonnet-5-5` → `agy:gemini-4-neon-high` | `tester` |
+| `implement` | `write` | `codex:gpt-6.3-astra` → `claude:claude-sonnet-5-6` → `agy:gemini-4-neon-high` | `implementer` |
+| `bulk` | `write` | `codex:gpt-6.2-sol` → `claude:claude-sonnet-5-6` → `agy:gemini-4-flash` | `implementer` |
+| `explore` | `read` | `agy:gemini-4-neon-high` → `claude:claude-sonnet-5-6` → `codex:gpt-6.2-sol` | `explore` |
+| `perf` | `read` | `agy:gemini-4-neon-high` → `codex:gpt-6.2-sol` → `claude:claude-sonnet-5-6` | `explore` |
+| `review` | `read` | `codex:gpt-6.3-astra` → `agy:gemini-4-hydrogen-medium` → `claude:claude-opus-5-6` | `reviewer` |
+| `security` | `read` | `claude:claude-opus-5-6` → `codex:gpt-6.3-astra` → `agy:gemini-4-neon-high` | `security-reviewer` |
+| `test` | `write` | `codex:gpt-6.3-astra` → `claude:claude-sonnet-5-6` → `agy:gemini-4-neon-high` | `tester` |
 
 ## Guardrails
 

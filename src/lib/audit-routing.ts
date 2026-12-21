@@ -19,14 +19,14 @@ export interface Candidate {
 
 const directors: Candidate[] = [
   { harness: "codex", model: "gpt-6.3-astra", reason: "Preferred audit director and synthesizer" },
-  { harness: "claude", model: "claude-opus-5-5", reason: "Director when Codex is ineligible" },
+  { harness: "claude", model: "claude-opus-5-6", reason: "Director when Codex is ineligible" },
   { harness: "agy", model: "gemini-4-hydrogen-medium", reason: "Only eligible director" },
 ];
 
 const investigators: Candidate[] = [
   { harness: "agy", model: "gemini-4-neon-high", reason: "Preferred performance specialist" },
   { harness: "codex", model: "gpt-6.2-sol", reason: "Performance fallback when AGY is ineligible" },
-  { harness: "claude", model: "claude-sonnet-5-5", reason: "Only eligible investigator" },
+  { harness: "claude", model: "claude-sonnet-5-6", reason: "Only eligible investigator" },
 ];
 
 const Id = z.string().min(1).max(256).regex(/^\S+$/);
