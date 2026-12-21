@@ -103,7 +103,10 @@ function host(
     // A compaction the plugin did not request: it runs no consent check of its
     // own, so it sees the env the last check left.
     async compact(trigger: SessionCompactTrigger) {
-      await $.session.compact({ trigger, messages: [] });
+      const result = await $.session.compact({ trigger, messages: [] });
+      // Only the innermost hook answers "offline", so the dispatch got past the
+      // receiver and an empty list means it did not send.
+      expect(result.skip).toBe("offline");
       return received.splice(0);
     },
   };
