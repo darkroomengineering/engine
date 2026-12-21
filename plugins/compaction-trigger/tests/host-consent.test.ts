@@ -1,197 +1,247 @@
 // Run with claude plugin test plugins/compaction-trigger. Each case loads a
-// fresh host and answers `$.settings.read` beneath the plugins, so the
-// receiver reads the project's consent the way a real session does, at the
-// moment of each compaction. A reload or refresh cannot be driven from here:
-// the kit loads once per case and has no call that swaps modules in place.
-import { expect, type Plugin, test } from "claude-code/testing";
+// fresh host. The test is everything beneath the plugins: it answers settings
+// per source, holds the process env and reports a context above the threshold,
+// so finished turns make the shipped plugin run its own consent check and
+// request a compaction. A reload or refresh cannot be driven from here: the
+// kit loads once per case and has no call that swaps modules in place.
+import type { On, SessionCompactTrigger, SettingsSource } from "claude-code";
+import { type Engine, expect, type Plugin, test } from "claude-code/testing";
+import { projectOptedIn } from "../hooks/trigger";
 
-// Stands in for a sender. It decides at every compaction and logs a receive
-// only for a project that approved itself: CC_TYPESAFE_PROJECT exactly "1" in
-// .claude/settings.local.json, else .claude/settings.json. The user file and
-// the merged read are never an approval, and an unreadable or malformed
-// source withholds. Mirrors projectOptedIn in hooks/trigger.ts (the module
-// cannot be imported into a register()).
+// Stands in for the env route of a sender: it sends when the process env holds
+// a TypeSafe key at the moment of a compaction, and decides nothing itself.
+// The kit has no core, so a compaction a plugin requested arrives with no
+// trigger and no transcript; the receiver names the one and fills in the other,
+// which the host refuses to pass on empty.
 const receiver: Plugin = {
-	name: "receiver",
-	register(on) {
-		on("session.compact", async ($, event, next) => {
-			let approved = false;
-			try {
-				for (const source of ["local", "project"] as const) {
-					const layer = await $.settings.read({ source });
-					const block = (layer as { env?: unknown }).env;
-					if (block === undefined) continue;
-					if (!block || typeof block !== "object" || Array.isArray(block))
-						break;
-					if (!("CC_TYPESAFE_PROJECT" in block)) continue;
-					approved =
-						(block as Record<string, unknown>).CC_TYPESAFE_PROJECT === "1";
-					break;
-				}
-			} catch {
-				approved = false;
-			}
-			if (approved) $.ui.log(`receive ${event.trigger}`);
-			return next(event);
-		});
-	},
+  name: "receiver",
+  register(on) {
+    on("session.compact", async ($, event, next) => {
+      if ((await $.env.get("TYPESAFE_API_KEY")) !== undefined) {
+        $.ui.log(`receive ${event.trigger ?? "plugin"}`);
+      }
+      return next({ ...event, messages: [{ role: "user", text: "fixture", toolUses: [] }] });
+    });
+  },
 };
 
 type Layer = Record<string, unknown> | "unreadable";
-type Layers = Partial<Record<"user" | "project" | "local" | "flag" | "policy", Layer>>;
+type Layers = Partial<Record<SettingsSource, Layer>>;
 
 const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
 const deny = { env: { CC_TYPESAFE_PROJECT: "0" } };
 
-function merged(layers: Layers): Record<string, unknown> {
-	const out: Record<string, unknown> = {};
-	for (const layer of [layers.user, layers.project, layers.local]) {
-		if (layer && layer !== "unreadable") Object.assign(out, layer);
-	}
-	return out;
+// The key the process inherited, and the one the settings hold now.
+const INHERITED = "inherited-fixture-key";
+const ROTATED = "rotated-fixture-key";
+
+// The merged read is what a shell or user-scope value reaches. It carries the
+// settings key, and must never count as an approval.
+function merged(layers: Layers): Layer {
+  const env: Record<string, unknown> = { TYPESAFE_API_KEY: ROTATED };
+  for (const layer of [layers.user, layers.project, layers.local]) {
+    if (layer && layer !== "unreadable" && typeof layer.env === "object") {
+      Object.assign(env, layer.env);
+    }
+  }
+  return { env };
 }
+
+/** Answers what the plugins reach. `read` stands for the settings files of the
+ *  project the session is on when the read happens. */
+function host(
+  $: Engine,
+  on: On,
+  read: (source: SettingsSource | undefined) => Layer | undefined | Promise<Layer | undefined>,
+) {
+  const env = new Map([["TYPESAFE_API_KEY", INHERITED]]);
+  const received: string[] = [];
+  let requested = 0;
+  on("env.get", (_$, event) => ({ value: env.get(event.name) }));
+  on("env.set", (_$, event) => {
+    if (event.value === undefined) env.delete(event.name);
+    else env.set(event.name, event.value);
+    return { value: undefined };
+  });
+  on("ui.log", (_$, event) => {
+    if (event.text.startsWith("receive ")) received.push(event.text);
+    return { value: undefined };
+  });
+  on("session.start", (_$, event) => ({ cwd: event.cwd }));
+  on("session.usage", () => ({
+    value: { context: { tokens: 200_000, window: 1_000_000 }, rateLimits: [] },
+  }));
+  on("turn.complete", (_$, event) => ({ text: event.answer }));
+  on("session.compact", (_$, event) => {
+    // Every compaction the test dispatches names its trigger; the plugin's
+    // request is the one without.
+    if (event.trigger === undefined) requested++;
+    return { skip: "offline" };
+  });
+  on("settings.read", async (_$, event) => {
+    const layer = await read(event.source);
+    return layer === "unreadable" ? { deny: "unreadable" } : { value: layer ?? {} };
+  });
+  return {
+    key: () => env.get("TYPESAFE_API_KEY"),
+    // Three turns reach the plugin's default spacing: it checks consent, then
+    // requests one compaction. Returns what that compaction sent.
+    async turns() {
+      const before = requested;
+      for (let turn = 0; turn < 3; turn++) {
+        await $.turn.complete({
+          answer: "",
+          durationMs: 0,
+          isAborted: false,
+          turnId: `turn-${turn}`,
+          reason: "answer",
+        });
+      }
+      expect(requested - before).toBe(1);
+      return received.splice(0);
+    },
+    // A compaction the plugin did not request: it runs no consent check of its
+    // own, so it sees the env the last check left.
+    async compact(trigger: SessionCompactTrigger) {
+      await $.session.compact({ trigger, messages: [] });
+      return received.splice(0);
+    },
+  };
+}
+
+const session = { cwd: "/fixtures/alpha", surface: null, isInteractive: false };
+const unrequested = ["manual", "auto", "precompute"] as const;
 
 // Scope coverage: which settings files hold the grant or the denial, and what
 // the receiver sees. A file with no entry has no file.
 const scopes: { name: string; layers: Layers; receives: boolean }[] = [
-	{ name: "project grant alone", layers: { project: grant }, receives: true },
-	{ name: "local grant alone", layers: { local: grant }, receives: true },
-	{ name: "no consent anywhere", layers: {}, receives: false },
-	{
-		name: "project grant with a local denial",
-		layers: { project: grant, local: deny },
-		receives: false,
-	},
-	{
-		name: "local grant over a project denial",
-		layers: { project: deny, local: grant },
-		receives: true,
-	},
-	{ name: "user grant only", layers: { user: grant }, receives: false },
-	{
-		name: "user grant with a project denial",
-		layers: { user: grant, project: deny },
-		receives: false,
-	},
-	{
-		name: "project grant with an unreadable local file",
-		layers: { project: grant, local: "unreadable" },
-		receives: false,
-	},
-	{
-		name: "unreadable project file, nothing local",
-		layers: { project: "unreadable" },
-		receives: false,
-	},
-	{
-		name: "local denial with an unreadable project file",
-		layers: { local: deny, project: "unreadable" },
-		receives: false,
-	},
-	{
-		name: "a value other than the string 1",
-		layers: { project: { env: { CC_TYPESAFE_PROJECT: true } } },
-		receives: false,
-	},
-	{
-		name: "malformed env block",
-		layers: { project: { env: "1" } },
-		receives: false,
-	},
+  { name: "project grant alone", layers: { project: grant }, receives: true },
+  { name: "local grant alone", layers: { local: grant }, receives: true },
+  { name: "no consent anywhere", layers: {}, receives: false },
+  {
+    name: "project grant with a local denial",
+    layers: { project: grant, local: deny },
+    receives: false,
+  },
+  {
+    name: "local grant over a project denial",
+    layers: { project: deny, local: grant },
+    receives: true,
+  },
+  { name: "user grant only", layers: { user: grant }, receives: false },
+  {
+    name: "user grant with a project denial",
+    layers: { user: grant, project: deny },
+    receives: false,
+  },
+  {
+    name: "project grant with an unreadable local file",
+    layers: { project: grant, local: "unreadable" },
+    receives: false,
+  },
+  {
+    name: "unreadable project file, nothing local",
+    layers: { project: "unreadable" },
+    receives: false,
+  },
+  {
+    name: "local denial with an unreadable project file",
+    layers: { local: deny, project: "unreadable" },
+    receives: false,
+  },
+  {
+    name: "a value other than the string 1",
+    layers: { project: { env: { CC_TYPESAFE_PROJECT: true } } },
+    receives: false,
+  },
+  {
+    name: "malformed env block",
+    layers: { project: { env: "1" } },
+    receives: false,
+  },
 ];
 
 for (const { name, layers, receives } of scopes) {
-	test(`scope: ${name}`, { plugins: [receiver] }, async ($, on) => {
-		const reports: string[] = [];
-		on("ui.log", (_$, event) => {
-			reports.push(event.text);
-			return { value: undefined };
-		});
-		on("session.start", (_$, event) => ({ cwd: event.cwd }));
-		on("session.compact", () => ({ skip: "offline" }));
-		on("settings.read", (_$, event) => {
-			// The merged read is what a shell or user-scope value reaches; the
-			// receiver must not use it as an approval.
-			const layer =
-				event.source === undefined ? merged(layers) : layers[event.source];
-			return layer === "unreadable"
-				? { deny: "unreadable" }
-				: { value: layer ?? {} };
-		});
+  test(`scope: ${name}`, { plugins: [receiver] }, async ($, on) => {
+    const claude = host($, on, (source) => (source ? layers[source] : merged(layers)));
+    await $.session.start(session);
 
-		await $.session.start({
-			cwd: "/fixtures/alpha",
-			surface: null,
-			isInteractive: false,
-		});
-		for (const trigger of ["manual", "auto", "plugin", "precompute"] as const) {
-			await $.session.compact({ trigger, messages: [] });
-			expect(reports.splice(0)).toEqual(receives ? [`receive ${trigger}`] : []);
-		}
-	});
+    expect(await claude.turns()).toEqual(receives ? ["receive plugin"] : []);
+    expect(claude.key()).toBe(receives ? ROTATED : undefined);
+    for (const trigger of unrequested) {
+      expect(await claude.compact(trigger)).toEqual(receives ? [`receive ${trigger}`] : []);
+    }
+  });
 }
 
-const triggers = ["manual", "auto", "plugin", "precompute"] as const;
-
-// Withdrawal and isolation: the project's file is read at each compaction, so
-// a change reaches the next one with no reload, and another project's file
-// never answers for this one.
+// Withdrawal and isolation: consent is read at each of the plugin's
+// compactions, so a change reaches the next one with no reload, and one
+// project's approval never carries into another. The kit has no core to move a
+// session, so the test is the host: moving the session changes which project's
+// files every later read answers from, and the process env stays.
 test("withdrawal reaches the next compaction without a reload", { plugins: [receiver] }, async ($, on) => {
-  const reports: string[] = [];
-  const projects: Record<string, Layers> = { "/fixtures/alpha": { project: grant }, "/fixtures/beta": {} };
-  let cwd = "/fixtures/alpha";
-  on("ui.log", (_$, event) => {
-    reports.push(event.text);
-    return { value: undefined };
-  });
-  on("session.start", (_$, event) => ({ cwd: event.cwd }));
-  on("session.compact", () => ({ skip: "offline" }));
-  on("settings.read", (_$, event) => {
-    const layer = event.source && projects[cwd]?.[event.source];
-    return { value: layer && layer !== "unreadable" ? layer : {} };
-  });
-  await $.session.start({ cwd, surface: null, isInteractive: false });
-
-  const compact = async (trigger: (typeof triggers)[number]) => {
-    await $.session.compact({ trigger, messages: [] });
-    return reports.splice(0);
+  const projects: Record<string, Layers> = {
+    "/fixtures/alpha": { project: grant },
+    "/fixtures/beta": {},
   };
-  expect(await compact("manual")).toEqual(["receive manual"]);
-  // beta never consented, even while alpha has
-  cwd = "/fixtures/beta";
-  expect(await compact("manual")).toEqual([]);
-  cwd = "/fixtures/alpha";
-  expect(await compact("auto")).toEqual(["receive auto"]);
+  let root = session.cwd;
+  const claude = host($, on, (source) =>
+    source ? projects[root]?.[source] : merged(projects[root] ?? {}),
+  );
+  await $.session.start(session);
+
+  expect(await claude.turns()).toEqual(["receive plugin"]);
+  expect(await claude.compact("manual")).toEqual(["receive manual"]);
+
+  // beta never consented. alpha's key is still in the env when the session
+  // moves there, and beta's next compaction must not be sent with it.
+  root = "/fixtures/beta";
+  expect(claude.key()).toBe(ROTATED);
+  expect(await claude.turns()).toEqual([]);
+  expect(claude.key()).toBeUndefined();
+  expect(await claude.compact("manual")).toEqual([]);
+
+  root = "/fixtures/alpha";
+  expect(await claude.turns()).toEqual(["receive plugin"]);
+  expect(await claude.compact("auto")).toEqual(["receive auto"]);
+
   projects["/fixtures/alpha"] = {};
-  for (const trigger of triggers) expect(await compact(trigger)).toEqual([]);
+  expect(await claude.turns()).toEqual([]);
+  expect(claude.key()).toBeUndefined();
+  for (const trigger of unrequested) expect(await claude.compact(trigger)).toEqual([]);
 });
 
-test("withdrawal mid-batch stops the compactions that read after it", { plugins: [receiver] }, async ($, on) => {
-  const reports: string[] = [];
-  let park: (release: () => void) => void = () => {};
+// The plugin runs one compaction at a time, so overlapping decisions are driven
+// through its exported consent reader. Each trigger only labels one decision.
+test("withdrawal mid-batch stops the compactions that read after it", async () => {
   let layer: Record<string, unknown> = grant;
-  on("ui.log", (_$, event) => {
-    reports.push(event.text);
-    return { value: undefined };
-  });
-  on("session.start", (_$, event) => ({ cwd: event.cwd }));
-  on("session.compact", () => ({ skip: "offline" }));
-  on("settings.read", async (_$, event) => {
-    // Hold the first read of each compaction so the batch is in flight.
-    if (event.source === "local") await new Promise<void>((release) => park(release));
-    return { value: event.source === "project" ? layer : {} };
-  });
-  await $.session.start({ cwd: "/fixtures/alpha", surface: null, isInteractive: false });
+  let park: (release: () => void) => void = () => {};
+  const engine = {
+    env: { get: async () => undefined, set: async () => {} },
+    settings: {
+      read: async (args?: { source?: "project" | "local" }) => {
+        // Hold the first read of each decision until the test releases it.
+        if (args?.source === "local") await new Promise<void>((release) => park(release));
+        return args?.source === "project" ? layer : {};
+      },
+    },
+  };
 
-  // One at a time, each waiting until its read is held, so every release
-  // belongs to a known compaction.
-  const batch: { done: Promise<unknown>; release: () => void }[] = [];
-  for (const trigger of triggers) {
+  const sent: string[] = [];
+  const batch: { done: Promise<void>; release: () => void }[] = [];
+  for (const trigger of ["manual", "auto", "plugin", "precompute"] as const) {
+    // One at a time, each waiting until its read is held, so every release
+    // belongs to a known decision.
     const held = new Promise<() => void>((resolve) => {
       park = resolve;
     });
-    const done = $.session.compact({ trigger, messages: [] });
-    batch.push({ done, release: await held });
+    const done = projectOptedIn(engine).then((approved) => {
+      if (approved) sent.push(`receive ${trigger}`);
+    });
+    // A decision that ends without reading fails here instead of hanging.
+    const release = await Promise.race([held, done.then(() => undefined)]);
+    if (!release) throw new Error(`the ${trigger} decision never read the local settings`);
+    batch.push({ done, release });
   }
   // The first two read the grant. The project then withdraws; the rest read it.
   for (const { release } of batch.slice(0, 2)) release();
@@ -199,21 +249,13 @@ test("withdrawal mid-batch stops the compactions that read after it", { plugins:
   layer = {};
   for (const { release } of batch.slice(2)) release();
   await Promise.all(batch.map(({ done }) => done));
-  expect(reports.sort()).toEqual(["receive auto", "receive manual"]);
+  expect(sent.sort()).toEqual(["receive auto", "receive manual"]);
 });
 
 test("repeated session.start, as a reload raises it, keeps one receive per compaction", { plugins: [receiver] }, async ($, on) => {
-  const reports: string[] = [];
-  on("ui.log", (_$, event) => {
-    reports.push(event.text);
-    return { value: undefined };
-  });
-  on("session.start", (_$, event) => ({ cwd: event.cwd }));
-  on("session.compact", () => ({ skip: "offline" }));
-  on("settings.read", (_$, event) => ({ value: event.source === "project" ? grant : {} }));
-  for (let load = 0; load < 3; load++) {
-    await $.session.start({ cwd: "/fixtures/alpha", surface: null, isInteractive: false });
-  }
-  await $.session.compact({ trigger: "manual", messages: [] });
-  expect(reports).toEqual(["receive manual"]);
+  const layers: Layers = { project: grant };
+  const claude = host($, on, (source) => (source ? layers[source] : merged(layers)));
+  for (let load = 0; load < 3; load++) await $.session.start(session);
+  expect(await claude.turns()).toEqual(["receive plugin"]);
+  expect(await claude.compact("manual")).toEqual(["receive manual"]);
 });
