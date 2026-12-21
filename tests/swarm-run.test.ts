@@ -164,7 +164,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           ],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env, allowVerify: true },
+        { repoRoot: repo, env, allowProviders: "all", allowVerify: true },
       );
 
       worktreeRoot = receipt.worktreeRoot;
@@ -247,7 +247,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           ],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env, allowVerify: true },
+        { repoRoot: repo, env, allowProviders: ["codex"], allowVerify: true },
       );
       worktreeRoot = receipt.worktreeRoot;
       expect(receipt.ok).toBe(false);
@@ -274,7 +274,11 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "e", role: "explore", prompt: "Read repo" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env: { ...process.env, [SWARM_DEPTH_ENV]: "1" } },
+        {
+          repoRoot: repo,
+          env: { ...process.env, [SWARM_DEPTH_ENV]: "1" },
+          allowProviders: "all",
+        },
       );
       expect(receipt.ok).toBe(false);
       expect(receipt.error).toContain(SWARM_DEPTH_ENV);
@@ -298,7 +302,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "e", role: "explore", prompt: "Inspect codebase" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env, allowVerify: true },
+        { repoRoot: repo, env, allowProviders: "all", allowVerify: true },
       );
       expect(receipt.ok).toBe(true);
       expect(receipt.results[0]).toMatchObject({
@@ -333,6 +337,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
         {
           repoRoot: repo,
           env: { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` },
+          allowProviders: ["codex"],
         },
       );
       expect(receipt.ok).toBe(false);
@@ -373,7 +378,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           ],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env, allowVerify: true },
+        { repoRoot: repo, env, allowProviders: ["codex"], allowVerify: true },
       );
       worktreeRoot = receipt.worktreeRoot;
       expect(receipt.ok).toBe(false);
@@ -413,7 +418,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Edit api" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env },
+        { repoRoot: repo, env, allowProviders: ["codex"] },
       );
       worktreeRoot = receipt.worktreeRoot;
       expect(receipt.ok).toBe(true);
@@ -489,7 +494,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Edit api" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, worktreeRoot: customRoot },
+        { repoRoot: repo, worktreeRoot: customRoot, allowProviders: ["codex"] },
       );
       expect(receipt.ok).toBe(false);
       expect(receipt.error).toContain("non-empty");
@@ -522,7 +527,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Rename api file" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env },
+        { repoRoot: repo, env, allowProviders: ["codex"] },
       );
       worktreeRoot = receipt.worktreeRoot;
       expect(receipt.ok).toBe(true);
@@ -561,7 +566,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Edit api" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env },
+        { repoRoot: repo, env, allowProviders: ["codex"] },
       );
       worktreeRoot = receipt.worktreeRoot;
       expect(receipt.ok).toBe(false);
@@ -598,7 +603,7 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Generate output" }],
         },
         makeStubEnv(binDir, "claude"),
-        { repoRoot: repo, env },
+        { repoRoot: repo, env, allowProviders: ["codex"] },
       );
       worktreeRoot = receipt.worktreeRoot;
       expect(receipt.ok).toBe(true);
@@ -629,5 +634,145 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
     expect(truncated).toBe("🔥🔥\n...[truncated]");
     // Tiny budgets still never exceed maxBytes.
     expect(Buffer.byteLength(truncateUtf8(emoji, 5), "utf8")).toBeLessThanOrEqual(5);
+  });
+
+  test("swarm-run.ts CLI keeps --allow-providers authoritative for both all-provider and single-provider manifests", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-cli-bin-"));
+    const manifestDir = await mkdtemp(join(tmpdir(), "swarm-cli-manifest-"));
+    const scriptPath = join(import.meta.dir, "..", "src", "scripts", "swarm-run.ts");
+    const bunfigPath = join(import.meta.dir, "..", "src", "bunfig.toml");
+    try {
+      await writeStub(binDir, "claude", "exit 0");
+      await writeStub(binDir, "codex", "exit 0");
+      await writeStub(
+        binDir,
+        "agy",
+        'if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then printf \'{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.95}]}]}}}\\n\'; exit 0; fi\nexit 1',
+      );
+
+      const allManifestPath = join(manifestDir, "all.json");
+      await writeFile(
+        allManifestPath,
+        JSON.stringify({
+          allowAllInstalled: true,
+          lanes: [{ id: "impl", role: "implement", paths: ["src/api"], prompt: "Build API" }],
+        }),
+      );
+
+      const singleOtherManifestPath = join(manifestDir, "codex-only.json");
+      await writeFile(
+        singleOtherManifestPath,
+        JSON.stringify({
+          allowedHarnesses: ["codex"],
+          lanes: [{ id: "plan", role: "plan", prompt: "Design architecture" }],
+        }),
+      );
+
+      const baseEnv: Record<string, string | undefined> = {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        CLAUDECODE: "1",
+      };
+      delete baseEnv.ANTIGRAVITY_AGENT;
+      delete baseEnv.ANTIGRAVITY_CONVERSATION_ID;
+      delete baseEnv.CODEX_THREAD_ID;
+      delete baseEnv.CODEX_SANDBOX_NETWORK_DISABLED;
+
+      async function runPlan(args: string[]) {
+        const proc = Bun.spawn(
+          [
+            process.execPath,
+            "--no-env-file",
+            `--config=${bunfigPath}`,
+            scriptPath,
+            "plan",
+            ...args,
+          ],
+          { cwd: repo, env: baseEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return {
+          exitCode,
+          stderr,
+          plan: JSON.parse(stdout) as {
+            ok: boolean;
+            currentHost: string;
+            allowedHarnesses: string[];
+            decisions: Array<{ kind: string; harness?: string }>;
+          },
+        };
+      }
+
+      // 1a. Manifest requesting all providers WITHOUT --allow-providers -> routes only to currentHost (claude).
+      const allWithoutFlag = await runPlan(["--file", allManifestPath, "--json"]);
+      expect(allWithoutFlag.exitCode, allWithoutFlag.stderr).toBe(0);
+      expect(allWithoutFlag.plan.currentHost).toBe("claude");
+      expect(allWithoutFlag.plan.allowedHarnesses).toEqual(["claude"]);
+      expect(allWithoutFlag.plan.decisions[0]).toMatchObject({ kind: "cli", harness: "claude" });
+
+      // 1b. Manifest requesting all providers WITH --allow-providers=all -> cross-provider routing works.
+      const allWithFlag = await runPlan([
+        "--file",
+        allManifestPath,
+        "--allow-providers=all",
+        "--json",
+      ]);
+      expect(allWithFlag.exitCode, allWithFlag.stderr).toBe(0);
+      expect(allWithFlag.plan.allowedHarnesses).toEqual(["claude", "codex", "agy"]);
+      expect(allWithFlag.plan.decisions[0]).toMatchObject({ kind: "cli", harness: "codex" });
+
+      // 1c. Manifest requesting all providers WITH narrower --allow-providers=claude,agy -> cannot widen to codex.
+      const allWithNarrowFlag = await runPlan([
+        "--file",
+        allManifestPath,
+        "--allow-providers=claude,agy",
+        "--json",
+      ]);
+      expect(allWithNarrowFlag.exitCode, allWithNarrowFlag.stderr).toBe(0);
+      expect(allWithNarrowFlag.plan.allowedHarnesses).toEqual(["claude", "agy"]);
+      expect(allWithNarrowFlag.plan.decisions[0]).toMatchObject({
+        kind: "cli",
+        harness: "claude",
+      });
+
+      // 2a. Manifest naming a single other provider (codex) WITHOUT --allow-providers -> routes only to currentHost (claude).
+      const otherWithoutFlag = await runPlan(["--file", singleOtherManifestPath, "--json"]);
+      expect(otherWithoutFlag.exitCode, otherWithoutFlag.stderr).toBe(0);
+      expect(otherWithoutFlag.plan.currentHost).toBe("claude");
+      expect(otherWithoutFlag.plan.allowedHarnesses).toEqual(["claude"]);
+      expect(otherWithoutFlag.plan.decisions[0]).toMatchObject({ kind: "cli", harness: "claude" });
+
+      // 2b. Manifest naming a single other provider (codex) WITH --allow-providers=all -> narrows all to codex.
+      const otherWithAllFlag = await runPlan([
+        "--file",
+        singleOtherManifestPath,
+        "--allow-providers=all",
+        "--json",
+      ]);
+      expect(otherWithAllFlag.exitCode, otherWithAllFlag.stderr).toBe(0);
+      expect(otherWithAllFlag.plan.allowedHarnesses).toEqual(["codex"]);
+      expect(otherWithAllFlag.plan.decisions[0]).toMatchObject({ kind: "cli", harness: "codex" });
+
+      // 2c. Manifest naming codex WITH --allow-providers=claude,agy -> blocked (cannot widen to codex).
+      const otherWithDisjointFlag = await runPlan([
+        "--file",
+        singleOtherManifestPath,
+        "--allow-providers=claude,agy",
+        "--json",
+      ]);
+      expect(otherWithDisjointFlag.exitCode).toBe(2);
+      expect(otherWithDisjointFlag.plan.ok).toBe(false);
+      expect(otherWithDisjointFlag.plan.allowedHarnesses).toEqual([]);
+      expect(otherWithDisjointFlag.plan.decisions[0]).toMatchObject({ kind: "blocked" });
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+      await rm(manifestDir, { recursive: true, force: true });
+    }
   });
 });

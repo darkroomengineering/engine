@@ -24,6 +24,7 @@ import {
   stopTimedOutProvider,
 } from "./process-tree.ts";
 import {
+  type AllowedProviders,
   DEFAULT_MODE_BY_ROLE,
   type LaneDecision,
   planSwarmBatch,
@@ -140,6 +141,9 @@ export interface SwarmExecuteOptions {
   readonly repoRoot: string;
   readonly env?: Record<string, string | undefined>;
   readonly worktreeRoot?: string;
+  /** Authoritative provider allowlist from CLI (`--allow-providers`).
+   *  When omitted, routing stays confined to `swarmEnv.currentHost` (host-only). */
+  readonly allowProviders?: AllowedProviders;
   readonly allowFallback?: boolean;
   /** Explicit authorization to execute manifest `verify` shell commands on the host. */
   readonly allowVerify?: boolean;
@@ -622,7 +626,9 @@ export async function executeSwarmBatch(
   const env = options.env ?? process.env;
   const runId = `swarm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const repoContext: RepoContext = await resolveRepoContext(options.repoRoot);
-  const plan = planSwarmBatch(batch, swarmEnv, repoContext);
+  const plan = planSwarmBatch(batch, swarmEnv, repoContext, {
+    allowProviders: options.allowProviders,
+  });
 
   if (currentSwarmDepth(env) >= 1) {
     return {

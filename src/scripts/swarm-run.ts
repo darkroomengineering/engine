@@ -20,18 +20,22 @@ const USAGE = `Usage: swarm-run.ts <probe|plan|run|cleanup> [options]
 
 Subcommands:
   probe [--verify-auth] [--json]
-      Detect current host, installed CLIs (claude, codex, agy), and quota health.
+      Detect current host, installed CLIs (claude, codex, agy), and quota health
+      without spawning models (unmeasured quota reports "unknown").
 
   plan [--file <path>] [--allow-providers <all|claude,codex,agy>] [--author <claude|codex|gemini>]
        [--no-spread] [--verify-auth] [--json]
       Route a JSON batch of lanes (from --file or stdin) across installed CLIs and validate
       disjoint write scopes without spawning any workers. Exits 0 if runnable, 2 if blocked.
+      Without --allow-providers, routing stays on the current host; manifest provider fields
+      can only narrow what --allow-providers allows and can never widen it.
 
   run [--file <path>] [--allow-providers <all|claude,codex,agy>] [--author <claude|codex|gemini>]
       [--max-concurrency <1-8>] [--worktree-root <dir>] [--allow-verify] [--no-spread]
       [--no-fallback] [--keep-clean-worktrees] [--verify-auth] [--json]
       Execute the planned batch in parallel (read-only lanes on repo, write lanes in isolated
       git worktrees). Native-MCP lanes return status "delegate-native" for the host lead.
+      Without --allow-providers, routing stays on the current host.
       Pass --allow-verify to authorize executing manifest "verify" shell commands on the host.
 
   cleanup <worktree-root>
@@ -143,12 +147,6 @@ async function readBatchSpec(flags: CliFlags): Promise<SwarmBatchSpec> {
   if (!rawText.trim()) throw new Error("Provide a batch JSON manifest via stdin or --file <path>.");
   const raw = JSON.parse(rawText) as Record<string, unknown>;
   const merged: Record<string, unknown> = { ...raw };
-  if (flags.allowProviders === "all") {
-    merged.allowAllInstalled = true;
-    delete merged.allowedHarnesses;
-  } else if (flags.allowProviders) {
-    merged.allowedHarnesses = flags.allowProviders;
-  }
   if (flags.author) {
     if (typeof raw.author === "string" && raw.author !== flags.author) {
       throw new Error(
@@ -218,7 +216,9 @@ async function main(): Promise<number> {
         readBatchSpec(flags),
         resolveRepoContext(process.cwd()),
       ]);
-      const plan = planSwarmBatch(batch, env, repoContext);
+      const plan = planSwarmBatch(batch, env, repoContext, {
+        allowProviders: flags.allowProviders,
+      });
       console.log(flags.json ? JSON.stringify(plan, null, 2) : formatPlan(plan));
       return plan.ok ? 0 : 2;
     }
@@ -230,6 +230,7 @@ async function main(): Promise<number> {
       const receipt = await executeSwarmBatch(batch, env, {
         repoRoot: process.cwd(),
         worktreeRoot: flags.worktreeRoot,
+        allowProviders: flags.allowProviders,
         allowFallback: flags.allowFallback,
         allowVerify: flags.allowVerify,
         cleanupCleanWorktrees: !flags.keepCleanWorktrees,
