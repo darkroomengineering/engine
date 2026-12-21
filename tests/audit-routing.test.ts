@@ -33,11 +33,11 @@ const full = AuditRouteInput.parse({
 
 test.each([
   [[], null, null],
-  [["claude"], "claude-opus-5-5", "claude-sonnet-5-5"],
+  [["claude"], "claude-opus-5-6", "claude-sonnet-5-6"],
   [["codex"], "gpt-6.3-astra", "gpt-6.2-sol"],
   [["agy"], "gemini-4-hydrogen-medium", "gemini-4-neon-high"],
   [["claude", "codex"], "gpt-6.3-astra", "gpt-6.2-sol"],
-  [["claude", "agy"], "claude-opus-5-5", "gemini-4-neon-high"],
+  [["claude", "agy"], "claude-opus-5-6", "gemini-4-neon-high"],
   [["agy", "codex"], "gpt-6.3-astra", "gemini-4-neon-high"],
   [["claude", "codex", "agy"], "gpt-6.3-astra", "gemini-4-neon-high"],
 ] as const)("routes audit stages with %j available", (harnesses, director, performance) => {
@@ -108,7 +108,7 @@ test("malformed inputs cannot authorize a route", () => {
 
 const now = 1_800_000_000_000;
 const available = [
-  { harness: "claude", account: "studio", models: ["claude-opus-5-5", "claude-sonnet-5-5"] },
+  { harness: "claude", account: "studio", models: ["claude-opus-5-6", "claude-sonnet-5-6"] },
   { harness: "codex", account: "studio", models: ["gpt-6.3-astra", "gpt-6.2-sol"] },
   {
     harness: "agy",
@@ -197,7 +197,7 @@ test("without opted-in fallback, a stage uses only its highest-ranked approved m
   expect(preferred.performance?.model).toBe("gemini-4-neon-high");
   expect(preferred.blocked).toContainEqual({
     stage: "director",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     reason: "denied",
   });
 
@@ -205,7 +205,7 @@ test("without opted-in fallback, a stage uses only its highest-ranked approved m
   expect(stopped.director).toBeNull();
   expect(stopped.blocked.filter((entry) => entry.stage === "director")).toEqual([
     { stage: "director", model: "gpt-6.3-astra", reason: "exhausted" },
-    { stage: "director", model: "claude-opus-5-5", reason: "denied" },
+    { stage: "director", model: "claude-opus-5-6", reason: "denied" },
     { stage: "director", model: "gemini-4-hydrogen-medium", reason: "denied" },
     { stage: "director", model: "claude-opus-5-5-medium", reason: "denied" },
   ]);
@@ -222,7 +222,7 @@ test("without opted-in fallback, a stage uses only its highest-ranked approved m
     capacity: exhausted,
     policy: { ...strict.policy, fallback: true },
   });
-  expect(optedIn.director?.model).toBe("claude-opus-5-5");
+  expect(optedIn.director?.model).toBe("claude-opus-5-6");
 });
 
 test.each([undefined, false] as const)(
@@ -236,7 +236,7 @@ test.each([undefined, false] as const)(
     expect(route.blocked.filter((entry) => entry.stage === "performance")).toEqual([
       { stage: "performance", model: "gemini-4-neon-high", reason: "exhausted" },
       { stage: "performance", model: "gpt-6.2-sol", reason: "denied" },
-      { stage: "performance", model: "claude-sonnet-5-5", reason: "denied" },
+      { stage: "performance", model: "claude-sonnet-5-6", reason: "denied" },
       { stage: "performance", model: "claude-sonnet-5-5-medium", reason: "denied" },
     ]);
     expect(explainProjectAuditRoute({ ...strict, capacity: exhausted }).outcome).toBe("manual");
@@ -283,15 +283,15 @@ test("without opted-in fallback, single-harness approvals and explicit models st
     ...project,
     policy: { ...policy, allowed: claude, fallback: undefined },
   });
-  expect(single.director?.model).toBe("claude-opus-5-5");
-  expect(single.performance?.model).toBe("claude-sonnet-5-5");
+  expect(single.director?.model).toBe("claude-opus-5-6");
+  expect(single.performance?.model).toBe("claude-sonnet-5-6");
 
   const explicit = resolveProjectAuditRoute({
     ...project,
     policy: { ...policy, fallback: undefined },
-    requested: { director: "claude-opus-5-5" },
+    requested: { director: "claude-opus-5-6" },
   });
-  expect(explicit.director?.model).toBe("claude-opus-5-5");
+  expect(explicit.director?.model).toBe("claude-opus-5-6");
 });
 
 test("explicit model selection cannot widen account or model permissions", () => {

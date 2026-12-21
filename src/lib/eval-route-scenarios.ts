@@ -8,7 +8,7 @@ const DAY = 24 * 60 * MINUTE;
 
 const MODELS = {
   codex: ["gpt-6.3-astra", "gpt-6.2-sol"],
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
+  claude: ["claude-opus-5-6", "claude-sonnet-5-6"],
   agy: ["gemini-4-hydrogen-medium", "gemini-4-neon-high"],
 } as const;
 type Harness = keyof typeof MODELS;
@@ -102,7 +102,7 @@ export const scenarios = [
       failures: [{ ...target("codex", "gpt-6.3-astra"), at: NOW - 20 * MINUTE }],
       prices: [
         { model: "gpt-6.3-astra", kind: "subscription", usd: null },
-        { model: "claude-opus-5-5", kind: "subscription", usd: null },
+        { model: "claude-opus-5-6", kind: "subscription", usd: null },
         { model: "gemini-4-hydrogen-medium", kind: "subscription", usd: null },
       ],
       budget: { usd: 5, maxAttempts: 3 },
@@ -124,7 +124,7 @@ export const scenarios = [
       adaptive: trials(
         "supplied-design",
         "adaptive",
-        target("claude", "claude-opus-5-5"),
+        target("claude", "claude-opus-5-6"),
         DESIGN_GATES,
         [
           ["verified", 0, 4_000, 5, null],
@@ -153,7 +153,7 @@ export const scenarios = [
       approved: trials(
         "retainer",
         "approved",
-        target("claude", "claude-opus-5-5"),
+        target("claude", "claude-opus-5-6"),
         RETAINER_GATES,
         [
           ["verified", 1, 5_000, 6, null],
@@ -166,7 +166,7 @@ export const scenarios = [
       adaptive: trials(
         "retainer",
         "adaptive",
-        target("claude", "claude-opus-5-5"),
+        target("claude", "claude-opus-5-6"),
         RETAINER_GATES,
         [
           ["verified", 0, 5_100, 6, null],
@@ -193,7 +193,7 @@ export const scenarios = [
       evidence: [
         {
           harness: "claude",
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           workload: "review",
           observedAt: NOW - DAY,
           samples: 10,
@@ -210,7 +210,7 @@ export const scenarios = [
       ],
     }),
     trials: {
-      approved: trials("review", "approved", target("claude", "claude-opus-5-5"), REVIEW_GATES, [
+      approved: trials("review", "approved", target("claude", "claude-opus-5-6"), REVIEW_GATES, [
         ["verified", 1, 3_000, 4, null],
         ["failed", 2, 3_600, 5, null, ["no-false-positive"]],
         ["verified", 0, 2_900, 4, null],

@@ -1040,13 +1040,13 @@ describe("live PostgreSQL 16 integration", () => {
         const privateSettings = {
           project: liveProjectId,
           performance: false,
-          available: [{ harness: "claude", account: "current", models: ["claude-opus-5-5"] }],
+          available: [{ harness: "claude", account: "current", models: ["claude-opus-5-6"] }],
           policy: {
             project: liveProjectId,
             revision: "3",
             profile: "restricted",
             expiresAt: Date.now() + 900_000,
-            allowed: [{ harness: "claude", account: "current", models: ["claude-opus-5-5"] }],
+            allowed: [{ harness: "claude", account: "current", models: ["claude-opus-5-6"] }],
           },
           evidenceSha256: Bun.SHA256.hash(privatePacket, "hex"),
         };
