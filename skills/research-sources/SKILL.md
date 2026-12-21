@@ -83,7 +83,7 @@ Spell out flags. Abbreviations like `--lim` return `usage`. For lookups and chec
 | Exit | Meaning | Action |
 |---|---|---|
 | `0` | At least one item | Use `items`. Still check `meta.failed`, `meta.truncated`, `meta.sources` for `check`, and `raw.transcript.status` for `youtube read` |
-| `66` | Ran fine, zero items | Report it as empty for that query or window. Broaden the query once at most, and never when `meta.truncated` is set |
+| `66` | Ran fine, zero items | If `meta.truncated` is set, report an incomplete search, not an empty one, and do not broaden or rerun. Otherwise report it as empty for that query or window, and broaden the query once at most |
 | `2` | `usage` or `config` (may include App Store candidates) | See `error.code` below |
 | `1` | Runtime failure | See `error.code` below. Use any partial `items` |
 
