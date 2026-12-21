@@ -14,13 +14,14 @@ Upstream sync with Claude Code v2.1.354 (from v2.1.353). Sessions now default to
 - Skill evals and autoresearch run on Sonnet 5.6. `eval-triggers.ts` stays on Sonnet 5.5, where its thresholds were calibrated.
 - `sandbox.filesystem.ask` (Claude Code v2.1.354) validates in `src/schemas/settings.ts` and `schemas/settings.schema.json`.
 - `CLAUDE_CODE_HORIZONTAL_SCROLL`, `VERTEX_REGION_CLAUDE_5_6_OPUS` and `VERTEX_REGION_CLAUDE_5_6_SONNET` are tracked in `upstream/claude-code-manifest.json` and `docs/settings-reference.md` (left unset).
+- `setup.sh` warns, without stopping, when the installed Claude Code is older than v2.1.354 (`src/lib/cli-preflight.ts`).
 
 **Before you upgrade:**
 - Processing approvals match the exact model name. An approval that names `claude-opus-5-5` or `claude-sonnet-5-5` for the `claude` harness does not cover the 5.6 models, so update it or those runs are denied.
 - Opus 5.6 requires 30-day data retention unless the organization is eligible for zero data retention, and an Enterprise admin must enable it.
 
 **Outside tools and docs:**
-- rsrc moves from v0.5.0 to v0.6.1 at reviewed commit `2394fc608b956dcd0251022fa181a072172d422c` (`src/lib/rsrc.ts`, `skills/research-sources/`, `docs/install.md`). X sessions now share rate-limit pauses, so one session cannot keep querying an account another session had to stop using. Instagram reads and searches use the signed-in account, so the skill keeps Instagram off unless the user names it. The skill also forbids setting `RSRC_EGO_PROFILE`.
+- rsrc moves from v0.5.0 to v0.6.1 at reviewed commit `2394fc608b956dcd0251022fa181a072172d422c` (`src/lib/rsrc.ts`, `skills/research-sources/`, `docs/install.md`). X sessions now share rate-limit pauses, so one session cannot keep querying an account another session had to stop using. Instagram reads and searches use the signed-in account, so the skill keeps Instagram off unless the user names it. The skill also forbids setting `RSRC_EGO_PROFILE`, and reports a search that was cut short as incomplete, not empty.
 - `docs/hooks-reference.md`: `mcp_tool` hooks retry after a lost connection and may run twice.
 - `docs/settings-reference.md` and `docs/agent-models.md`: model aliases by provider, and the 5.6 benchmarks behind the new defaults.
 
@@ -31,7 +32,7 @@ Upstream sync with Claude Code v2.1.354 (from v2.1.353). Sessions now default to
 **Files changed:**
 - config/10-core.json, agents/, CLAUDE-FULL.md, darkroom/CLAUDE.md
 - src/schemas/settings.ts, schemas/settings.schema.json
-- src/lib/{audit-routing,autoresearch,claude-bridge,eval-route-scenarios,quota,rsrc,run-attempts,swarm-routing,token-usage}.ts
+- src/lib/{audit-routing,autoresearch,claude-bridge,eval-route-scenarios,quota,rsrc,run-attempts,swarm-routing,token-usage,cli-preflight,install-lifecycle}.ts
 - src/scripts/{autoresearch-round,claude-run,eval-ablate,eval-changed,hook-bench}.ts, src/hooks/model-switch-guard.ts
 - skills/autoresearch/, skills/research-sources/, docs/, tests/
 - upstream/claude-code-manifest.json, upstream/sources.json

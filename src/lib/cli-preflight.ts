@@ -15,8 +15,9 @@ import {
   probeOnePassword,
 } from "./onepassword.ts";
 import { detectSystemPM, type SystemPM } from "./packages.ts";
-import { type OS, os } from "./platform.ts";
+import { type OS, os, whichCommand } from "./platform.ts";
 import { isInteractive, promptYn } from "./prompts.ts";
+import { compareVersion } from "./version-delta.ts";
 
 export type CliTool = {
   name: string;
@@ -155,6 +156,35 @@ export function printPreflightReport(result: ReturnType<typeof checkCliTools>): 
     const hint = installHint(tool);
     warn(`${tool.name}  ${palette.dim}${tool.purpose}${palette.reset}`);
     console.log(`  ${palette.dim}→ ${hint}${palette.reset}`);
+  }
+}
+
+/** Oldest Claude Code that runs the default models in config/10-core.json and agents/. */
+export const MIN_CLAUDE_CODE_VERSION = "2.1.354";
+
+/** Warning for `claude --version` output older than the minimum. Null when the
+ *  version is new enough or the output is not a Claude Code version banner. */
+export function claudeVersionWarning(output: string): string | null {
+  const version = /^(\d+\.\d+\.\d+)\S* \(Claude Code\)/m.exec(output)?.[1];
+  if (!version || compareVersion(version, MIN_CLAUDE_CODE_VERSION) >= 0) return null;
+  return `Claude Code ${version} can't run Engine's default models, which need ${MIN_CLAUDE_CODE_VERSION} or later. Run \`claude update\`, then restart Claude Code.`;
+}
+
+/** Never blocks the install: a missing, hung or failing `claude` is skipped. */
+export function warnOnOldClaudeCode(): void {
+  const claude = whichCommand("claude");
+  if (claude === null) return;
+  try {
+    const probe = Bun.spawnSync({
+      cmd: [claude, "--version"],
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 3000,
+    });
+    const message = probe.exitCode === 0 ? claudeVersionWarning(probe.stdout.toString()) : null;
+    if (message) warn(message);
+  } catch {
+    return;
   }
 }
 
