@@ -74,6 +74,13 @@ describe("Settings schema vs the composed config/ fragments", () => {
     expect(result.success).toBe(true);
   });
 
+  test("accepts sandbox.filesystem.ask paths and rejects a bare string", () => {
+    const ask = (value: unknown) =>
+      Settings.safeParse({ sandbox: { filesystem: { ask: value } } }).success;
+    expect(ask(["~/Documents"])).toBe(true);
+    expect(ask("~/Documents")).toBe(false);
+  });
+
   // Negative: enum validation still catches bad values on known keys.
   test("rejects invalid enum value on known key (tui: bogus)", () => {
     const result = Settings.safeParse({ tui: "bogus" });

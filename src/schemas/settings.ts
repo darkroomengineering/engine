@@ -169,6 +169,7 @@ export const Sandbox = z.looseObject({
     .looseObject({
       allowRead: z.array(z.string()).optional(),
       allowWrite: z.array(z.string()).optional(), // re-allow write paths inside denyWrite regions
+      ask: z.array(z.string()).optional(), // 2.1.354 — paths a sandboxed command opens only after a prompt
       disabled: z.boolean().optional(), // 2.1.216 — skip filesystem isolation while keeping network egress control
     })
     .optional(),
