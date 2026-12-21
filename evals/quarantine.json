@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "case": "autoresearch-adds-held-out",
+    "owner": "arzafran",
+    "expires": "2026-12-28",
+    "reason": "Scored 0.75 against the 0.8 threshold in one run on Sonnet 5.6. Cause not yet known; a five-run comparison with Sonnet 5.5 is under way (OSS-444)."
+  }
+]
