@@ -8,8 +8,9 @@
 
 /** USD per million tokens. Cache writes bill at 1.25x input (5-minute TTL)
  *  or 2x input (1-hour TTL). Source: the bundled claude-api skill's model
- *  table (cached 2026-06-24); Fable 5.1 and Opus 5.5 publish their own cache
- *  read rates, the rest use the standard 0.1x. Figures are API-equivalent:
+ *  table (cached 2026-06-24); Fable 5.1 and later, and the 5.5 and 5.6
+ *  Opus and Sonnet models publish their own cache read rates; the rest use the
+ *  standard 0.1x. Figures are API-equivalent:
  *  on a subscription they measure share of the usage limit, not a bill. */
 interface ModelPrice {
   input: number;
@@ -23,10 +24,12 @@ const PRICES: Record<string, ModelPrice> = {
   "claude-fable-5-2": { input: 8, output: 40, cacheRead: 0.2 },
   "claude-fable-5-1": { input: 10, output: 50, cacheRead: 0.25 },
   "claude-fable-5": { input: 10, output: 50, cacheRead: 1 },
+  "claude-opus-5-6": { input: 4, output: 20, cacheRead: 0.2 },
   "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2 },
   "claude-opus-5": { input: 5, output: 25, cacheRead: 0.5 },
   "claude-opus-4-8": { input: 5, output: 25, cacheRead: 0.5 },
   "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.2 },
+  "claude-sonnet-5-6": { input: 2, output: 10, cacheRead: 0.1 },
   "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1 },
   // cacheRead est.: 0.1x input; the 2.1.293 changelog lists only input and output.
   "claude-haiku-5-5": {
