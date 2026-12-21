@@ -34,7 +34,7 @@ FxTwitter can cut long threads short without warning. `meta.notes` gives the num
 - A repost sits where the account reposted it and keeps the original post's date. Its `author` is the account that wrote it, and the reposting handle is in `raw.reposted_by`.
 - When `meta.notes` says none of the posts is by the handle, there is no account item.
 
-Timeline follows the search order below. Without an explicit backend, a single route that fails setup before making a request can fall back to FxTwitter. Override the route with `--backend`, or set `--max-requests` (1 to 5, including the account lookup). The browser timeline needs at least three requests: navigation, account lookup and the feed. `--limit` counts posts, up to 200. Check `meta.truncated`.
+Timeline follows the search order below. Without an explicit backend, a single route that fails setup before making a request can fall back to FxTwitter. Override the route with `--backend`, or set `--max-requests` (1 to 5, including the account lookup). The browser timeline needs at least three requests: navigation, account lookup and the feed. `--limit` counts posts, up to 200. Check `meta.truncated` (`request_cap` or `rate_limited`).
 
 For posts on one topic, replies to others or a date range, use `env -u AUTH_TOKEN -u CT0 RSRC_NO_UPDATE_CHECK=1 rsrc x search 'from:HANDLE …' --since YYYY-MM-DD`.
 
@@ -46,10 +46,12 @@ Read `backend`, `meta.attempts` and `meta.notes` to see what answered or failed.
 
 If `x search` or `x timeline` stops at its request cap, the CLI puts a `warning` before `items` and prints it on stderr. Report that the results are partial and give the returned post count, even if `ok` is true. Zero posts on a capped run does not establish that none matched. A limit is a maximum, not a count of all matches.
 
+On a signed-in backend, `meta.truncated: "rate_limited"` means rsrc stopped while the account still had a few requests left. It prints no `warning`. The results are partial in the same way, and the backend is stopped for the session. rsrc shares the pause with other sessions: until `meta.retry_at`, further commands on that backend return `rate_limited` without contacting X.
+
 - With a Chrome connection, `x search` and `x timeline` use `x-chrome`.
 - Without a Chrome connection or a search order, a configured cookie pair selects `x-graphql`. With neither cookie, search uses public `fxtwitter`, a third party that sees the query. A partial pair is `config`.
 - The cookie pair belongs only in the mode-600 `~/.config/rsrc/x.env` file, never in exported environment variables. rsrc reads `AUTH_TOKEN` and `CT0` from the environment first, so values exported for another tool would be sent to x.com as cookies or break default search. Run every X command as `env -u AUTH_TOKEN -u CT0 RSRC_NO_UPDATE_CHECK=1 rsrc x …`, so rsrc reads only `x.env`.
-- When public search fails and the user has already signed in to X in Ego Lite, use `env -u AUTH_TOKEN -u CT0 RSRC_NO_UPDATE_CHECK=1 rsrc x search --backend x-browser "Claude Code" --limit 10`. It searches inside that browser without exporting cookies. It needs at least two requests and runs one browser X command at a time. The user can set `RSRC_X_SEARCH=x-browser` to make it the default. Select it alone.
+- When public search fails and the user has already signed in to X in Ego Lite, use `env -u AUTH_TOKEN -u CT0 RSRC_NO_UPDATE_CHECK=1 rsrc x search --backend x-browser "Claude Code" --limit 10`. It searches inside that browser without exporting cookies. It needs at least two requests. `x-browser` and `x-chrome` share one lock across sessions, so run their commands one at a time. A second command waits up to 60 seconds, then returns `config`. The user can set `RSRC_X_SEARCH=x-browser` to make it the default. Select it alone.
 - Otherwise the user's `RSRC_X_SEARCH` can order FxTwitter and x-graphql. Only upstream and network errors permit fallback, within the shared request cap.
 
 The Google Chrome route is experimental. Suggest it only when the user has no Ego Lite and no cookie pair. Only the user runs `rsrc x connect` and signs in. X and Reddit share the dedicated Chrome profile, which keeps an unauthenticated loopback debug port open until the user quits. Never suggest `--cdp` against everyday Chrome. `RSRC_NO_UPDATE_CHECK=1 rsrc check x` can succeed with `raw.x_chrome.reachable: false`. A search or timeline can reopen managed Chrome. The check does not verify an X login.
@@ -79,4 +81,4 @@ Give dates only through `--since` and `--until` (YYYY-MM-DD, UTC). `--until` is 
 
 - `auth_failed`: for `x-graphql`, ask the user to refresh the cookie pair. For `x-browser`, ask the user to check the signed-in X session in Ego Lite. For `x-chrome`, ask the user to check it in the connected Chrome profile.
 - `upstream_error` or `network_error` on `x search`: after the one rerun, try the other backend with `--backend` only if it is absent from `meta.attempts`. If every SearchTimeline query ID was rejected, stop using that backend and pass the user the printed fix.
-- `config` that says another browser X command is running: wait for it to finish and rerun.
+- `config` that says another browser X command is running: wait for it to finish and rerun once.

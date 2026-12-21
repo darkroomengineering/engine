@@ -92,7 +92,7 @@
         "skills/poke-holes/SKILL.md",
         "skills/harvest/SKILL.md"
       ],
-      "lastReviewed": { "date": "2026-12-19", "commit": "37a77f767cd0a409a746e00bff005f6a9166d218" }
+      "lastReviewed": { "date": "2026-12-21", "commit": "6e5454d3122958dd6a90e7299668a37cf2440ec3" }
     },
     {
       "repo": "boldsoftware/meat",
@@ -120,7 +120,7 @@
       "kind": "tool",
       "took": "The rsrc CLI, installed at a pinned commit, and the research-sources skill adapted from its SKILL.md.",
       "where": ["src/lib/rsrc.ts", "skills/research-sources/"],
-      "lastReviewed": { "date": "2026-12-16", "commit": "9faa9c450fbe6ddc69be2fa59d3aed3297959758", "releasedAt": "2026-12-15T09:52:19Z" }
+      "lastReviewed": { "date": "2026-12-21", "commit": "2394fc608b956dcd0251022fa181a072172d422c", "releasedAt": "2026-12-21T06:08:13Z" }
     },
     {
       "repo": "parcadei/tldr-code",
