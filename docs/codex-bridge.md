@@ -88,7 +88,7 @@ The routing convention above is enforced automatically, not just documented:
 - **Availability and quota.** The `codex-verify.ts` session hook reports the bridge when it is available. The statusline writes `~/.claude/tmp/rate-limits.json` on every refresh with an `updated_at` timestamp. The `quota-steer.ts` prompt hook ignores that cache once it is older than 10 minutes.
 - **Bands.** `quota-steer.ts` computes normal / elevated / critical / exhausted from the cache — 60%/85%/95% for the five-hour window, 65%/85%/95% for the weekly window — reads the cached Codex verdict, and injects `additionalContext` escalating urgency toward Codex when it's available.
 - **Critical** (≥85%) re-reminds every 30 minutes rather than every turn.
-- **Exhausted** (≥95% of either window — the hard limit is imminent) re-injects on every prompt: bridge up → route ALL executable work to `codex exec`, keep Claude turns orchestration-only, tell the user work is being funneled to Codex until the window resets; bridge down → tell the user to pause until reset or drop to `/model claude-sonnet-5-5`.
+- **Exhausted** (≥95% of either window — the hard limit is imminent) re-injects on every prompt: bridge up → route ALL executable work to `codex exec`, keep Claude turns orchestration-only, tell the user work is being funneled to Codex until the window resets; bridge down → tell the user to pause until reset or drop to `/model claude-sonnet-5-6`.
 - **Statusline** mirrors this with a red `→codex` badge on the ⚡ chip.
 - **Advisory, fails open.** Hooks cannot switch the session model or rewrite tool calls, so the directive is text the model complies with — true 100% exhaustion still ends the session (Codex funneling only works while Claude can still orchestrate). Like all hooks here, both fail open: a missing or stale cache, or an unavailable bridge, is silently skipped rather than blocking the prompt.
 
@@ -208,7 +208,7 @@ The `codex-verifier` agent runs the Codex bridge and returns findings grouped by
 
 ## The reverse bridge: Codex calling Claude
 
-Standalone Codex (GPT-6 Astra) can get an independent opinion from a Claude model, Opus 5.5 by default, through `src/scripts/claude-run.ts`. It is review and ask only; there is no `exec`, so Claude never edits from a Codex session.
+Standalone Codex (GPT-6 Astra) can get an independent opinion from a Claude model, Opus 5.6 by default, through `src/scripts/claude-run.ts`. It is review and ask only; there is no `exec`, so Claude never edits from a Codex session.
 
 ```bash
 DR_REVIEW_RUNTIME="${CODEX_HOME:-$HOME/.codex}/darkroom/source/src"
@@ -218,7 +218,7 @@ bun --no-env-file --config="$DR_REVIEW_RUNTIME/bunfig.toml" \
   "$DR_REVIEW_RUNTIME/scripts/claude-run.ts" ask "question"
 ```
 
-The script runs `claude -p` with `--permission-mode dontAsk`, a tool set of Read, Grep, Glob, and Bash, and an allowlist of `git diff`, `git show`, `git status`, and `git log`; anything else is denied silently. The prompt goes over stdin, so it can never be read as a flag. Model resolution is `--model`, then `CLAUDE_BRIDGE_MODEL`, then `claude-opus-5-5`.
+The script runs `claude -p` with `--permission-mode dontAsk`, a tool set of Read, Grep, Glob, and Bash, and an allowlist of `git diff`, `git show`, `git status`, and `git log`; anything else is denied silently. The prompt goes over stdin, so it can never be read as a flag. Model resolution is `--model`, then `CLAUDE_BRIDGE_MODEL`, then `claude-opus-5-6`.
 
 The installer writes a Codex-only `claude-verifier` native agent (source: `codex/agents/claude-verifier.md`) that wraps the review subcommand, mirroring `codex-verifier` on the Claude side.
 
@@ -226,7 +226,7 @@ Three constraints, all enforced by the script:
 
 - **No chaining.** It refuses when `CLAUDECODE` is set (inside a Claude session), and `codex-run.ts` refuses when `CODEX_THREAD_ID` or `CODEX_SANDBOX` is set (inside a Codex session). Neither bridge can call the other.
 - **Network.** Codex sandboxes, including read-only, set `CODEX_SANDBOX_NETWORK_DISABLED=1`, and `claude -p` needs the API. The script reports this and stops. Either rerun the command with escalated permissions when Codex prompts, or set `[sandbox_workspace_write] network_access = true` in `config.toml`; Engine never edits that file.
-- **Quota.** The call spends your Claude Max pool from a Codex session. Opus 5.5 draws from the same weekly pool as Fable, at a lower rate.
+- **Quota.** The call spends your Claude Max pool from a Codex session. Opus 5.6 draws from the same weekly pool as Fable, at a lower rate.
 
 ## Setup Caveat
 
