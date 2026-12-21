@@ -1,6 +1,6 @@
 ---
 name: codex-verifier
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 description: |
   Independent review from OpenAI Codex when the caller selects Codex and Codex did not author the change.
   RETURNS: Codex's findings by severity, or a clear note that the Codex bridge is unavailable.

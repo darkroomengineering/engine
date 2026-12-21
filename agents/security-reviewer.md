@@ -1,6 +1,6 @@
 ---
 name: security-reviewer
-model: claude-opus-5-5
+model: claude-opus-5-6
 description: |
   Static security audit: OWASP Top 10, secrets, dependencies, auth flows. Delegate before deploying or merging sensitive changes (auth, payments, crypto, input validation).
   RETURNS: security report by severity (Critical/High/Medium), secret-scan results, remediation steps.

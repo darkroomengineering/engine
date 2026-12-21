@@ -1,6 +1,6 @@
 ---
 name: explore
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 memory: project
 description: |
   Read-only codebase research: where things live, how they work, what a change would touch, plus library docs lookup. Delegate before making changes, for blast-radius questions, or when the answer needs file:line evidence.

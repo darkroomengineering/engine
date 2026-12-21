@@ -84,17 +84,17 @@ color: purple
 
 | Agent | Model | Memory | Tools | Color |
 |-------|-------|--------|-------|-------|
-| `explore` | claude-sonnet-5-5 | project | Read, Grep, Glob, Bash, WebFetch | purple |
-| `implementer` | claude-sonnet-5-5 | -- | Read, Write, Edit, Bash, Grep, Glob | green |
-| `linear` | claude-sonnet-5-5 | -- | Inherited tools except Edit, Write, NotebookEdit, and Agent | blue |
-| `maestro` | claude-opus-5-5 | -- | Read, Write, Edit, Bash, Grep, Glob, Agent, SendMessage | red |
-| `reviewer` | claude-sonnet-5-5 | project | Read, Grep, Glob, Bash, 3 read-only `linear-darkroom` tools | yellow |
+| `explore` | claude-sonnet-5-6 | project | Read, Grep, Glob, Bash, WebFetch | purple |
+| `implementer` | claude-sonnet-5-6 | -- | Read, Write, Edit, Bash, Grep, Glob | green |
+| `linear` | claude-sonnet-5-6 | -- | Inherited tools except Edit, Write, NotebookEdit, and Agent | blue |
+| `maestro` | claude-opus-5-6 | -- | Read, Write, Edit, Bash, Grep, Glob, Agent, SendMessage | red |
+| `reviewer` | claude-sonnet-5-6 | project | Read, Grep, Glob, Bash, 3 read-only `linear-darkroom` tools | yellow |
 | `planner` | claude-fable-5-2 | project | Read, Grep, Glob | blue |
 | `tester` | inherit | -- | Read, Write, Edit, Bash, Grep, Glob, 2 tldr tools, 6 chrome-devtools tools, 18 browsee tools | cyan |
 | `browser` | inherit | -- | Read, Write, 13 chrome-devtools tools, 18 browsee tools | magenta |
 | `deslopper` | inherit | -- | Read, Edit, Grep, Glob, Bash, Agent, AskUserQuestion, SendMessage | cyan |
-| `security-reviewer` | claude-opus-5-5 | -- | Read, Grep, Glob, Bash | red |
-| `codex-verifier` | claude-sonnet-5-5 | -- | Bash, Read | cyan |
+| `security-reviewer` | claude-opus-5-6 | -- | Read, Grep, Glob, Bash | red |
+| `codex-verifier` | claude-sonnet-5-6 | -- | Bash, Read | cyan |
 | `claude-verifier` (Codex-only, `codex/agents/`) | sonnet | -- | Bash, Read | cyan |
 
 ---
@@ -219,7 +219,7 @@ All frontmatter fields in profiles are **advisory** — validated at install tim
 |-------|------|----------|-------------|
 | `name` | string | Yes | Profile identifier (kebab-case, must match the filename stem) |
 | `description` | string | Yes | Short description of the profile's purpose |
-| `model` | string | No | Advisory: intended model alias (`fable`, `opus`, `sonnet`, `haiku`, or a pinned variant like `claude-opus-5-5`) |
+| `model` | string | No | Advisory: intended model alias (`fable`, `opus`, `sonnet`, `haiku`, or a pinned variant like `claude-opus-5-6`) |
 | `skills` | list | No | Advisory: skill names expected to be active in this context |
 | `tools` | list | No | Advisory: tool subset relevant to this workflow |
 | `permissionMode` | string | No | Advisory: intended permission mode (`default`, `manual`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`) |

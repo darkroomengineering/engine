@@ -1,6 +1,6 @@
 ---
 name: linear
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 description: |
   Linear bookkeeping for one unit of work in a repo with a Linear mapping: find or create its issue, move the status with the work, keep its checklist and progress comments current, and file follow-up issues. Spawn at each milestone: kickoff, plan or scope change, PR opened, CI result, ready for review, merged, work deferred.
   RETURNS: the issue ID and URL, and each change it made.

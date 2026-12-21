@@ -109,7 +109,7 @@ function buildCases(work: string, sample: string, transcript: string): Record<st
           ...base,
           hook_event_name: "PreModelSwitch",
           to_model: "claude-fable-5-2",
-          from_model: "claude-opus-5-5",
+          from_model: "claude-opus-5-6",
         },
       },
     ],

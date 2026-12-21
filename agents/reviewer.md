@@ -1,6 +1,6 @@
 ---
 name: reviewer
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 memory: project
 description: |
   Read-only code review against repo standards. Delegate after a change lands or for a PR review.

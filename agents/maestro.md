@@ -1,6 +1,6 @@
 ---
 name: maestro
-model: claude-opus-5-5
+model: claude-opus-5-6
 description: |
   Multi-agent orchestrator for work spanning 3+ agents or parallel workstreams: full features, large refactors, multi-perspective debugging. Delegate when coordination, not a single specialist, is the bottleneck.
   RETURNS: orchestration status, synthesized sub-agent results, and progress tracking.
