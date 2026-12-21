@@ -39,7 +39,7 @@ Binary pass/fail criteria. Each item is scored YES (1) or NO (0).
 - samples: 3
 - min_improvement: 0.05
 - stall_rounds: 3
-- model: claude-sonnet-5-5
+- model: claude-sonnet-5-6
 ```
 
 ## Guidelines for good checklists

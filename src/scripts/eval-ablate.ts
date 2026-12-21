@@ -39,7 +39,7 @@ import { measurementEnv } from "../lib/process-tree.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const JUDGE_MODEL = "claude-fable-5-2";
-const FALLBACK_JUDGE_MODEL = "claude-opus-5-5";
+const FALLBACK_JUDGE_MODEL = "claude-opus-5-6";
 
 /** A judge that differs from the answer model, so it never grades answers from its own model. */
 export function judgeFor(model: string): string {
@@ -246,7 +246,7 @@ function positive(name: string, fallback: string): string {
 }
 
 function evalCmd(plugin: string, out: string, ablation: string, runs: string, maxCost: string[]) {
-  const model = flag("--model", "claude-sonnet-5-5");
+  const model = flag("--model", "claude-sonnet-5-6");
   return [
     "claude",
     "plugin",

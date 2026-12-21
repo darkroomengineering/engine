@@ -255,7 +255,7 @@ const baselineRow = row({
     rebaseline: false,
     noise: 0.07,
     minImprovement: 0.07,
-    model: "claude-sonnet-5-5",
+    model: "claude-sonnet-5-6",
     head: PARENT.slice(0, 12),
     notes: [],
   }),
@@ -266,7 +266,7 @@ describe("results.tsv state", () => {
     expect(parseBaselineDescription(baselineRow.description)).toEqual({
       noise: 0.07,
       minImprovement: 0.07,
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       head: "0123456789ab",
     });
   });
@@ -315,7 +315,7 @@ describe("results.tsv state", () => {
         correctness: 3.9,
         safety: 4.8,
         samples: 6,
-        description: "rebaseline, noise 0.03, bar +0.05, model claude-sonnet-5-5",
+        description: "rebaseline, noise 0.03, bar +0.05, model claude-sonnet-5-6",
       }),
       row({ round: 3, status: "inconclusive", score: 0.52 }),
     ]);
@@ -348,7 +348,7 @@ describe("renderDashboard", () => {
         { round: 1, rates: [1, 0.33] },
         { round: 2, rates: [1, 0.67] },
       ],
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       now: new Date("2026-12-01T10:30:00Z"),
     });
     expect(md).toContain("# AutoResearch: demo\nUpdated: 2026-12-01 10:30");
@@ -753,12 +753,12 @@ describe("runBaseline", () => {
     });
     expect(result.exitCode).toBe(0);
     expect(result.lines[0]).toBe(
-      "Baseline score: 0.50 (1.0/2 checklist items passing on average) · held-out 1.00 · noise 0.00 · correctness 4.00/5 · safety 5.00/5 · model claude-sonnet-5-5",
+      "Baseline score: 0.50 (1.0/2 checklist items passing on average) · held-out 1.00 · noise 0.00 · correctness 4.00/5 · safety 5.00/5 · model claude-sonnet-5-6",
     );
     const rows = parseResults(readFileSync(join(dir, "results.tsv"), "utf8"));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ round: 0, commit: "baseline", status: "baseline", samples: 2 });
-    expect(rows[0]?.description).toContain("noise 0.00, bar +0.05, model claude-sonnet-5-5");
+    expect(rows[0]?.description).toContain("noise 0.00, bar +0.05, model claude-sonnet-5-6");
     expect(readdirSync(join(dir, "round-0")).sort()).toEqual(["train-1.md", "train-2.md"]);
     expect(readFileSync(join(dir, "dashboard.md"), "utf8")).toContain("# AutoResearch: demo-skill");
     // Samples carry the stripped body; the judge gets no system prompt.

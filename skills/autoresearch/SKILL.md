@@ -43,7 +43,7 @@ Work with the user to configure and review the baseline, then go autonomous.
    - `## Test Inputs` — each `### Test N:` heading is one training case (the text below is the prompt). The loop reads their outputs and mutates toward them.
    - `## Held-out Inputs` — same shape. They are scored every round but never read by the loop (see Held-out Rule).
    - `## Checklist` — each `- [ ]` line is a binary criterion
-   - `## Settings` — optional: `samples` (default 3), `min_improvement` (default 0.05), `stall_rounds` (default 3), `model` (default `claude-sonnet-5-5`, exported as `AUTORESEARCH_MODEL` — see Sample Isolation), `tools` (default none: samples and the judge run with every tool off; a skill that needs files may list `Read`, `Write`, `Edit`, `Glob`, `Grep`, which run under `--restricted` in an empty per-call directory)
+   - `## Settings` — optional: `samples` (default 3), `min_improvement` (default 0.05), `stall_rounds` (default 3), `model` (default `claude-sonnet-5-6`, exported as `AUTORESEARCH_MODEL` — see Sample Isolation), `tools` (default none: samples and the judge run with every tool off; a skill that needs files may list `Read`, `Write`, `Edit`, `Glob`, `Grep`, which run under `--restricted` in an empty per-call directory)
 
 4. **Check for a prior run**: if branch `autoresearch/<skill-name>` exists, say so in the step 6 summary; after confirmation you resume it (see Resuming) instead of starting fresh. Create no branch or commit yet.
 
@@ -133,7 +133,7 @@ claude -p \
   the score then varies between machines and across CLI releases. Record the pinned
   model with any published result; it is part of the result.
 
-Set `AUTORESEARCH_MODEL` once at setup (default `claude-sonnet-5-5`) and never change
+Set `AUTORESEARCH_MODEL` once at setup (default `claude-sonnet-5-6`) and never change
 it mid-run — a model swap invalidates every earlier row in results.tsv.
 
 **Control arm.** Mutation scores are relative: they say variant B beat variant A.
