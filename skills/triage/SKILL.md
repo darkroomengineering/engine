@@ -28,7 +28,7 @@ exercised and any you skipped.
 
 1. Record the current state with `git branch --show-current`, `git status --short`, `git log -1 --oneline`, and `git remote get-url origin`. Do not checkout, pull, fetch, reset, stash, or otherwise change an external repository. State that freshness against the remote is unknown unless the current checkout already contains evidence that proves it.
 2. **Static analysis & baseline coverage check (optional).** Read the project manifest (`package.json`, `pyproject.toml`, etc.) to record configured linters, typecheckers, and baseline tools (such as `farolero` when used). Do not execute repository binaries during read-only triage, including `node_modules/.bin/*`: executable project dependencies can mutate state or expose credentials. Do not install anything on an external repo.
-3. Fan out `explore` agents in ONE message:
+3. Cover four areas. Read a small repo yourself; when each area is a large body of reading on its own, send one `explore` agent per area in a single message:
    - (a) structure + dependency freshness
    - (b) TypeScript/lint/config hygiene
    - (c) obvious perf and a11y issues on key pages
