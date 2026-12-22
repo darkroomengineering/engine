@@ -59,6 +59,8 @@ import {
   SHELL_KEY,
   transcript,
   TRIGGERS,
+  USER,
+  userFile,
   type World,
 } from "./host";
 
@@ -195,6 +197,43 @@ for (const { name, change } of changes) {
     };
     expect(await claude.compact("auto", transcript(LONG))).toMatchObject({ sent: 1, native: true });
     expect(await claude.compact("manual")).toMatchObject(NOTHING);
+  });
+}
+
+const keyChanges: { name: string; change: (world: World) => void; later: object }[] = [
+  {
+    name: "is removed",
+    later: NOTHING,
+    change: (world) => {
+      world.files[userFile] = { ...USER, env: {} };
+    },
+  },
+  {
+    name: "is replaced",
+    later: ONCE,
+    change: (world) => {
+      world.files[userFile] = { ...USER, env: { TYPESAFE_API_KEY: "next-fixture-key" } };
+    },
+  },
+  {
+    // Claude Code has yet to load the file again.
+    name: "is gone from the file, though still loaded",
+    later: NOTHING,
+    change: (world) => {
+      world.loaded.user = USER;
+      world.files[userFile] = { ...USER, env: {} };
+    },
+  },
+];
+for (const { name, change, later } of keyChanges) {
+  test(`withdrawal between batches: the key ${name}`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.reply = (n) => {
+      if (n === 1) change(claude.world);
+      return undefined;
+    };
+    expect(await claude.compact("auto", transcript(LONG))).toMatchObject({ sent: 1, native: true });
+    expect(await claude.compact("manual")).toMatchObject(later);
   });
 }
 
