@@ -292,13 +292,15 @@ async function fileSays(
 /** The folder Claude Code reads the project's settings from: `configRoot` when
  *  it names another one, else the session's root. */
 async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+  let info: Promise<{ configRoot?: string }>;
   try {
-    return (await $.session.info!()).configRoot ?? root;
+    info = $.session.info!();
   } catch (error) {
-    // Calling what an older host does not have is a TypeError.
+    // A call the host does not have throws here; one that fails rejects below.
     if (error instanceof TypeError) return root;
     throw error;
   }
+  return (await info).configRoot ?? root;
 }
 
 /**

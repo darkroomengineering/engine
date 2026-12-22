@@ -144,13 +144,15 @@ async function fileSays(
 /** The folder Claude Code reads the project's settings from: `configRoot` when
  *  it names another one, else the session's root. */
 async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+  let info: Promise<{ configRoot?: string }>;
   try {
-    return (await $.session.info!()).configRoot ?? root;
+    info = $.session.info!();
   } catch (error) {
-    // Calling what an older host does not have is a TypeError.
+    // A call the host does not have throws here; one that fails rejects below.
     if (error instanceof TypeError) return root;
     throw error;
   }
+  return (await info).configRoot ?? root;
 }
 
 /**
@@ -246,16 +248,22 @@ type SenderEngine = Pick<ConsentEngine, "settings"> & {
   state?: { get: (ref: { plugin: "engine"; key: "plugins" }) => Promise<{ value?: unknown }> };
 };
 
-/** The plugins the session has loaded, or undefined where the host does not say. */
+/** The plugins the session has loaded, or "no list" on a host without $.state.
+ *  A host that has it answers undefined for a list it cannot give. */
 async function loadedPlugins($: Pick<SenderEngine, "state">): Promise<unknown> {
+  let read: Promise<{ value?: unknown }>;
   try {
-    return (await $.state!.get({ plugin: "engine", key: "plugins" })).value;
+    read = $.state!.get({ plugin: "engine", key: "plugins" });
   } catch (error) {
-    // Calling what an older host does not have is a TypeError.
-    if (error instanceof TypeError) return undefined;
+    // A call the host does not have throws here; one that fails rejects below.
+    if (error instanceof TypeError) return "no list";
     throw error;
   }
+  return (await read).value;
 }
+
+/** Whether a plugin id or name is fast-jev-compaction, from any marketplace. */
+const isSender = (id: unknown): boolean => String(id).split("@")[0] === "fast-jev-compaction";
 
 /**
  * Why a compaction must not be requested without consent, or undefined when
@@ -263,7 +271,7 @@ async function loadedPlugins($: Pick<SenderEngine, "state">): Promise<unknown> {
  * setup stores one, and in its own `apiKey` option, so taking the key out of the
  * env does not stop it. Anything but a clear "off" holds the request back. The
  * loaded plugins count too: a session keeps a plugin that settings have since
- * turned off until it reloads.
+ * turned off until it reloads. A fork under another plugin name goes unseen.
  */
 export async function senderHold($: SenderEngine): Promise<string | undefined> {
   const on = "fast-jev-compaction is on and would send the conversation";
@@ -274,16 +282,12 @@ export async function senderHold($: SenderEngine): Promise<string | undefined> {
     const { enabledPlugins = {} } = settings;
     if (!isRecord(enabledPlugins)) return unknown;
     // Any value but `false` counts as on: a list of versions enables it too.
-    if ((enabledPlugins["fast-jev-compaction@fast-jev-compaction"] ?? false) !== false) return on;
+    if (Object.entries(enabledPlugins).some(([id, value]) => isSender(id) && value !== false)) return on;
     const loaded = await loadedPlugins($);
-    if (loaded === undefined) return undefined;
+    if (loaded === "no list") return undefined;
     if (!Array.isArray(loaded)) return unknown;
-    const isOn = loaded.some(
-      (plugin) =>
-        !isRecord(plugin) ||
-        (String(plugin.name).split("@")[0] === "fast-jev-compaction" && plugin.state !== "disabled"),
-    );
-    return isOn ? on : undefined;
+    if (!loaded.every(isRecord)) return unknown;
+    return loaded.some((plugin) => isSender(plugin.name) && plugin.state !== "disabled") ? on : undefined;
   } catch {
     return unknown;
   }
