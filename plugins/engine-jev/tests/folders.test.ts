@@ -26,6 +26,10 @@ test("folders: a conversation nobody noted is never sent, and compacting does no
 });
 
 const EARLIER = {
+  "a second /clear": [
+    row("<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"),
+    row("<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"),
+  ],
   "a prompt": [row("PRIVATE from beta")],
   "the same prompt": [row("PRIVATE prompt")],
   "a whole conversation": transcript(),
@@ -186,8 +190,9 @@ for (const event of ["session.root", "state.get", "state.set", "state.set, told"
 }
 
 // A project that does not enable the plugin unloads it, and coming back loads it
-// anew. So does a resume. It saw nothing of what joined in between; only the note
-// an earlier load left, and the conversation, can tell. Each case is a fresh load.
+// anew. A resume in a new process loads it anew too. It saw nothing of what joined in
+// between; only the note an earlier load left, and the conversation, can tell. Each
+// case here is a fresh load. A resume inside one process loads nothing: see "swap".
 const seen = [row("PRIVATE prompt"), row("PRIVATE answer")];
 const elsewhere = row("<bash-stdout>PRIVATE from beta</bash-stdout>");
 const noted = (last?: unknown) => ({ kind: "one", root: ALPHA, last });
@@ -195,11 +200,7 @@ const last = rowId(seen[1] ?? elsewhere);
 const FIRST_EVENTS = {
   "a compaction": async () => {},
   "a row": (claude: ReturnType<typeof host>) => claude.append("<command-name>/cd</command-name>"),
-  "a turn": async (claude: ReturnType<typeof host>) => {
-    await claude.append("PRIVATE prompt");
-    claude.world.conversation.pop();
-    await claude.turn();
-  },
+  "a turn": (claude: ReturnType<typeof host>) => claude.turn(),
 };
 const loads: { name: string; conversation: typeof seen; note: unknown; broken?: string; sends?: true }[] = [
   { name: "nothing joined since the note", conversation: seen, note: noted(last), sends: true },
@@ -218,7 +219,10 @@ for (const { name, conversation, note, broken, sends } of loads) {
       expect(await claude.compact()).toMatchObject(sends ? ONCE : NOTHING);
       claude.world.broken.clear();
       await claude.turn();
-      expect(await claude.compact()).toMatchObject(sends ? ONCE : NOTHING);
+      // A compaction that could not read the rows lost nothing: the next row to join
+      // finds that none did before it. A row or a turn that could not is a gap.
+      const isLater = sends || (broken && first === "a compaction");
+      expect(await claude.compact()).toMatchObject(isLater ? ONCE : NOTHING);
     });
   }
 }
@@ -230,4 +234,111 @@ test("folders: each turn's end moves the note on, so the next load can tell what
     expect(claude.note()).toEqual({ kind: "one", root: ALPHA, last: newest && rowId(newest) });
     await claude.turn();
   }
+});
+
+// One load of the plugin outlives a conversation: /clear, /resume and /rewind swap
+// the conversation and its note beneath it. The transcript's own note can be older
+// than what the plugin last knew.
+type Claude = ReturnType<typeof host>;
+const swaps: { name: string; swap: (claude: Claude) => Promise<void> }[] = [
+  {
+    name: "a /clear, a turn and a resume",
+    async swap(claude) {
+      const left = claude.clear();
+      await claude.turn();
+      expect(await claude.compact()).toMatchObject(ONCE);
+      claude.resume(left);
+    },
+  },
+  {
+    name: "a /clear without a turn and a resume",
+    async swap(claude) {
+      claude.resume(claude.clear());
+    },
+  },
+  {
+    name: "two resumes, with a /clear and a turn only before the first",
+    async swap(claude) {
+      const left = claude.clear();
+      await claude.turn();
+      claude.resume(left);
+      claude.resume(claude.clear());
+    },
+  },
+  {
+    name: "a turn and a rewind to its prompt",
+    async swap(claude) {
+      await claude.turn();
+      claude.rewind();
+    },
+  },
+];
+
+const FROM_BETA = "<bash-stdout>PRIVATE from beta</bash-stdout>";
+for (const { name, swap } of swaps) {
+  test(`swap: ${name}, after a ! command in a folder that enables the plugin, sends nothing`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.root = BETA;
+    await claude.append(FROM_BETA);
+    claude.world.root = ALPHA;
+    await swap(claude);
+    // The transcript never got the plugin's "several".
+    expect(claude.note()).toMatchObject({ kind: "one", root: ALPHA });
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    await claude.turn();
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+
+  test(`swap: ${name}, after a ! command in a folder that does not enable the plugin, sends nothing`, async ($, on) => {
+    // Coming back loaded the plugin anew, with beta's row already there.
+    const claude = host($, on, { conversation: [...seen, row(FROM_BETA)], note: noted(last) });
+    await claude.append("<command-name>/cd</command-name>");
+    await swap(claude);
+    expect(claude.note()).toMatchObject({ kind: "one", root: ALPHA });
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    await claude.turn();
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+
+  test(`swap: ${name}, with nothing from elsewhere, still sends`, async ($, on) => {
+    const claude = await begin($, on);
+    await swap(claude);
+    expect(await claude.compact()).toMatchObject(ONCE);
+    await claude.turn();
+    expect(await claude.compact()).toMatchObject(ONCE);
+  });
+}
+
+for (const event of ["state.set", "state.set, told"]) {
+  test(`swap: a failed ${event} in another folder is not forgotten with the next conversation`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.root = BETA;
+    claude.world.broken.add(event);
+    await claude.append(FROM_BETA);
+    claude.world.broken.clear();
+    claude.world.root = ALPHA;
+    const left = claude.clear();
+    await claude.turn();
+    // That turn settles the failure for the new conversation alone.
+    expect(await claude.compact()).toMatchObject(ONCE);
+    claude.resume(left);
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+}
+
+test("swap: a conversation another process added to, resumed after a turn in the next one, sends nothing", async ($, on) => {
+  const claude = await begin($, on);
+  const left = claude.clear();
+  await claude.turn();
+  claude.resume(left, [row(FROM_BETA)]);
+  expect(await claude.compact()).toMatchObject(NOTHING);
+});
+
+test("swap: two rows in a row on the same folder change nothing, and the second is known without a read", async ($, on) => {
+  const claude = host($, on, { conversation: [...seen], note: noted(last) });
+  await claude.append("<bash-stdout>PRIVATE from alpha</bash-stdout>");
+  claude.world.broken.add("session.messages");
+  await claude.append("<bash-stdout>PRIVATE from alpha</bash-stdout>");
+  expect(claude.note()).toEqual(noted(last));
+  expect(await claude.compact()).toMatchObject(ONCE);
 });

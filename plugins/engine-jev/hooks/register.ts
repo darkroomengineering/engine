@@ -150,20 +150,20 @@ const OFFER =
   'engine-jev: this project can send this conversation to api.typesafe.ai when it compacts. To turn that off for yourself, set "CC_TYPESAFE_PROJECT": "0" under "env" in .claude/settings.local.json';
 
 export const register: Register = (on: On) => {
-  /** Whether the person has been told this conversation can be sent. A reload
-   *  tells them again. */
-  let isTold = false;
+  /** The conversation whose person has been told it can be sent, as noteFolder
+   *  counts them. A reload tells them again. */
+  let toldIn = 0;
 
   // A turn is what puts a folder's content in the conversation, so the folder is
   // noted at both ends of each. A failure must not hold up the turn; noteFolder
   // remembers it, and nothing is sent until the conversation is cleared.
   on("turn.start", async ($, event, next) => {
     if (isSubagent(event)) return next(event);
-    if (await noteFolder($, event.text).catch(() => false)) isTold = false;
+    const conversation = await noteFolder($, event.text).catch(() => toldIn);
     // Asked again each turn until it can: consent or the organization's answer may
     // arrive after the first.
-    if (!isTold && (await canSend($))) {
-      isTold = true;
+    if (conversation !== toldIn && (await canSend($))) {
+      toldIn = conversation;
       $.ui.log(OFFER);
     }
     return next(event);

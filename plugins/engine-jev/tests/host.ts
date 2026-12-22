@@ -134,6 +134,17 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   const native: object[] = [];
   let state: { value?: unknown; version: number } = { version: 0 };
   if (start.note !== undefined) state = { value: start.note, version: 1 };
+  // A kept value joins the transcript once per turn, at its end. What a rewind or a
+  // resume puts back is the one that joined last by then.
+  let kept = start.note;
+  const keptAt = new Map<SessionMessage, unknown>();
+  /** Puts a conversation and its note in place, as the engine does: the plugin
+   *  stays loaded and hears nothing it registered for. */
+  const putBack = (rows: SessionMessage[], note: unknown) => {
+    world.conversation = [...rows];
+    kept = note;
+    state = { value: note, version: state.version + 1 };
+  };
 
   const fails = (event: string) => {
     world.onCall?.();
@@ -263,6 +274,17 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     return { skip: "native" };
   });
 
+  /** Raises session.append for a row, which comes before the row is stored. */
+  const raise = async (message: SessionMessage, door: string, agentId?: string) => {
+    const { append } = $.session as unknown as { append: (event: object) => Promise<unknown> };
+    await append({
+      message: { type: message.role, role: message.role, content: [{ type: "text", text: message.text }] },
+      door,
+      origin: { kind: "unclassified" },
+      uuid: rowId(message),
+      ...(agentId ? { agentId } : {}),
+    });
+  };
   const transcriptLines = () => said.filter((line) => line.isTranscript).map((line) => line.text);
 
   return {
@@ -278,31 +300,43 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     /** Something other than a prompt joins the conversation, such as a ! command:
      *  Claude Code raises session.append for it, and need not start a turn. */
     async append(text: string, agentId?: string) {
-      const event = {
-        message: { type: "user", role: "user", content: [{ type: "text", text }] },
-        door: "command",
-        origin: { kind: "unclassified" },
-        uuid: `row-${world.conversation.length}`,
-        ...(agentId ? { agentId } : {}),
-      };
-      const { append } = $.session as unknown as { append: (event: object) => Promise<unknown> };
-      await append(event);
-      if (!agentId) world.conversation.push(row(text));
+      const message = row(text);
+      await raise(message, "command", agentId);
+      if (!agentId) world.conversation.push(message);
     },
     /** The plugin's note about folders, as the host keeps it. */
     note: () => state.value,
     /** /clear: a new conversation, in the same session. */
     clear() {
-      state = { version: 0 };
-      world.conversation = [CLEAR_ROW];
+      const left = { rows: world.conversation, note: kept };
+      putBack([CLEAR_ROW], undefined);
+      return left;
+    },
+    /** /resume inside this process, of a conversation it left with /clear. `joined`
+     *  is what another process added to it since. */
+    resume(left: { rows: SessionMessage[]; note: unknown }, joined: SessionMessage[] = []) {
+      putBack([...left.rows, ...joined], left.note);
+    },
+    /** /rewind to just before the newest prompt. */
+    rewind() {
+      const at = world.conversation.findLastIndex((message) => keptAt.has(message));
+      const prompt = world.conversation[at];
+      if (!prompt) throw new Error("no prompt to rewind to");
+      putBack(world.conversation.slice(0, at), keptAt.get(prompt));
     },
     /** One turn. The prompt is in the conversation before turn.start runs. */
     async turn(during?: () => void) {
-      world.conversation.push(row("PRIVATE prompt"));
+      const prompt = row("PRIVATE prompt");
+      keptAt.set(prompt, kept);
+      await raise(prompt, "prompt");
+      world.conversation.push(prompt);
       await $.turn.start({ text: "PRIVATE prompt", turnId: "t" });
       during?.();
-      world.conversation.push({ role: "assistant", text: "PRIVATE answer", toolUses: [] });
+      const answer: SessionMessage = { role: "assistant", text: "PRIVATE answer", toolUses: [] };
+      await raise(answer, "response");
+      world.conversation.push(answer);
       await $.turn.complete({ answer: "", durationMs: 0, isAborted: false, turnId: "t", reason: "answer" });
+      kept = state.value;
     },
     /** One compaction: how many requests it made, and whether it ended native. */
     async compact(trigger: (typeof TRIGGERS)[number] = "manual", messages = transcript(), agentId?: string) {

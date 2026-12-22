@@ -5,13 +5,15 @@
 //
 // The note allows a send as well as stopping one: without it nothing goes out. So
 // it says "one" only for a conversation seen to begin empty. It lasts with the
-// transcript: a reload or a resume keeps it, and /clear starts over. Someone who
-// can edit the transcript file can change it.
+// transcript: a reload or a resume keeps it, a rewind puts back an older one, and
+// /clear starts over. Someone who can edit the transcript file can change it.
 //
 // The plugin does not see everything. Claude Code unloads it in a project that does
-// not enable it, and loads it anew when the session comes back. So the note names
-// the newest row the plugin knows, and a new load trusts it only when no row came
-// after that one.
+// not enable it, and loads it anew when the session comes back, as a resume in a new
+// process does. A resume or a rewind inside a running process loads nothing: it swaps
+// the conversation and its note beneath the plugin. So the note names the newest row
+// the plugin knows, and unless that is the row this load is at, the note counts only
+// when no row came after it.
 import type { SessionMessage } from "claude-code";
 import { isRecord } from "./snapshot";
 import type { Folders } from "./state";
@@ -40,9 +42,14 @@ let unnoted = 0;
 const CLEAR_ROW =
   /^<command-name>\/clear<\/command-name>\s*<command-message>clear<\/command-message>\s*<command-args><\/command-args>\s*$/;
 
-/** Whether this load of the plugin knows every row since the note. Once it does,
- *  it goes on to see each one join. */
-let isCaughtUp = false;
+/** The `last` of the "one" note this load stored or checked itself: it has seen each
+ *  row join since. Any other note is from another load or another conversation.
+ *  Undefined once a row was not accounted for. */
+let caughtUpTo: string | undefined;
+
+/** How many times this load has taken up a conversation: one it saw begin, or one
+ *  whose rows it had to check. */
+let takenUp = 0;
 
 type Row = Pick<SessionMessage, "role" | "text"> & { uuid: string };
 const isRow = (row: unknown): row is Row =>
@@ -51,33 +58,51 @@ const isRow = (row: unknown): row is Row =>
 /**
  * Whether `prompt` is the first thing said, given the newest three rows. When a turn
  * starts, Claude Code has already put its prompt in the conversation as the last
- * row, and a conversation /clear began holds that command's row before it. Any other
- * row came earlier: a message, or the output of a local command or a ! command.
+ * row, and a conversation /clear began holds that command's one row before it. Any
+ * other row came earlier: a message, or the output of a local or a ! command.
  */
 function isFirst(rows: readonly Row[], prompt: string): boolean {
   const newest = rows.at(-1);
   if (newest?.role !== "user" || newest.text !== prompt) return false;
-  return rows.slice(0, -1).every((row) => row.role === "user" && CLEAR_ROW.test(row.text));
+  const earlier = rows.slice(0, -1);
+  return earlier.length <= 1 && earlier.every((row) => row.role === "user" && CLEAR_ROW.test(row.text));
 }
 
 /** Whether a saved note says this conversation has been on `root` alone, and nothing
  *  joined it that the note and this load both missed. */
 async function isOnlyOn($: Pick<FolderEngine, "session">, note: unknown, root: string): Promise<boolean> {
   if (!isRecord(note) || note.kind !== "one" || note.root !== root || typeof note.last !== "string") return false;
-  if (isCaughtUp) return true;
+  const { last } = note;
+  if (last === caughtUpTo) return true;
+  caughtUpTo = undefined;
   // Anything but a list means the row is gone, as after a compaction elsewhere.
-  const since = await $.session.messages({ after: note.last });
-  isCaughtUp = Array.isArray(since) && since.length === 0;
-  return isCaughtUp;
+  const since = await $.session.messages({ after: last });
+  if (!Array.isArray(since) || since.length > 0) return false;
+  caughtUpTo = last;
+  takenUp++;
+  return true;
 }
 
 /**
  * Notes the folder the session is on. `prompt` is the turn's own, given when it
- * starts; only then can a conversation be seen to begin, and the answer is whether
- * it did. A turn or a row that could not be noted makes the next note "several".
- * Throws when the host cannot answer.
+ * starts; only then can a conversation be seen to begin. A turn or a row that could
+ * not be noted makes the next note "several". Answers how many conversations this
+ * load has taken up, so a caller can tell a different one. Throws when the host
+ * cannot answer.
  */
-export async function noteFolder($: FolderEngine, prompt?: string): Promise<boolean> {
+export async function noteFolder($: FolderEngine, prompt?: string): Promise<number> {
+  let stored: string | undefined;
+  try {
+    stored = await storeNote($, prompt);
+  } finally {
+    // Only a stored "one" is known: a note it replaced may come back.
+    caughtUpTo = stored;
+  }
+  return takenUp;
+}
+
+/** Stores the note for noteFolder, and answers its `last` when it says "one". */
+async function storeNote($: FolderEngine, prompt?: string): Promise<string | undefined> {
   const missing = unnoted;
   unnoted++;
   const root = await $.session.root();
@@ -93,12 +118,12 @@ export async function noteFolder($: FolderEngine, prompt?: string): Promise<bool
       ifVersion: version,
       lasts: "transcript",
     });
-    if (!isSet) return false;
+    if (!isSet) return undefined;
   }
-  if (isNew) isCaughtUp = true;
+  if (isNew) takenUp++;
   // Only what this note took in: a row may have failed while it was written.
   unnoted -= missing + 1;
-  return isNew;
+  return isOne ? last : undefined;
 }
 
 /**
@@ -112,12 +137,15 @@ export async function noteRow($: FolderEngine): Promise<void> {
     const { value, version } = await $.state!.get({ plugin: "engine-jev", key: "folders" });
     if (value === undefined || (isRecord(value) && value.kind === "several")) return;
     if (await isOnlyOn($, value, root)) return;
+    // Before the write: the note this replaces may come back.
+    caughtUpTo = undefined;
     const { isSet } = await $.state!.set({ plugin: "engine-jev", key: "folders" }, { kind: "several" }, {
       ifVersion: version,
       lasts: "transcript",
     });
     if (!isSet) unnoted++;
   } catch {
+    caughtUpTo = undefined;
     unnoted++;
   }
 }

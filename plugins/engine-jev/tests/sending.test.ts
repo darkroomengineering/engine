@@ -222,6 +222,20 @@ test("offer: the person is told once, before anything is sent, and how to turn i
   expect(claude.offers()).toHaveLength(2);
 });
 
+test("offer: a conversation resumed in the same process is told about too", async ($, on) => {
+  // The first conversation could not be sent, so its person was told nothing.
+  const claude = await begin($, on, { dataRules: ["zdr"] });
+  const left = claude.clear();
+  claude.world.dataRules = [];
+  await claude.turn();
+  expect(claude.offers()).toHaveLength(1);
+  claude.resume(left);
+  await claude.turn();
+  expect(claude.offers()).toHaveLength(2);
+  await claude.turn();
+  expect(claude.offers()).toHaveLength(2);
+});
+
 test("offer: a project that cannot send says nothing until it can", async ($, on) => {
   // At the first prompt the organization's answer may still be on its way.
   const claude = await begin($, on, { dataRules: undefined });
