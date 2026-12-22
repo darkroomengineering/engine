@@ -199,47 +199,92 @@ export function settingsTypesafeKey(settings: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-type Engine = {
+type Engine = ConsentEngine & {
   env: { get: (name: string) => Promise<string | undefined> };
-  settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
   http: { fetch: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{ ok: boolean; text: string }> };
   clock: { sleep: (ms: number) => Promise<void> };
 };
 
+type ConsentEngine = {
+  settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
+  session: { root: () => Promise<string>; repo: () => Promise<{ root: string } | null> };
+  fs: { stat: (path: string) => Promise<unknown>; read: (path: string) => Promise<string> };
+};
+
+/** What one settings object decides about CC_TYPESAFE_PROJECT. Only the string
+ *  "1" grants; a malformed object, `env` block or value refuses. */
+function consentIn(settings: unknown): "granted" | "refused" | "none" {
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return "refused";
+  const env = "env" in settings ? settings.env : undefined;
+  if (env === undefined) return "none";
+  if (!env || typeof env !== "object" || Array.isArray(env)) return "refused";
+  if (!("CC_TYPESAFE_PROJECT" in env)) return "none";
+  return env.CC_TYPESAFE_PROJECT === "1" ? "granted" : "refused";
+}
+
 /**
- * True only when the project approved TypeSafe calls itself:
- * CC_TYPESAFE_PROJECT is exactly "1" in its .claude/settings.local.json or,
- * when local has no value, its .claude/settings.json. The local value decides,
- * so a local "0" beats a project "1". ~/.claude/settings.json and the process
- * env (an inherited shell, or a value from before a withdrawal) apply to every
- * project, so they are never a project's approval. A malformed `env` block or
- * value, or a source that cannot be read, withholds. Use the host's loaded
- * settings on each attempt. Mirrors Engine's projectConsented because
- * plugins cannot import Engine code.
+ * True when the settings file at `path` denies consent, or exists and cannot be
+ * read as a JSON object. Only a stat that ends in ` failed: ENOENT`, which
+ * Claude Code gives for a missing path and never for a refusal, means there is
+ * no file; any other error refuses.
  */
-export async function projectOptedIn($: Pick<Engine, "settings">): Promise<boolean> {
-  // Sequential: the project file is read only when local has no value, so an
-  // unreadable project file cannot override an explicit local decision.
-  for (const source of ["local", "project"] as const) {
-    let layer: unknown;
-    try {
-      layer = await $.settings.read({ source });
-    } catch {
-      return false;
-    }
-    if (!layer || typeof layer !== "object" || Array.isArray(layer)) return false;
-    if (!("env" in layer)) continue;
-    const env = layer.env;
-    if (!env || typeof env !== "object" || Array.isArray(env)) return false;
-    if (!("CC_TYPESAFE_PROJECT" in env)) continue;
-    return env.CC_TYPESAFE_PROJECT === "1";
+async function fileRefuses($: Pick<ConsentEngine, "fs">, path: string): Promise<boolean> {
+  try {
+    await $.fs.stat(path);
+  } catch (error) {
+    return !/ failed: ENOENT$/.test(error instanceof Error ? error.message : String(error));
   }
-  return false;
+  try {
+    return consentIn(JSON.parse(await $.fs.read(path))) === "refused";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * True only when the project approved TypeSafe itself: CC_TYPESAFE_PROJECT is
+ * exactly "1" in its .claude/settings.local.json or, when local has no value,
+ * its .claude/settings.json. The local value decides, so a local "0" beats a
+ * project "1". ~/.claude/settings.json and the process env (an inherited shell,
+ * or a value from before a withdrawal) are never a project's approval.
+ *
+ * The host answers `{}` both for a missing file and for one it could not load,
+ * so each source's files are checked on disk too. They can only refuse: a grant
+ * counts only when the host's loaded settings hold it.
+ *
+ * Claude Code reads settings.json from the session's root. It reads
+ * settings.local.json from the top of the repository (the main working tree's,
+ * for a worktree) and also from the root, so both are checked and either refuses.
+ *
+ * compaction-trigger and drift-fuse carry this block word for word, and it
+ * mirrors Engine's projectConsented: plugins cannot import Engine code.
+ */
+export async function projectOptedIn($: ConsentEngine): Promise<boolean> {
+  try {
+    const root = await $.session.root();
+    const repo = await $.session.repo();
+    const localRoots = new Set([root, repo?.root ?? root]);
+    const sources = [
+      { source: "local", files: [...localRoots].map((dir) => `${dir}/.claude/settings.local.json`) },
+      { source: "project", files: [`${root}/.claude/settings.json`] },
+    ] as const;
+    // Sequential: the project file is read only when local has no value, so an
+    // unreadable project file cannot override an explicit local decision.
+    for (const { source, files } of sources) {
+      const loaded = consentIn(await $.settings.read({ source }));
+      if (loaded === "refused") return false;
+      for (const file of files) if (await fileRefuses($, file)) return false;
+      if (loaded === "granted") return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /** The key from the process env, else from settings; undefined when unset and
  *  undefined when the project has not opted in, so nothing is scored or sent. */
-export async function typesafeKey($: Pick<Engine, "env" | "settings">): Promise<string | undefined> {
+export async function typesafeKey($: ConsentEngine & Pick<Engine, "env">): Promise<string | undefined> {
   if (!(await projectOptedIn($))) return undefined;
   const fromEnv = await $.env.get("TYPESAFE_API_KEY");
   if (fromEnv) return fromEnv;
