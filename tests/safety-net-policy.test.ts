@@ -849,10 +849,11 @@ describe("Commands given as text to another program", () => {
     git(onBranch, "init", "--quiet", "--initial-branch=fix/x");
     const push = "git push origin HEAD";
     expect((await run(`bun exec '${push}'`, onBranch)).output).toBe("");
+    const folder = onMain.replaceAll("\\", "/");
     for (const command of [
-      `bun --cwd=${onMain} exec '${push}'`,
-      `bun exec --cwd ${onMain} '${push}'`,
-      `pwsh -wd ${onMain} -c '${push}'`,
+      `bun --cwd=${folder} exec '${push}'`,
+      `bun exec --cwd ${folder} '${push}'`,
+      `pwsh -wd ${folder} -c '${push}'`,
     ])
       expect((await run(command, onBranch)).output).toContain('"permissionDecision":"ask"');
   });
