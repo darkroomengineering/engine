@@ -20,11 +20,11 @@
     <meta property="og:locale" content="en_US" />
     <meta
       name="description"
-      content="Engine has no analytics and no server of its own. It installs configuration on your machine; the services it connects to are the ones you choose."
+      content="Engine runs on your computer without analytics or a Darkroom server. See what the installer downloads and which services can receive your data."
     />
     <meta
       property="og:description"
-      content="Engine has no analytics and no server of its own. It installs configuration on your machine; the services it connects to are the ones you choose."
+      content="Engine runs on your computer without analytics or a Darkroom server. See what the installer downloads and which services can receive your data."
     />
     <meta
       property="og:url"
@@ -62,51 +62,52 @@
             Engine privacy policy
           </h1>
           <p>
-            Engine is configuration that runs on your machine. It has no
-            analytics, and Darkroom Engineering runs no server for it and
-            receives nothing from it.
+            Engine runs on your computer. It has no analytics. Darkroom Engineering
+            runs no server for Engine and receives no data from it.
           </p>
           <p>
-            <strong>Installing and updating.</strong> The installer downloads
-            Engine from its GitHub repository, and <code>npx</code> first
-            downloads the small installer package from the npm registry. If you
-            turn on auto-update on macOS, a daily job does the same check
-            against GitHub.
+            <strong>Installing and updating.</strong> If you use <code>npx</code>, it
+            downloads the installer from the npm registry. The installer downloads
+            Engine from GitHub. If you turn on automatic updates on macOS, Engine
+            checks GitHub once a day.
           </p>
           <p>
-            <strong>On your machine.</strong> Hooks keep logs, backups and
-            install state under your home folder, such as
-            <code>~/.claude</code>. They stay there.
+            <strong>On your machine.</strong> Hooks store logs, backups and installation
+            records in your home folder, including <code>~/.claude</code>. These
+            files stay on your computer.
           </p>
           <p>
-            <strong>Claude Code, Codex, and Antigravity.</strong> These tools may send prompts and code to
-            Anthropic, OpenAI, or Google under their own terms.
-            Engine does not change where they send data.
+            <strong>Claude Code, Codex and Antigravity.</strong> These tools may send
+            prompts and code to Anthropic, OpenAI or Google under their own terms.
+            Engine doesn’t change where they send data.
           </p>
           <p>
-            <strong>Connected tools.</strong> Engine configures MCP servers
-            that you sign in to: Context7 receives the library documentation
-            questions an agent asks, and Figma receives requests for the files
-            you point it at. Team notes you share with
-            <code>/share-learning</code> go to a GitHub repository through your
-            own GitHub CLI sign-in.
+            <strong>Connected tools.</strong> Engine sets up MCP servers that you sign in
+            to. Context7 receives your agent’s questions about library documentation.
+            Figma receives requests for the files you specify.
+            When you use <code>/share-learning</code>, the GitHub CLI sends your team
+            notes to a GitHub repository through your account.
           </p>
           <p>
-            <strong>Optional services.</strong> If you add a TypeSafe key,
-            verbatim compaction and the drift check send session content to
-            TypeSafe's API to score it; without a key nothing goes there. The
-            Codex bridge hands work to your own Codex CLI only when you have
-            installed and signed in to it.
+            <strong>Optional services.</strong> The drift check and Jev’s verbatim
+            compaction can send session content to TypeSafe’s API for scoring.
+            Both require a TypeSafe key. The drift check and Engine’s own Jev
+            plugin, <code>engine-jev</code>, send only while the project’s settings
+            allow it. The separate <code>fast-jev-compaction</code> plugin doesn’t
+            check that setting. It can keep using a saved key until you turn it off
+            and start a new session.
+            The Codex bridge sends work to your Codex CLI only if you’ve installed
+            it and signed in.
           </p>
           <p>
-            Questions:
+            For privacy questions,
             <a
               class="text-decoration-line-underline text-underline-offset-0_2em hover-c-accent active-c-accent"
               href="https://github.com/darkroomengineering/engine/issues"
               >open an issue on GitHub</a
             >.
           </p>
-          <p>Last updated: November 12, 2026.</p>
+          <p>Last updated December 22, 2026.</p>
         </article>
       </div>
     </main>
