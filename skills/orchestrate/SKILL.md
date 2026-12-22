@@ -86,9 +86,9 @@ or reporting success:
 Failure mode this section exists to prevent: chaining on an unverified "done"
 and discovering three phases later that the build never ran.
 
-## When to Fan Out (Teams mode)
+## When to Fan Out
 
-Use full parallel team fan-out instead of sequential subagent delegation when:
+Send parallel subagents instead of delegating in sequence when:
 
 | Scenario | Fan out? | Why |
 |----------|----------|-----|
@@ -105,7 +105,7 @@ Two different mechanisms get confused here, so be explicit about which one you w
 
 - **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what Engine actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
 - **Multi-provider fan-out** (`swarm-run.ts`) routes parallel lanes across whichever CLIs (`claude`, `codex`, `agy`) are installed, healthy, and allowed for the repository. Run `probe` (checks CLIs and quota bands without spawning models, reporting `unknown` when live usage is unavailable) → `plan --allow-providers=...` → `run --allow-providers=...` with the same list for cross-CLI lanes; without `--allow-providers`, routing stays on the current host and manifest provider fields can only narrow (never widen) what `--allow-providers` allows. Dispatch any `delegate-native` MCP lanes (`mcp:browsee`, `mcp:figma`, `mcp:linear`, `mcp:tldr`) with the current host's native subagent tool. Write lanes run in isolated detached worktrees with disjoint path fencing and out-of-scope checks; run `swarm-run.ts cleanup <worktreeRoot>` after landing. See [multi-provider swarm](../../docs/swarm.md).
-- **Agent teams** (teammates that message each other and share a task list) are available but not automatic. Pick a team over plain fan-out only when workers must challenge each other mid-flight; to collect N results, fan-out is cheaper. Rules and feasibility gates: `CLAUDE-FULL.md` → "Agent teams". For split panes, `config/10-core.json` pins `teammateMode: "auto"` (tmux, or iTerm2 with the `it2` CLI).
+- **Agent teams** (teammates that message each other and share a task list) are available but not automatic. Pick a team over plain fan-out only when workers must challenge each other mid-flight; to collect N results, fan-out is cheaper. Rules and feasibility gates: `~/.claude/CLAUDE.md` → "Agent teams". For split panes, `config/10-core.json` pins `teammateMode: "auto"` (tmux, or iTerm2 with the `it2` CLI).
 
 ### Alternative: dynamic workflows (research preview)
 
@@ -146,12 +146,12 @@ For tasks too large for a single context window. Implements git-commit checkpoin
 
 ### Checkpoint Strategy
 
-#### Context-Threshold Checkpoints
+#### Context Checkpoints
 
-No hook saves state automatically — the agent must commit and write a handoff
-itself when it notices context usage crossing a threshold. At 70% commit
-finished work and log a progress summary; at 80% compact or run `/handoff`; at
-90% stop, commit, and run `/handoff` (the usage table is in the `handoff` skill).
+The PreCompact and SessionEnd hooks save a handoff, but leave its current task,
+todos and notes as placeholders. Before you compact or hand off, commit finished
+work and write those yourself. **Effort and context** in `~/.claude/CLAUDE.md`
+says when to do each.
 
 #### Manual Checkpoints
 
@@ -198,7 +198,7 @@ For each phase:
 2. **Implement**: Execute the phase work
 3. **Verify**: Run verification stack
 4. **Checkpoint**: Commit verified work if a milestone was reached
-5. **Monitor**: Check context usage, commit and hand off if a threshold is hit
+5. **Monitor**: Check context usage, and commit before you compact or hand off
 
 To drive this loop unattended, set a `/goal` whose condition matches the
 completion promise — e.g. `/goal all phases complete, tsc + lint + tests

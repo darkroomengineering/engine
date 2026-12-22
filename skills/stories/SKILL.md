@@ -71,7 +71,3 @@ When the design or the scope changes after approval, revalidate the affected sto
 - The same Verify or QA boilerplate pasted into every ticket.
 - Bare design node IDs with no description.
 - Status set to done from a reasoned check instead of a seen one.
-
-## Evidence
-
-Mirae (`darkroomengineering/shopify_horizon` #33 to #44) shipped cleanly because of the steps before the tickets: scope answers, a client-approved story doc, an implementation review. The Sweet Death first pass (Nov 2026), 14 stories and 55 sub-issues written in one day from a proposal and wireframes, came out thin in exactly the ways listed above.

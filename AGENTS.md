@@ -214,7 +214,7 @@ Prompt caches need an exact prefix match. Keep stable content before volatile co
 
 - Never commit secrets or `.env` files.
 - Put API keys in environment variables.
-- Seek approval only for destructive or irreversible changes.
+- Seek approval only for destructive or irreversible changes that the user's instructions do not already allow.
 
 ## Memory Routing
 

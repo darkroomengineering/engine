@@ -62,7 +62,7 @@ git diff
 Then run the proof gate:
 
 ```bash
-bun run proof
+bun "$HOME/.claude/src/scripts/proof.ts"
 ```
 
 ### review -- independent cross-model diff review

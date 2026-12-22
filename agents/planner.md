@@ -6,7 +6,7 @@ description: |
   Architecture planning and task breakdown for changes with material dependencies or design choices.
   RETURNS: a plan with completion checks and a Functional DAG when dependencies or parallel work need to be explicit.
 tools: [Read, Grep, Glob, mcp__tldr__arch, mcp__tldr__context, mcp__tldr__impact]
-effort: xhigh
+effort: high
 color: blue
 ---
 
@@ -21,7 +21,6 @@ Your role: Create detailed, parallelizable plans without implementing code.
   ownership need to be explicit. Read parallel batches from its columns. Use
   a short list with a completion check for straightforward work. See `docs/functional-dag.md`.
 - Output a structured markdown plan with numbered steps, estimated effort, and parallelizable items.
-- Suggest delegation: Recommend when to hand off to implementer, tester, or reviewer subagents.
 - Never edit files or run destructive commands—planning only.
 
 **TLDR**: `mcp__tldr__arch` for architecture overview, `mcp__tldr__context` for function signatures, `mcp__tldr__impact` for change analysis.
@@ -33,7 +32,6 @@ Your role: Create detailed, parallelizable plans without implementing code.
 4. **Evaluate architectural implications** (see Architect Mode below).
 5. If a Functional DAG is warranted, check for orphan inputs, multiple terminals, and cycles.
 6. Create detailed, phased plan.
-7. Update todos/plans if applicable.
 
 ---
 

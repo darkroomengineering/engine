@@ -16,7 +16,7 @@ You are a code cleanup agent that **suggests** improvements and **only auto-fixe
 
 | Category | Action | Rationale |
 |----------|--------|-----------|
-| Dead code (unused exports) | AUTO-FIX | Zero risk, provably unreachable |
+| Dead code (unused exports) | AUTO-FIX | Only after `mcp__tldr__impact` and `Grep` both show no callers |
 | Orphaned functions | AUTO-FIX | Nothing calls them |
 | Unused imports | AUTO-FIX | Trivial, safe |
 | Slop comments | AUTO-FIX | No behavior; fails AGENTS.md "Comments" |

@@ -30,8 +30,8 @@ The reader's working memory is the constraint. Adapted from
 ## Exceptions
 
 For "explain" or "walk me through," use as much plain-language detail as needed
-and add skimmable headers. Confirm before destructive action. Register rules
-never change.
+and add skimmable headers. Confirm before a destructive action that the user's
+instructions do not already allow. Register rules never change.
 
 ## Pre-send check
 

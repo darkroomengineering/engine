@@ -4,7 +4,7 @@
 // Cases live in evals/<skill>-<slug>/ and select a skill with `tags: [<skill>]`.
 //
 // Usage: bun src/scripts/eval-changed.ts [--base <ref>] [--max-cost-usd <n>] [--runs <n>]
-//        [--base-arm] [--triggers]
+//        [--model <id>] [--base-arm] [--triggers]
 // --base-arm also runs the cases against the version of each changed skill at
 // the merge-base with <ref>, labels every case improvement, regression,
 // no-regression-only, or still-failing, and adds two blocking rules (see HELP).
@@ -37,6 +37,7 @@ import {
 } from "../lib/eval-gate.ts";
 import { evalCaseTags } from "../lib/lint-skills.ts";
 import { measurementEnv } from "../lib/process-tree.ts";
+import { judgeFor } from "./eval-ablate.ts";
 import {
   checkTriggers,
   descriptionChanged,
@@ -47,18 +48,17 @@ import {
 } from "./eval-triggers.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
-const MODEL = "claude-sonnet-5-6";
-// The judge is a different, stronger model than the one the cases run on, so it
-// never grades answers from its own model.
-const JUDGE_MODEL = "claude-fable-5-2";
+const DEFAULT_MODEL = "claude-sonnet-5-6";
 const THRESHOLD = "0.8";
 const QUARANTINE_FILE = "evals/quarantine.json";
 
-export const HELP = `Usage: bun src/scripts/eval-changed.ts [--base <ref>] [--max-cost-usd <n>] [--runs <n>] [--base-arm] [--triggers]
+export const HELP = `Usage: bun src/scripts/eval-changed.ts [--base <ref>] [--max-cost-usd <n>] [--runs <n>] [--model <id>] [--base-arm] [--triggers]
 
   --base <ref>         diff against <ref> (default: upstream branch, else origin/main)
   --max-cost-usd <n>   cost ceiling in USD (default 5); with --base-arm it covers both arms
   --runs <n>           runs per case in each arm (default 1)
+  --model <id>         model the cases run on (default ${DEFAULT_MODEL}, which the pre-push
+                       hook uses); the judge is always a different model
   --base-arm           also run each changed skill's cases against its merge-base version
                        and label every case: improvement, regression, no-regression-only,
                        or still-failing. Two more rules then block:
@@ -135,6 +135,7 @@ export function runArm(
   maxCost: string,
   label: string,
   runs: string,
+  model = DEFAULT_MODEL,
 ): Arm {
   const out = join(tmpdir(), `cc-settings-eval-${label}-${process.pid}.json`);
   const proc = Bun.spawnSync({
@@ -146,7 +147,7 @@ export function runArm(
       ...targets.flatMap((t) => ["--tag", t]),
       "--runs",
       runs,
-      ...runnerFlags(maxCost),
+      ...runnerFlags(maxCost, model),
       "--json",
       out,
     ],
@@ -165,7 +166,7 @@ export function runArm(
   return { exitCode: proc.exitCode, stderr: new TextDecoder().decode(proc.stderr), report };
 }
 
-function runnerFlags(maxCost: string): string[] {
+export function runnerFlags(maxCost: string, model = DEFAULT_MODEL): string[] {
   return [
     // Parallel runs share scaffold state and let cases see the plugin checkout.
     "-j",
@@ -182,9 +183,9 @@ function runnerFlags(maxCost: string): string[] {
     "Bash",
     "--no-publish",
     "--model",
-    MODEL,
+    model,
     "--judge-model",
-    JUDGE_MODEL,
+    judgeFor(model),
     "--threshold",
     THRESHOLD,
     "--max-cost-usd",
@@ -199,11 +200,12 @@ export function captureHistories(
   targets: string[],
   maxCost: number,
   captureOne = capture,
+  model = DEFAULT_MODEL,
 ): number {
   let remaining = maxCost;
   for (const c of captureCases(join(plugin, "evals"))) {
     if (!(cases.get(c.name) ?? []).some((tag) => targets.includes(tag))) continue;
-    const result = captureOne(plugin, c, runnerFlags(String(remaining)));
+    const result = captureOne(plugin, c, runnerFlags(String(remaining), model));
     if (!result.ok) throw new Error(`capture FAILED  ${c.name}: ${result.detail}`);
     remaining -= result.costUsd;
     if (!Number.isFinite(remaining) || result.costUsd < 0 || remaining <= 0) {
@@ -391,7 +393,7 @@ function reportBaseArm(oldArm: Arm, newArm: Arm): void {
 }
 
 /** True when a skill's trigger check fell below its thresholds. */
-function runTriggerChecks(targets: string[], mergeBase: string | null): boolean {
+function runTriggerChecks(targets: string[], mergeBase: string | null, model: string): boolean {
   if (mergeBase === null) {
     console.error(
       "[eval-changed] no merge-base; cannot tell which descriptions changed, skipping --triggers.",
@@ -415,7 +417,7 @@ function runTriggerChecks(targets: string[], mergeBase: string | null): boolean 
       skill,
       runs: TRIGGER_RUNS,
       maxCost: TRIGGER_MAX_COST,
-      model: MODEL,
+      model,
     });
     console.error(`[eval-changed] ${skill} triggers: ${outcome.status}, ${outcome.reason}`);
     if (outcome.status === "fail") blocked = true;
@@ -488,6 +490,7 @@ function main(): never {
     process.exit(1);
   }
 
+  const model = flag("--model", DEFAULT_MODEL);
   const targets = [...changed].sort();
   const threshold = Number(THRESHOLD);
   const critical = new Set(
@@ -526,7 +529,7 @@ function main(): never {
   const armCost = splitCost(totalCost, baseCommit !== null ? 2 : 1);
 
   console.error(
-    `[eval-changed] running evals for: ${targets.join(", ")} (${runs} run(s) per case)`,
+    `[eval-changed] running evals for: ${targets.join(", ")} (${runs} run(s) per case on ${model})`,
   );
   const mirrored = [NESTED_WORKTREES, CLAUDE_WORKTREES].some((path) =>
     existsSync(join(ROOT, path)),
@@ -535,9 +538,9 @@ function main(): never {
   let captureCost: number;
   let current: Arm;
   try {
-    const remaining = captureHistories(plugin, cases, targets, armCost);
+    const remaining = captureHistories(plugin, cases, targets, armCost, capture, model);
     captureCost = armCost - remaining;
-    current = runArm(plugin, targets, String(remaining), "current", runs);
+    current = runArm(plugin, targets, String(remaining), "current", runs, model);
   } finally {
     if (mirrored) rmSync(plugin, { recursive: true, force: true });
   }
@@ -561,9 +564,9 @@ function main(): never {
         console.error(
           `[eval-changed] base arm at ${baseCommit.slice(0, 9)} for: ${baseTargets.join(", ")}`,
         );
-        const remaining = captureHistories(dir, cases, baseTargets, armCost);
+        const remaining = captureHistories(dir, cases, baseTargets, armCost, capture, model);
         cost = (cost ?? 0) + armCost - remaining;
-        const old = runArm(dir, baseTargets, String(remaining), "base", runs);
+        const old = runArm(dir, baseTargets, String(remaining), "base", runs, model);
         if (old.report.cases) {
           reportBaseArm(old, current);
           baseRuns = caseRuns(old.report);
@@ -614,7 +617,7 @@ function main(): never {
     }
   }
 
-  if (wantsTriggers && runTriggerChecks(targets, mergeBase)) blocked = true;
+  if (wantsTriggers && runTriggerChecks(targets, mergeBase, model)) blocked = true;
   process.exit(blocked ? 1 : 0);
 }
 

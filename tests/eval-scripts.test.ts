@@ -38,6 +38,7 @@ import {
   flag,
   mirrorPlugin,
   runArm,
+  runnerFlags,
   splitCost,
 } from "../src/scripts/eval-changed.ts";
 import {
@@ -67,6 +68,41 @@ describe("eval-changed", () => {
     const r = await help("eval-changed.ts");
     expect(r.exit).toBe(0);
     expect(r.stdout).toContain("--base-arm");
+    expect(r.stdout).toContain("--model <id>");
+  });
+
+  test("--model sets the answer model and never the judge", () => {
+    const models = (argv: string[]) => [flag("--model", "", argv), flag("--judge-model", "", argv)];
+    expect(models(runnerFlags("5"))).toEqual(["claude-sonnet-5-6", "claude-fable-5-2"]);
+    expect(models(runnerFlags("5", "claude-opus-5-6"))).toEqual([
+      "claude-opus-5-6",
+      "claude-fable-5-2",
+    ]);
+    const [model, judge] = models(runnerFlags("5", "claude-fable-5-2"));
+    expect(model).toBe("claude-fable-5-2");
+    expect(judge).not.toBe(model);
+  });
+
+  test("a capture runs on the chosen model", () => {
+    const plugin = mkdtempSync(join(tmpdir(), "eval-capture-model-"));
+    const progress = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const name of ["resumed", "source"]) {
+        mkdirSync(join(plugin, "evals", name), { recursive: true });
+      }
+      writeFileSync(join(plugin, "evals", "resumed", "capture.json"), '{"from":"source"}');
+      let used = "";
+      const cases = new Map([["resumed", ["fix"]]]);
+      const record = (_plugin: string, _case: unknown, argv: string[]) => {
+        used = flag("--model", "missing", argv);
+        return { ok: true, costUsd: 1, detail: "fixture" };
+      };
+      captureHistories(plugin, cases, ["fix"], 5, record, "claude-opus-5-6");
+      expect(used).toBe("claude-opus-5-6");
+    } finally {
+      progress.mockRestore();
+      rmSync(plugin, { recursive: true, force: true });
+    }
   });
 
   test("classifyArms labels each old/new combination at the threshold", () => {

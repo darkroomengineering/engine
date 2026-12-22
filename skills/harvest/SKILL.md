@@ -42,7 +42,7 @@ candidate behavior, record — from evidence, not memory:
 
 Evidence comes three ways — use whichever the user has:
 
-1. **Interview** — 3–5 questions, one at a time: trigger? ordered steps? where the
+1. **Interview** — 3–5 questions, at most 4 per round: trigger? ordered steps? where the
    default would have gone wrong? how you knew the output was good? what it refused?
 2. **Transcript / diff analysis** — the user points at a session, PR, or outputs.
    Read them, reconstruct the same answers yourself, then confirm with the user.
@@ -130,7 +130,7 @@ behavior wasn't actually different from the default; go back to Phase 1.
 | A recurring tool-call mistake, or an error signature that keeps returning | **Hook** | `PreToolUse` deny whose reason names the fix, or a `PostToolUse` `additionalContext` hint, wired per `docs/hooks-reference.md` "Adding New Hooks", then `bun run audit:hooks` and `setup.sh` (see `SECURITY.md`) |
 
 Bias toward the smallest artifact that carries the procedure — folding into an
-existing skill beats adding a new one (see the skill cap in CLAUDE-FULL.md). Weigh
+existing skill beats adding a new one. Weigh
 context cost too: a skill, script, or hook costs nothing until it fires, while an
 always-on rule or AGENTS.md line is paid on every turn of every session. Prefer the
 on-demand form, and when the artifact must be always-on, cut an equal amount of
