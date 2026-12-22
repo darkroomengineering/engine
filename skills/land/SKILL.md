@@ -31,7 +31,7 @@ bun "$HOME/.claude/src/scripts/git-transport.ts"
 ```
 Follow its `Git push:` line for every push in this run, so a dropped SSH agent never costs a failed push. Never retry SSH after "Permission denied (publickey)". The 1Password instruction applies only when that line mentions 1Password; a `Commits are signed through 1Password` line means ask the user to unlock it now, before the first commit, because signing fails once the agent is locked. `not logged in` means stop and ask the user to log in. No output means no GitHub origin: use a plain `git push`.
 
-If the Darkroom layer is enabled and the repo maps to a Linear team under step 2 of "Linear issue (optional)", confirm the Linear MCP server is connected (a Linear tool such as `list_teams` is available and answers). If it is not, stop before any commit and hand back: "Sign in to Linear: run /mcp and select the Linear server, then rerun /land. If you signed in from another session, restart this one; an open session keeps the Linear tools it started with", unless the user says this PR goes without a ticket.
+If the Darkroom layer is enabled and the repo maps to a Linear team under step 2 of "Linear issue (optional)", confirm the Linear MCP server is connected (a Linear tool such as `list_teams` or `ListTeams` is available and answers). If it is not, stop before any commit and hand back: "Sign in to Linear: run /mcp and select the Linear server, then rerun /land. If you signed in from another session, restart this one; an open session keeps the Linear tools it started with", unless the user says this PR goes without a ticket.
 
 Read and validate the project manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, etc.) before choosing commands. Invalid manifest syntax or script declarations block the pipeline. Do not commit until all applicable gates in Steps 1–4 (typecheck/build/test/lint) are green; record an absent build script as N/A with its reason. Skipping ahead is where amend churn comes from — `--amend` to fix a lint error you would have caught in 30 seconds invalidates signatures and CI runs.
 
@@ -147,6 +147,8 @@ If `gh` is not available, provide the push command and instruct the user to crea
 #### Linear issue (optional — Darkroom layer / configured repos)
 
 Run this subsection only when the Darkroom layer is enabled or the repo has a Linear mapping (skip in Core installs without Linear config):
+
+Linear servers name their tools differently. The steps below say `get_issue`, `save_issue`, `list_issues`, `list_teams` and `list_projects`; on a server that has `RetrieveEntities`, `CreateIssue`, `UpdateIssue`, `ListIssues`, `ListTeams` and `ListProjects` instead, use those and take parameter names from the loaded schema.
 
 1. **Find an existing ID** (`ABC-123`) in the branch name, the PR title and body, and `git log <base>..HEAD`. Confirm each candidate with the Linear MCP `get_issue`: `UTF-8` and `SHA-256` have the same shape and are not issues.
 2. **Resolve the repo's team** for `gh repo view --json nameWithOwner --jq .nameWithOwner`, matching `owner/repo` ignoring case. The first hit wins:

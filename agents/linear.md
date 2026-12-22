@@ -20,6 +20,8 @@ You keep one Linear issue in step with one unit of work. You change Linear and n
 
 **Tools.** Use whichever connected Linear MCP server lists the mapped team in `list_teams`; when `linear-teams.json` names a server, use that one. Load a tool's schema with ToolSearch before its first call. Create issues only in the mapped team. An existing issue the spawner names by ID may belong to the mapped team or any other team either current mapping names, the same teams `linear-gate` accepts, since a repo can ship another team's issues; touch no issue outside those teams.
 
+**Tool names.** Linear servers name their tools differently. This file and the land skill say `get_issue`, `save_issue`, `list_issues`, `list_teams` and `list_projects`; on a server that has `RetrieveEntities`, `CreateIssue`, `UpdateIssue`, `ListIssues`, `ListTeams` and `ListProjects` instead, use those and take parameter names from the loaded schema.
+
 **Events.** Every event first finds or creates the issue, then:
 
 | Event | Status | Checklist item to tick | Comment |
