@@ -9,8 +9,9 @@
 // settings and its own `apiKey` plugin option, and sends the conversation to
 // api.typesafe.ai on every compaction wherever it is enabled. Engine cannot
 // gate it from inside (OSS-412), so Engine keeps it off at user scope, keeps
-// its own key out of a session without consent (compaction-trigger), and
-// reports a project that enables it without consent.
+// its own key out of a session without consent and requests no compaction that
+// the plugin would send (compaction-trigger), and reports a project that enables
+// it without consent.
 
 import { lstat, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
