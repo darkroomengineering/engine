@@ -1430,11 +1430,18 @@ function cmdAsShell(script: string): string {
     });
 }
 
+// `/v:on` has cmd read `!NAME!` as it reads `%NAME%`.
+const CMD_DELAYED_RE = /\/v(?!:off)/i;
+
 function cmdScript(args: string[]): string | undefined {
   for (const [at, arg] of args.entries()) {
     const joined = CMD_RUN_RE.exec(arg)?.[1];
     if (joined === undefined) continue;
-    const [first = "", ...rest] = [...(joined ? [joined] : []), ...args.slice(at + 1)];
+    const switches = [...args.slice(0, at), arg.slice(0, arg.length - joined.length)].join(" ");
+    const typed = [...(joined ? [joined] : []), ...args.slice(at + 1)];
+    const [first = "", ...rest] = CMD_DELAYED_RE.test(switches)
+      ? typed.map((word) => word.replaceAll("!", "%"))
+      : typed;
     // The words after the first reach cmd in quotes when they hold a space, and
     // bare, with `^` and `&` still live, when they don't.
     const quoted = rest.map((word) => {
@@ -1457,7 +1464,7 @@ function powershellAsShell(script: string): string {
     .replaceAll("\\", "/")
     .replaceAll("`", "\\")
     .replace(/[^;|&\n]+/g, (command) => {
-      const recurse = [...command.matchAll(/\s-r(?![\w-])/gi)].at(-1)?.index;
+      const recurse = [...command.matchAll(/\s[-\u2013\u2014\u2015]r(?![\w-])/gi)].at(-1)?.index;
       if (recurse === undefined) return command;
       const before = command.slice(0, recurse).replace(/(^|[\s{(])rm(?=\s|$)/gi, "$1Remove-Item");
       return before + command.slice(recurse);
@@ -1544,17 +1551,20 @@ const DELETE_PATH_FLAG_RE = /^(?:l|pa|ps)/;
 function powershellDeleteTargets(words: string[]): string[] | undefined {
   const name = programName(words[0] ?? "").toLowerCase();
   if (!POWERSHELL_DELETES.has(name)) return undefined;
-  let targets: string[] = [];
+  const targets: string[] = [];
+  const addTargets = (list: string): void => {
+    for (const target of list.split(",")) targets.push(target);
+  };
   let recurse = false;
   for (let at = 1; at < words.length; at++) {
     const word = words[at] as string;
     const [, spelled, value] = /^[-\u2013\u2014\u2015]([a-z]+)(?::(.*))?$/is.exec(word) ?? [];
     const flag = spelled?.toLowerCase();
-    if (flag === undefined) targets = targets.concat(word.split(","));
+    if (flag === undefined) addTargets(word);
     else if ("recurse".startsWith(flag)) {
       // `rm -r` in sh is the Unix command, which has rules of its own.
       if (name !== "rm" || flag !== "r") recurse = !/false/i.test(value ?? "");
-    } else if (DELETE_PATH_FLAG_RE.test(flag)) targets = targets.concat((value ?? "").split(","));
+    } else if (DELETE_PATH_FLAG_RE.test(flag)) addTargets(value ?? "");
     else if (DELETE_VALUE_FLAG_RE.test(flag) && value === undefined) {
       at++;
       while (words[at]?.endsWith(",")) at++;
