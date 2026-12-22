@@ -38,7 +38,8 @@ async function maskBeside($: MaskEngine, name: string, value: unknown): Promise<
 
 /** The value with every string in it masked on its own, before it goes into JSON,
  *  and every field masked beside its name. A `value` field is masked beside what its
- *  record calls it too, as in `{ name: "DB_PASSWORD", value: "..." }`. */
+ *  record calls it too, by `name` and by `key`, as in
+ *  `{ name: "DB_PASSWORD", value: "..." }`. */
 async function maskValue($: MaskEngine, value: unknown): Promise<unknown> {
   if (typeof value === "string") return maskText($, value);
   if (Array.isArray(value)) return Promise.all(value.map((item) => maskValue($, item)));
@@ -46,10 +47,11 @@ async function maskValue($: MaskEngine, value: unknown): Promise<unknown> {
 }
 
 async function maskRecord($: MaskEngine, record: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const label = record.name ?? record.key;
+  const labels = [record.name, record.key].filter((label) => typeof label === "string");
   const fields = Object.entries(record).map(async ([key, value]) => {
-    const item = await maskBeside($, key, await maskValue($, value));
-    return [key, key === "value" && typeof label === "string" ? await maskBeside($, label, item) : item] as const;
+    let item = await maskBeside($, key, await maskValue($, value));
+    if (key === "value") for (const label of labels) item = await maskBeside($, label, item);
+    return [key, item] as const;
   });
   return Object.fromEntries(await Promise.all(fields));
 }

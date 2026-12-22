@@ -43,6 +43,9 @@ for (const input of [
   { name: "DB_PASSWORD", value: "hunter2" },
   { value: "hunter2", key: "DB_PASSWORD" },
   { variables: [{ name: "DB_PASSWORD", value: "hunter2" }] },
+  { name: "prod", key: "DB_PASSWORD", value: "hunter2" },
+  { name: "DB_PASSWORD", key: "prod", value: "hunter2" },
+  { name: 7, key: "DB_PASSWORD", value: "hunter2" },
 ]) {
   test(`masking: ${JSON.stringify(input)} is masked by the name beside it`, async ($, on) => {
     const claude = await begin($, on, { mask: besideName });
