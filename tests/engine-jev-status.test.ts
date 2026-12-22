@@ -3,8 +3,9 @@
 // directories; the plugin itself is not loaded.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { maySend } from "../plugins/engine-jev/hooks/consent.ts";
 import {
   describeCompactionConsent,
   ENGINE_JEV_PLUGIN_ID,
@@ -68,6 +69,24 @@ describe("resolveCompactionConsent with engine-jev", () => {
     expect(warn).toBe(true);
   });
 
+  test("a settings file that cannot be read leaves it native, as it does the plugin", () => {
+    const native = { kind: "native", offAt: "user" } as const;
+    expect(at(both, MALFORMED)).toEqual(native);
+    expect(at(both, null, MALFORMED)).toEqual(native);
+    expect(at(MALFORMED, both)).toEqual(native);
+    const broken = { user: MALFORMED, project: both, local: null };
+    expect(resolveCompactionConsent(broken)).toEqual({ kind: "native", offAt: null });
+  });
+
+  test("a refusal in user settings leaves it native, whatever the project says", () => {
+    for (const value of ["0", "", 1, true, null]) {
+      const user = { ...USER, ...consent(value) };
+      expect(at(both, null, null, user)).toEqual({ kind: "native", offAt: "user" });
+      // Nothing the main folder could hold would change that.
+      expect(at(null, null, NOT_FOUND_OUT, user)).toEqual({ kind: "native", offAt: "user" });
+    }
+  });
+
   test("fast-jev-compaction being on is still reported as itself", () => {
     const beside = { enabledPlugins: { [FAST_JEV_PLUGIN_ID]: true } };
     expect(at(both, null, null, beside).kind).toBe("global");
@@ -81,6 +100,69 @@ describe("resolveCompactionConsent with engine-jev", () => {
     expect(warn).toBe(false);
   });
 });
+
+/** What one settings file can say. Undefined is no file. */
+const STATES: Record<string, unknown> = {
+  missing: undefined,
+  broken: MALFORMED,
+  empty: {},
+  both,
+  enabled: enable(true),
+  "not enabled": enable(false),
+  consented: consent("1"),
+  refused: consent("0"),
+  "wrong env": { ...enable(true), env: [] },
+  "wrong plugins": { ...consent("1"), enabledPlugins: [] },
+  key: { ...both, env: { ...both.env, typesafe_api_key: "" } },
+  "legacy on": { ...both, enabledPlugins: { ...both.enabledPlugins, [FAST_JEV_PLUGIN_ID]: true } },
+  "legacy from elsewhere": { enabledPlugins: { "fast-jev-compaction@other": ["1.0.0"] } },
+};
+
+/** Whether the plugin would send, on a Claude Code that has loaded these files. */
+async function pluginSends(files: { user: unknown; project: unknown; local: unknown }) {
+  const paths: Record<string, unknown> = {
+    "/home/.claude/settings.json": files.user,
+    "/work/.claude/settings.json": files.project,
+    "/work/.claude/settings.local.json": files.local,
+  };
+  const loaded: Record<string, unknown> = { ...files };
+  const { kind } = await maySend({
+    settings: {
+      read: async ({ source }) => (loaded[source] === MALFORMED ? {} : (loaded[source] ?? {})),
+    },
+    session: {
+      root: async () => "/work",
+      repo: async () => null,
+      info: async () => ({ dataRules: [] }),
+    },
+    fs: {
+      stat: async (path) => {
+        if (path.endsWith("/.claude")) return { kind: "dir", realPath: path };
+        if (paths[path] === undefined) throw new Error(`stat ${path} failed: ENOENT`);
+        return { kind: "file", realPath: path };
+      },
+      read: async (path) => (paths[path] === MALFORMED ? "{" : JSON.stringify(paths[path])),
+    },
+    env: { get: async (name) => (name === "HOME" ? "/home" : undefined) },
+    state: { get: async () => ({ value: [] }) },
+  });
+  return kind === "granted";
+}
+
+test("status says engine-jev can send exactly when the plugin's own check on the files allows it", async () => {
+  let sending = 0;
+  for (const [user, project, local] of Object.keys(STATES).flatMap((a) =>
+    Object.keys(STATES).flatMap((b) => Object.keys(STATES).map((c) => [a, b, c] as const)),
+  )) {
+    const files = { user: STATES[user], project: STATES[project], local: STATES[local] };
+    const sends = await pluginSends(files);
+    const says = resolveCompactionConsent(files).kind === "engine-jev";
+    expect(says, `user ${user}, project ${project}, local ${local}`).toBe(sends);
+    if (sends) sending++;
+  }
+  // Both answers occur, so they do not agree by always refusing.
+  expect(sending).toBeGreaterThan(10);
+}, 30_000);
 
 describe("on disk", () => {
   let home: string;
@@ -138,6 +220,21 @@ describe("on disk", () => {
     await write(repo, "settings.local.json", both);
     const layers = await readConsentLayers(claudeDir, inside);
     expect(resolveCompactionConsent(layers)).toEqual({ kind: "engine-jev", enabledAt: "local" });
+  });
+
+  test("the user's own settings file is no project's approval, on the home folder or by a link", async () => {
+    const own = join(home, "own");
+    const linked = join(home, "work", "linked");
+    for (const dir of [own, linked]) await mkdir(join(dir, ".claude"), { recursive: true });
+    await write(own, "settings.json", { ...both, ...USER, ...enable(true) });
+    await symlink(join(own, ".claude", "settings.json"), join(linked, ".claude", "settings.json"));
+    for (const at of [own, linked]) {
+      const layers = await readConsentLayers(join(own, ".claude"), at);
+      expect(resolveCompactionConsent(layers).kind).toBe("native");
+      // The same file is a project's when the user's is another one.
+      const others = await readConsentLayers(claudeDir, at);
+      expect(resolveCompactionConsent(others).kind).toBe("engine-jev");
+    }
   });
 
   test("git failing inside a repository says unknown, in status and in the banner", async () => {
