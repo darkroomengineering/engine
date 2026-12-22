@@ -9,7 +9,7 @@
 // upstream plugin is not executed.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { register, syncTypesafeKey } from "../plugins/compaction-trigger/hooks/trigger.ts";
 import {
@@ -192,8 +192,9 @@ async function writeProject(project: string, settings: unknown, file = "settings
 }
 
 /** Settings as a session in `project` sees them, for the fake
- *  `$.settings.read()`: one source with `{ source }`, which throws for a file
- *  that does not parse, or the merge (local over project over user). */
+ *  `$.settings.read()`: one source with `{ source }`, or the merge (local over
+ *  project over user). Claude Code reports no error for a file it could not
+ *  load: it answers `{}`, as for a missing one. */
 async function sessionSettings(
   m: Machine,
   project: string,
@@ -202,8 +203,7 @@ async function sessionSettings(
   const layers = await readConsentLayers(m.claudeDir, project);
   if (args?.source) {
     const layer = layers[args.source];
-    if (layer === MALFORMED) throw new Error(`malformed ${args.source} settings`);
-    return (layer ?? {}) as Record<string, unknown>;
+    return (layer === MALFORMED ? {} : (layer ?? {})) as Record<string, unknown>;
   }
   const out: { env: Record<string, unknown>; enabledPlugins: Record<string, unknown> } = {
     env: {},
@@ -219,6 +219,15 @@ async function sessionSettings(
   }
   return out;
 }
+
+/** `$.fs` over the real files. A refusal ends in its errno, as Claude Code's does. */
+const refuse = (path: string) => (error: NodeJS.ErrnoException) => {
+  throw new Error(`${path} failed: ${error.code}`);
+};
+const realFiles = {
+  stat: (path: string) => stat(path).catch(refuse(path)),
+  read: (path: string) => readFile(path, "utf8").catch(refuse(path)),
+};
 
 // --- Fake transport -----------------------------------------------------------
 
@@ -274,7 +283,10 @@ async function runSession(
     settings: {
       read: async (args?: { source?: "project" | "local" }) => sessionSettings(m, project, args),
     },
+    fs: realFiles,
     session: {
+      root: async () => project,
+      repo: async () => null,
       usage: async () => ({ context: { tokens: 200_000, window: 1_000_000 } }),
       compact: async () => {
         if (await thirdPartyLoads()) {
@@ -363,6 +375,24 @@ describe("session against a local fake transport", () => {
     });
     expect(sent).toHaveLength(0);
     expect(s.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+  });
+
+  test("a local file that cannot be loaded keeps the key out despite the project's grant", async () => {
+    const local = join(m.projectA, ".claude", "settings.local.json");
+    await writeProject(m.projectA, both(true, "1"));
+    const keyAfterSession = async () =>
+      (await runSession(m, m.projectA, { shellKey: DUMMY_KEY })).env.get("TYPESAFE_API_KEY");
+    expect(await keyAfterSession()).toBe(DUMMY_KEY);
+    for (const text of ['{ "env": { "CC_TYPESAFE_PROJECT": "0" ', "[]", ""]) {
+      await writeFile(local, text);
+      expect(await keyAfterSession()).toBeUndefined();
+    }
+    // Where mode 000 does not stop the read (Windows, root), the denial does.
+    await writeFile(local, JSON.stringify(consent("0")));
+    await chmod(local, 0o000);
+    expect(await keyAfterSession()).toBeUndefined();
+    await rm(local, { force: true });
+    expect(await keyAfterSession()).toBe(DUMMY_KEY);
   });
 
   test("withdrawn consent but plugin left enabled is reported, not silently allowed", async () => {

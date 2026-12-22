@@ -150,6 +150,27 @@ function fakeOn(): { on: (event: string, handler: FakeHandler) => void; get: () 
   };
 }
 
+/** A project's settings files as `$.fs` finds them in the folder the session is
+ *  on: undefined for one that does not exist. */
+function filesFor(files: { project?: unknown; local?: unknown }) {
+  const fileAt = (path: string) =>
+    path === "/project/.claude/settings.local.json"
+      ? files.local
+      : path === "/project/.claude/settings.json"
+        ? files.project
+        : undefined;
+  return {
+    session: { root: async () => "/project", repo: async () => null },
+    fs: {
+      stat: async (path: string) => {
+        if (fileAt(path) === undefined) throw new Error(`stat ${path} failed: ENOENT`);
+        return { kind: "file" };
+      },
+      read: async (path: string) => JSON.stringify(fileAt(path)),
+    },
+  };
+}
+
 /** The env and settings of a host whose project has not opted in and holds
  *  no key: the consent check succeeds and has nothing to withhold. */
 function noConsentHost() {
@@ -450,6 +471,7 @@ describe("syncTypesafeKey", () => {
         ? ((layer as { env?: unknown }).env ?? {})
         : {};
     const $ = {
+      ...filesFor({ project, local: layers.local }),
       env: {
         get: async (name: string) =>
           name === "TYPESAFE_API_KEY"
@@ -581,7 +603,14 @@ describe("syncTypesafeKey", () => {
     expect(sets).toEqual([["TYPESAFE_API_KEY", "settings-key"]]);
   });
 
-  test("an unreadable settings source withholds", async () => {
+  test("a denial on disk beats the host's loaded grant", async () => {
+    const { $, sets } = fake("settings-key", "settings-key");
+    const denied = filesFor({ project: { env: { CC_TYPESAFE_PROJECT: "0" } } });
+    expect(await syncTypesafeKey({ ...$, ...denied })).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a settings read that fails withholds", async () => {
     const { $, sets } = fake("settings-key", "settings-key");
     const merged = $.settings.read;
     $.settings.read = async (args?: { source?: "project" | "local" }) => {

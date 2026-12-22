@@ -142,8 +142,8 @@ function fakeOn(): { on: Any; handlers: Map<string, Handler> } {
   return { on: (event: string, h: Handler) => handlers.set(event, h), handlers };
 }
 
-/** One project's settings sources as `$.settings.read({ source })` answers
- *  them: `{}` for a missing file, a thrown error for an unreadable one. */
+/** One project's settings files by source: the JSON value each holds, an Error
+ *  for one that cannot be read, nothing for one that does not exist. */
 interface Layers {
   local?: unknown;
   project?: unknown;
@@ -152,11 +152,38 @@ interface Layers {
 
 const CONSENTED: Layers = { project: { env: { CC_TYPESAFE_PROJECT: "1" } } };
 
+/** What `$.settings.read({ source })` answers. Claude Code reports no error for
+ *  a file it could not load: one that is unreadable or is not a JSON object
+ *  answers `{}`, as a missing one does. */
 function layerFor(layers: Layers, source: string | undefined): unknown {
   const value =
     source === "local" ? layers.local : source === "project" ? layers.project : layers.user;
-  if (value instanceof Error) throw value;
-  return value === undefined ? {} : value;
+  const loads = value && typeof value === "object" && !Array.isArray(value);
+  return loads && !(value instanceof Error) ? value : {};
+}
+
+/** The same files as `$.fs` finds them in the folder the session is on. */
+function filesFor(layers: () => Layers) {
+  const fileAt = (path: string) =>
+    path === "/project/.claude/settings.local.json"
+      ? layers().local
+      : path === "/project/.claude/settings.json"
+        ? layers().project
+        : undefined;
+  return {
+    session: { root: async () => "/project", repo: async () => null },
+    fs: {
+      stat: async (path: string) => {
+        if (fileAt(path) === undefined) throw new Error(`stat ${path} failed: ENOENT`);
+        return { kind: "file" };
+      },
+      read: async (path: string) => {
+        const value = fileAt(path);
+        if (value instanceof Error) throw value;
+        return JSON.stringify(value);
+      },
+    },
+  };
 }
 
 /** A fake engine: Jev answers `onTask` (or fails when null); the clock never
@@ -169,6 +196,7 @@ function fakeEngine(onTask: number | null, key: string | undefined, layers: Laye
   const reads: (string | undefined)[] = [];
   const state = { layers };
   const $ = {
+    ...filesFor(() => state.layers),
     env: {
       // The shell value of CC_TYPESAFE_PROJECT is "1" in every fake: it must
       // never count as a project's approval.
@@ -511,7 +539,7 @@ describe("register", () => {
     expect(logs.some((l) => l.text.includes(secret))).toBe(false);
   });
 
-  test("a failed settings read sends nothing and logs no key", async () => {
+  test("an unreadable local file sends nothing and logs no key", async () => {
     const { on, handlers } = fakeOn();
     register(on, {});
     const { $, bodies, logs } = fakeEngine(0.1, "ts-SECRET", {
@@ -526,8 +554,12 @@ describe("register", () => {
 });
 
 describe("projectOptedIn", () => {
-  const optIn = (layers: Layers) =>
-    projectOptedIn({ settings: { read: async (args) => layerFor(layers, args?.source) } });
+  /** `loaded` is what the host still answers when the files have changed. */
+  const hostFor = (layers: Layers, loaded = layers) => ({
+    ...filesFor(() => layers),
+    settings: { read: async (args?: { source?: string }) => layerFor(loaded, args?.source) },
+  });
+  const optIn = (layers: Layers) => projectOptedIn(hostFor(layers));
 
   test.each([
     ["absent everywhere", {}, false],
@@ -597,9 +629,36 @@ describe("projectOptedIn", () => {
     expect(await optIn(layers)).toBe(expected);
   });
 
+  test("a denial on disk beats the host's loaded grant; a grant on disk adds nothing", async () => {
+    const denied = { env: { CC_TYPESAFE_PROJECT: "0" } };
+    const granted = { env: { CC_TYPESAFE_PROJECT: "1" } };
+    expect(await projectOptedIn(hostFor({ local: denied }, { local: granted }))).toBe(false);
+    expect(await projectOptedIn(hostFor({ project: denied }, { project: granted }))).toBe(false);
+    expect(await projectOptedIn(hostFor({ local: denied, ...CONSENTED }, CONSENTED))).toBe(false);
+    expect(await projectOptedIn(hostFor({ local: granted, ...CONSENTED }, {}))).toBe(false);
+  });
+
+  test("a call that fails withholds", async () => {
+    const works = hostFor(CONSENTED);
+    const fails = async () => {
+      throw new Error("unavailable");
+    };
+    expect(await projectOptedIn(works)).toBe(true);
+    for (const $ of [
+      { ...works, settings: { read: fails } },
+      { ...works, session: { ...works.session, root: fails } },
+      { ...works, session: { ...works.session, repo: fails } },
+      // Not clearly "not found", so the file may be there.
+      { ...works, fs: { ...works.fs, stat: fails } },
+    ]) {
+      expect(await projectOptedIn($)).toBe(false);
+    }
+  });
+
   test("ignores CC_TYPESAFE_PROJECT in the process env", async () => {
     let envRead = false;
     const $ = {
+      ...filesFor(() => ({})),
       env: {
         get: async () => {
           envRead = true;
