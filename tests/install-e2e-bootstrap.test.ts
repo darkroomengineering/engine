@@ -423,9 +423,13 @@ exit $rc
             env: { ...process.env, HOME: root, PATH: prependTestPath(bin), ...extra },
             stdout: "pipe",
             stderr: "pipe",
-          }).stdout.toString();
-        expect(run({ CC_SETTINGS_BUN: named })).toContain(`NAMED-BUN ${root}/src/setup.ts`);
-        expect(run({ CC_SETTINGS_BUN: "" })).toContain(`PATH-BUN ${root}/src/setup.ts`);
+          });
+        const stdout = (extra: Record<string, string>) => run(extra).stdout.toString();
+        expect(stdout({ CC_SETTINGS_BUN: named })).toContain(`NAMED-BUN ${root}/src/setup.ts`);
+        expect(stdout({ CC_SETTINGS_BUN: "" })).toContain(`PATH-BUN ${root}/src/setup.ts`);
+        const missing = run({ CC_SETTINGS_BUN: join(root, "gone") });
+        expect(missing.exitCode).toBe(1);
+        expect(missing.stderr.toString()).toContain("CC_SETTINGS_BUN names a Bun that cannot run");
       } finally {
         await rm(root, { recursive: true, force: true });
       }

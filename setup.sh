@@ -268,6 +268,10 @@ ensure_bun() {
     if command -v "$BUN" >/dev/null 2>&1; then
         return 0
     fi
+    if [[ -n "${CC_SETTINGS_BUN:-}" ]]; then
+        echo "ERROR: CC_SETTINGS_BUN names a Bun that cannot run: $CC_SETTINGS_BUN" >&2
+        exit 1
+    fi
     echo "Bun not found — installing via https://bun.sh/install..."
     if ! command -v curl >/dev/null 2>&1; then
         echo "ERROR: curl is required to install Bun." >&2
@@ -276,7 +280,6 @@ ensure_bun() {
     fi
     curl -fsSL https://bun.sh/install | bash
     # The installer writes to ~/.bun/bin. Add it for this session.
-    BUN="bun"
     export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
     export PATH="$BUN_INSTALL/bin:$PATH"
     if ! command -v bun >/dev/null 2>&1; then
