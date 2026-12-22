@@ -322,7 +322,7 @@ When `/retro compare` is used:
 - Say exactly what was good and why
 - Frame improvements as leveling up, not criticism
 - Anchor everything in actual commits — no speculation
-- ~2500-3500 words total
+- Give each section the detail its data supports, and drop a section with nothing to report
 - Use markdown tables + prose
 
 ---
