@@ -9,7 +9,7 @@
 	},
 	"scripts": {
 		"typecheck": "bun check",
-		"typecheck:plugins": "tsc -p plugins/compaction-trigger/tsconfig.json && tsc -p plugins/context-report/tsconfig.json && tsc -p plugins/drift-fuse/tsconfig.json",
+		"typecheck:plugins": "tsc -p plugins/compaction-trigger/tsconfig.json && tsc -p plugins/context-report/tsconfig.json && tsc -p plugins/drift-fuse/tsconfig.json && tsc -p plugins/engine-jev/tsconfig.json",
 		"test": "bun test --parallel --path-ignore-patterns '**/*.acceptance.test.ts' && bun run test:acceptance",
 		"test:acceptance": "bun test tests/codex-package.acceptance.test.ts tests/antigravity-package.acceptance.test.ts",
 		"test:safety-net": "bun test tests/safety-net.test.ts",
