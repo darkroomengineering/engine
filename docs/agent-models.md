@@ -54,7 +54,7 @@ Claude Code also offers an optional same-family advisor. It reads the entire tra
 ## Effort and context details
 
 - Opus 5.6, Sonnet 5.6 and Fable 5.2 default to `medium` effort and offer `low`, `medium`, `high`, `xhigh` and `max`. `/effort` remembers a level per model, so a level saved for a 5.5 model does not carry over to 5.6, and a raise on Fable does not follow you to `/model opus`; the `s` option keeps a change session-only. An `/effort` change on Fable does not invalidate the prompt cache.
-- A subagent or teammate on a different model from the main session runs at that model's saved effort level, not the session's. The Sonnet-pinned `explore` and `reviewer` follow Sonnet's level, and `implementer` follows Sonnet's model while pinning `effort: high` in its frontmatter. `tester` and `deslopper` inherit the session model but pin their own effort (`medium` and `high`), so `/effort` does not change them; an agent with no `effort` field keeps the session's level.
+- A subagent or teammate on a different model from the main session runs at that model's saved effort level, not the session's. Every Engine agent pins its own `effort` in its frontmatter, including `tester`, `deslopper` and `browser`, which inherit the session model, so `/effort` does not change them; an agent with no `effort` field keeps the session's level.
 - On Fable, `low` is viable for routine turns, but at `low` it answers from memory instead of searching.
 - `ultracode` is its own `/effort` toggle for automatic dynamic workflows at any effort level; pair it with `xhigh` when the run needs depth.
 - Treat 200K tokens as a cost signal. Opus 5.6, Sonnet 5.6 and Fable 5.2 bill a 1M window at standard rates, so attention and usage limits guide when to compact.
