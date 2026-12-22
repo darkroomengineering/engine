@@ -305,7 +305,7 @@ another person, or a tool.
 
 #### Most Recent
 ```
-/handoff
+/handoff resume
 ```
 Loads the most recent handoff for current project when it is the only candidate; with
 several, follow "Untrusted source" and ask which to load.
