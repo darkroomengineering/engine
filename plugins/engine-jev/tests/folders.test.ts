@@ -269,7 +269,7 @@ const swaps: { name: string; swap: (claude: Claude) => Promise<void> }[] = [
     name: "a turn and a rewind to its prompt",
     async swap(claude) {
       await claude.turn();
-      claude.rewind();
+      await claude.rewind();
     },
   },
 ];
@@ -344,15 +344,36 @@ const leaves = {
 for (const [name, leave] of Object.entries(leaves)) {
   for (const joined of [[row(FROM_BETA)], []]) {
     const [what, expected] = joined.length > 0 ? ["with rows from another process, sends nothing", NOTHING] : ["untouched, still sends", ONCE];
-    test(`swap: left with ${name} and no turn, then resumed ${what}`, async ($, on) => {
-      const claude = await begin($, on);
-      await claude.resume(await leave(claude), joined);
-      expect(await claude.compact()).toMatchObject(expected);
-      await claude.turn();
-      expect(await claude.compact()).toMatchObject(expected);
-    });
+    for (const isEndCut of [false, true]) {
+      test(`swap: left with ${name} and no turn${isEndCut ? ", session.end cut at its time limit" : ""}, then resumed ${what}`, async ($, on) => {
+        const claude = await begin($, on, { isEndCut });
+        await claude.resume(await leave(claude), joined);
+        expect(await claude.compact()).toMatchObject(expected);
+        await claude.turn();
+        expect(await claude.compact()).toMatchObject(expected);
+      });
+    }
   }
 }
+
+for (const isEndCut of [false, true]) {
+  test(`swap: left after a local command${isEndCut ? ", session.end cut at its time limit" : ""}, then resumed untouched, sends nothing`, async ($, on) => {
+    const claude = await begin($, on, { isEndCut });
+    await claude.append("<command-name>/context</command-name>");
+    expect(await claude.compact()).toMatchObject(ONCE);
+    await claude.resume(await claude.clear());
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+}
+
+test("swap: a rewind to a prompt that followed a local command, with a compaction right after it, sends nothing", async ($, on) => {
+  const claude = await begin($, on);
+  await claude.append("<command-name>/context</command-name>");
+  await claude.turn();
+  expect(await claude.compact()).toMatchObject(ONCE);
+  await claude.rewind();
+  expect(await claude.compact()).toMatchObject(NOTHING);
+});
 
 test("swap: two rows in a row on the same folder change nothing, and the second is known without a read", async ($, on) => {
   const claude = host($, on, { conversation: [...seen], note: noted(last) });

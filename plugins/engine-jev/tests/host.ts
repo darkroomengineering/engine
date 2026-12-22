@@ -102,6 +102,8 @@ export interface World {
   /** Calls that fail, by event name. "state.set, told" answers that nothing was
    *  saved, as for a stale version, where "state.set" rejects. */
   broken: Set<string>;
+  /** Whether another plugin's hook uses up the time session.end has. */
+  isEndCut: boolean;
   /** Runs when request `n` (from 1) arrives, and answers it. */
   reply: (n: number, body: string) => Reply | undefined | Promise<Reply | undefined>;
   /** Masks a text, or answers undefined when it cannot. */
@@ -123,6 +125,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     variables: { HOME, TYPESAFE_API_KEY: SHELL_KEY },
     plugins: [{ name: "engine-jev", scope: "project", state: "enabled" }],
     broken: new Set(),
+    isEndCut: false,
     reply: () => undefined,
     mask: (text) => text.replace(/SECRET-\w+/g, "[REDACTED]"),
     ...start,
@@ -149,11 +152,19 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     state = { value: note, version: state.version + 1 };
   };
 
-  /** Ends the conversation, puts another in place, and answers the one it left. */
-  const swap = async (reason: "clear" | "resume", rows: SessionMessage[], note: unknown): Promise<Left> => {
+  /** Swaps the conversation for another and answers the one it left. Claude Code
+   *  raises session.load, then session.end beneath it, but no end for a rewind. */
+  let bind = async () => {};
+  const swap = async (reason: "clear" | "resume" | "rewind", rows: SessionMessage[], note: unknown): Promise<Left> => {
     const left = { rows: world.conversation, note: kept };
-    await $.session.end({ reason, sessionId: "session", resume: { id: "session" } } as never);
-    putBack(rows, note);
+    bind = async () => {
+      // Cut at its time limit, session.end never reaches the plugin.
+      if (reason !== "rewind" && !world.isEndCut)
+        await $.session.end({ reason, sessionId: "session", resume: { id: "session" } } as never);
+      putBack(rows, note);
+    };
+    const { load: swapTo } = $.session as unknown as { load: (event: object) => Promise<unknown> };
+    await swapTo({ id: "session" });
     return left;
   };
 
@@ -281,6 +292,11 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   on("turn.start", (_$, event) => ({ turnId: event.turnId }));
   on("turn.complete", (_$, event) => ({ text: event.answer }));
   on("session.end", (_$, event) => ({ sessionId: event.sessionId }));
+  on("session.load" as "session.root", async () => {
+    await bind();
+    // Only the engine may answer an id, so a test that swaps says it skipped.
+    return { skip: "swapped" } as never;
+  });
   on("session.compact", (_$, event) => {
     native.push({ ...event });
     return { skip: "native" };
@@ -324,11 +340,11 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
      *  conversation since this one left it. */
     resume: (to: Left, joined: SessionMessage[] = []) => swap("resume", [...to.rows, ...joined], to.note),
     /** /rewind to just before the newest prompt. */
-    rewind() {
+    async rewind() {
       const at = world.conversation.findLastIndex((message) => keptAt.has(message));
       const prompt = world.conversation[at];
       if (!prompt) throw new Error("no prompt to rewind to");
-      putBack(world.conversation.slice(0, at), keptAt.get(prompt));
+      await swap("rewind", world.conversation.slice(0, at), keptAt.get(prompt));
     },
     /** One turn. The prompt is in the conversation before turn.start runs. */
     async turn(during?: () => void) {
