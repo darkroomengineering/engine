@@ -299,13 +299,24 @@ place near the top of a search says nothing about who made it. The safety net as
 before `skills add`, `install`, `use`, `update` or `sync`, whether the command
 starts with `bunx`, `npx`, another package manager or `skills` itself.
 
-A local path and these GitHub owners install without a question: `benjitaylor`,
-`darkroomengineering`, `rauchg`, `typesafe-ai` and `vercel`. The owner must match
-exactly, in any letter case. Every other source asks, and so does a source the hook
-can't read as text, such as a variable. A restore or an update names no source, so it
-always asks. The question hides user names, passwords and query values in a URL. To
-turn the question off, add `skill-install-unknown-source` to your
-[personal overrides](../SECURITY.md#personal-overrides).
+A command that runs the CLI is silent only when all of it matches these forms.
+Everything else asks:
+
+- a read-only subcommand: `list`, `find`, `check`, `init`, `remove`, `--help` or `--version`
+- `add`, `install` or `use` with plain sources and only the flags `-g`, `-y`, `--global`,
+  `--yes`, `-s`, `-a`, `--skill` and `--agent`, each written on its own
+- no version, `@latest`, or version 1.9 or later
+
+A plain source is a local path (`./x`, `../x`, `/x`, `~/x`), `owner/repo` or
+`https://github.com/owner/repo`, where the owner is `benjitaylor`, `darkroomengineering`,
+`rauchg`, `typesafe-ai` or `vercel`, in any letter case. A branch, commit or path after the
+repository asks, because GitHub serves commits from anyone's fork under the
+original repository's name. A restore or an update names no source, so it always asks. So does a
+command that sets `GH_HOST`, a `GIT_` variable or another variable that changes where the
+CLI fetches from.
+
+The question hides user names, passwords and query values in a URL. To turn it off, add
+`skill-install-unknown-source` to your [personal overrides](../SECURITY.md#personal-overrides).
 
 The question does not cover:
 
@@ -314,6 +325,10 @@ The question does not cover:
 - a trusted owner whose account is taken over
 - a command a person types in their own terminal
 - another installer, or a script that runs the CLI
+- the CLI started with `deno run npm:skills`, `corepack pnpm dlx`, `mise x --`, `volta run`
+  or from a URL
+- a package name in a variable the hook can't read (`bunx $TOOL add ...`)
+- a `git config --global url...insteadOf` set by an earlier command
 - Codex, which runs the command after a hook asks
 
 Hook audits resolve source integrity from the installation being audited, including
