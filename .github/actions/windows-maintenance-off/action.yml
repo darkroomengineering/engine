@@ -1,0 +1,22 @@
+name: Turn off Windows background maintenance
+description: Stops the Windows services and scheduled tasks that slow the disk while tests run.
+# Nothing is switched back on. Use it only on GitHub-hosted runners, which are deleted after each job.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        # A few minutes after a runner boots, the Storage Service (StorSvc) scans
+        # the disk for about 45 seconds and Windows Update runs. Tests that start
+        # programs then take 5 to 30 seconds instead of under one.
+        Get-ScheduledTask | Where-Object State -ne 'Disabled' |
+          Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+        foreach ($name in 'StorSvc', 'wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'TrustedInstaller') {
+          Set-Service $name -StartupType Disabled -ErrorAction SilentlyContinue
+          Stop-Service $name -Force -ErrorAction SilentlyContinue
+        }
+        $storage = Get-Service StorSvc
+        if ($storage.StartType -ne 'Disabled' -or $storage.Status -ne 'Stopped') {
+          "::warning::The Windows Storage Service is still on ($($storage.Status), $($storage.StartType)). Tests can stall."
+        }
+        exit 0
