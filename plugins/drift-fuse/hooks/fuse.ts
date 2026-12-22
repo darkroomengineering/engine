@@ -158,6 +158,9 @@ interface Task {
   contract: string;
   /** Undefined when the host could not say; such a task is never scored. */
   root: string | undefined;
+  /** Counts the session's moves. A task from before the last one is never
+   *  scored, so coming back to its folder does not revive it. */
+  stay: number;
   /** Bumped by every person's prompt and every move; a turn scored against an
    *  older task than the current one is discarded (the person moved on). */
   generation: number;
@@ -398,7 +401,7 @@ async function scoreTurn(
 // it to read as `$.noun.event(...)` at the call site.
 export const register: Register = (on: On, options: PluginOptions) => {
   const config = resolveFuseConfig(options);
-  let task: Task = { contract: "", root: undefined, generation: 0 };
+  let task: Task = { contract: "", root: undefined, stay: 0, generation: 0 };
   let turnTask = task;
   // Where the turn started: its paths and commands belong to that project.
   let turnRoot: string | undefined;
@@ -412,6 +415,14 @@ export const register: Register = (on: On, options: PluginOptions) => {
   // The last reason logged, so one that lasts is not repeated every turn.
   let blockedReason: string | undefined;
 
+  // Called wherever the session's folder is read: a task and its strikes end
+  // when the session leaves the folder they belong to.
+  const settle = (root: string | undefined): void => {
+    if (root === task.root) return;
+    task = { contract: "", root, stay: task.stay + 1, generation: task.generation + 1 };
+    fuse = { kind: "armed", strikes: 0 };
+  };
+
   // A prompt takes a queue slot only once the rest of the chain accepts it:
   // one dropped (here or below) or whose chain throws starts no turn.
   const admit = async (
@@ -424,14 +435,10 @@ export const register: Register = (on: On, options: PluginOptions) => {
   };
 
   on("prompt.submit", async ($, event: PromptSubmitInput, next) => {
-    const root = await sessionRoot($);
-    if (root !== task.root) {
-      task = { contract: "", root, generation: task.generation + 1 };
-      fuse = { kind: "armed", strikes: 0 };
-    }
+    settle(await sessionRoot($));
     if (isPersonOrigin(event.origin)) {
       // A person redirecting is never drift: the contract follows them.
-      task = { contract: nextContract(task.contract, event.text), root, generation: task.generation + 1 };
+      task = { ...task, contract: nextContract(task.contract, event.text), generation: task.generation + 1 };
       fuse = { kind: "armed", strikes: 0 };
       return admit(next(event), { origin: event.origin, task });
     }
@@ -455,6 +462,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
     turn = { actions: [], toolCalls: 0 };
     turnRoot = undefined;
     turnRoot = await sessionRoot($);
+    settle(turnRoot);
     return next(event);
   });
 
@@ -468,8 +476,10 @@ export const register: Register = (on: On, options: PluginOptions) => {
   });
 
   on("turn.complete", async ($, event: TurnCompleteInput, next) => {
+    if (event.agentId) return next(event);
+    settle(await sessionRoot($));
     const scored =
-      !event.agentId && !event.isAborted && turnTask.contract && turnTask.root === turnRoot && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
+      !event.isAborted && turnTask.contract && turnTask.stay === task.stay && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
     if (scored) {
       try {
         let consent = await projectConsent($);
@@ -480,8 +490,9 @@ export const register: Register = (on: On, options: PluginOptions) => {
         const reason = consent.kind === "blocked" ? consent.reason : undefined;
         if (reason && reason !== blockedReason) $.ui.log(`drift-fuse: turn not scored; ${reason}`);
         blockedReason = reason;
+        if (consent.kind === "granted") settle(consent.root);
         // An opt-in covers only what was recorded in the folder it is for.
-        if (key && consent.kind === "granted" && consent.root === turnRoot) {
+        if (key && consent.kind === "granted" && consent.root === turnRoot && turnTask.stay === task.stay) {
           const onTask = await scoreTurn($, key, scoringState(turnTask.contract, turn, event.answer));
           // A person's prompt during the turn replaced the contract; this
           // turn served the old one and must not count against the new.
