@@ -20,6 +20,7 @@ export const SAFETY_NET_ALLOW_IDS = new Set([
   "rm-repo-target",
   "xargs-shell",
   "gh-pr-create-unknown-owner",
+  "skill-install-unknown-source",
 ]);
 
 /** Known ids only, deduplicated and sorted: the list setup bakes into the hook command. */

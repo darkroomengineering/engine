@@ -176,6 +176,7 @@ overridden. The supported IDs are:
 | `rm-repo-target` | Unrecognized or unresolved removal targets proven to be inside the current repository. |
 | `xargs-shell` | xargs invoking a shell with `-c`. |
 | `gh-pr-create-unknown-owner` | Pull-request creation when the repository owner cannot be determined. |
+| `skill-install-unknown-source` | The ask before the `skills` CLI installs, updates or loads an agent skill from a source Engine doesn't know. |
 
 The hard floor identifies existing checks that have no ID; it adds no blocks.
 Home/root removal checks and checks for removal outside repository and temp
