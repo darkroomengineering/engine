@@ -26,7 +26,7 @@ A TypeSafe key enables sending session content to `api.typesafe.ai`, a third par
 |---|---|---|
 | `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | `CC_TYPESAFE_PROJECT=1` in the current project's settings, with local settings taking precedence |
 | `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | The plugin being enabled. Engine's checks add project consent, but the plugin itself does not check it (OSS-412) |
-| `engine-jev@cc-settings` | The conversation's messages, tool names and tool inputs, with each tool result replaced by its length, when a session compacts. Long texts and inputs are shortened to fit | The plugin set to `true` and `CC_TYPESAFE_PROJECT=1`, both in the current project's settings, and `fast-jev-compaction` off everywhere |
+| `engine-jev@cc-settings` | The main conversation's message texts, tool names and tool inputs when it compacts. Message texts include `!` commands with their output, and the slash commands typed. A file attached with `@` leaves as its name; its contents leave only where a message or a tool input repeats them. Each tool result is replaced by its length. Credentials Claude Code recognizes are masked first, which is best effort. Long texts and inputs are shortened to fit | The plugin set to `true` and `CC_TYPESAFE_PROJECT=1`, both in the current project's settings, and nothing in the [engine-jev](#engine-jev) list against it |
 
 Approve a project in its own `.claude/settings.json` or `.claude/settings.local.json`:
 
@@ -98,17 +98,29 @@ The plugin sends user and assistant messages and an abbreviated tool history to 
 
 `engine-jev@cc-settings` compacts the way the section above describes, and checks consent itself. It answers `session.compact` for a manual `/compact`, an automatic compaction, one a plugin requests and a precomputed one. It never requests a compaction: `compaction-trigger` does that. Setup does not install it, and installing it does not enable it (`defaultEnabled` is `false`).
 
-It sends only when all of this holds:
+It sends only when all of this holds. Anything it cannot find out counts as a no.
 
-- The project's own files set `"engine-jev@cc-settings": true` under `enabledPlugins` and `"CC_TYPESAFE_PROJECT": "1"` under `env`. Each is decided on its own: `.claude/settings.local.json` when it has a value, else `.claude/settings.json`. The files and the settings Claude Code has loaded must agree, by the rules in "How the plugins check" above. User settings, the shell and plugin options never count as approval.
-- `fast-jev-compaction` is off: in every settings scope, in the settings files on disk and among the plugins the session has loaded. An entry that cannot be read, or a Claude Code version that cannot list its plugins, counts as on. A `false` in the project does not make up for a `true` in user settings.
-- The conversation has been on one folder only. Consent belongs to a project, and a conversation that moved still holds what was said in the other folder. It compacts natively until `/clear` or a new session. A move is noticed at the start and end of a turn and at a compaction, so a move there and back within one turn goes unseen, and so does one from before the plugin was loaded.
+- **The project approves it.** The project's own files set `"engine-jev@cc-settings": true` under `enabledPlugins` and `"CC_TYPESAFE_PROJECT": "1"` under `env`. Each is decided on its own: `.claude/settings.local.json` when it has a value, else `.claude/settings.json`. The files and the settings Claude Code has loaded must agree, by the rules in "How the plugins check" above. User settings, the shell and plugin options never count as approval. Neither does a project file that is the user's own settings file, as in a session on the home folder or through a link.
+- **Nobody above the project refuses.** Any `CC_TYPESAFE_PROJECT` other than `"1"` in user, `--settings` or managed settings stops it, and so does any value but `true` for the plugin in `--settings` or managed settings. A `false` for the plugin in user settings does not, because installing it writes one there.
+- **No organization data rule applies.** Claude Code must answer that there are none. A rule such as `zdr` or `hipaa`, one with an unfamiliar name, or no answer stops it.
+- **`fast-jev-compaction` is off** in every settings scope, in the settings files on disk and among the plugins the session has loaded. An entry that cannot be read, or a Claude Code version that cannot list its plugins, counts as on. A `false` in the project does not make up for a `true` in user settings.
+- **The project supplies no key.** A `TYPESAFE_API_KEY` in project or local settings stops it, whatever its value: it would choose whose TypeSafe account receives the conversation. The key comes from the `env` block of user settings, then the process env.
+- **It is the main conversation, watched from its first message, on one folder.** Consent belongs to a project, and a conversation that moved still holds what was said in the other folder. The plugin notes the folder when the first turn starts and checks it at both ends of every turn. A conversation that began before the plugin was loaded, that opened with a local command such as `/context`, that has been on two folders, or whose folder could not be noted compacts natively until `/clear` or a new session. A subagent's transcript is never sent.
 
-The check runs before the key is looked up and again before every request. A long conversation takes several requests, sent one after another, so a withdrawal stops the ones that have not left. The key comes from the settings `env` block, then the process env. The plugin has no options.
+The check reads every setting and file afresh, before the key is looked up and again before every request, and refuses when any of them changes while it reads. A long conversation takes several requests, sent one after another, so a withdrawal stops the ones that have not left. The plugin has no options.
 
-In every other case Claude Code compacts natively, as it would without the plugin. That includes a failed or refused request, one that takes over 10 seconds, a redirect, a malformed reply and a result less than 25% smaller. Nothing is retried. The transcript gets one line when a pruned conversation is used. The reason for a native compaction goes to the debug log. Neither names conversation text, a path or a key.
+In every other case Claude Code compacts natively, as it would without the plugin. That includes a text that cannot be masked, a failed or refused request, one that takes over 10 seconds, a redirect, a malformed reply and a result less than 25% smaller. Nothing is retried. The conversation that stays is never masked or reworded.
 
-`bun test tests/engine-jev.test.ts` checks that its consent rules match those in compaction-trigger and drift-fuse. `claude plugin test plugins/engine-jev` runs the sending rules on Claude Code's own plugin host with a fake network. CI does not run the second one.
+Every compaction that made a request leaves one line in the transcript that names `api.typesafe.ai` and says how it ended. The reason for one that sent nothing goes to the debug log. Neither names conversation text, a path or a key. `setup --status` and the session banner say when a project has turned the plugin on.
+
+Limits to know before turning it on:
+
+- Claude Code can precompute a compaction and then not use the result, for example when the conversation has moved on. The conversation was still sent.
+- Messages and tool inputs about files outside the project, such as a folder added with `--add-dir`, go out on the session project's approval.
+- A move to another folder and back within one turn goes unseen.
+- If noting a turn in another folder fails and Claude Code exits or reloads the plugin before the next turn starts or ends, the failure is forgotten.
+
+`bun test tests/engine-jev.test.ts` runs in CI. It checks that the project rules match those in compaction-trigger and drift-fuse, and that the registered handler sends nothing once approval ends between its first check and the request. `claude plugin test plugins/engine-jev` runs every rule above on Claude Code's own plugin host with a fake network. CI has no Claude Code, so run that one by hand after a change.
 
 ## Tool Input
 
