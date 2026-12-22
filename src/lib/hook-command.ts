@@ -1433,10 +1433,11 @@ function cmdScript(args: string[]): string | undefined {
     const joined = CMD_RUN_RE.exec(arg)?.[1];
     if (joined === undefined) continue;
     const [first = "", ...rest] = [...(joined ? [joined] : []), ...args.slice(at + 1)];
-    // The words after the first reach cmd in quotes when they hold a space.
+    // The words after the first reach cmd in quotes when they hold a space, and
+    // bare, with `^` and `&` still live, when they don't.
     const quoted = rest.map((word) => {
+      if (!/[\s"]/.test(word)) return cmdAsShell(word);
       const path = word.replaceAll("\\", "/");
-      if (!/[\s'"`|;&<>()#]/.test(path)) return path;
       return /["`]/.test(path) ? `'${path.replaceAll("'", "'\\''")}'` : `"${path}"`;
     });
     return [cmdAsShell(first), ...quoted].join(" ");
@@ -1454,11 +1455,15 @@ function powershellAsShell(script: string): string {
 
 function powershellScript(name: string, args: string[]): string | undefined {
   for (let at = 0; at < args.length; at++) {
-    // PowerShell takes any unambiguous start of a flag's name, in any case.
-    const flag = /^[-/]{1,2}([a-z]+)$/i.exec(args[at] as string)?.[1]?.toLowerCase();
+    // PowerShell takes any unambiguous start of a flag's name, in any case, after
+    // any dash, the typographic ones included.
+    const flag = /^[-\u2013\u2014\u2015/]{1,2}([a-z]+)$/i
+      .exec(args[at] as string)?.[1]
+      ?.toLowerCase();
     if (flag === undefined) {
-      // Text without a flag is a command for powershell and a file for pwsh.
-      if (name === "powershell") return powershellAsShell(args.slice(at).join(" "));
+      // Text without a flag is a command for powershell. For pwsh it is a script
+      // file, and the words after it belong to that script.
+      return name === "powershell" ? powershellAsShell(args.slice(at).join(" ")) : undefined;
     } else if ("file".startsWith(flag)) {
       return undefined;
     } else if ("commandwithargs".startsWith(flag) || flag === "cwa") {

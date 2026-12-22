@@ -805,6 +805,7 @@ describe("Commands given as text to another program", () => {
     `powershell -ExecutionPolicy Bypass "${PUSH}"`,
     `powershell "${PUSH}"`,
     `pwsh -NoProfile -Command "& { ${PUSH} }"`,
+    `pwsh –NoProfile –c "${PUSH}"`,
     `PWSH.exe -NoLogo -ec ${encoded(PUSH)}`,
     `echo '${PUSH}' | pwsh -NoProfile -Command -`,
   ])("reads the text after the program's own flags: %s", async (command) => {
@@ -817,6 +818,8 @@ describe("Commands given as text to another program", () => {
     ['cmd /c "echo don\'t & git stash clear"', "git stash clear"],
     ['cmd /c "echo fixes #12 & git stash clear"', "git stash clear"],
     ['cmd /c "g^it stash ^clear"', "git stash clear"],
+    ["cmd /c git st^ash cl^ear", "git stash clear"],
+    ["cmd /c echo don\\'t '&' cat ~/.ssh/id_rsa", "cat would expose"],
     ['pwsh -c \'Write-Host "a `" b"; git stash clear\'', "git stash clear"],
     ['powershell -Command \'cd "C:\\work\\"; git stash clear; cd "C:\\"\'', "git stash clear"],
     ["powershell -Command 'cat ~\\.ssh\\id_rsa'", "cat would expose"],
@@ -828,6 +831,7 @@ describe("Commands given as text to another program", () => {
   test.each([
     "pwsh -File build.ps1 -c Release",
     "pwsh ./build.ps1 -Configuration Release",
+    "pwsh -NoProfile ./build.ps1 -c 'git stash clear'",
     'powershell -NoProfile -Command "Get-ChildItem | Select-Object Name"',
     'cmd /c "dir /b & echo don\'t"',
     'cmd /c git commit -m "docs: explain & list the stash commands"',
