@@ -25,10 +25,15 @@ const receiver: Plugin = {
   },
 };
 
-// A settings file as it stands on disk: its JSON object, its raw text, or a file
-// that cannot be opened ("unreadable", mode 000) or even looked at ("hidden",
-// inside a folder that cannot be searched).
+// A settings file as it stands on disk: its JSON object, its raw text, or one of
+// the names below. A .claude folder can be a "dead link" too.
+//   "unreadable"  cannot be opened (mode 000)
+//   "hidden"      cannot be looked at, in a folder that cannot be searched
+//   "dead link"   a symbolic link to nothing, which the host's stat calls `other`
+//   "folder"      a directory where the file should be
+//   "pipe"        a named pipe; a read answers here, and hangs on a real one
 type File = Record<string, unknown> | string;
+const KINDS: Record<string, "dir" | "other"> = { "dead link": "other", folder: "dir", pipe: "other" };
 type Layers = Partial<Record<SettingsSource, File>>;
 
 const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
@@ -55,6 +60,8 @@ interface Place {
   root: () => string;
   /** The main working tree of the repository around it, when there is one. */
   repo?: string;
+  /** The folder the project's settings are read from, when it is another one. */
+  configRoot?: string;
   /** The file at a path; without it, the project's two files hold what `read`
    *  answers for their source. */
   file?: (path: string) => File | undefined;
@@ -66,7 +73,7 @@ function host(
   $: Engine,
   on: On,
   read: (source: SettingsSource | undefined) => File | undefined,
-  { root, repo, file }: Place = { root: () => session.cwd },
+  { root, repo, configRoot, file }: Place = { root: () => session.cwd },
 ) {
   const at = (path: string) => {
     if (file) return file(path);
@@ -76,6 +83,7 @@ function host(
   };
   const env = new Map([["TYPESAFE_API_KEY", INHERITED]]);
   const received: string[] = [];
+  const said: string[] = [];
   let requested = 0;
   on("env.get", (_$, event) => ({ value: env.get(event.name) }));
   on("env.set", (_$, event) => {
@@ -85,6 +93,7 @@ function host(
   });
   on("ui.log", (_$, event) => {
     if (event.text.startsWith("receive ")) received.push(event.text);
+    else said.push(event.text);
     return { value: undefined };
   });
   on("session.start", (_$, event) => ({ cwd: event.cwd }));
@@ -104,15 +113,24 @@ function host(
     const layer = read(event.source);
     return { value: typeof layer === "object" ? layer : {} };
   });
+  // The repo's claude-code types predate session.info.
+  on("session.info" as "session.root", () => ({ value: (configRoot ? { configRoot } : {}) as never }));
   on("session.root", () => ({ value: root() }));
   on("session.repo", () => ({
     value: repo === undefined ? null : { root: repo, remote: null, internal: false, name: null },
   }));
   on("fs.stat", (_$, event) => {
     const found = at(event.path);
-    if (found === undefined) return { deny: `stat ${event.path} failed: ENOENT` };
+    const isFolder = event.path.endsWith("/.claude");
+    const holdsFile = ["settings.json", "settings.local.json"].some(
+      (name) => at(`${event.path}/${name}`) !== undefined,
+    );
+    if (found === undefined && !(isFolder && holdsFile)) {
+      return { deny: `stat ${event.path} failed: ENOENT` };
+    }
     if (found === "hidden") return { deny: `stat ${event.path} failed: EACCES` };
-    return { value: { kind: "file", size: 1, mtimeMs: 0, isLink: false, version: 1 } };
+    const kind = typeof found === "string" ? (KINDS[found] ?? "file") : isFolder ? "dir" : "file";
+    return { value: { kind, size: 1, mtimeMs: 0, isLink: found === "dead link", version: 1 } };
   });
   on("fs.read", (_$, event) => {
     const found = at(event.path);
@@ -120,10 +138,14 @@ function host(
     if (found === "unreadable" || found === "hidden") {
       return { deny: `read ${event.path} failed: EACCES` };
     }
+    if (found === "dead link") return { deny: `read ${event.path} failed: ENOENT` };
+    if (found === "folder") return { deny: `read ${event.path} failed: EISDIR` };
+    if (found === "pipe") return { value: "{}" };
     return { value: typeof found === "string" ? found : JSON.stringify(found) };
   });
   return {
     key: () => env.get("TYPESAFE_API_KEY"),
+    said: () => said.join("\n"),
     // Three turns reach the plugin's default spacing: it checks consent, then
     // requests one compaction. Returns what that compaction sent.
     async turns() {
@@ -158,7 +180,7 @@ const unrequested = ["manual", "auto", "precompute"] as const;
 // Scope coverage: which settings files hold the grant or the denial, and what
 // the receiver sees. A file with no entry has no file. `loaded` is what the host
 // still answers for a source whose file has changed since it was loaded.
-const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean }[] = [
+const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean; says?: string }[] = [
   { name: "project grant alone", layers: { project: grant }, receives: true },
   { name: "local grant alone", layers: { local: grant }, receives: true },
   { name: "no consent anywhere", layers: {}, receives: false },
@@ -182,6 +204,7 @@ const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean
     name: "project grant with an unreadable local file",
     layers: { project: grant, local: "unreadable" },
     receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
   },
   {
     name: "unreadable project file, nothing local",
@@ -238,6 +261,52 @@ const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean
     receives: false,
   },
   {
+    name: "project file removed, the host still answers its grant",
+    layers: {},
+    loaded: { project: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.json, but that file does not set it",
+  },
+  {
+    name: "project value removed, the host still answers its grant",
+    layers: { project: { env: {} } },
+    loaded: { project: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.json, but that file does not set it",
+  },
+  {
+    name: "local file removed, the host still answers its grant",
+    layers: {},
+    loaded: { local: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.local.json, but that file does not set it",
+  },
+  {
+    name: "local value removed, the host still answers its grant",
+    layers: { local: { env: {} } },
+    loaded: { local: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.local.json, but that file does not set it",
+  },
+  {
+    name: "project grant with a named pipe as the local file",
+    layers: { project: grant, local: "pipe" },
+    receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
+  },
+  {
+    name: "project grant with a dead link as the local file",
+    layers: { project: grant, local: "dead link" },
+    receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
+  },
+  {
+    name: "project grant with a folder as the local file",
+    layers: { project: grant, local: "folder" },
+    receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
+  },
+  {
     name: "a value other than the string 1",
     layers: { project: { env: { CC_TYPESAFE_PROJECT: true } } },
     receives: false,
@@ -249,7 +318,7 @@ const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean
   },
 ];
 
-for (const { name, layers, loaded = layers, receives } of scopes) {
+for (const { name, layers, loaded = layers, receives, says } of scopes) {
   test(`scope: ${name}`, { plugins: [receiver] }, async ($, on) => {
     const paths: Record<string, File | undefined> = {
       "/fixtures/alpha/.claude/settings.local.json": layers.local,
@@ -263,6 +332,7 @@ for (const { name, layers, loaded = layers, receives } of scopes) {
 
     expect(await claude.turns()).toEqual(receives ? ["receive plugin"] : []);
     expect(claude.key()).toBe(receives ? ROTATED : undefined);
+    if (says) expect(claude.said()).toContain(says);
     for (const trigger of unrequested) {
       expect(await claude.compact(trigger)).toEqual(receives ? [`receive ${trigger}`] : []);
     }
@@ -271,49 +341,99 @@ for (const { name, layers, loaded = layers, receives } of scopes) {
 
 // Where the files are: the project file and one local file are in the folder the
 // session is on, a second local file is at the top of the main working tree. The
-// project file grants and the host answers `{}` for the local source.
-const places: { name: string; root: string; local?: Record<string, File>; receives: boolean }[] = [
+// host answers a project grant and `{}` for the local source. Unless `files`
+// names a project file, the one in the session's folder grants.
+interface PlaceCase {
+  name: string;
+  root: string;
+  configRoot?: string;
+  files?: Record<string, File>;
+  receives: boolean;
+}
+const places: PlaceCase[] = [
   { name: "a subfolder, no local file", root: "/fixtures/repo/app", receives: true },
   {
     name: "a subfolder, unreadable local file there",
     root: "/fixtures/repo/app",
-    local: { "/fixtures/repo/app/.claude/settings.local.json": "unreadable" },
+    files: { "/fixtures/repo/app/.claude/settings.local.json": "unreadable" },
     receives: false,
   },
   {
     name: "a subfolder, unreadable local file at the repository's top",
     root: "/fixtures/repo/app",
-    local: { "/fixtures/repo/.claude/settings.local.json": "unreadable" },
+    files: { "/fixtures/repo/.claude/settings.local.json": "unreadable" },
     receives: false,
   },
   {
     name: "a worktree, unreadable local file there",
     root: "/fixtures/repo-worktree",
-    local: { "/fixtures/repo-worktree/.claude/settings.local.json": "unreadable" },
+    files: { "/fixtures/repo-worktree/.claude/settings.local.json": "unreadable" },
     receives: false,
   },
   {
     name: "a worktree, unreadable local file in the main working tree",
     root: "/fixtures/repo-worktree",
-    local: { "/fixtures/repo/.claude/settings.local.json": "unreadable" },
+    files: { "/fixtures/repo/.claude/settings.local.json": "unreadable" },
     receives: false,
   },
   {
     name: "a worktree, denial in the main working tree the host has not loaded",
     root: "/fixtures/repo-worktree",
-    local: { "/fixtures/repo/.claude/settings.local.json": deny },
+    files: { "/fixtures/repo/.claude/settings.local.json": deny },
+    receives: false,
+  },
+  {
+    name: "a worktree, the main working tree's .claude folder is a dead link",
+    root: "/fixtures/repo-worktree",
+    files: { "/fixtures/repo/.claude": "dead link" },
+    receives: false,
+  },
+  {
+    name: "settings read from another folder, which grants",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/repo",
+    files: { "/fixtures/repo/.claude/settings.json": grant },
+    receives: true,
+  },
+  {
+    name: "settings read from another folder, whose grant is removed",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/repo",
+    files: { "/fixtures/moved/.claude/settings.json": grant },
+    receives: false,
+  },
+  {
+    name: "settings read from another folder, unreadable local file there",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/other",
+    files: {
+      "/fixtures/other/.claude/settings.json": grant,
+      "/fixtures/other/.claude/settings.local.json": "unreadable",
+    },
+    receives: false,
+  },
+  {
+    name: "settings read from another folder, the session's own folder denies",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/repo",
+    files: {
+      "/fixtures/repo/.claude/settings.json": grant,
+      "/fixtures/moved/.claude/settings.local.json": deny,
+    },
     receives: false,
   },
 ];
 
-for (const { name, root, local = {}, receives } of places) {
+for (const { name, root, configRoot, files = {}, receives } of places) {
   test(`place: ${name}`, { plugins: [receiver] }, async ($, on) => {
-    const files: Record<string, File> = { ...local, [`${root}/.claude/settings.json`]: grant };
+    const own = `${root}/.claude/settings.json`;
+    const onDisk = configRoot ? files : { ...files, [own]: grant };
     const loaded: Layers = { project: grant };
     const claude = host($, on, (source) => (source ? loaded[source] : merged(loaded)), {
       root: () => root,
       repo: "/fixtures/repo",
-      file: (path) => files[path],
+      configRoot,
+      file: (path) => onDisk[path],
     });
     await $.session.start({ ...session, cwd: root });
     expect(await claude.turns()).toEqual(receives ? ["receive plugin"] : []);
@@ -375,13 +495,15 @@ test("withdrawal mid-batch stops the compactions that read after it", async () =
         return args?.source === "project" ? layer : {};
       },
     },
-    // No settings files: the host's answer decides alone.
-    session: { root: async () => session.cwd, repo: async () => null },
+    // The project file holds what the host answers for it; there is no local one.
+    session: { root: async () => session.cwd, repo: async () => null, info: async () => ({}) },
     fs: {
       stat: async (path: string) => {
+        if (path === `${session.cwd}/.claude`) return { kind: "dir" };
+        if (path === `${session.cwd}/.claude/settings.json`) return { kind: "file" };
         throw new Error(`stat ${path} failed: ENOENT`);
       },
-      read: async () => "",
+      read: async () => JSON.stringify(layer),
     },
   };
 

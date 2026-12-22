@@ -164,6 +164,7 @@ function filesFor(files: { project?: unknown; local?: unknown }) {
     session: { root: async () => "/project", repo: async () => null },
     fs: {
       stat: async (path: string) => {
+        if (path === "/project/.claude") return { kind: "dir" };
         if (fileAt(path) === undefined) throw new Error(`stat ${path} failed: ENOENT`);
         return { kind: "file" };
       },

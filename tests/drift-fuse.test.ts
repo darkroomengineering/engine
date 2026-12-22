@@ -174,6 +174,7 @@ function filesFor(layers: () => Layers) {
     session: { root: async () => "/project", repo: async () => null },
     fs: {
       stat: async (path: string) => {
+        if (path === "/project/.claude") return { kind: "dir" };
         if (fileAt(path) === undefined) throw new Error(`stat ${path} failed: ENOENT`);
         return { kind: "file" };
       },
@@ -654,6 +655,44 @@ describe("projectConsent", () => {
       { ...works, fs: { ...works.fs, stat: fails } },
     ]) {
       expect(await optedIn($)).toBe(false);
+    }
+  });
+
+  test("a session that moves while it is being checked is refused", async () => {
+    const works = hostFor(CONSENTED);
+    const at = await works.session.root();
+    const roots = [at, "/elsewhere"];
+    const moved = { ...works.session, root: async () => roots.shift() ?? "/elsewhere" };
+    expect(await projectConsent({ ...works, session: moved })).toEqual({
+      kind: "blocked",
+      reason: "the session moved to another folder during the check",
+    });
+    expect(await projectConsent(works)).toEqual({ kind: "granted", root: at });
+  });
+
+  test("a failed host call is blocked, and its message stays out of the reason", async () => {
+    const works = hostFor(CONSENTED);
+    const fails = async () => {
+      throw new Error("private text");
+    };
+    for (const $ of [
+      { ...works, settings: { read: fails } },
+      { ...works, session: { ...works.session, root: fails } },
+      { ...works, session: { ...works.session, info: fails } },
+    ]) {
+      expect(await projectConsent($)).toEqual({
+        kind: "blocked",
+        reason: "Claude Code could not answer the consent check",
+      });
+    }
+  });
+
+  test("a project that never opted in is declined, not blocked", async () => {
+    for (const layers of [{}, { project: { env: { CC_TYPESAFE_PROJECT: "0" } } }]) {
+      expect(await projectConsent(hostFor(layers))).toEqual({
+        kind: "declined",
+        reason: "this project has not set CC_TYPESAFE_PROJECT=1",
+      });
     }
   });
 

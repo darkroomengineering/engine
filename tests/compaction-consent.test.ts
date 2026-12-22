@@ -9,7 +9,17 @@
 // upstream plugin is not executed.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
   projectConsent,
@@ -224,12 +234,16 @@ async function sessionSettings(
   return out;
 }
 
-/** `$.fs` over the real files. A refusal ends in its errno, as Claude Code's does. */
+/** `$.fs` over the real files. A refusal ends in its errno, as Claude Code's does,
+ *  and a link to nothing is there, with the kind `other`. */
 const refuse = (path: string) => (error: NodeJS.ErrnoException) => {
   throw new Error(`${path} failed: ${error.code}`);
 };
 const realFiles = {
-  stat: (path: string) => stat(path).catch(refuse(path)),
+  stat: async (path: string) => {
+    const found = await stat(path).catch(() => lstat(path).catch(refuse(path)));
+    return { kind: found.isFile() ? "file" : found.isDirectory() ? "dir" : "other" };
+  },
   read: (path: string) => readFile(path, "utf8").catch(refuse(path)),
 };
 
@@ -399,6 +413,38 @@ describe("session against a local fake transport", () => {
     expect(await keyAfterSession()).toBe(DUMMY_KEY);
   });
 
+  test.skipIf(process.platform === "win32")(
+    "a dead link or a folder in place of the local file, or of .claude, keeps the key out",
+    async () => {
+      const folder = join(m.projectA, ".claude");
+      const local = join(folder, "settings.local.json");
+      await writeProject(m.projectA, both(true, "1"));
+      const keyAfterSession = async () =>
+        (await runSession(m, m.projectA, { shellKey: DUMMY_KEY })).env.get("TYPESAFE_API_KEY");
+      expect(await keyAfterSession()).toBe(DUMMY_KEY);
+      await symlink(join(m.projectA, "gone"), local);
+      expect(await keyAfterSession()).toBeUndefined();
+      await rm(local);
+      await mkdir(local);
+      expect(await keyAfterSession()).toBeUndefined();
+      await rm(local, { recursive: true });
+      expect(await keyAfterSession()).toBe(DUMMY_KEY);
+
+      await rm(folder, { recursive: true });
+      await symlink(join(m.projectA, "gone"), folder);
+      try {
+        const { $ } = await runSession(m, m.projectA);
+        expect(await projectConsent($)).toEqual({
+          kind: "blocked",
+          reason: ".claude/settings.local.json is there but cannot be read as settings",
+        });
+      } finally {
+        await rm(folder);
+        await mkdir(folder);
+      }
+    },
+  );
+
   test("withdrawn consent but plugin left enabled is reported, not silently allowed", async () => {
     await writeProject(m.projectA, on(true));
     const layers = await readConsentLayers(m.claudeDir, m.projectA);
@@ -556,6 +602,49 @@ describe("session against a local fake transport", () => {
       await symlink(join(m.home, "gone.json"), local);
       expect(await stateNow()).toBe("unconsented");
       await rm(local, { force: true });
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a .claude folder that is a dead link reads as malformed, not missing",
+    async () => {
+      const folder = join(m.projectA, ".claude");
+      await rm(folder, { recursive: true });
+      expect(await readConsentLayers(m.claudeDir, m.projectA)).toMatchObject({
+        local: null,
+        project: null,
+      });
+      await symlink(join(m.home, "gone"), folder);
+      try {
+        expect(await readConsentLayers(m.claudeDir, m.projectA)).toMatchObject({
+          local: MALFORMED,
+          project: MALFORMED,
+        });
+      } finally {
+        await rm(folder);
+        await mkdir(folder);
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a named pipe in place of the local file is malformed, and nothing waits on it",
+    async () => {
+      const local = join(m.projectA, ".claude", "settings.local.json");
+      await writeProject(m.projectA, both(true, "1"));
+      await rm(local, { force: true });
+      expect(Bun.spawnSync(["mkfifo", local]).exitCode).toBe(0);
+      try {
+        const layers = await Promise.race([
+          readConsentLayers(m.claudeDir, m.projectA),
+          Bun.sleep(1000).then(() => "still waiting on the pipe" as const),
+        ]);
+        expect(layers).toMatchObject({ local: MALFORMED });
+      } finally {
+        // Opening both ends lets a read that did wait finish.
+        await (await open(local, "r+")).close();
+        await rm(local);
+      }
     },
   );
 });
