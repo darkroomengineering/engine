@@ -42,7 +42,7 @@ candidate behavior, record — from evidence, not memory:
 
 Evidence comes three ways — use whichever the user has:
 
-1. **Interview** — 3–5 questions, one at a time: trigger? ordered steps? where the
+1. **Interview** — 3–5 questions, at most 4 per round: trigger? ordered steps? where the
    default would have gone wrong? how you knew the output was good? what it refused?
 2. **Transcript / diff analysis** — the user points at a session, PR, or outputs.
    Read them, reconstruct the same answers yourself, then confirm with the user.
