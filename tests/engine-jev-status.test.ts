@@ -10,6 +10,7 @@ import {
   ENGINE_JEV_PLUGIN_ID,
   FAST_JEV_PLUGIN_ID,
   MALFORMED,
+  NOT_FOUND_OUT,
   readConsentLayers,
   resolveCompactionConsent,
 } from "../src/lib/compaction-consent.ts";
@@ -56,6 +57,15 @@ describe("resolveCompactionConsent with engine-jev", () => {
       enabledPlugins: { ...USER.enabledPlugins, ...enable(true).enabledPlugins },
     };
     expect(at(null, null, null, { ...user, ...consent("1") })).toEqual(native);
+  });
+
+  test("a main folder git could not name leaves it unknown, unless the rest already sends", () => {
+    expect(at(null, null, NOT_FOUND_OUT)).toEqual({ kind: "unknown" });
+    expect(at(both, null, NOT_FOUND_OUT).kind).toBe("engine-jev");
+    const { line, warn } = describeCompactionConsent({ kind: "unknown" });
+    expect(line).toContain("unknown");
+    expect(line).not.toContain("native");
+    expect(warn).toBe(true);
   });
 
   test("fast-jev-compaction being on is still reported as itself", () => {
@@ -129,4 +139,19 @@ describe("on disk", () => {
     const layers = await readConsentLayers(claudeDir, inside);
     expect(resolveCompactionConsent(layers)).toEqual({ kind: "engine-jev", enabledAt: "local" });
   });
+
+  test("git failing inside a repository says unknown, in status and in the banner", async () => {
+    const broken = join(home, "work", "broken");
+    const inside = join(broken, "packages", "one");
+    await mkdir(inside, { recursive: true });
+    await writeFile(join(broken, ".git"), "gitdir: /nowhere/at/all\n");
+    const data = await gatherStatus(home, installPaths(claudeDir, home), "0.0.0", inside);
+    expect(data.compaction.consent).toEqual({ kind: "unknown" });
+    expect(await banner(inside)).toMatch(/^Compaction: unknown whether engine-jev can send/m);
+    // Outside any repository there is no such file to miss.
+    const loose = join(home, "work", "loose");
+    await mkdir(loose, { recursive: true });
+    const layers = await readConsentLayers(claudeDir, loose);
+    expect(resolveCompactionConsent(layers)).toEqual({ kind: "native", offAt: "user" });
+  }, 30_000);
 });

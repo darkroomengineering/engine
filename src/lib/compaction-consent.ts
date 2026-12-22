@@ -18,7 +18,7 @@
 // it can send.
 
 import { lstat, readFile, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { runGit } from "./git.ts";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
@@ -32,13 +32,17 @@ type ProjectScope = Exclude<SettingsScope, "user">;
 /** A settings file that exists but does not parse to a JSON object. */
 export const MALFORMED = Symbol("malformed settings");
 
+/** A settings file that could not be looked for: git did not say where it is. */
+export const NOT_FOUND_OUT = Symbol("settings nobody could look for");
+
 /** Each file's parsed content: null when absent, MALFORMED when unreadable. */
 export interface ConsentLayers {
   user: unknown;
   project: unknown;
   local: unknown;
   /** settings.local.json at the top of the repository (the main working tree's,
-   *  for a worktree). Claude Code can load it as the project's local settings. */
+   *  for a worktree). Claude Code can load it as the project's local settings.
+   *  NOT_FOUND_OUT when git fails inside a repository. */
   repoLocal?: unknown;
 }
 
@@ -54,7 +58,10 @@ export type CompactionConsent =
   | { kind: "consented"; enabledAt: ProjectScope }
   /** fast-jev-compaction is off, and this project turned on engine-jev and set
    *  CC_TYPESAFE_PROJECT=1 itself. */
-  | { kind: "engine-jev"; enabledAt: ProjectScope };
+  | { kind: "engine-jev"; enabledAt: ProjectScope }
+  /** fast-jev-compaction is off, and one of the files that can turn on engine-jev
+   *  could not be looked for. */
+  | { kind: "unknown" };
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -110,9 +117,10 @@ function grantedAt(
 
 /**
  * Pure: the project file that turns engine-jev on, when the project also consents.
- * The plugin refuses for more reasons than these files show (a data rule, a
- * malformed file, a key in project settings), so this can say it sends where it
- * would not, and never the reverse.
+ * This is what the files say now, not what a session does. The plugin refuses for
+ * more reasons (a data rule, a malformed file, a key in project settings), so it can
+ * stay native where this says it sends. A session can also read its project
+ * settings from another folder than this one, and then send where this says native.
  */
 function engineJevAt(layers: ConsentLayers): ProjectScope | undefined {
   const enabledAt = grantedAt(layers, "enabledPlugins", ENGINE_JEV_PLUGIN_ID, true);
@@ -126,6 +134,7 @@ export function resolveCompactionConsent(layers: ConsentLayers): CompactionConse
   if (!decidedAt || pluginFlag(layers[decidedAt]) === false) {
     const enabledAt = engineJevAt(layers);
     if (enabledAt) return { kind: "engine-jev", enabledAt };
+    if (layers.repoLocal === NOT_FOUND_OUT) return { kind: "unknown" };
     return { kind: "native", offAt: decidedAt ?? null };
   }
   const consented = projectConsented(layers.local, layers.project);
@@ -151,13 +160,18 @@ async function kindAt(path: string): Promise<"file" | "dir" | "other" | null> {
   }
 }
 
-/** The top of the repository `dir` is in, the main working tree's for a worktree;
- *  undefined outside one. */
-async function repoTop(dir: string): Promise<string | undefined> {
+/** The top of the repository `dir` is in, the main working tree's for a worktree:
+ *  null outside a repository, NOT_FOUND_OUT when git fails inside one. */
+async function repoTop(dir: string): Promise<string | null | typeof NOT_FOUND_OUT> {
   const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
   const [top, common] = (await runGit(args, { cwd: dir }).catch(() => "")).split("\n");
   // A submodule's common folder is inside its parent's .git, so its own top counts.
-  return (common?.endsWith("/.git") ? dirname(common) : top) || undefined;
+  const found = common?.endsWith("/.git") ? dirname(common) : top;
+  if (found) return found;
+  for (let at = resolve(dir); ; at = dirname(at)) {
+    if ((await kindAt(join(at, ".git"))) !== null) return NOT_FOUND_OUT;
+    if (at === dirname(at)) return null;
+  }
 }
 
 /** Reads the settings files for `projectDir`: null for a missing file,
@@ -191,7 +205,7 @@ export async function readConsentLayers(
     read(claudeDir, "settings.json"),
     read(join(projectDir, ".claude"), "settings.json"),
     read(join(projectDir, ".claude"), "settings.local.json"),
-    top === undefined ? null : read(join(top, ".claude"), "settings.local.json"),
+    typeof top === "string" ? read(join(top, ".claude"), "settings.local.json") : top,
   ]);
   return { user, project, local, repoLocal };
 }
@@ -236,6 +250,11 @@ export function describeCompactionConsent(consent: CompactionConsent): {
       return {
         line: `engine-jev is on for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): it can send conversations to api.typesafe.ai when they compact`,
         warn: false,
+      };
+    case "unknown":
+      return {
+        line: "unknown whether engine-jev can send this project's conversations to api.typesafe.ai: git could not say where this repository's main folder is, and its .claude/settings.local.json can turn that on",
+        warn: true,
       };
   }
 }

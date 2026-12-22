@@ -490,8 +490,8 @@ for (const l of await onePassword) console.log(l);
 // project's conversation without its consent (enabled at user scope, or enabled
 // here without CC_TYPESAFE_PROJECT=1), and when engine-jev can send it: a
 // project's shared settings can turn that on for everyone who opens it. Native
-// compaction, the default, prints nothing. An unreadable project file counts as
-// no consent.
+// compaction, the default, prints nothing, and not knowing prints that. An
+// unreadable project file counts as no consent.
 try {
   const consent = resolveCompactionConsent(
     await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
