@@ -85,7 +85,7 @@ test("folders: a turn that starts in one folder and ends in another counts for b
 
 // The note says alpha, and what was said in beta must not leave when noting it
 // failed, on either side or both.
-for (const event of ["session.root", "state.get", "state.set", "session.messages"]) {
+for (const event of ["session.root", "state.get", "state.set", "state.set, told", "session.messages"]) {
   test(`folders: a failed ${event} while the first turn is noted never ends in a send`, async ($, on) => {
     const claude = host($, on, { root: BETA, broken: new Set([event]) });
     claude.world.files[betaFile] = both;
@@ -99,7 +99,7 @@ for (const event of ["session.root", "state.get", "state.set", "session.messages
   });
 }
 
-for (const event of ["session.root", "state.get", "state.set"]) {
+for (const event of ["session.root", "state.get", "state.set", "state.set, told"]) {
   test(`folders: a failed ${event} in another folder never ends in a send back here`, async ($, on) => {
     const claude = await begin($, on);
     expect(await claude.compact()).toMatchObject(ONCE);

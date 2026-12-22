@@ -87,7 +87,8 @@ export interface World {
   variables: Record<string, string | undefined | Promise<string>>;
   /** The session's loaded plugins; undefined when the host cannot say. */
   plugins: unknown;
-  /** Calls that fail, by event name. */
+  /** Calls that fail, by event name. "state.set, told" answers that nothing was
+   *  saved, as for a stale version, where "state.set" rejects. */
   broken: Set<string>;
   /** Runs when request `n` (from 1) arrives, and answers it. */
   reply: (n: number, body: string) => Reply | undefined | Promise<Reply | undefined>;
@@ -190,7 +191,8 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     const { value, ifVersion } = event as unknown as { value: unknown; ifVersion?: number };
     const failed = fails("state.set");
     if (failed) return failed;
-    if (ifVersion !== undefined && ifVersion !== state.version) {
+    const isStale = ifVersion !== undefined && ifVersion !== state.version;
+    if (isStale || world.broken.has("state.set, told")) {
       return { value: { isSet: false, version: state.version } as never };
     }
     state = { value, version: state.version + 1 };
