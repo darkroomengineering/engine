@@ -134,12 +134,19 @@ function pushTargets(cmd: string, cwd: string): Array<string | null> {
 
 if (import.meta.main) {
   const { command, cwd } = await readInput();
-  const targets = pushTargets(command, cwd);
-  if (targets.length === 0) process.exit(0);
+  const pushes = gitTargets(command, "push", cwd);
+  if (pushes.length === 0) process.exit(0);
   // A push to another repository (Programa, a client repo) runs no evals.
-  const root = gatedCheckout(targets, process.env.CLAUDE_PROJECT_DIR ?? process.cwd());
-  if (root === null) process.exit(0);
-  const decision = decidePush(await runEvals(EVAL_COMMAND, root, EVAL_TIMEOUT_MS));
+  const projectDir = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
+  if (gatedCheckout(pushes, projectDir) === null) process.exit(0);
+  const root = gatedCheckout(pushTargets(command, cwd), projectDir);
+  const decision: PushDecision =
+    root === null
+      ? {
+          kind: "allow-with-notice",
+          notice: "[Harness] Skill evals skipped: this push only deletes branches or tags.",
+        }
+      : decidePush(await runEvals(EVAL_COMMAND, root, EVAL_TIMEOUT_MS));
   if (decision.kind === "block") {
     console.error(decision.reason);
     process.exit(2);
