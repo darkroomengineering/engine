@@ -8,8 +8,11 @@ import type { On, SessionCompactTrigger, SettingsSource } from "claude-code";
 import { type Engine, expect, type Plugin, test } from "claude-code/testing";
 import { projectConsent } from "../hooks/trigger";
 
-// Stands in for the env route of a sender: it sends when the process env holds
-// a TypeSafe key at the moment of a compaction, and decides nothing itself.
+const SENDER = "fast-jev-compaction@fast-jev-compaction";
+
+// Stands in for fast-jev-compaction. Where the merged settings enable it, it
+// sends each compaction with the TypeSafe key in the process env or, without
+// one, the key in those settings; it decides nothing itself.
 // The kit has no core, so a compaction a plugin requested arrives with no
 // trigger and no transcript; the receiver names the one and fills in the other,
 // which the host refuses to pass on empty.
@@ -17,8 +20,15 @@ const receiver: Plugin = {
   name: "receiver",
   register(on) {
     on("session.compact", async ($, event, next) => {
-      if ((await $.env.get("TYPESAFE_API_KEY")) !== undefined) {
-        $.ui.log(`receive ${event.trigger ?? "plugin"}`);
+      const settings = (await $.settings.read()) as {
+        env?: Record<string, unknown>;
+        enabledPlugins?: Record<string, unknown>;
+      };
+      // Spelled out: the kit loads this function without the module around it.
+      if (settings.enabledPlugins?.["fast-jev-compaction@fast-jev-compaction"]) {
+        const trigger = event.trigger ?? "plugin";
+        if ((await $.env.get("TYPESAFE_API_KEY")) !== undefined) $.ui.log(`receive ${trigger}`);
+        else if (settings.env?.TYPESAFE_API_KEY) $.ui.log(`receive ${trigger} with the settings key`);
       }
       return next({ ...event, messages: [{ role: "user", text: "fixture", toolUses: [] }] });
     });
@@ -65,6 +75,14 @@ interface Place {
   /** The file at a path; without it, the project's two files hold what `read`
    *  answers for their source. */
   file?: (path: string) => File | undefined;
+  /** `enabledPlugins` in the merged settings; the sender is on without it. */
+  enabledPlugins?: unknown;
+  /** The merged settings cannot be read. */
+  mergedFails?: boolean;
+  /** The plugins the session has loaded; the host says nothing without it. */
+  loadedPlugins?: { name: string; scope: string; state: string }[];
+  /** Writes to the process env are answered with a refusal. */
+  envHeld?: boolean;
 }
 
 /** Answers what the plugins reach. `read` stands for the settings files of the
@@ -73,7 +91,16 @@ function host(
   $: Engine,
   on: On,
   read: (source: SettingsSource | undefined) => File | undefined,
-  { root, repo, configRoot, file }: Place = { root: () => session.cwd },
+  {
+    root,
+    repo,
+    configRoot,
+    file,
+    enabledPlugins = { [SENDER]: true },
+    mergedFails = false,
+    loadedPlugins,
+    envHeld = false,
+  }: Place = { root: () => session.cwd },
 ) {
   const at = (path: string) => {
     if (file) return file(path);
@@ -87,6 +114,7 @@ function host(
   let requested = 0;
   on("env.get", (_$, event) => ({ value: env.get(event.name) }));
   on("env.set", (_$, event) => {
+    if (envHeld) return { value: { deny: "held" } as never };
     if (event.value === undefined) env.delete(event.name);
     else env.set(event.name, event.value);
     return { value: undefined };
@@ -110,9 +138,15 @@ function host(
   // Claude Code reports no error for a source it could not load: a file that is
   // unreadable or is not a JSON object answers `{}`, as a missing one does.
   on("settings.read", (_$, event) => {
+    if (!event.source && mergedFails) return { deny: "settings unavailable" };
     const layer = read(event.source);
-    return { value: typeof layer === "object" ? layer : {} };
+    const value = typeof layer === "object" ? layer : {};
+    return { value: event.source ? value : { ...value, enabledPlugins } };
   });
+  // The repo's claude-code types predate $.state.
+  on("state.get" as "session.root", () => ({
+    value: { value: loadedPlugins, version: loadedPlugins ? 1 : 0 } as never,
+  }));
   // The repo's claude-code types predate session.info.
   on("session.info" as "session.root", () => ({ value: (configRoot ? { configRoot } : {}) as never }));
   on("session.root", () => ({ value: root() }));
@@ -147,8 +181,9 @@ function host(
     key: () => env.get("TYPESAFE_API_KEY"),
     said: () => said.join("\n"),
     // Three turns reach the plugin's default spacing: it checks consent, then
-    // requests one compaction. Returns what that compaction sent.
-    async turns() {
+    // requests one compaction, or none when that would send without consent.
+    // Returns what was sent.
+    async turns({ requests }: { requests: 0 | 1 } = { requests: 1 }) {
       const before = requested;
       for (let turn = 0; turn < 3; turn++) {
         await $.turn.complete({
@@ -159,11 +194,11 @@ function host(
           reason: "answer",
         });
       }
-      expect(requested - before).toBe(1);
+      expect(requested - before).toBe(requests);
       return received.splice(0);
     },
     // A compaction the plugin did not request: it runs no consent check of its
-    // own, so it sees the env the last check left.
+    // own, so the sender finds the env the last check left and the settings key.
     async compact(trigger: SessionCompactTrigger) {
       const result = await $.session.compact({ trigger, messages: [] });
       // Only the innermost hook answers "offline", so the dispatch got past the
@@ -318,6 +353,12 @@ const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean
   },
 ];
 
+// What an unrequested compaction sends with the sender on. Without consent it
+// still sends, with the key in the settings: compaction-trigger cannot stop it.
+const uncovered = (trigger: string, consented: boolean) => [
+  consented ? `receive ${trigger}` : `receive ${trigger} with the settings key`,
+];
+
 for (const { name, layers, loaded = layers, receives, says } of scopes) {
   test(`scope: ${name}`, { plugins: [receiver] }, async ($, on) => {
     const paths: Record<string, File | undefined> = {
@@ -330,12 +371,97 @@ for (const { name, layers, loaded = layers, receives, says } of scopes) {
     });
     await $.session.start(session);
 
-    expect(await claude.turns()).toEqual(receives ? ["receive plugin"] : []);
+    expect(await claude.turns({ requests: receives ? 1 : 0 })).toEqual(
+      receives ? ["receive plugin"] : [],
+    );
     expect(claude.key()).toBe(receives ? ROTATED : undefined);
     if (says) expect(claude.said()).toContain(says);
     for (const trigger of unrequested) {
-      expect(await claude.compact(trigger)).toEqual(receives ? [`receive ${trigger}`] : []);
+      expect(await claude.compact(trigger)).toEqual(uncovered(trigger, receives));
     }
+  });
+
+  test(`scope, sender off: ${name}`, { plugins: [receiver] }, async ($, on) => {
+    const paths: Record<string, File | undefined> = {
+      "/fixtures/alpha/.claude/settings.local.json": layers.local,
+      "/fixtures/alpha/.claude/settings.json": layers.project,
+    };
+    const claude = host($, on, (source) => (source ? loaded[source] : merged(loaded)), {
+      root: () => session.cwd,
+      file: (path) => paths[path],
+      enabledPlugins: { [SENDER]: false },
+    });
+    await $.session.start(session);
+
+    // Native compaction goes on, and the key still leaves the env.
+    expect(await claude.turns({ requests: 1 })).toEqual([]);
+    expect(claude.key()).toBe(receives ? ROTATED : undefined);
+    for (const trigger of unrequested) expect(await claude.compact(trigger)).toEqual([]);
+  });
+}
+
+// Whether an unconsented project's compaction may be requested depends on
+// whether something would send it. Anything but a clear no holds it back.
+const senders: { name: string; place: Partial<Place>; requests: 0 | 1; says?: string }[] = [
+  {
+    name: "enabled",
+    place: {},
+    requests: 0,
+    says: "compaction not requested; fast-jev-compaction is on and would send the conversation, and this project has not set CC_TYPESAFE_PROJECT=1",
+  },
+  { name: "enabled by a version list", place: { enabledPlugins: { [SENDER]: ["1.0.0"] } }, requests: 0 },
+  { name: "no entry", place: { enabledPlugins: {} }, requests: 1 },
+  {
+    name: "malformed plugin entries",
+    place: { enabledPlugins: "yes" },
+    requests: 0,
+    says: "compaction not requested; could not tell whether fast-jev-compaction is on, and this project has not set CC_TYPESAFE_PROJECT=1",
+  },
+  {
+    name: "settings that cannot be read",
+    place: { mergedFails: true },
+    requests: 0,
+    says: "compaction not requested",
+  },
+  {
+    name: "turned off in settings, still loaded in the session",
+    place: {
+      enabledPlugins: { [SENDER]: false },
+      loadedPlugins: [{ name: "fast-jev-compaction", scope: "project", state: "enabled" }],
+    },
+    requests: 0,
+  },
+  {
+    name: "off in settings and in the session",
+    place: {
+      enabledPlugins: { [SENDER]: false },
+      loadedPlugins: [
+        { name: "fast-jev-compaction", scope: "user", state: "disabled" },
+        { name: "compaction-trigger", scope: "user", state: "enabled" },
+      ],
+    },
+    requests: 1,
+  },
+  {
+    name: "off, but the key cannot be taken out of the env",
+    place: { enabledPlugins: { [SENDER]: false }, envHeld: true },
+    requests: 0,
+    says: "compaction not requested; TYPESAFE_API_KEY could not be taken out of the session",
+  },
+];
+
+for (const { name, place, requests, says } of senders) {
+  test(`no consent, sender ${name}`, { plugins: [receiver] }, async ($, on) => {
+    const claude = host($, on, (source) => (source ? {} : merged({})), {
+      root: () => session.cwd,
+      ...place,
+    });
+    await $.session.start(session);
+    expect(await claude.turns({ requests })).toEqual([]);
+    expect(claude.key()).toBe(place.envHeld ? INHERITED : undefined);
+    if (says) expect(claude.said()).toContain(says);
+    expect(claude.said()).not.toContain(ROTATED);
+    expect(claude.said()).not.toContain(INHERITED);
   });
 }
 
@@ -436,7 +562,9 @@ for (const { name, root, configRoot, files = {}, receives } of places) {
       file: (path) => onDisk[path],
     });
     await $.session.start({ ...session, cwd: root });
-    expect(await claude.turns()).toEqual(receives ? ["receive plugin"] : []);
+    expect(await claude.turns({ requests: receives ? 1 : 0 })).toEqual(
+      receives ? ["receive plugin"] : [],
+    );
     expect(claude.key()).toBe(receives ? ROTATED : undefined);
   });
 }
@@ -467,18 +595,20 @@ test("withdrawal reaches the next compaction without a reload", { plugins: [rece
   // moves there, and beta's next compaction must not be sent with it.
   root = "/fixtures/beta";
   expect(claude.key()).toBe(ROTATED);
-  expect(await claude.turns()).toEqual([]);
+  expect(await claude.turns({ requests: 0 })).toEqual([]);
   expect(claude.key()).toBeUndefined();
-  expect(await claude.compact("manual")).toEqual([]);
+  expect(await claude.compact("manual")).toEqual(uncovered("manual", false));
 
   root = "/fixtures/alpha";
   expect(await claude.turns()).toEqual(["receive plugin"]);
   expect(await claude.compact("auto")).toEqual(["receive auto"]);
 
   projects["/fixtures/alpha"] = {};
-  expect(await claude.turns()).toEqual([]);
+  expect(await claude.turns({ requests: 0 })).toEqual([]);
   expect(claude.key()).toBeUndefined();
-  for (const trigger of unrequested) expect(await claude.compact(trigger)).toEqual([]);
+  for (const trigger of unrequested) {
+    expect(await claude.compact(trigger)).toEqual(uncovered(trigger, false));
+  }
 });
 
 // The plugin runs one compaction at a time, so overlapping decisions are driven
