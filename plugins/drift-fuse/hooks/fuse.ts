@@ -6,7 +6,9 @@
 // (configurable) trip the fuse. A tripped fuse redirects the next prompt that
 // no person typed (a loop wakeup, a routine, a task notification) with a
 // context line naming the drift, or drops it when `onTrip` is "pause"; a
-// prompt a person types always passes and resets the contract. Fail-open:
+// prompt a person types always passes and resets the contract. The contract
+// and the turn's record belong to the folder the session was on and are dropped
+// when it moves. Fail-open:
 // without a TYPESAFE_API_KEY, in a project that has not set
 // CC_TYPESAFE_PROJECT=1 in its own settings, or on any Jev failure, nothing
 // is scored. See
@@ -150,14 +152,24 @@ export function parseOnTask(text: string): number | null {
   }
 }
 
-/** Armed counts consecutive drift turns; tripped keeps the trip's own data,
- *  which no later turn rewrites, until a prompt resets the fuse. */
-interface QueuedPrompt {
-  origin: PromptOrigin;
+/** The contract, with the folder it was typed in: a project's text is scored
+ *  only under that project's own opt-in. */
+interface Task {
   contract: string;
+  /** Undefined when the host could not say; such a task is never scored. */
+  root: string | undefined;
+  /** Bumped by every person's prompt and every move; a turn scored against an
+   *  older task than the current one is discarded (the person moved on). */
   generation: number;
 }
 
+interface QueuedPrompt {
+  origin: PromptOrigin;
+  task: Task;
+}
+
+/** Armed counts consecutive drift turns; tripped keeps the trip's own data,
+ *  which no later turn rewrites, until a prompt resets the fuse. */
 export type FuseState =
   | { kind: "armed"; strikes: number }
   | { kind: "tripped"; strikesAtTrip: number; actionsAtTrip: readonly string[] };
@@ -345,6 +357,15 @@ export async function projectConsent($: ConsentEngine): Promise<Consent> {
   }
 }
 
+/** The folder the session is on, or undefined when the host cannot say. */
+async function sessionRoot($: Pick<ConsentEngine, "session">): Promise<string | undefined> {
+  try {
+    return await $.session.root();
+  } catch {
+    return undefined;
+  }
+}
+
 /** The key from the process env, else from settings. Its caller checks consent. */
 async function typesafeKey($: Pick<Engine, "env" | "settings">): Promise<string | undefined> {
   const fromEnv = await $.env.get("TYPESAFE_API_KEY");
@@ -375,12 +396,10 @@ async function scoreTurn(
 // it to read as `$.noun.event(...)` at the call site.
 export const register: Register = (on: On, options: PluginOptions) => {
   const config = resolveFuseConfig(options);
-  let contract = "";
-  // Bumped by every person's prompt; a turn scored against an older contract
-  // than the current one is discarded (the person moved on mid-turn).
-  let contractGeneration = 0;
-  let turnContract = "";
-  let turnGeneration = 0;
+  let task: Task = { contract: "", root: undefined, generation: 0 };
+  let turnTask = task;
+  // Where the turn started: its paths and commands belong to that project.
+  let turnRoot: string | undefined;
   let fuse: FuseState = { kind: "armed", strikes: 0 };
   // One entry per prompt that starts its own turn, in submit order; shifted
   // by turn.start.
@@ -402,20 +421,22 @@ export const register: Register = (on: On, options: PluginOptions) => {
     return out;
   };
 
-  on("prompt.submit", ($, event: PromptSubmitInput, next) => {
+  on("prompt.submit", async ($, event: PromptSubmitInput, next) => {
+    const root = await sessionRoot($);
+    if (root !== task.root) {
+      task = { contract: "", root, generation: task.generation + 1 };
+      fuse = { kind: "armed", strikes: 0 };
+    }
     if (isPersonOrigin(event.origin)) {
       // A person redirecting is never drift: the contract follows them.
-      contract = nextContract(contract, event.text);
-      contractGeneration += 1;
+      task = { contract: nextContract(task.contract, event.text), root, generation: task.generation + 1 };
       fuse = { kind: "armed", strikes: 0 };
-      return admit(next(event), { origin: event.origin, contract, generation: contractGeneration });
+      return admit(next(event), { origin: event.origin, task });
     }
     // A non-person prompt carrying a turnId is delivered into the running turn.
-    const slot = event.turnId
-      ? undefined
-      : { origin: event.origin, contract, generation: contractGeneration };
+    const slot = event.turnId ? undefined : { origin: event.origin, task };
     if (fuse.kind === "armed") return admit(next(event), slot);
-    const line = redirectLine(contract, fuse.strikesAtTrip, fuse.actionsAtTrip);
+    const line = redirectLine(task.contract, fuse.strikesAtTrip, fuse.actionsAtTrip);
     fuse = { kind: "armed", strikes: 0 };
     if (config.onTrip === "pause") {
       $.ui.log(`drift-fuse: paused a ${event.origin.kind} prompt after ${config.tripAfter} off-task turns`);
@@ -425,12 +446,13 @@ export const register: Register = (on: On, options: PluginOptions) => {
     return admit(next({ ...event, context: [...(event.context ?? []), line] }), slot);
   });
 
-  on("turn.start", ($, event: TurnStartInput, next) => {
+  on("turn.start", async ($, event: TurnStartInput, next) => {
     const entry = queued.shift();
     turnUnattended = !isPersonOrigin(entry?.origin);
-    turnContract = entry?.contract ?? contract;
-    turnGeneration = entry?.generation ?? contractGeneration;
+    turnTask = entry?.task ?? task;
     turn = { actions: [], toolCalls: 0 };
+    turnRoot = undefined;
+    turnRoot = await sessionRoot($);
     return next(event);
   });
 
@@ -445,7 +467,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
 
   on("turn.complete", async ($, event: TurnCompleteInput, next) => {
     const scored =
-      !event.agentId && !event.isAborted && turnContract && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
+      !event.agentId && !event.isAborted && turnTask.contract && turnTask.root === turnRoot && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
     if (scored) {
       try {
         let consent = await projectConsent($);
@@ -456,11 +478,12 @@ export const register: Register = (on: On, options: PluginOptions) => {
         const reason = consent.kind === "blocked" ? consent.reason : undefined;
         if (reason && reason !== blockedReason) $.ui.log(`drift-fuse: turn not scored; ${reason}`);
         blockedReason = reason;
-        if (key && consent.kind === "granted") {
-          const onTask = await scoreTurn($, key, scoringState(turnContract, turn, event.answer));
+        // An opt-in covers only what was recorded in the folder it is for.
+        if (key && consent.kind === "granted" && consent.root === turnRoot) {
+          const onTask = await scoreTurn($, key, scoringState(turnTask.contract, turn, event.answer));
           // A person's prompt during the turn replaced the contract; this
           // turn served the old one and must not count against the new.
-          if (onTask !== null && turnGeneration === contractGeneration) {
+          if (onTask !== null && turnTask.generation === task.generation) {
             const before = fuse;
             fuse = foldTurn(fuse, onTask, turn.actions, config);
             if (fuse.kind === "tripped" && before.kind === "armed") {

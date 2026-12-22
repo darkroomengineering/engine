@@ -51,7 +51,8 @@ function host($: Engine, on: On, { root, repo, configRoot, files, loaded }: Worl
   on("clock.sleep", () => new Promise<never>(() => {}));
   on("http.fetch", (_$, event) => {
     sent.push(event.url);
-    bodies.push(event.init?.body ?? "");
+    const body = event.init?.body;
+    bodies.push(typeof body === "string" ? body : "");
     return { deny: "offline" };
   });
   on("prompt.submit", (_$, event) => ({ text: event.text }));
