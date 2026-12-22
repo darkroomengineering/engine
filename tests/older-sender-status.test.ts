@@ -2,13 +2,19 @@
 // "native". The entries are the ones Claude Code accepts, `true` or a list of
 // versions, under any marketplace's name. It skips any other value as invalid.
 
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   type ConsentLayers,
   describeCompactionConsent,
   FAST_JEV_PLUGIN_ID,
+  NOT_FOUND_OUT,
+  readConsentLayers,
   resolveCompactionConsent,
 } from "../src/lib/compaction-consent.ts";
+import { runGit } from "../src/lib/git.ts";
+import { cleanup, sandbox } from "./support/tmp.ts";
 
 const FORK = "fast-jev-compaction@fork";
 const plugins = (enabledPlugins: Record<string, unknown>) => ({ enabledPlugins });
@@ -61,5 +67,68 @@ describe("an older sender from another marketplace or by a list of versions", ()
     ]) {
       expect(resolve({ project: plugins(entry) })).toEqual({ kind: "native", offAt: "user" });
     }
+  });
+});
+
+describe("an older sender in the main folder's local settings", () => {
+  const on = plugins({ [FAST_JEV_PLUGIN_ID]: true });
+
+  test("is reported, whatever this folder's own local file says", () => {
+    const here = { kind: "unconsented", enabledAt: "local" } as const;
+    expect(resolve({ repoLocal: on })).toEqual(here);
+    expect(resolve({ repoLocal: on, local: HELD_OFF })).toEqual(here);
+    expect(resolve({ repoLocal: { ...on, ...consent("1") } }).kind).toBe("consented");
+    expect(resolve({ repoLocal: { ...on, ...consent("1") }, local: consent("0") })).toEqual(here);
+    expect(resolve({ repoLocal: consent("0"), project: { ...on, ...consent("1") } }).kind).toBe(
+      "unconsented",
+    );
+  });
+
+  test("is unknown when git cannot say where that folder is", () => {
+    expect(resolve({ repoLocal: NOT_FOUND_OUT }).kind).toBe("unknown");
+    // What stops engine-jev does not stop the older one.
+    const user = { ...HELD_OFF, ...consent("0") };
+    expect(resolve({ repoLocal: NOT_FOUND_OUT, user }).kind).toBe("unknown");
+    expect(resolve({ repoLocal: NOT_FOUND_OUT, project: on }).kind).toBe("unconsented");
+    const { line } = describeCompactionConsent({ kind: "unknown" });
+    expect(line).toContain("fast-jev-compaction");
+    expect(line).toContain("engine-jev");
+  });
+
+  describe("on disk", () => {
+    let home: string;
+    beforeAll(async () => {
+      home = await sandbox("older-sender-status");
+    });
+    afterAll(() => cleanup(home));
+
+    test("shows from a worktree and from a folder inside", async () => {
+      const repo = join(home, "repo");
+      const inside = join(repo, "packages", "one");
+      const worktree = join(home, "worktree");
+      for (const dir of [join(home, ".claude"), join(repo, ".claude"), inside]) {
+        await mkdir(dir, { recursive: true });
+      }
+      const git = (...args: string[]) => runGit(args, { cwd: repo, throwOnFailure: true });
+      await git("init", "-q");
+      const as = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+      ];
+      await git(...as, "commit", "-q", "--allow-empty", "-m", "start");
+      await git("worktree", "add", "-q", worktree);
+      await writeFile(join(repo, ".claude", "settings.local.json"), JSON.stringify(on));
+      for (const at of [repo, inside, worktree]) {
+        const layers = await readConsentLayers(join(home, ".claude"), at);
+        expect(resolveCompactionConsent(layers)).toEqual({
+          kind: "unconsented",
+          enabledAt: "local",
+        });
+      }
+    });
   });
 });

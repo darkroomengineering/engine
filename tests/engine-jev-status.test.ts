@@ -82,8 +82,8 @@ describe("resolveCompactionConsent with engine-jev", () => {
     for (const value of ["0", "", 1, true, null]) {
       const user = { ...USER, ...consent(value) };
       expect(at(both, null, null, user)).toEqual({ kind: "native", offAt: "user" });
-      // Nothing the main folder could hold would change that.
-      expect(at(null, null, NOT_FOUND_OUT, user)).toEqual({ kind: "native", offAt: "user" });
+      // It does not stop fast-jev-compaction, which the main folder could turn on.
+      expect(at(null, null, NOT_FOUND_OUT, user)).toEqual({ kind: "unknown" });
     }
   });
 
@@ -244,7 +244,7 @@ describe("on disk", () => {
     await writeFile(join(broken, ".git"), "gitdir: /nowhere/at/all\n");
     const data = await gatherStatus(home, installPaths(claudeDir, home), "0.0.0", inside);
     expect(data.compaction.consent).toEqual({ kind: "unknown" });
-    expect(await banner(inside)).toMatch(/^Compaction: unknown whether engine-jev can send/m);
+    expect(await banner(inside)).toMatch(/^Compaction: unknown whether .*engine-jev can send/m);
     // Outside any repository there is no such file to miss.
     const loose = join(home, "work", "loose");
     await mkdir(loose, { recursive: true });
