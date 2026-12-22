@@ -489,7 +489,7 @@ for (const l of await onePassword) console.log(l);
 // Third-party compaction: prints only when fast-jev-compaction would send
 // this project's conversation without its consent (enabled at user scope, or
 // enabled here without CC_TYPESAFE_PROJECT=1). Native compaction, the
-// default, prints nothing. Fail-soft: unreadable settings skip the line.
+// default, prints nothing. An unreadable project file counts as no consent.
 try {
   const consent = resolveCompactionConsent(
     await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
@@ -497,7 +497,7 @@ try {
   const { line, warn } = describeCompactionConsent(consent);
   if (warn) console.log(`Compaction: ${line}`);
 } catch {
-  // Settings unreadable — skip the line rather than fail the session start.
+  // Skip the line rather than fail the session start.
 }
 
 // Code-intel engine status — engine-aware. The native engine has no index to
