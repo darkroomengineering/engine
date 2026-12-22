@@ -1,13 +1,16 @@
-// plugins/engine-jev without a host: its consent check gives the same answer as
-// the copies in compaction-trigger and drift-fuse, its options grant nothing,
-// and a pruned conversation keeps every message whole. What it sends, and when,
-// is tested against Claude Code's own host in plugins/engine-jev/tests/ (run
-// `claude plugin test plugins/engine-jev`; CI does not).
+// plugins/engine-jev without Claude Code: its consent check gives the same answer
+// as the copies in compaction-trigger and drift-fuse, its registered handlers send
+// only on a fresh check, its options grant nothing, and a pruned conversation
+// keeps every message whole. Every rule about what it sends, and when, is tested
+// on Claude Code's own host in plugins/engine-jev/tests/ (run
+// `claude plugin test plugins/engine-jev`; CI has no Claude Code to run it with).
 
 import { describe, expect, test } from "bun:test";
 import { projectConsent as triggerConsent } from "../plugins/compaction-trigger/hooks/trigger.ts";
 import { projectConsent as fuseConsent } from "../plugins/drift-fuse/hooks/fuse.ts";
-import { projectConsent } from "../plugins/engine-jev/hooks/consent.ts";
+import manifest from "../plugins/engine-jev/.claude-plugin/plugin.json";
+import { CONSENT, maySend, projectSays } from "../plugins/engine-jev/hooks/consent.ts";
+import { maskMessages } from "../plugins/engine-jev/hooks/masking.ts";
 import {
   applyVerdicts,
   collectToolCalls,
@@ -18,6 +21,7 @@ import {
   type Verdicts,
 } from "../plugins/engine-jev/hooks/pruning.ts";
 import { register } from "../plugins/engine-jev/hooks/register.ts";
+import { takeSnapshot } from "../plugins/engine-jev/hooks/snapshot.ts";
 
 const ROOT = "/fixtures/project";
 const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
@@ -83,6 +87,7 @@ function engine(c: Case, extra: { configRoot?: string; repo?: string; moves?: bo
       },
     },
     env: { get: async () => undefined, set: async () => {} },
+    state: { get: async () => ({ value: [] }) },
   };
 }
 
@@ -95,8 +100,14 @@ const cases: Case[] = fileNames.flatMap((local) =>
 );
 
 describe("projectConsent answers alike in all three plugins", () => {
+  /** engine-jev's answer about CC_TYPESAFE_PROJECT alone. */
+  const projectConsent = async ($: ReturnType<typeof engine>) =>
+    projectSays(await takeSnapshot($), CONSENT);
   /** The decision without its wording, which each plugin phrases itself. */
-  const decide = async (check: typeof projectConsent, $: ReturnType<typeof engine>) => {
+  const decide = async (
+    check: typeof triggerConsent | typeof projectConsent,
+    $: ReturnType<typeof engine>,
+  ) => {
     const { kind, ...rest } = await check($);
     return kind === "granted" ? { kind, ...rest } : { kind };
   };
@@ -122,22 +133,206 @@ describe("projectConsent answers alike in all three plugins", () => {
   }
 });
 
-test("a key and a grant stored in plugin options are never read", async () => {
-  const options = {
-    apiKey: "option-fixture-key",
-    TYPESAFE_API_KEY: "option-fixture-key",
-    CC_TYPESAFE_PROJECT: "1",
-    enabled: true,
+const PLUGIN = "engine-jev@cc-settings";
+const HOME_FILE = "/fixtures/home/.claude/settings.json";
+const PROJECT_FILE = `${ROOT}/.claude/settings.json`;
+const approved = { env: { CC_TYPESAFE_PROJECT: "1" }, enabledPlugins: { [PLUGIN]: true } };
+
+/**
+ * A fake Claude Code whose settings are its files. `onCall` runs before each call
+ * is answered, with its name and first argument.
+ */
+function fakeHost(project: object, onCall: (name: string, arg: unknown) => void = () => {}) {
+  const files: Record<string, object> = {
+    [HOME_FILE]: {},
+    [PROJECT_FILE]: project,
   };
-  const read: string[] = [];
-  const watched = new Proxy(options, {
-    get(target, key) {
-      read.push(String(key));
-      return Reflect.get(target, key);
+  const sources: Record<string, string> = { user: HOME_FILE, project: PROJECT_FILE };
+  const variables: Record<string, string> = {
+    HOME: "/fixtures/home",
+    TYPESAFE_API_KEY: "shell-fixture-key",
+  };
+  const requests: { url: string; body: string }[] = [];
+  const lines: string[] = [];
+  const conversation: { role: string; text: string; toolUses: never[] }[] = [];
+  let note: { value?: unknown; version: number } = { version: 0 };
+  const answer =
+    <A extends unknown[], T>(name: string, give: (...args: A) => T) =>
+    async (...args: A): Promise<T> => {
+      onCall(name, args[0]);
+      return give(...args);
+    };
+  const missing = (path: string): never => {
+    throw new Error(`stat ${path} failed: ENOENT`);
+  };
+  const $ = {
+    settings: {
+      read: answer(
+        "settings.read",
+        (args: { source: string }) => files[sources[args.source] ?? ""] ?? {},
+      ),
     },
+    session: {
+      root: answer("session.root", () => ROOT),
+      repo: answer("session.repo", () => null),
+      info: answer("session.info", () => ({ dataRules: [] })),
+      messages: answer("session.messages", () => conversation),
+      redact: answer("session.redact", (text: string) => text),
+    },
+    fs: {
+      stat: answer("fs.stat", (path: string) => {
+        if (path.endsWith("/.claude")) return { kind: "dir", realPath: path };
+        return files[path] ? { kind: "file", realPath: path } : missing(path);
+      }),
+      read: answer("fs.read", (path: string) => JSON.stringify(files[path])),
+    },
+    env: { get: answer("env.get", (name: string) => variables[name]) },
+    state: {
+      get: answer("state.get", ({ plugin }: { plugin: string }) =>
+        plugin === "engine"
+          ? { value: [{ name: "engine-jev", state: "enabled" }], version: 1 }
+          : note,
+      ),
+      set: answer("state.set", (_ref: unknown, value: unknown) => {
+        note = { value, version: note.version + 1 };
+        return { isSet: true, version: note.version };
+      }),
+    },
+    http: {
+      fetch: answer("http.fetch", (url: string, { body }: { body: string }) => {
+        requests.push({ url, body });
+        const { questions } = JSON.parse(body) as { questions: object };
+        const answers = Object.fromEntries(
+          Object.keys(questions).map((name) => [name, { noul: 0 }]),
+        );
+        return { status: 200, ok: true, text: JSON.stringify({ answers }) };
+      }),
+    },
+    ui: {
+      log: (text: string, options?: { to?: string }) => void (options?.to || lines.push(text)),
+    },
+  };
+  return { $, files, requests, lines, conversation };
+}
+
+/** The handlers the plugin registers, called the way Claude Code calls them. */
+async function registered(options: object = {}) {
+  type Handler = ($: unknown, event: object, next: unknown) => Promise<unknown>;
+  const handlers = new Map<string, Handler>();
+  const on = (name: string, handler: Handler) => {
+    handlers.set(name, handler);
+    return { catch() {} };
+  };
+  await register(on as unknown as Parameters<typeof register>[0], options);
+  return async (host: ReturnType<typeof fakeHost>, name: string, event: object) => {
+    const next = Object.assign(async () => "native", { signal: new AbortController().signal });
+    const handler = handlers.get(name);
+    if (!handler) throw new Error(`no handler for ${name}`);
+    return handler(host.$, event, next);
+  };
+}
+
+/** A first turn, then one compaction of an old conversation. */
+async function compactOnce(host: ReturnType<typeof fakeHost>, options?: object) {
+  const call = await registered(options);
+  host.conversation.push({ role: "user", text: "fix it", toolUses: [] });
+  await call(host, "turn.start", { text: "fix it", turnId: "t" });
+  return call(host, "session.compact", { trigger: "manual", messages: conversation(3) });
+}
+
+describe("the registered session.compact handler", () => {
+  test("sends once with full approval, and says so", async () => {
+    const host = fakeHost(approved);
+    expect(await compactOnce(host)).toMatchObject({ messages: expect.any(Array) });
+    expect(host.requests.map((request) => request.url)).toEqual([
+      "https://api.typesafe.ai/v1/systemone",
+    ]);
+    expect(host.lines).toEqual([expect.stringContaining("sent 1 request(s) to api.typesafe.ai")]);
   });
-  await register((() => ({ catch() {} })) as unknown as Parameters<typeof register>[0], watched);
-  expect(read).toEqual([]);
+
+  test("sends nothing without approval", async () => {
+    for (const project of [{}, grant, { enabledPlugins: approved.enabledPlugins }]) {
+      const host = fakeHost(project);
+      expect(await compactOnce(host)).toBe("native");
+      expect(host.requests).toEqual([]);
+      expect(host.lines).toEqual([]);
+    }
+  });
+
+  // The first check has passed by then, so only the one before the request is
+  // left to notice.
+  for (const [name, isAt] of [
+    ["masking", (call: string) => call === "session.redact"],
+    ["the key lookup", (_call: string, arg: unknown) => arg === "TYPESAFE_API_KEY"],
+  ] as const) {
+    test(`sends nothing when approval ends during ${name}`, async () => {
+      const host = fakeHost(approved, (call, arg) => {
+        if (isAt(call, arg)) host.files[PROJECT_FILE] = deny;
+      });
+      expect(await compactOnce(host)).toBe("native");
+      expect(host.files[PROJECT_FILE]).toBe(deny);
+      expect(host.requests).toEqual([]);
+    });
+  }
+
+  test("reads no option, and one that holds a key and a grant approves nothing", async () => {
+    const options = {
+      apiKey: "option-fixture-key",
+      TYPESAFE_API_KEY: "option-fixture-key",
+      CC_TYPESAFE_PROJECT: "1",
+      enabled: true,
+    };
+    const read: string[] = [];
+    const watched = new Proxy(options, {
+      get(target, key) {
+        read.push(String(key));
+        return Reflect.get(target, key);
+      },
+    });
+    const unapproved = fakeHost({});
+    expect(await compactOnce(unapproved, watched)).toBe("native");
+    expect(unapproved.requests).toEqual([]);
+    // The approved path runs every line that could use an option.
+    expect(await compactOnce(fakeHost(approved), watched)).toMatchObject({
+      messages: expect.any(Array),
+    });
+    expect(read).toEqual([]);
+  });
+});
+
+test("installing the plugin leaves it off", () => {
+  expect(manifest.defaultEnabled).toBe(false);
+});
+
+// Neither state approves a send, so no mix of the two may: a check that read the
+// plugin's setting before the change and the consent after it would.
+for (const [name, before, after] of [
+  [
+    "enabled, then approved",
+    { enabledPlugins: { [PLUGIN]: true } },
+    { ...grant, enabledPlugins: { [PLUGIN]: false } },
+  ],
+  ["approved, then enabled", grant, { ...deny, enabledPlugins: { [PLUGIN]: true } }],
+] as const) {
+  test(`one check never mixes two states of the settings: ${name}`, async () => {
+    let changes = 0;
+    for (let at = 1; changes === at - 1; at++) {
+      let calls = 0;
+      const host = fakeHost(before, () => {
+        if (++calls !== at) return;
+        host.files[PROJECT_FILE] = after;
+        changes++;
+      });
+      expect((await maySend(host.$)).kind, `changed at call ${at}`).not.toBe("granted");
+    }
+    expect(changes).toBeGreaterThan(10);
+  });
+}
+
+test("a host that answers something other than text masks nothing, so planning fails", async () => {
+  const redact = async () => ({ deny: "no" });
+  await expect(maskMessages({ session: { redact } }, conversation(1))).rejects.toThrow();
+  await expect(maskMessages({ session: {} }, conversation(1))).rejects.toThrow();
 });
 
 type Message = Parameters<typeof applyVerdicts>[0][number];
