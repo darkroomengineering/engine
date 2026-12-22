@@ -148,8 +148,9 @@ For tasks too large for a single context window. Implements git-commit checkpoin
 
 #### Context-Threshold Checkpoints
 
-No hook saves state automatically — the agent must commit and write a handoff
-itself when it notices context usage crossing a threshold. At 70% commit
+The PreCompact and SessionEnd hooks save a handoff, but leave its current task,
+todos and notes as placeholders. Commit and write those yourself when context
+usage crosses a threshold. At 70% commit
 finished work and log a progress summary; at 80% compact or run `/handoff`; at
 90% stop, commit, and run `/handoff` (the usage table is in the `handoff` skill).
 
