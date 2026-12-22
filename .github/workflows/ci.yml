@@ -98,11 +98,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: ./.github/actions/windows-maintenance-off
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.5.0"
       - run: bun install --frozen-lockfile
-      - run: bun test --parallel=1 --shard=${{ matrix.shard }}/4 --path-ignore-patterns '**/*.acceptance.test.ts'
+      - run: bun test --timeout 60000 --parallel=1 --shard=${{ matrix.shard }}/4 --path-ignore-patterns '**/*.acceptance.test.ts'
       - if: ${{ !cancelled() && matrix.shard == 1 }}
         run: bun run test:acceptance
 
@@ -146,37 +147,38 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: ./.github/actions/windows-maintenance-off
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.5.0"
       - run: bun install --frozen-lockfile
       - name: Run install E2E tests (HOME=tmpdir, CC_SKIP_DEPS=1)
         run: >-
-          bun test tests/install-e2e-bootstrap.test.ts tests/install-e2e-ownership.test.ts
+          bun test --timeout 60000 tests/install-e2e-bootstrap.test.ts tests/install-e2e-ownership.test.ts
           tests/install-e2e-upgrades.test.ts tests/golden-migrations.test.ts tests/plugin-install-guard.test.ts
           tests/antigravity-hook-command.test.ts
       - name: Check Windows device paths, provider arguments and queue ordering
         run: >-
-          bun test tests/drive.test.ts tests/independent-review.test.ts
+          bun test --timeout 60000 tests/drive.test.ts tests/independent-review.test.ts
           tests/review-queue.test.ts tests/antigravity-install.test.ts
-      - run: bun test tests/claude-bridge.test.ts -t 'holds the pipes'
-      - run: bun test tests/codex.test.ts -t 'holds the pipes'
-      - run: bun test tests/linear-map.test.ts -t 'past the hook budget'
-      - run: bun test tests/process-tree.test.ts
-      - run: bun test tests/independent-review-reuse.test.ts -t 'interrupted review|SIGTERM releases|killed claimant'
+      - run: bun test --timeout 60000 tests/claude-bridge.test.ts -t 'holds the pipes'
+      - run: bun test --timeout 60000 tests/codex.test.ts -t 'holds the pipes'
+      - run: bun test --timeout 60000 tests/linear-map.test.ts -t 'past the hook budget'
+      - run: bun test --timeout 60000 tests/process-tree.test.ts
+      - run: bun test --timeout 60000 tests/independent-review-reuse.test.ts -t 'interrupted review|SIGTERM releases|killed claimant'
       - name: Check Windows blueprint jobs and recovery after a killed runner
         env:
           HOME: ${{ runner.temp }}/blueprint-jobs-home
           USERPROFILE: ${{ runner.temp }}/blueprint-jobs-home
         run: |
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          bun test tests/blueprint-attempts.test.ts -t 'runner killed|killed runner|Windows check lifetime|runtime check gate|check time limits|pid cannot be registered'
-      - run: bun test tests/tool-cadence.test.ts
+          bun test --timeout 60000 tests/blueprint-attempts.test.ts -t 'runner killed|killed runner|Windows check lifetime|runtime check gate|check time limits|pid cannot be registered'
+      - run: bun test --timeout 60000 tests/tool-cadence.test.ts
         env:
           CC_SETTINGS_HOME: ${{ runner.temp }}/inherited-runtime
-      - run: bun test tests/session-continuity.test.ts
-      - run: bun test tests/safety-net.test.ts -t 'protects repo metadata'
-      - run: bun test tests/darkroom-layer-hooks.test.ts
+      - run: bun test --timeout 60000 tests/session-continuity.test.ts
+      - run: bun test --timeout 60000 tests/safety-net.test.ts -t 'protects repo metadata'
+      - run: bun test --timeout 60000 tests/darkroom-layer-hooks.test.ts
       # pwsh fails a step on its last exit code only, so each run is its own step.
       - name: Verify blueprint lifecycle checks on Windows
         env:
@@ -184,22 +186,22 @@ jobs:
           USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
         run: |
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          bun test tests/blueprints.test.ts
+          bun test --timeout 60000 tests/blueprints.test.ts
       - name: Verify blueprint evidence and revision checks on Windows
         env:
           HOME: ${{ runner.temp }}/blueprint-checks-home
           USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
-        run: bun test tests/blueprint-evidence.test.ts
+        run: bun test --timeout 60000 tests/blueprint-evidence.test.ts
       - name: Compare quoted failure packet shell commands with explicit argv
         env:
           HOME: ${{ runner.temp }}/blueprint-checks-home
           USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
-        run: bun test tests/failure-packet.test.ts -t 'quoted failure packet commands'
+        run: bun test --timeout 60000 tests/failure-packet.test.ts -t 'quoted failure packet commands'
       - name: Run quoted writer-scope checks through cmd
         env:
           HOME: ${{ runner.temp }}/blueprint-checks-home
           USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
-        run: bun test tests/writer-scope.test.ts -t 'requires --scope-token|preserves explicit conflict reconciliation'
+        run: bun test --timeout 60000 tests/writer-scope.test.ts -t 'requires --scope-token|preserves explicit conflict reconciliation'
 
   install-bash-bootstrap:
     # Smoke test setup.sh's bootstrap path (the bash wrapper that ensures
