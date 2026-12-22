@@ -354,7 +354,6 @@ The question does not cover:
 - a `skills` program or a registry setting already in the project folder, which `bunx`
   and `npx` use, or a shell function named `bunx`
 - a `git config --global url...insteadOf` set by an earlier command
-- Codex, which runs the command after a hook asks
 
 Hook audits resolve source integrity from the installation being audited, including
 when only a custom settings path is supplied. MCP installation validates existing
