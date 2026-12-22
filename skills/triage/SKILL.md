@@ -34,4 +34,4 @@ exercised and any you skipped.
    - (c) obvious perf and a11y issues on key pages
    - (d) security smells (exposed env, secrets in history, unpinned actions)
 4. Rank findings: Critical / Should-fix / Cosmetic. Give each a source location or browser reproduction with evidence, plus a one-line fix sketch. Cap the report at 15 findings and recommend `/audit codebase` when more depth is warranted.
-5. End with a split: "safe to fix directly" vs "needs client conversation". State the org-boundary status (internal: fixes allowed; external: report-only) and the recommended next skill: `/fix`, `/audit codebase`, or nothing.
+5. Open the report with the org-boundary status and the origin, such as "External repo (`owner/name`): report-only, changes need the client's approval" or "Internal repo (`owner/name`): fixes allowed". Whoever summarizes the report needs that line to know what may be changed, so ask for it to be kept. End the report with a split, "safe to fix directly" vs "needs client conversation", and the recommended next skill: `/fix`, `/audit codebase`, or nothing.
