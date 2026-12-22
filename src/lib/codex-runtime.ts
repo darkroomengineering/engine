@@ -186,7 +186,7 @@ export async function preflightCodexSource(
     darkroom && (await lstatOrNull(join(sourceDir, "darkroom", "AGENTS.md"))) !== null;
   await Promise.all([
     ...[
-      "AGENTS.md",
+      "standards/AGENTS.md",
       "codex/AGENTS.append.md",
       ...(hasDarkroomInstructions ? ["darkroom/AGENTS.md"] : []),
       `codex/rules/${MANAGED_RULE_NAME}`,

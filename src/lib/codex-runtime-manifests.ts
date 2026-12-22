@@ -8,7 +8,7 @@ import {
 } from "./install-source-inventory.ts";
 
 export const REQUIRED_SOURCE_ARTIFACTS = [
-  "AGENTS.md",
+  "standards/AGENTS.md",
   "codex/AGENTS.append.md",
   "codex/rules/darkroom.rules",
   ".claude-plugin/marketplace.json",

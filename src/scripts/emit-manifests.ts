@@ -40,8 +40,8 @@ const DEV_ONLY = (path: string) => /^src\/(lib|scripts)\/eval-[^/]+\.ts$/.test(p
 const CLAUDE_INSTALLER_WRITTEN = [".cc-settings-hooks-fingerprint", ".cc-settings-src-manifest"];
 const CLAUDE_FULL_INSTALLER_WRITTEN = [".cc-settings-baseline.json"];
 const CLAUDE_RENAMED_SOURCES = ["src/bun.lock", "src/package.json", "src/tsconfig.json"];
-const CLAUDE_FULL_RENAMED_SOURCES = ["CLAUDE.md"];
-const CLAUDE_FULL_ROOT_FILES = ["AGENTS.md"];
+const CLAUDE_FULL_RENAMED_SOURCES = ["CLAUDE.md", "AGENTS.md"];
+const CLAUDE_FULL_ROOT_FILES: string[] = [];
 const CLAUDE_FULL_TREES = [
   "agents/",
   "darkroom/",

@@ -32,7 +32,9 @@ test("the package carries the shared skills and agents, rules, hooks and MCP ser
     expect(build.exitCode, build.stderr.toString()).toBe(0);
     const read = (path: string) => readFile(join(destination, path), "utf8");
     expect(JSON.parse(await read("plugin.json"))).toMatchObject({ name: "darkroom" });
-    expect(await read("rules/AGENTS.md")).toBe(await readFile(join(ROOT, "AGENTS.md"), "utf8"));
+    expect(await read("rules/AGENTS.md")).toBe(
+      await readFile(join(ROOT, "standards", "AGENTS.md"), "utf8"),
+    );
     expect(parseFrontmatter(await read("rules/darkroom-antigravity.md"))).toEqual({
       trigger: "always_on",
     });

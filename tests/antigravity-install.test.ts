@@ -142,14 +142,14 @@ test("global install upgrades and rolls back managed files while preserving user
         ...RUNTIME_SOURCE_FILES,
         ...agents,
         ...Object.values(ANTIGRAVITY_HOOK_TARGETS),
-        "AGENTS.md",
+        "standards/AGENTS.md",
         "config/20-mcp.json",
         "config/30-permissions.json",
         "src/scripts/antigravity-hook.ts",
         "src/lib/installed-hook-runner.ts",
       ]),
     ]);
-    await writeFile(join(source, "AGENTS.md"), "# Updated standards\n");
+    await writeFile(join(source, "standards", "AGENTS.md"), "# Updated standards\n");
     await setup([`--source=${source}`]);
     expect((await Bun.file(sentinel).json()).repo_path).toBe(resolve(source));
     expect(await readFile(managedRules, "utf8")).toContain("Updated standards");
