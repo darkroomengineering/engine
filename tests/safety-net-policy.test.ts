@@ -129,6 +129,7 @@ describe("Agent skill installs", () => {
     "bunx --bun skills add someone/react-kit",
     "bun x skills add someone/react-kit",
     "bun run skills add someone/react-kit",
+    "bun r skills add someone/react-kit",
     "npx skills add someone/react-kit",
     "npx -y skills@latest add someone/react-kit",
     "npx --package skills skills add someone/react-kit",
