@@ -148,7 +148,7 @@ once, only when the current project has no scoped store of its own yet.
 ### When to Create Handoff
 
 1. **End of work session** - Before closing Claude Code
-2. **Context at 65%+** - Before manual compaction or context quality degrades
+2. **A real limit** - When a context or usage limit prevents continuing here
 3. **Taking a break** - Preserve state for later
 4. **Switching tasks** - Save before context switch
 5. **Before compacting** - Auto-triggered by PreCompact hook
@@ -164,17 +164,9 @@ Confirms:
 
 ### Claude context-window runbook
 
-Use the statusline to track live context usage and follow **Effort and context**
-in `~/.claude/CLAUDE.md`.
-
-| Usage | Action |
-|-------|--------|
-| 65–79% | Commit finished work, then compact or prepare a handoff |
-| 80–89% | Stop expanding scope and run `/handoff` |
-| 90%+ | Run `/handoff` **now** |
-
-Degradation starts earlier on smaller-window models, so treat the statusline
-percentage as the trigger rather than a raw token count.
+**Effort and context** in `~/.claude/CLAUDE.md` says when to compact and when to
+hand off. The statusline shows live context usage. Commit finished work before
+either one.
 
 #### Degradation
 

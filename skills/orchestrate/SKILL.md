@@ -146,13 +146,12 @@ For tasks too large for a single context window. Implements git-commit checkpoin
 
 ### Checkpoint Strategy
 
-#### Context-Threshold Checkpoints
+#### Context Checkpoints
 
 The PreCompact and SessionEnd hooks save a handoff, but leave its current task,
-todos and notes as placeholders. Commit and write those yourself when context
-usage crosses a threshold. At 70% commit
-finished work and log a progress summary; at 80% compact or run `/handoff`; at
-90% stop, commit, and run `/handoff` (the usage table is in the `handoff` skill).
+todos and notes as placeholders. Before you compact or hand off, commit finished
+work and write those yourself. **Effort and context** in `~/.claude/CLAUDE.md`
+says when to do each.
 
 #### Manual Checkpoints
 
@@ -199,7 +198,7 @@ For each phase:
 2. **Implement**: Execute the phase work
 3. **Verify**: Run verification stack
 4. **Checkpoint**: Commit verified work if a milestone was reached
-5. **Monitor**: Check context usage, commit and hand off if a threshold is hit
+5. **Monitor**: Check context usage, and commit before you compact or hand off
 
 To drive this loop unattended, set a `/goal` whose condition matches the
 completion promise — e.g. `/goal all phases complete, tsc + lint + tests

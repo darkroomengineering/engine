@@ -83,7 +83,7 @@ Full decision tree: `docs/thread-types.md`.
 
 **Context-Window-Aware Scheduling**
 
-Reserve ~30K tokens for system context and never start a batch that would push usage past 80%; if the next batch doesn't fit, commit finished work and hand off before spawning it rather than truncating mid-run. Threshold actions (70% warn, 80% commit and compact, 90% stop and hand off) are in the `handoff` skill.
+Reserve ~30K tokens for system context. If the next batch would not fit in what remains, commit finished work and compact before spawning it rather than truncating mid-run. **Effort and context** in CLAUDE.md says when to compact and when to hand off.
 
 Detect parallel batches with Kahn's algorithm over the plan's task list: tasks with no dependencies are Level 0, tasks at the same level form one batch, spawn each batch in one message and wait for it before the next level (`docs/parallel-batch-detection.md`).
 
