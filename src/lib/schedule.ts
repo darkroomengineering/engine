@@ -4,12 +4,12 @@
 // note (the launchd job is a persistence surface outside the four defense
 // layers).
 
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { runProcessFull } from "./git.ts";
-import { claudePath, hasCommand, os } from "./platform.ts";
+import { claudePath, durableBunPath, HOMEBREW_CELLAR_BUN, hasCommand, os } from "./platform.ts";
 import { readSentinel } from "./version-delta.ts";
 
 export const AUTO_UPDATE_LABEL = "com.darkroom.cc-settings-autoupdate";
@@ -337,27 +337,6 @@ async function readScheduledOwnership(
     repoPath: repoPath !== undefined && isAbsolute(repoPath) ? resolve(repoPath) : null,
     managed: sentinel.auto_update === true && sentinel.ownership.kind !== "managed-absent",
   };
-}
-
-const HOMEBREW_CELLAR_BUN =
-  /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/bun(?:@[\w.-]+)?\/\d[\w.-]*\/bin\/bun$/;
-
-/** The Bun path to save in the plist. Bun reports its resolved path, and
- *  Homebrew's holds the version, so `brew upgrade bun` deletes it. The
- *  `bin/bun` link survives the upgrade, and is used when it leads to this Bun:
- *  with two versions installed it can lead to the other one. */
-export function durableBunPath(
-  execPath: string = process.execPath,
-  resolveLink: (path: string) => string = realpathSync,
-): string {
-  const prefix = execPath.match(HOMEBREW_CELLAR_BUN)?.[1];
-  if (prefix === undefined) return execPath;
-  const link = `${prefix}/bin/bun`;
-  try {
-    return resolveLink(link) === execPath ? link : execPath;
-  } catch {
-    return execPath;
-  }
 }
 
 /** The Bun a plist runs, when it is one registerAutoUpdate could have saved:
