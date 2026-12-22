@@ -35,6 +35,8 @@ interface World {
 
 function host($: Engine, on: On, { root, repo, configRoot, files, loaded }: World) {
   const sent: string[] = [];
+  const bodies: string[] = [];
+  let cwd = root;
   const said: string[] = [];
   // The shell carries a grant too, which must never count as an approval.
   const env: Record<string, string> = {
@@ -49,6 +51,7 @@ function host($: Engine, on: On, { root, repo, configRoot, files, loaded }: Worl
   on("clock.sleep", () => new Promise<never>(() => {}));
   on("http.fetch", (_$, event) => {
     sent.push(event.url);
+    bodies.push(event.init?.body ?? "");
     return { deny: "offline" };
   });
   on("prompt.submit", (_$, event) => ({ text: event.text }));
@@ -63,7 +66,7 @@ function host($: Engine, on: On, { root, repo, configRoot, files, loaded }: Worl
   });
   // The repo's claude-code types predate session.info.
   on("session.info" as "session.root", () => ({ value: (configRoot ? { configRoot } : {}) as never }));
-  on("session.root", () => ({ value: root }));
+  on("session.root", () => ({ value: cwd }));
   on("session.repo", () => ({
     value: repo === undefined ? null : { root: repo, remote: null, internal: false, name: null },
   }));
@@ -93,18 +96,28 @@ function host($: Engine, on: On, { root, repo, configRoot, files, loaded }: Worl
   });
   return {
     said: () => said.join("\n"),
-    /** A person sets the task, then a scheduled prompt starts a turn that edits
-     *  a file. Returns the requests that turn sent. */
-    async unattendedTurn() {
-      await $.prompt.submit({
-        text: "refactor the parser and keep the tests green",
-        origin: { kind: "composer" },
-        wait: false,
-      });
+    /** Moves the session, as `/cd` does. */
+    cd: (path: string) => {
+      cwd = path;
+    },
+    bodies: () => bodies.join("\n"),
+    /** A person sets the task. */
+    async task(text = "refactor the parser and keep the tests green") {
+      await $.prompt.submit({ text, origin: { kind: "composer" }, wait: false });
       await $.turn.start({ text: "task", turnId: "t0" });
+    },
+    /** A person sets the task, then an unattended turn runs. */
+    async unattendedTurn() {
+      await this.task();
+      return this.tick();
+    },
+    /** A scheduled prompt starts a turn that edits a file. Returns the requests
+     *  that turn sent. `during` runs after the edit. */
+    async tick(during: () => void = () => {}) {
       await $.prompt.submit({ text: "tick", origin: { kind: "scheduled-trigger" }, wait: false });
       await $.turn.start({ text: "tick", turnId: "t1" });
-      await $.tool.call({ tool: "Edit", file_path: "/a.ts", old_string: "a", new_string: "b" });
+      await $.tool.call({ tool: "Edit", file_path: `${cwd}/a.ts`, old_string: "a", new_string: "b" });
+      during();
       await $.turn.complete({
         answer: "done",
         durationMs: 0,
@@ -357,3 +370,61 @@ for (const { name, root, configRoot, files = {}, sends } of places) {
     expect(await claude.unattendedTurn()).toEqual(sends ? SENT : []);
   });
 }
+
+// One session moves between two projects that both opted in. Text recorded in
+// one must not be sent under the other's consent.
+const TWO_PROJECTS: World = {
+  root: "/fixtures/alpha",
+  files: {
+    "/fixtures/alpha/.claude/settings.json": grant,
+    "/fixtures/beta/.claude/settings.json": grant,
+  },
+  loaded: { project: grant },
+};
+
+test("move: a task typed in one project is not sent from another", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  expect(await claude.unattendedTurn()).toEqual(SENT);
+  claude.cd("/fixtures/beta");
+  expect(await claude.tick()).toEqual([]);
+});
+
+test("move: a turn that ends in another project is not sent", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await claude.task();
+  expect(await claude.tick(() => claude.cd("/fixtures/beta"))).toEqual([]);
+});
+
+test("move: a prompt queued before the move is not sent after it", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await $.prompt.submit({
+    text: "refactor the parser and keep the tests green",
+    origin: { kind: "composer" },
+    wait: false,
+  });
+  await $.prompt.submit({ text: "tick", origin: { kind: "scheduled-trigger" }, wait: false });
+  await $.turn.start({ text: "task", turnId: "t0" });
+  claude.cd("/fixtures/beta");
+  await $.turn.start({ text: "tick", turnId: "t1" });
+  await $.tool.call({ tool: "Edit", file_path: "/fixtures/beta/a.ts", old_string: "a", new_string: "b" });
+  await $.turn.complete({
+    answer: "done",
+    durationMs: 0,
+    isAborted: false,
+    turnId: "t1",
+    reason: "answer",
+  });
+  expect(claude.bodies()).toBe("");
+});
+
+test("move: a task typed after the move is sent without the earlier one", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await claude.task();
+  claude.cd("/fixtures/beta");
+  // Short enough to be appended to a task that is still held.
+  await claude.task("fix billing");
+  expect(await claude.tick()).toEqual(SENT);
+  expect(claude.bodies()).toContain("fix billing");
+  expect(claude.bodies()).not.toContain("refactor the parser");
+  expect(claude.bodies()).not.toContain("/fixtures/alpha");
+});

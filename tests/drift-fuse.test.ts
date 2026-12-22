@@ -713,6 +713,36 @@ describe("projectConsent", () => {
   });
 });
 
+describe("a session that moves", () => {
+  test("a trip in one project does not redirect a prompt in another", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $ } = fakeEngine(0.1, "k");
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    $.session.root = async () => "/elsewhere";
+    const prompt = { text: "tick", origin: SCHEDULED, wait: false };
+    expect(await handlers.get("prompt.submit")!($, prompt, passthrough)).toBe(prompt);
+  });
+
+  test("when the folder cannot be read, prompts and turns go on and nothing is scored", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies } = fakeEngine(0.1, "k");
+    const root = $.session.root;
+    $.session.root = async () => {
+      throw new Error("unavailable");
+    };
+    expect(await handlers.get("prompt.submit")!($, TASK, passthrough)).toBe(TASK);
+    await handlers.get("turn.start")!($, { text: TASK.text, turnId: "t0" }, passthrough);
+    // Readable again by the time the turn ends; the task's folder stays unknown.
+    $.session.root = root;
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(0);
+  });
+});
+
 describe("queued prompts", () => {
   test("a person's prompt queued mid-turn discards that turn's score", async () => {
     const { on, handlers } = fakeOn();
