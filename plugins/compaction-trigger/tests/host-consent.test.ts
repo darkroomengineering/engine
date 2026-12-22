@@ -79,8 +79,8 @@ interface Place {
   enabledPlugins?: unknown;
   /** The merged settings cannot be read. */
   mergedFails?: boolean;
-  /** The plugins the session has loaded; the host says nothing without it. */
-  loadedPlugins?: { name: string; scope: string; state: string }[];
+  /** The plugins the session has loaded; "unlisted" when the host cannot say. */
+  loadedPlugins?: { name: string; scope: string; state: string }[] | "unlisted";
   /** Writes to the process env are answered with a refusal. */
   envHeld?: boolean;
 }
@@ -98,7 +98,7 @@ function host(
     file,
     enabledPlugins = { [SENDER]: true },
     mergedFails = false,
-    loadedPlugins,
+    loadedPlugins = [],
     envHeld = false,
   }: Place = { root: () => session.cwd },
 ) {
@@ -145,7 +145,9 @@ function host(
   });
   // The repo's claude-code types predate $.state.
   on("state.get" as "session.root", () => ({
-    value: { value: loadedPlugins, version: loadedPlugins ? 1 : 0 } as never,
+    value: (loadedPlugins === "unlisted"
+      ? { value: undefined, version: 0 }
+      : { value: loadedPlugins, version: 1 }) as never,
   }));
   // The repo's claude-code types predate session.info.
   on("session.info" as "session.root", () => ({ value: (configRoot ? { configRoot } : {}) as never }));
@@ -410,6 +412,17 @@ const senders: { name: string; place: Partial<Place>; requests: 0 | 1; says?: st
     says: "compaction not requested; fast-jev-compaction is on and would send the conversation, and this project has not set CC_TYPESAFE_PROJECT=1",
   },
   { name: "enabled by a version list", place: { enabledPlugins: { [SENDER]: ["1.0.0"] } }, requests: 0 },
+  {
+    name: "enabled from another marketplace",
+    place: { enabledPlugins: { [SENDER]: false, "fast-jev-compaction@a-fork": true } },
+    requests: 0,
+  },
+  {
+    name: "off in settings, in a session whose plugins the host cannot list",
+    place: { enabledPlugins: { [SENDER]: false }, loadedPlugins: "unlisted" },
+    requests: 0,
+    says: "could not tell whether fast-jev-compaction is on",
+  },
   { name: "no entry", place: { enabledPlugins: {} }, requests: 1 },
   {
     name: "malformed plugin entries",

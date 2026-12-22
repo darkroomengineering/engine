@@ -687,6 +687,19 @@ describe("projectConsent", () => {
     }
   });
 
+  test("a host without session.info uses the session's folder; a TypeError from one that has it blocks", async () => {
+    const works = hostFor(CONSENTED);
+    expect("info" in works.session).toBe(false);
+    expect((await projectConsent(works)).kind).toBe("granted");
+    const info = async () => {
+      throw new TypeError("not a function");
+    };
+    expect(await projectConsent({ ...works, session: { ...works.session, info } })).toEqual({
+      kind: "blocked",
+      reason: "Claude Code could not answer the consent check",
+    });
+  });
+
   test("a project that never opted in is declined, not blocked", async () => {
     for (const layers of [{}, { project: { env: { CC_TYPESAFE_PROJECT: "0" } } }]) {
       expect(await projectConsent(hostFor(layers))).toEqual({
@@ -724,6 +737,41 @@ describe("a session that moves", () => {
     $.session.root = async () => "/elsewhere";
     const prompt = { text: "tick", origin: SCHEDULED, wait: false };
     expect(await handlers.get("prompt.submit")!($, prompt, passthrough)).toBe(prompt);
+  });
+
+  test("a prompt queued in one project is not scored in another that opted in", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies } = fakeEngine(0.1, "k");
+    await startTask(handlers, $);
+    const tick = { text: "tick", origin: SCHEDULED, wait: false };
+    await handlers.get("prompt.submit")?.($, tick, passthrough);
+    // The other project holds the same grant in its own files.
+    const { stat, read } = $.fs;
+    const moved = (path: string) => path.replace("/elsewhere", "/project");
+    $.session.root = async () => "/elsewhere";
+    $.fs = { stat: (path) => stat(moved(path)), read: (path) => read(moved(path)) };
+    expect((await projectConsent($)).kind).toBe("granted");
+    await handlers.get("turn.start")?.($, { text: "tick", turnId: "t1" }, passthrough);
+    await handlers.get("tool.call")?.($, EDIT, passthrough);
+    const end = { answer: "done", durationMs: 1, isAborted: false, turnId: "t1" };
+    await handlers.get("turn.complete")?.($, end, passthrough);
+    expect(bodies).toHaveLength(0);
+  });
+
+  test("coming back after a turn elsewhere finds the fuse armed", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $ } = fakeEngine(0.1, "k");
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    const root = $.session.root;
+    $.session.root = async () => "/elsewhere";
+    await handlers.get("turn.start")?.($, { text: "tick", turnId: "t9" }, passthrough);
+    $.session.root = root;
+    const prompt = { text: "tick", origin: SCHEDULED, wait: false };
+    expect(await handlers.get("prompt.submit")?.($, prompt, passthrough)).toBe(prompt);
   });
 
   test("when the folder cannot be read, prompts and turns go on and nothing is scored", async () => {

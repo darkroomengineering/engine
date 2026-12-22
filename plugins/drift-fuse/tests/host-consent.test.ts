@@ -114,8 +114,14 @@ function host($: Engine, on: On, { root, repo, configRoot, files, loaded }: Worl
     },
     /** A scheduled prompt starts a turn that edits a file. Returns the requests
      *  that turn sent. `during` runs after the edit. */
-    async tick(during: () => void = () => {}) {
-      await $.prompt.submit({ text: "tick", origin: { kind: "scheduled-trigger" }, wait: false });
+    async tick(during?: () => void) {
+      await this.queue();
+      return this.turn(during);
+    },
+    queue: () =>
+      $.prompt.submit({ text: "tick", origin: { kind: "scheduled-trigger" }, wait: false }),
+    /** The turn alone, for a prompt that was queued earlier. */
+    async turn(during: () => void = () => {}) {
       await $.turn.start({ text: "tick", turnId: "t1" });
       await $.tool.call({ tool: "Edit", file_path: `${cwd}/a.ts`, old_string: "a", new_string: "b" });
       during();
@@ -428,4 +434,44 @@ test("move: a task typed after the move is sent without the earlier one", async 
   expect(claude.bodies()).toContain("fix billing");
   expect(claude.bodies()).not.toContain("refactor the parser");
   expect(claude.bodies()).not.toContain("/fixtures/alpha");
+});
+
+// Coming back does not revive a task the session left, wherever the move was seen.
+test("return: a move seen as a turn starts drops the task", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await claude.task();
+  claude.cd("/fixtures/beta");
+  await claude.turn();
+  claude.cd("/fixtures/alpha");
+  expect(await claude.tick()).toEqual([]);
+});
+
+test("return: a move seen as a turn ends drops the task", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await claude.task();
+  expect(await claude.tick(() => claude.cd("/fixtures/beta"))).toEqual([]);
+  claude.cd("/fixtures/alpha");
+  expect(await claude.tick()).toEqual([]);
+});
+
+test("return: a prompt queued before the move does not carry the task back", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await claude.task();
+  await claude.queue();
+  await claude.queue();
+  claude.cd("/fixtures/beta");
+  await claude.turn();
+  claude.cd("/fixtures/alpha");
+  expect(await claude.turn()).toEqual([]);
+});
+
+test("return: a task typed after coming back is sent", async ($, on) => {
+  const claude = host($, on, TWO_PROJECTS);
+  await claude.task();
+  claude.cd("/fixtures/beta");
+  await claude.turn();
+  claude.cd("/fixtures/alpha");
+  await claude.task("fix billing");
+  expect(await claude.tick()).toEqual(SENT);
+  expect(claude.bodies()).not.toContain("refactor the parser");
 });

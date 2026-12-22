@@ -273,8 +273,16 @@ afterAll(() => server.stop(true));
 async function runSession(
   m: Machine,
   project: string,
-  opts: { shellKey?: string; shellConsent?: string; turns?: number } = {},
+  opts: {
+    shellKey?: string;
+    shellConsent?: string;
+    turns?: number;
+    /** Runs once, while the key is being synced. Returns where the session is then. */
+    duringSync?: () => Promise<string>;
+  } = {},
 ) {
+  let at = project;
+  let duringSync = opts.duringSync;
   const env = new Map<string, string | undefined>([
     ["TYPESAFE_API_KEY", opts.shellKey],
     ["CC_TYPESAFE_PROJECT", opts.shellConsent],
@@ -286,7 +294,7 @@ async function runSession(
   ];
 
   const thirdPartyLoads = async () => {
-    const state = resolveCompactionConsent(await readConsentLayers(m.claudeDir, project));
+    const state = resolveCompactionConsent(await readConsentLayers(m.claudeDir, at));
     return state.kind === "consented" || state.kind === "unconsented" || state.kind === "global";
   };
   const pluginApiKey = PLUGIN_OPTION_KEY; // stored by setup in the plugin's own option
@@ -299,11 +307,19 @@ async function runSession(
       },
     },
     settings: {
-      read: async (args?: { source?: "project" | "local" }) => sessionSettings(m, project, args),
+      read: async (args?: { source?: "project" | "local" }) => {
+        const settings = await sessionSettings(m, at, args);
+        if (!args?.source && duringSync) {
+          const change = duringSync;
+          duringSync = undefined;
+          at = await change();
+        }
+        return settings;
+      },
     },
     fs: realFiles,
     session: {
-      root: async () => project,
+      root: async () => at,
       repo: async () => null,
       usage: async () => ({ context: { tokens: 200_000, window: 1_000_000 } }),
       compact: async () => {
@@ -455,6 +471,53 @@ describe("session against a local fake transport", () => {
     // warning is for.
     const s = await runSession(m, m.projectA, { shellKey: DUMMY_KEY });
     expect(s.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+  });
+
+  test("enabled without consent, with a key in settings: no compaction is requested", async () => {
+    await writeProject(m.projectA, on(true));
+    const sent = await requestsDuring(async () => {
+      const s = await runSession(m, m.projectA, { shellKey: DUMMY_KEY, turns: 2 });
+      expect((await s.$.settings.read()).env).toEqual({ TYPESAFE_API_KEY: DUMMY_KEY });
+      expect(s.outcomes).toEqual([]);
+      expect(s.logs.some((l) => l.includes("compaction not requested"))).toBe(true);
+    });
+    expect(sent).toHaveLength(0);
+  });
+
+  describe("a change while the key is synced takes the key out and sends nothing", () => {
+    // `change` runs between the first consent check and the request.
+    const sessionWith = async (duringSync: () => Promise<string>) => {
+      await writeProject(m.projectA, both(true, "1"));
+      let s: Awaited<ReturnType<typeof runSession>> | undefined;
+      const sent = await requestsDuring(async () => {
+        s = await runSession(m, m.projectA, { duringSync });
+      });
+      expect(sent).toHaveLength(0);
+      expect(s?.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+      return s?.outcomes;
+    };
+
+    test("consent withdrawn, plugin still on: not requested", async () => {
+      const change = async () => {
+        await writeProject(m.projectA, on(true));
+        return m.projectA;
+      };
+      expect(await sessionWith(change)).toEqual([]);
+    });
+
+    test("consent and plugin both withdrawn: native compaction goes on", async () => {
+      const change = async () => {
+        await writeProject(m.projectA, {});
+        return m.projectA;
+      };
+      expect(await sessionWith(change)).toEqual(["native"]);
+    });
+
+    test("moved to another project that opted in too: not requested", async () => {
+      await writeProject(m.projectB, both(true, "1"));
+      await writeProject(m.projectB, {}, "settings.local.json");
+      expect(await sessionWith(async () => m.projectB)).toEqual([]);
+    });
   });
 
   test("switching projects: approval in A does not carry to B", async () => {

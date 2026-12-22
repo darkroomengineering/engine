@@ -10,6 +10,7 @@ import {
   projectConsent,
   register,
   resolveTriggerConfig,
+  senderHold,
   settingsTypesafeKey,
   shouldRequest,
   syncTypesafeKey,
@@ -663,6 +664,38 @@ describe("syncTypesafeKey", () => {
     await handler($, { turnId: "t2" }, (e: unknown) => e);
     expect(compactCalls).toBe(0);
     expect(logs.filter((l) => l.includes("key check failed")).length).toBe(2);
+  });
+});
+
+describe("senderHold", () => {
+  const ID = "fast-jev-compaction@fast-jev-compaction";
+  const ON = "fast-jev-compaction is on and would send the conversation";
+  const UNKNOWN = "could not tell whether fast-jev-compaction is on";
+  const settings = (enabledPlugins: Record<string, unknown>) => ({
+    settings: { read: async () => ({ enabledPlugins }) },
+  });
+  const state = (get: () => Promise<{ value?: unknown }>) => ({ state: { get } });
+
+  test("only a host without $.state lets the settings decide alone", async () => {
+    expect(await senderHold(settings({ [ID]: false }))).toBeUndefined();
+    expect(await senderHold(settings({ [ID]: true }))).toBe(ON);
+    const off = settings({ [ID]: false });
+    expect(await senderHold({ ...off, ...state(async () => ({ value: [] })) })).toBeUndefined();
+    expect(await senderHold({ ...off, ...state(async () => ({ value: undefined })) })).toBe(
+      UNKNOWN,
+    );
+  });
+
+  test("a TypeError from a host that has $.state is not an older host", async () => {
+    const fails = async () => {
+      throw new TypeError("not a function");
+    };
+    expect(await senderHold({ ...settings({ [ID]: false }), ...state(fails) })).toBe(UNKNOWN);
+  });
+
+  test("counts the plugin from any marketplace, and no other plugin", async () => {
+    expect(await senderHold(settings({ [ID]: false, "fast-jev-compaction@fork": true }))).toBe(ON);
+    expect(await senderHold(settings({ "other@fast-jev-compaction": true }))).toBeUndefined();
   });
 });
 
