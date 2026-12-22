@@ -463,6 +463,7 @@ describe("syncTypesafeKey", () => {
     layers: { user?: unknown; project?: unknown; local?: unknown } = {},
   ) => {
     const sets: Array<[string, string | undefined]> = [];
+    let heldKey = envKey;
     const user = layers.user ?? (settingsKey ? { env: { TYPESAFE_API_KEY: settingsKey } } : {});
     const project =
       "project" in layers
@@ -480,12 +481,13 @@ describe("syncTypesafeKey", () => {
       env: {
         get: async (name: string) =>
           name === "TYPESAFE_API_KEY"
-            ? envKey
+            ? heldKey
             : name === "CC_TYPESAFE_PROJECT"
               ? sessionConsent
               : undefined,
         set: async (name: string, value: string | undefined) => {
           sets.push([name, value]);
+          if (name === "TYPESAFE_API_KEY") heldKey = value;
         },
       },
       settings: {

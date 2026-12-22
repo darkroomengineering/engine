@@ -4,8 +4,9 @@
 // compaction plugins' percentage-of-window trigger (which fires far too often
 // on a 200K+ window model). Before requesting, it copies a rotated
 // TYPESAFE_API_KEY from settings into the process env for a project that set
-// CC_TYPESAFE_PROJECT=1, and takes it out for one that did not. See docs/hooks-reference.md
-// "Function hooks (early access)".
+// CC_TYPESAFE_PROJECT=1. For one that did not, it takes the key out and requests
+// nothing while fast-jev-compaction is on. See docs/hooks-reference.md "Function
+// hooks (early access)".
 //
 // Deliberately has NO runtime imports: `import type` erases at compile time,
 // so this module can be unit-tested under `bun test` without resolving the
@@ -209,11 +210,12 @@ export async function projectConsent($: ConsentEngine): Promise<Consent> {
 }
 
 type KeyEngine = Omit<ConsentEngine, "settings"> & {
-  env: { get: (name: string) => Promise<string | undefined>; set: (name: string, value: string | undefined) => Promise<void> };
+  env: { get: (name: string) => Promise<string | undefined>; set: (name: string, value: string | undefined) => Promise<unknown> };
   settings: { read: (args?: { source?: "project" | "local" }) => Promise<Readonly<Record<string, unknown>>> };
 };
 
-export type KeySync = "refreshed" | "withheld" | "unchanged";
+/** "stuck" is a key that is still in the env after the attempt to take it out. */
+export type KeySync = "refreshed" | "withheld" | "stuck" | "unchanged";
 
 /**
  * Before a compaction, puts the TypeSafe key in the process env only for a
@@ -221,15 +223,15 @@ export type KeySync = "refreshed" | "withheld" | "unchanged";
  * before it reads settings, so an opted-in session started before a key
  * rotation kept sending the stale key and fell back to the built-in summary
  * on every 401: copy the rotated key in. Without opt-in, take any key out of
- * the env ("withheld"), so a consent withdrawn mid-session stops the env
- * route. This closes only Engine's route: the plugin also reads the key setup
- * stored in its own `apiKey` option, which this hook cannot reach (OSS-412).
+ * the env ("withheld"). That closes the env route only: the plugin also reads
+ * the settings and its own `apiKey` option, so see senderHold (OSS-412).
  */
 export async function syncTypesafeKey($: KeyEngine, consent: Consent): Promise<KeySync> {
   if (consent.kind !== "granted") {
     if ((await $.env.get("TYPESAFE_API_KEY")) === undefined) return "unchanged";
     await $.env.set("TYPESAFE_API_KEY", undefined);
-    return "withheld";
+    // Claude Code can answer a refused write without failing the call.
+    return (await $.env.get("TYPESAFE_API_KEY")) === undefined ? "withheld" : "stuck";
   }
   const fromSettings = settingsTypesafeKey(await $.settings.read());
   if (!fromSettings) return "unchanged";
@@ -237,6 +239,54 @@ export async function syncTypesafeKey($: KeyEngine, consent: Consent): Promise<K
   if (fromEnv === fromSettings) return "unchanged";
   await $.env.set("TYPESAFE_API_KEY", fromSettings);
   return "refreshed";
+}
+
+type SenderEngine = Pick<ConsentEngine, "settings"> & {
+  /** Older hosts have no such noun. */
+  state?: { get: (ref: { plugin: "engine"; key: "plugins" }) => Promise<{ value?: unknown }> };
+};
+
+/** The plugins the session has loaded, or undefined where the host does not say. */
+async function loadedPlugins($: Pick<SenderEngine, "state">): Promise<unknown> {
+  try {
+    return (await $.state!.get({ plugin: "engine", key: "plugins" })).value;
+  } catch (error) {
+    // Calling what an older host does not have is a TypeError.
+    if (error instanceof TypeError) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Why a compaction must not be requested without consent, or undefined when
+ * nothing would send it. fast-jev-compaction finds a key in the settings, where
+ * setup stores one, and in its own `apiKey` option, so taking the key out of the
+ * env does not stop it. Anything but a clear "off" holds the request back. The
+ * loaded plugins count too: a session keeps a plugin that settings have since
+ * turned off until it reloads.
+ */
+export async function senderHold($: SenderEngine): Promise<string | undefined> {
+  const on = "fast-jev-compaction is on and would send the conversation";
+  const unknown = "could not tell whether fast-jev-compaction is on";
+  try {
+    const settings = await $.settings.read();
+    if (!isRecord(settings)) return unknown;
+    const { enabledPlugins = {} } = settings;
+    if (!isRecord(enabledPlugins)) return unknown;
+    // Any value but `false` counts as on: a list of versions enables it too.
+    if ((enabledPlugins["fast-jev-compaction@fast-jev-compaction"] ?? false) !== false) return on;
+    const loaded = await loadedPlugins($);
+    if (loaded === undefined) return undefined;
+    if (!Array.isArray(loaded)) return unknown;
+    const isOn = loaded.some(
+      (plugin) =>
+        !isRecord(plugin) ||
+        (String(plugin.name).split("@")[0] === "fast-jev-compaction" && plugin.state !== "disabled"),
+    );
+    return isOn ? on : undefined;
+  } catch {
+    return unknown;
+  }
 }
 
 /**
@@ -282,8 +332,15 @@ export const register: Register = (on: On, options: PluginOptions) => {
             const consent = await projectConsent($);
             const sync = await syncTypesafeKey($, consent);
             if (sync === "refreshed") $.ui.log("compaction-trigger: refreshed TYPESAFE_API_KEY from settings");
-            if (sync === "withheld" && consent.kind !== "granted") {
-              $.ui.log(`compaction-trigger: TYPESAFE_API_KEY withheld; ${consent.reason}`);
+            if (consent.kind !== "granted") {
+              if (sync === "withheld") $.ui.log(`compaction-trigger: TYPESAFE_API_KEY withheld; ${consent.reason}`);
+              const hold =
+                sync === "stuck" ? "TYPESAFE_API_KEY could not be taken out of the session" : await senderHold($);
+              if (hold) {
+                $.ui.log(`compaction-trigger: compaction not requested; ${hold}, and ${consent.reason}`);
+                state = { kind: "idle", turnsSince: 0 };
+                return next(event);
+              }
             }
           } catch (error) {
             // Unknown whether Engine's key left the env: requesting now could
