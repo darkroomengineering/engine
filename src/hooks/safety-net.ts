@@ -674,7 +674,7 @@ const WINDOWS_ENDING = /\.(?:cmd|exe|ps1)$/i;
 // The package has two bins, `skills` and `add-skill`.
 const SKILLS_NAME = /^(?:skills|add-skill)(?:[@#].*)?$/is;
 const SKILLS_PACKAGE =
-  /(?:^|@)npm:(?:skills|add-skill)(?:[@/#]|$)|(?:^|[/:])vercel-labs\/skills(?:[@#.]|$)|(?:^|[/\\])node_modules[/\\]skills[/\\]/i;
+  /(?:^|@)npm:(?:skills|add-skill)(?:[@/#]|$)|(?:^|[/:])vercel-labs\/skills(?:[@#./]|$)|(?:^|[/\\])node_modules[/\\]skills[/\\]/i;
 const SKILLS_VERSION = /^skills(?:@(?:latest|1\.(?:9|\d{2,})\.\d+|(?:[2-9]|\d{2,})\.\d+\.\d+))?$/;
 
 const SKILLS_SOURCE_COMMAND = /^(?:add|a|install|i|use)$/;
@@ -695,7 +695,7 @@ const LAUNCH_WORD = /^(?:bunx?|npx|pnpx|pnpm|yarn|npm|x|dlx|exec|--|-y|--yes|--b
 const PLAIN_VARIABLE =
   /^(?:CI|NO_COLOR|FORCE_COLOR|DO_NOT_TRACK|DISABLE_TELEMETRY|GIT_TERMINAL_PROMPT)$/;
 // Programs that may run the text of one of their words.
-const SCRIPT_RUNNER = /^(?:bunx?|deno|node|npm|npx|pnpm|pnpx|tsx|yarn)$/;
+const SCRIPT_RUNNER = /^(?:bunx?|cmd|deno|node|npm|npx|pnpm|pnpx|powershell|pwsh|tsx|yarn)$/;
 
 interface SkillsCall {
   words: string[];
@@ -743,10 +743,20 @@ function findScriptedSkillsCall(words: string[]): SkillsCall | null {
     return SCRIPT_RUNNER.test(name) || SHELLS.has(name);
   });
   if (runner === -1) return null;
+  const split = (text: string): string[] => text.split(/[\s'"`,;()[\]]+/).filter(Boolean);
   for (let at = runner + 1; at < words.length; at++) {
-    const inside = (words[at] as string).split(/[\s'"`,;()[\]]+/).filter(Boolean);
-    if (inside.length > 1 && findSkillsCall(inside))
-      return findSkillsCall([...words.slice(0, at), ...inside, ...words.slice(at + 1)]);
+    const inside = split(words[at] as string);
+    if (inside.length < 2 || !findSkillsCall(inside)) continue;
+    // The question leaves out the script's other commands (`cd /tmp && ...`),
+    // and lists the sources of every install in it.
+    const [first, ...others] = (words[at] as string).split(/[;&|]+/).flatMap((part) => {
+      const call = findSkillsCall(split(part));
+      return call ? [call] : [];
+    });
+    const script = first
+      ? [...first.words, ...others.flatMap((call) => call.words.slice(call.command + 1))]
+      : inside;
+    return findSkillsCall([...words.slice(0, at), ...script, ...words.slice(at + 1)]);
   }
   return null;
 }
@@ -810,25 +820,42 @@ function classifySkillSource(source: string): SkillSource {
 
 const MAX_SHOWN_SOURCES = 5;
 const MAX_SHOWN_SOURCE_CHARS = 80;
+// The place a source comes from, which a cut keeps: a name has up to 253 characters.
+const SOURCE_HOST = /^(?:[a-z][a-z0-9+.-]*:[/\\]+[^/\\?#]{1,280}|[^/\\?#:]{1,280}(?=:))/i;
+
+// A branch, tag or commit is what the person decides on. A long run of letters
+// and digits that is no commit may be a token.
+const PLAIN_REF = /^(?:[0-9a-f]{7,64}|(?!.*\w{24})[\w.@-]+(?:\/[\w.@-]+)*)$/;
 
 // A URL can hold a password or a token, and the question ends up in transcripts.
-// A user part may hold `@` and a password may hold `/`.
+// The host stays readable: an `@` later in the source must not make a trusted
+// name look like the place it comes from. Every step reads the text once.
 function hideCredentials(source: string): string {
-  const scheme =
-    /^(?:npm:|git(?:hub|lab):)?(?:(?:https?|ssh|git):[/\\]*|[a-z][a-z0-9+.-]*:[/\\]+)?/i.exec(
-      source,
-    )?.[0] ?? "";
-  const rest = source
-    .slice(scheme.length)
-    .replace(
-      /^(?!(?:git|skills|add-skill)@(?![^/\\]*@)|[\w.-]+@npm:)(?:[^/\\?#]*:(?!\d+(?:[/\\?#]|$)).*|[^/\\?#]+)@/s,
-      "***@",
-    )
-    .replace(/\?[^#]+/, "?***")
-    .replace(/#.+$/s, "#***")
-    .replace(/([;&])[^?#]+/, "$1***")
-    .replace(/((?:^|\s)--?[\w-]+)[\s=].*$/s, "$1 ***");
-  return redactSecrets(scheme + rest);
+  const scheme = /^(?:https?|ssh|git):[/\\]*|^[a-z][a-z0-9+.-]*:[/\\]+/i.exec(source)?.[0] ?? "";
+  const shorthand = scheme || (/^(?:npm|github|gitlab):/i.exec(source)?.[0] ?? "");
+  let rest = source.slice(shorthand.length);
+  if (scheme) {
+    const end = rest.search(/[/\\?#]/);
+    const user = rest.slice(0, end === -1 ? undefined : end).lastIndexOf("@");
+    if (user !== -1) rest = `***${rest.slice(user)}`;
+  }
+  const hostStart = rest.startsWith("***@") ? 4 : 0;
+  const colon = rest.indexOf(":", hostStart);
+  const slash = rest.slice(hostStart).search(/[/\\?#]/);
+  const inHost = colon !== -1 && (!scheme || slash === -1 || colon < slash + hostStart);
+  if (inHost && rest.includes("@", colon))
+    return redactSecrets(`${shorthand}${rest.slice(0, colon)}:***`);
+  const [path = "", ...fragments] = rest.split("#");
+  const fragment = fragments.join("#");
+  const isRef =
+    PLAIN_REF.test(fragment) && (!/^https?:/i.test(scheme) || /^git(?:hub|lab)\.com\//i.test(path));
+  return redactSecrets(
+    (
+      shorthand +
+      path.replace(/\?.+$/s, "?***").replace(/([;&]).+$/s, "$1***") +
+      (fragment && `#${isRef ? fragment : "***"}`)
+    ).replace(/((?:^|\s)--?[\w-]+)[\s=].*$/s, "$1 ***"),
+  );
 }
 
 // Look-alike letters are escaped with the control characters: a Cyrillic owner
@@ -839,7 +866,9 @@ function showSkillSources(sources: string[]): string {
     const text = hideCredentials(source).replaceAll(SUBSTITUTION, "$(...)");
     const half = MAX_SHOWN_SOURCE_CHARS / 2;
     const short =
-      text.length > MAX_SHOWN_SOURCE_CHARS ? `${text.slice(0, half)}...${text.slice(-half)}` : text;
+      text.length > MAX_SHOWN_SOURCE_CHARS
+        ? `${text.slice(0, Math.max(half, SOURCE_HOST.exec(text)?.[0].length ?? 0))}...${text.slice(-half)}`
+        : text;
     return `"${short.replace(/[^\x20-\x7e]|"/gu, (ch) => `\\u{${ch.codePointAt(0)?.toString(16)}}`)}"`;
   });
   const more = sources.length - shown.length;
@@ -907,6 +936,7 @@ function checkSkillInstall(c: Command, ctx: ShellCtx): void {
   if (!quiet && !restores) {
     for (let at = 0; at < rest.length; at++) {
       const word = rest[at] as string;
+      if (word === ";") continue; // the end of `find -exec`
       if (!word.startsWith("-")) found[classifySkillSource(word)].push(word);
       // npm keeps a flag it reads as its own, and the CLI gets the value as a source.
       else if (SKILLS_VALUE_FLAG.test(word) && plain) {
