@@ -55,14 +55,11 @@
     -webkit-tap-highlight-color: transparent;
     hanging-punctuation: first last;
     overflow-wrap: anywhere;
-    --lightningcss-light: initial;
-    --lightningcss-dark: ;
     color-scheme: light dark;
   }
-  @media (prefers-color-scheme: dark) {
-    html {
-      --lightningcss-light: ;
-      --lightningcss-dark: initial;
+  @media (prefers-reduced-motion: no-preference) {
+    @view-transition {
+      navigation: auto;
     }
   }
   body {
@@ -356,9 +353,6 @@
   .max-inline-size-100\% {
     max-inline-size: 100%;
   }
-  .max-inline-size-dp760 {
-    max-inline-size: calc(760 * var(--dp));
-  }
   .max-inline-size-frame {
     max-inline-size: var(--frame);
   }
@@ -558,6 +552,24 @@
   }
 }
 @layer components {
+  .skip-link {
+    position: fixed;
+    inset-block-start: -100%;
+    inset-inline-start: var(--safe);
+    z-index: 10;
+    padding: 0.75rem 1rem;
+    min-block-size: 44px;
+    display: inline-flex;
+    align-items: center;
+    background: var(--colors-well);
+    color: var(--colors-ink);
+    border: 1px solid var(--colors-accent);
+    border-radius: 6px;
+    font-weight: 600;
+  }
+  .skip-link:focus-visible {
+    inset-block-start: 0.75rem;
+  }
   .intro h1,
   main > div > a[href="/"] {
     display: flex;

@@ -1,0 +1,147 @@
+{
+  "schemaVersion": "2.0",
+  "project": "engine-site",
+  "nullaRevision": "7addd6020f30e6ce77c2c4d157ce176330d5ed5c",
+  "builds": {
+    "local": {
+      "revision": "89e61af1",
+      "url": "http://127.0.0.1:4318",
+      "uncommittedChanges": true
+    }
+  },
+  "profiles": {
+    "desktop": {
+      "measuredAt": "2026-12-22T22:44:16.623Z",
+      "warmedUp": true,
+      "device": {
+        "model": "darwin-arm64 Apple M1 Max"
+      },
+      "rawLog": {
+        "path": ".nulla/evidence/bench-raw-2026-12-22T22-44-16-622Z.jsonl",
+        "sha256": "5ea8ca79dfe5c4a99d63a5615404cbea5480e98179f8c7160d1460c6f97bc4fe"
+      },
+      "routes": {
+        "/": {
+          "cold": {
+            "local": {
+              "content": {
+                "mainContentVisible": {
+                  "median": 408,
+                  "min": 296,
+                  "max": 700,
+                  "runs": 5,
+                  "unit": "ms",
+                  "ci95": [
+                    296,
+                    700
+                  ]
+                },
+                "firstInteractionResponse": {
+                  "median": 0.8,
+                  "min": 0.2,
+                  "max": 48,
+                  "runs": 5,
+                  "unit": "ms",
+                  "ci95": [
+                    0.2,
+                    48
+                  ]
+                },
+                "layoutShift": {
+                  "value": 0,
+                  "unit": "score"
+                },
+                "compressedTransfer": {
+                  "value": 29972,
+                  "unit": "bytes"
+                },
+                "compressedJavaScript": {
+                  "value": 1140,
+                  "unit": "bytes"
+                },
+                "javaScriptExecution": {
+                  "median": 0.89,
+                  "min": 0.67,
+                  "max": 19.67,
+                  "runs": 5,
+                  "unit": "ms",
+                  "ci95": [
+                    0.67,
+                    19.67
+                  ]
+                },
+                "requests": {
+                  "value": 6,
+                  "unit": "count"
+                },
+                "workloadCheck": {
+                  "value": 1,
+                  "unit": "count"
+                }
+              }
+            }
+          },
+          "warm": {
+            "local": {
+              "content": {
+                "mainContentVisible": {
+                  "median": 160,
+                  "min": 100,
+                  "max": 316,
+                  "runs": 5,
+                  "unit": "ms",
+                  "ci95": [
+                    100,
+                    316
+                  ]
+                },
+                "firstInteractionResponse": {
+                  "median": 0.3,
+                  "min": 0.3,
+                  "max": 1.2,
+                  "runs": 5,
+                  "unit": "ms",
+                  "ci95": [
+                    0.3,
+                    1.2
+                  ]
+                },
+                "layoutShift": {
+                  "value": 0,
+                  "unit": "score"
+                },
+                "compressedTransfer": {
+                  "value": 29523,
+                  "unit": "bytes"
+                },
+                "compressedJavaScript": {
+                  "value": 1140,
+                  "unit": "bytes"
+                },
+                "javaScriptExecution": {
+                  "median": 1,
+                  "min": 0.69,
+                  "max": 12.23,
+                  "runs": 5,
+                  "unit": "ms",
+                  "ci95": [
+                    0.69,
+                    12.23
+                  ]
+                },
+                "requests": {
+                  "value": 5,
+                  "unit": "count"
+                },
+                "workloadCheck": {
+                  "value": 1,
+                  "unit": "count"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
