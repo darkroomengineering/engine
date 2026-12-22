@@ -1,0 +1,22 @@
+{
+  "id": "engine-pretooluse-rust-simd",
+  "outcome": "PreToolUse Bash and Edit safety hooks execute with sub-10ms latency and zero third-party runtime dependencies",
+  "limitingResource": "latency",
+  "workload": {
+    "description": "Spawn PreToolUse hook dispatcher across safe Bash, safe Edit, blocked rm -rf, and blocked force-push payloads",
+    "inputs": {
+      "check": "workloadCheck === 1"
+    }
+  },
+  "assertions": [
+    "bun -e 'const bin = process.env.NULLA_BUILD === \"bun-baseline\" ? [process.execPath, \"--no-env-file\", \"src/hooks/dispatch.ts\", \"PreToolUse\"] : [\"target/release/engine-core\", \"dispatch\", \"PreToolUse\"]; const p = Bun.spawn(bin, { stdin: \"pipe\", stdout: \"pipe\" }); p.stdin.write(JSON.stringify({ hook_event_name: \"PreToolUse\", tool_name: \"Bash\", tool_input: { command: \"rm -rf /etc/important\" } })); p.stdin.end(); const out = await new Response(p.stdout).text(); if ((await p.exited) !== 2 || !out.includes(\"block\")) process.exit(1);'"
+  ],
+  "build": {
+    "command": "RUSTC_WRAPPER='' cargo build --release",
+    "settings": {
+      "optLevel": 3,
+      "lto": "fat",
+      "simd": "neon-sse2"
+    }
+  }
+}
