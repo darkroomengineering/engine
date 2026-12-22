@@ -23,8 +23,9 @@ export async function runClean($: ProcessEngine, argv: readonly string[], timeou
   return stdout;
 }
 
-/** The longest folder the dialog names, spelt out as `shown` does. It is never cut
- *  short. The live test shows a path of exactly this length in full. */
+/** The longest folder name allowed, spelt out as `shown` does. A longer one is refused,
+ *  never cut short. It is chosen so that the dialog can show it whole, which is still
+ *  to be confirmed on a real dialog. */
 export const MAX_SHOWN = 120;
 
 /**

@@ -1,5 +1,5 @@
 // `/engine-jev on` and `/engine-jev off`. The first is the only thing in this plugin
-// that raises a Touch ID dialog, once for each time a person types it.
+// that raises a Touch ID dialog, once for each time it is typed.
 import { type ConfirmationEngine, lookUpFolder, makeRecord, recordKey } from "./confirmation";
 import type { Consent } from "./consent";
 import { askTouchId, MAX_SHOWN, shown } from "./touchid";
@@ -77,8 +77,9 @@ async function withdraw($: CommandEngine): Promise<Answer> {
   return { text: `${said}. A program that kept a copy could put it back. To refuse in a way it cannot undo, ${REFUSE}.`, isAllowed: false };
 }
 
-/** Answers `/engine-jev <args>`. Anything but the person's own Enter at this terminal
- *  can only withdraw. */
+/** Answers `/engine-jev <args>`. Anything but Enter at this terminal can only withdraw.
+ *  Claude or another program can open a session and press it too, so it is no proof of a
+ *  person: the touch is. */
 export async function runCommand(
   $: CommandEngine,
   { args, origin }: { args: string; origin: { kind: string } },
@@ -87,6 +88,6 @@ export async function runCommand(
   const wanted = args.trim();
   if (wanted === "off") return withdraw($);
   if (wanted !== "on") return { text: USAGE, isAllowed: false };
-  if (origin.kind !== "composer") return no("only a person can type this, at the terminal");
+  if (origin.kind !== "composer") return no("this has to be typed at the terminal");
   return allow($, judge).catch(() => no("Claude Code could not finish the check"));
 }
