@@ -5,8 +5,8 @@
 // compaction-trigger owns that.
 //
 // PRIVACY: a compaction sends the conversation's messages, tool names and tool
-// inputs to api.typesafe.ai, with each tool result replaced by its length.
-// That happens only while the project's
+// inputs to api.typesafe.ai, with each tool result replaced by its length and the
+// credentials Claude Code recognizes masked. That happens only while the project's
 // own settings files turn on both this plugin and CC_TYPESAFE_PROJECT and nothing
 // else forbids it (see ./consent.ts), for the main conversation, when it has been
 // on this folder alone (see ./folders.ts). The check runs before the key is looked
@@ -19,10 +19,12 @@
 import type { On, Register, SessionMessage } from "claude-code";
 import { maySend } from "./consent";
 import { type FolderEngine, noteFolder, onlyFolder } from "./folders";
+import { type MaskEngine, maskMessages } from "./masking";
 import {
   applyVerdicts,
   JEV_ENDPOINT,
   MIN_REDUCTION,
+  type Plan,
   planRequests,
   PruningFailure,
   readVerdicts,
@@ -36,7 +38,8 @@ import { type ConsentEngine, isRecord } from "./snapshot";
 export const REQUEST_TIMEOUT_MS = 10_000;
 
 // The repo's claude-code types predate two of $.http.fetch's options.
-type SendEngine = Omit<ConsentEngine, "state" | "session"> & {
+type SendEngine = Omit<ConsentEngine, "state" | "session"> &
+  MaskEngine & {
     session: ConsentEngine["session"];
     http: {
       fetch: (
@@ -74,6 +77,15 @@ async function typesafeKey($: Pick<SendEngine, "settings" | "env">): Promise<str
   return key;
 }
 
+/** What Jev is asked about, with credentials masked. */
+async function plan($: MaskEngine, messages: readonly SessionMessage[]): Promise<Plan> {
+  const masked = await maskMessages($, messages).catch(() => undefined);
+  if (!masked) throw new PruningFailure("the conversation could not be masked");
+  const planned = planRequests(masked);
+  if (!planned) throw new PruningFailure("there is no old tool call to drop");
+  return planned;
+}
+
 /** How many requests a compaction has made, kept when it fails. */
 type Tally = { requests: number };
 
@@ -89,9 +101,7 @@ async function prune(
   tally: Tally,
 ): Promise<{ messages: SessionMessage[]; removed: number }> {
   await approve($);
-  const plan = planRequests(messages);
-  if (!plan) throw new PruningFailure("there is no old tool call to drop");
-  const { state, batches } = plan;
+  const { state, batches } = await plan($, messages);
   const key = await typesafeKey($);
   const verdicts: Verdicts = new Map();
   for (const batch of batches) {
@@ -112,7 +122,7 @@ async function prune(
     if (!reply.ok) throw new PruningFailure(`Jev answered with status ${reply.status}`);
     for (const [id, verdict] of readVerdicts(reply.text, batch)) verdicts.set(id, verdict);
   }
-  // The verdicts apply to the conversation itself.
+  // The verdicts apply to the conversation itself, not to its masked copy.
   const pruned = applyVerdicts(messages, verdicts);
   const removed = reduction(messages, pruned);
   if (removed < MIN_REDUCTION) throw new PruningFailure("too little would be dropped");
