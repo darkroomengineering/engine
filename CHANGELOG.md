@@ -4,6 +4,13 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.9.4] — 2026-12-22
+
+Blueprint checks on Windows stop failing at random before they start.
+
+**Fixed:**
+- **Blueprint checks on Windows (OSS-462).** A check could stop with "Windows check completion could not be verified" without having run. Engine counted the processes in the check's group and gave up if a Windows console process had already joined it. It asks Windows about the check's own process instead (`src/lib/process-tree.ts`).
+
 ## [17.9.3] — 2026-12-22
 
 Codex and Antigravity hooks keep running after `brew upgrade bun`, and installs on macOS stop failing with a disk error.
