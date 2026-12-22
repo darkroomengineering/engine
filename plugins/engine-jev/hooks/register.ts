@@ -26,12 +26,10 @@ import {
   requestBody,
   type Verdicts,
 } from "./pruning";
+import type { Folders } from "./state";
 
 /** How long one request may take before the host cancels it. */
 export const REQUEST_TIMEOUT_MS = 10_000;
-
-/** The folders this conversation has been on: one, or more than one. */
-type Folders = { kind: "one"; root: string } | { kind: "several" };
 
 type FolderRef = { plugin: "engine-jev"; key: "folders" };
 type PluginsRef = { plugin: "engine"; key: "plugins" };
@@ -51,7 +49,10 @@ type SendEngine = Omit<ConsentEngine, "state"> & {
     ) => Promise<{ status: number; ok: boolean; text: string }>;
   };
   state?: {
-    get: (ref: FolderRef | PluginsRef) => Promise<{ value?: unknown; version?: number }>;
+    get: {
+      (ref: FolderRef): Promise<{ value?: unknown; version?: number }>;
+      (ref: PluginsRef): Promise<{ value?: unknown }>;
+    };
     set: (
       ref: FolderRef,
       value: Folders,
