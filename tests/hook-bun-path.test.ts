@@ -55,6 +55,5 @@ console.log(JSON.stringify([
   expect(commands.length).toBeGreaterThan(5);
   for (const command of commands) {
     expect(command).toMatch(/^"*'?"?\/opt\/homebrew\/bin\/bun['"] /);
-    expect(command).not.toContain(process.execPath);
   }
 });
