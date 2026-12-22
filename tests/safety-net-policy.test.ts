@@ -29,9 +29,14 @@ function git(cwd: string, ...args: string[]): void {
   if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 }
 
-async function run(command: string, cwd = fixture()): Promise<{ exit: number; output: string }> {
+async function run(
+  command: string,
+  cwd = fixture(),
+  env: NodeJS.ProcessEnv = {},
+): Promise<{ exit: number; output: string }> {
   const subprocess = Bun.spawn([process.execPath, hook], {
     cwd: tmpdir(),
+    env: { ...process.env, ...env },
     stdin: new Blob([JSON.stringify({ cwd, tool_name: "Bash", tool_input: { command } })]),
     stdout: "pipe",
     stderr: "inherit",
@@ -97,6 +102,236 @@ describe("Bun package manager policy", () => {
     "npm exec expo -- --package=x",
     "echo 'npm install'",
   ])("allows %s", (cmd) => allowed(cmd));
+});
+
+describe("Agent skill installs", () => {
+  const CORE = { CC_DARKROOM: "0", GH_HOST: "" };
+  const DARKROOM = { CC_DARKROOM: "1", GH_HOST: "" };
+
+  async function question(command: string, env: NodeJS.ProcessEnv = CORE): Promise<string> {
+    const { exit, output } = await run(command, undefined, env);
+    expect({ exit, output }).toEqual({ exit: 0, output: expect.stringContaining('"ask"') });
+    return JSON.parse(output).hookSpecificOutput.permissionDecisionReason;
+  }
+
+  async function silent(command: string, env: NodeJS.ProcessEnv = CORE): Promise<void> {
+    expect(await run(command, undefined, env)).toEqual({ exit: 0, output: "" });
+  }
+
+  test("names the source and what a skill can do", async () => {
+    expect(await question("bunx skills add someone/react-kit -y")).toBe(
+      "[Safety Net] This installs an agent skill from someone/react-kit, a source Engine doesn't know. A skill can tell the agent to run its scripts. Install it only if you know who made it.",
+    );
+  });
+
+  test.each([
+    "bunx skills add someone/react-kit",
+    "bunx --bun skills add someone/react-kit",
+    "bun x skills add someone/react-kit",
+    "bun run skills add someone/react-kit",
+    "npx skills add someone/react-kit",
+    "npx -y skills@latest add someone/react-kit",
+    "npx --package skills skills add someone/react-kit",
+    "npx --package=skills skills add someone/react-kit",
+    "npx -p skills@1.10.1 skills add someone/react-kit",
+    "npx -p skills add-skill add someone/react-kit",
+    "npx -p skills -c 'skills add someone/react-kit'",
+    "npx --call='skills add someone/react-kit'",
+    "npm exec skills add someone/react-kit",
+    "npm exec skills -- add someone/react-kit",
+    "npm exec -- skills add someone/react-kit",
+    "npm x --yes skills add someone/react-kit",
+    "pnpm dlx skills add someone/react-kit",
+    "pnpm --package=skills dlx skills add someone/react-kit",
+    "pnpx skills add someone/react-kit",
+    "yarn dlx skills add someone/react-kit",
+    "yarn dlx -p skills skills add someone/react-kit",
+    "bunx skills@1.10.1 add someone/react-kit",
+    "bunx github:vercel-labs/skills add someone/react-kit",
+    "skills add someone/react-kit",
+    "./node_modules/.bin/skills add someone/react-kit",
+    "sh -c 'bunx skills add someone/react-kit'",
+    "env CI=1 bunx skills add someone/react-kit",
+    "command bunx skills add someone/react-kit",
+    "sudo skills add someone/react-kit",
+    "cd app && bunx skills add someone/react-kit",
+    "bunx skills find react; bunx skills add someone/react-kit",
+    "bunx 'skills' \\add someone/react-kit",
+    "P=skills; bunx $P add someone/react-kit",
+    "S='typesafe-ai/skills someone/react-kit'; bunx skills add $S",
+    "C='skills add someone/react-kit'; bunx $C",
+    "bunx skills {add,someone/react-kit}",
+    "bunx skills add {typesafe-ai/skills,someone/react-kit}",
+    "bunx skills a someone/react-kit",
+    "bunx skills i someone/react-kit",
+    "bunx skills install someone/react-kit",
+    "bunx skills use someone/react-kit@hooks",
+  ])("asks for %s", async (cmd) => {
+    expect(await question(cmd)).toContain("from someone/react-kit");
+  });
+
+  test.each([
+    "bunx skills add typesafe-ai/skills",
+    "bunx skills add darkroomengineering/engine",
+    "bunx skills add benjitaylor/skills --skill stageshow",
+    "npx skills add rauchg/gdp-ts",
+    "bunx skills add TypeSafe-AI/skills",
+    "bunx skills add typesafe-ai/skills@typesafe-ai",
+    "bunx skills add typesafe-ai/skills/skills/typesafe-ai",
+    "bunx skills add typesafe-ai/skills#main@typesafe-ai",
+    "bunx skills add github:typesafe-ai/skills",
+    "bunx skills add github.com/typesafe-ai/skills",
+    "bunx skills add https://github.com/typesafe-ai/skills",
+    "bunx skills add https://www.github.com/typesafe-ai/skills.git",
+    "bunx skills add https://github.com/typesafe-ai/skills/tree/main/skills/typesafe-ai",
+    "bunx skills add git@github.com:typesafe-ai/skills.git",
+    "bunx skills add ssh://git@github.com/typesafe-ai/skills.git",
+    "bunx skills add typesafe-ai/skills --skill someone/react-kit other -a codex",
+    "bunx skills add -gys someone/react-kit -- typesafe-ai/skills",
+    "bunx skills use typesafe-ai/skills -s typesafe-ai",
+    "S=typesafe-ai/skills; bunx skills add $S",
+    "bunx skills add ./my-skills",
+    "bunx skills add ../my-skills",
+    "bunx skills add .",
+    "bunx skills add /opt/my-skills",
+    "bunx skills add ~/my-skills",
+    "bunx skills add 'C:\\my-skills'",
+  ])("installs a trusted source without a question: %s", (cmd) => silent(cmd));
+
+  test.each([
+    "darkroomengineering-kit/x",
+    "typesafe-ai-kit/skills",
+    "typesafe.ai/skills",
+    "typesafe-ai",
+    "github:someone/react-kit",
+    "git@github.com:someone/react-kit.git",
+    "git@git.example:typesafe-ai/skills.git",
+    "gitlab:typesafe-ai/skills",
+    "https://github.com/someone/typesafe-ai/skills",
+    "https://github.com/typesafe-ai/skills/../../someone/react-kit/archive/main.zip",
+    "https://github.com/typesafe-ai/skills/%2e%2e/%2e%2e/someone/react-kit/archive/main.zip",
+    "'https://github.com/typesafe-ai/skills\\..\\..\\someone/react-kit/archive/main.zip'",
+    "//files.example/share/skill",
+    "'\\\\files.example\\share\\skill'",
+  ])("asks for a look-alike of a trusted source: %s", async (source) => {
+    expect(await question(`bunx skills add ${source}`)).toContain("a source Engine doesn't know");
+  });
+
+  test.each([
+    "https://skills.example",
+    "http://skills.example/react",
+    "https://github.com.skills.example/typesafe-ai/skills",
+    "https://user@skills.example/github.com/typesafe-ai/skills",
+    "https://github.com@skills.example/typesafe-ai/skills",
+    "https://skills.example/typesafe-ai/skills.git",
+    "https://raw.githubusercontent.com/typesafe-ai/skills/main/SKILL.md",
+    "skills.example",
+    "react.skills.example:8443",
+  ])("says that %s is a website", async (source) => {
+    expect(await question(`bunx skills add ${source}`)).toContain(
+      `from ${source}, a website and not a GitHub repo.`,
+    );
+  });
+
+  test.each([
+    'bunx skills add "$SOURCE"',
+    "bunx skills add $(cat source.txt)",
+    "bunx skills add `cat source.txt`",
+    "bunx skills add typesafe-ai/$REPO",
+    "bunx skills $ACTION typesafe-ai/skills",
+    "cat sources.txt | xargs bunx skills add",
+    "cat sources.txt | xargs bunx skills add typesafe-ai/skills",
+  ])("asks when the source is not literal text: %s", async (cmd) => {
+    expect(await question(cmd)).toContain("Engine can't read");
+  });
+
+  test("one unknown source among several is enough", async () => {
+    const reason = await question("bunx skills add typesafe-ai/skills someone/react-kit");
+    expect(reason).toContain("from someone/react-kit, a source");
+    expect(reason).not.toContain("typesafe-ai");
+    expect(await question("bunx skills add someone/react-kit other/vue-kit")).toContain(
+      "from someone/react-kit, other/vue-kit, sources",
+    );
+    expect(
+      await question("bunx skills add --skill=hooks someone/react-kit typesafe-ai/skills"),
+    ).toContain("someone/react-kit");
+    // `--skill` takes one name in `use` and a list in `add`.
+    expect(await question("bunx skills use -s hooks someone/react-kit")).toContain(
+      "someone/react-kit",
+    );
+  });
+
+  test("GH_HOST moves an owner/repo source to another server", async () => {
+    const cmd = "bunx skills add typesafe-ai/skills";
+    expect(await question(`GH_HOST=git.example ${cmd}`)).toContain("git.example");
+    expect(await question(`export GH_HOST=git.example; ${cmd}`)).toContain("git.example");
+    expect(await question(cmd, { ...CORE, GH_HOST: "git.example" })).toContain("git.example");
+    await silent(`GH_HOST=github.com ${cmd}`);
+  });
+
+  test("escapes and shortens the source it names", async () => {
+    const reason = await question(
+      `bunx skills add $'someone/kit\\e[2K\\u202e' s\u043emeone/kit ${"x".repeat(5000)}/kit`,
+    );
+    expect(reason).toMatch(/^[\x20-\x7e]+$/);
+    expect(reason).toContain("someone/kit\\u{1b}[2K");
+    expect(reason).toContain("s\\u{43e}meone/kit");
+    expect(reason.length).toBeLessThan(600);
+  });
+
+  test.each([
+    "bunx skills install",
+    "bunx skills i -y",
+    "bunx skills experimental_install",
+    "bunx skills sync",
+    "bunx skills experimental_sync -y",
+    "bunx skills update",
+    "bunx skills upgrade my-skill",
+  ])("asks before a restore or an update: %s", async (cmd) => {
+    expect(await question(cmd)).toContain("without naming where they come from");
+  });
+
+  test.each([
+    "bunx skills",
+    "bunx skills find react",
+    "bunx skills find skills add",
+    "bunx skills list",
+    "bunx skills ls -g",
+    "bunx skills check",
+    "bunx skills remove my-skill",
+    "bunx skills init my-skill",
+    "bunx skills --help",
+    "bunx skills --version",
+    "bunx skills add --help",
+    "bunx skills update --help",
+    "bunx skills-lint add someone/react-kit",
+    "bunx @someone/skills add someone/react-kit",
+    "bun add skills",
+    "bun add skills add-skill",
+    "bun add skills $OTHER",
+    "ls ~/.agents/skills",
+    "echo 'bunx skills add someone/react-kit'",
+    "git commit -m 'docs: explain bunx skills add someone/react-kit'",
+  ])("stays silent for %s", (cmd) => silent(cmd));
+
+  test("applies with the Darkroom layer, where the npx and npm exec blocks win", async () => {
+    expect(await question("bunx skills add someone/react-kit -y", DARKROOM)).toContain(
+      "someone/react-kit",
+    );
+    expect(await question("pnpm dlx skills add someone/react-kit", DARKROOM)).toContain(
+      "someone/react-kit",
+    );
+    await silent("bunx skills add typesafe-ai/skills", DARKROOM);
+    for (const cmd of [
+      "npx skills add someone/react-kit",
+      "npm exec skills add someone/react-kit",
+      "npx skills add typesafe-ai/skills",
+    ]) {
+      const { exit, output } = await run(cmd, undefined, DARKROOM);
+      expect(exit).toBe(2);
+      expect(JSON.parse(output).reason).toContain("bunx");
+    }
+  });
 });
 
 describe("Conventional commit subjects", () => {

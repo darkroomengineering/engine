@@ -115,6 +115,8 @@ describe("personal safety-net overrides", () => {
     ["git-push-main", "git push origin main", "ask"],
     ["xargs-shell", "printf item | xargs sh -c 'echo ok'", "block"],
     ["gh-pr-create-unknown-owner", "gh pr create --title Test --body Test", "block"],
+    ["skill-install-unknown-source", "bunx skills add someone/react-kit -y", "ask"],
+    ["skill-install-unknown-source", "bunx skills update", "ask"],
   ] as const) {
     test(`${id}: ${command}`, async () => {
       expect(await decision(command)).toBe(baseline);
