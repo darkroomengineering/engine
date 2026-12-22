@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { durableBunPath } from "../src/lib/platform.ts";
 import {
   copySourceFixture,
   expectPathsExact,
@@ -64,13 +65,13 @@ describe("Codex installer lifecycle", () => {
           const bunfig = `${join(codexHome, "darkroom", "source")}/src/bunfig.toml`;
           const flags = `--no-env-file --config="${bunfig}"`;
           // `command` runs the installer's own Bun by absolute path; commandWindows keeps bare bun.
-          const runtime = `"${process.execPath}" ${flags}`;
+          const runtime = `"${durableBunPath()}" ${flags}`;
           expect(hook.command).toBe(
             original.command
               .replace(/^bun /, `${runtime} `)
               .replace("$PLUGIN_ROOT/src/scripts/codex-hook.ts", script),
           );
-          expect(hook.command.startsWith(`"${process.execPath}" --no-env-file `)).toBe(true);
+          expect(hook.command.startsWith(`"${durableBunPath()}" --no-env-file `)).toBe(true);
           expect(hook.command).toContain(`${runtime} "${script}"`);
           expect(hook.commandWindows.startsWith(`bun ${flags} `)).toBe(true);
           expect(existsSync(bunfig)).toBe(true);
@@ -136,7 +137,7 @@ describe("Codex installer lifecycle", () => {
       expect(handler?.command.startsWith('"/opt/my bun/bin/bun" --no-env-file ')).toBe(true);
       expect(handler?.commandWindows.startsWith("bun --no-env-file ")).toBe(true);
       const defaulted = JSON.parse(serializeUserHooks(template, "/safe/source")) as typeof parsed;
-      expect(defaulted.hooks.Stop[0]?.hooks[0]?.command.startsWith(`"${process.execPath}" `)).toBe(
+      expect(defaulted.hooks.Stop[0]?.hooks[0]?.command.startsWith(`"${durableBunPath()}" `)).toBe(
         true,
       );
     });
@@ -209,7 +210,7 @@ describe("Codex installer lifecycle", () => {
           .flat()
           .flatMap((group) => group.hooks)
           .filter((hook) => hook.command.includes("codex-hook.ts"))
-          .filter((hook) => !hook.command.startsWith(`"${process.execPath}" --no-env-file`));
+          .filter((hook) => !hook.command.startsWith(`"${durableBunPath()}" --no-env-file`));
         expect(staleLeft).toEqual([]);
         expect(merged.hooks.UserPromptSubmit ?? []).toEqual([]);
         expect(merged.hooks.PreToolUse?.[0]).toEqual(foreign);

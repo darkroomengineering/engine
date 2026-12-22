@@ -1,5 +1,5 @@
 import { isAbsolute, join } from "node:path";
-import { isWindows } from "./platform.ts";
+import { durableBunPath, isWindows } from "./platform.ts";
 
 export const ANTIGRAVITY_HOOK_TARGETS = {
   "safety-net": "src/hooks/safety-net.ts",
@@ -65,7 +65,7 @@ export function antigravityHookDefinition(runtimeRoot: string) {
   const command = (target: AntigravityHookArg, timeout: number) => ({
     type: "command",
     command: shellCommand([
-      process.execPath,
+      durableBunPath(),
       "--no-env-file",
       `--config=${join(runtimeRoot, "src", "bunfig.toml")}`,
       join(runtimeRoot, ANTIGRAVITY_HOOK_ADAPTER),
@@ -91,7 +91,7 @@ export function antigravityStatusLineDefinition(runtimeRoot: string) {
   return {
     type: "command" as const,
     command: shellCommand([
-      process.execPath,
+      durableBunPath(),
       "--no-env-file",
       `--config=${join(runtimeRoot, "src", "bunfig.toml")}`,
       join(runtimeRoot, ANTIGRAVITY_STATUSLINE_SCRIPT),

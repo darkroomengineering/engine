@@ -5,7 +5,7 @@
 // module (downstream code imports `os` from here) so future Windows fixes
 // stay local.
 
-import { type Dirent, readFileSync } from "node:fs";
+import { type Dirent, readFileSync, realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -185,4 +185,27 @@ export function isoNow(): string {
 // produced identical output across session-start.ts, log-bash.ts.
 export function localDatetime(d: Date = new Date()): string {
   return `${ymd(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** Homebrew's versioned Bun executable on macOS. */
+export const HOMEBREW_CELLAR_BUN =
+  /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/bun(?:@[\w.-]+)?\/\d[\w.-]*\/bin\/bun$/;
+
+/** The Bun path to save in a file that outlives this process: a hook command or
+ *  the auto-update plist. Bun reports its resolved path, and Homebrew's holds
+ *  the version, so `brew upgrade bun` deletes it. The `bin/bun` link survives
+ *  the upgrade, and is used when it leads to this Bun: with two versions
+ *  installed it can lead to the other one. */
+export function durableBunPath(
+  execPath: string = process.execPath,
+  resolveLink: (path: string) => string = realpathSync,
+): string {
+  const prefix = execPath.match(HOMEBREW_CELLAR_BUN)?.[1];
+  if (prefix === undefined) return execPath;
+  const link = `${prefix}/bin/bun`;
+  try {
+    return resolveLink(link) === execPath ? link : execPath;
+  } catch {
+    return execPath;
+  }
 }
