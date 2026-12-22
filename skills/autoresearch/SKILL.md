@@ -14,11 +14,11 @@ continue. Only when the host is the standalone Codex CLI, stop: the loop depends
 on Claude subprocess isolation and model pinning, and Codex has no measured
 equivalent, so do not substitute native agents or claim comparable scores.
 
-Autonomous skill optimization. You modify a skill's prompt, test it, keep improvements, revert failures. Repeat forever.
+Autonomous skill optimization. You modify a skill's prompt, test it, keep improvements, revert failures, and repeat until the user stops the run.
 
 Adapted from [Karpathy's autoresearch](https://github.com/karpathy/autoresearch). Same method: single editable file, single metric, git-based keep/revert, autonomous loop. The only difference: `SKILL.md` replaces `train.py`, checklist pass rate replaces `val_bpb`.
 
-**NEVER STOP.** Once the loop begins, do NOT pause to ask the human if you should continue. The human might be away and expects you to work indefinitely until manually interrupted. If you run out of ideas, think harder — re-read failing outputs, try combining near-misses, try more radical prompt rewrites. The loop runs until the human interrupts you, period.
+Once the loop begins, keep going without asking whether to continue: the user may be away, and stops the run by interrupting it. When you run out of ideas, re-read failing training outputs, combine near-misses, or try a more radical rewrite.
 
 ---
 
