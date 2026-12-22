@@ -151,32 +151,49 @@ import { mock } from "bun:test";
 import { linkSync, rmSync } from "node:fs";
 import * as sqlite from "bun:sqlite";
 const original = { ...sqlite };
-let disturb = false;
+const path = ${JSON.stringify(path)};
+const relink = (file) => {
+  linkSync(file, file + ".other");
+  rmSync(file + ".other");
+  Bun.sleepSync(50);
+};
+// SQLite's own error, to raise from an open: a link cannot be changed in the middle of one.
+let vnodeError;
+const scratch = new original.Database(path + ".scratch");
+relink(path + ".scratch");
+try { scratch.run("BEGIN IMMEDIATE"); } catch (error) { vnodeError = error; }
+let disturb;
 mock.module("bun:sqlite", () => ({ ...original,
   Database: class extends original.Database {
+    constructor(...args) {
+      if (disturb === "open") { disturb = undefined; throw vnodeError; }
+      super(...args);
+    }
     run(...args) {
-      if (disturb) {
-        disturb = false;
-        linkSync(this.filename, this.filename + ".other");
-        rmSync(this.filename + ".other");
-        Bun.sleepSync(50);
-      }
+      if (disturb === "begin") { disturb = undefined; relink(this.filename); }
       return super.run(...args);
     }
   },
 }));
 const { acquireInstallLock } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/lib/install-lock.ts"))});
-disturb = true;
-const refused = await acquireInstallLock(${JSON.stringify(path)}).then(() => "acquired", (error) => error.name);
-const release = await acquireInstallLock(${JSON.stringify(path)});
-disturb = true;
-await release();
-console.log(JSON.stringify({ refused, disturbed: !disturb }));
+const outcomes = [];
+for (const step of ["open", "begin"]) {
+  disturb = step;
+  outcomes.push(await acquireInstallLock(path).then(() => "acquired", (error) => error.name));
+  const release = await acquireInstallLock(path);
+  disturb = step;
+  await release();
+  outcomes.push(disturb ?? "released");
+}
+console.log(JSON.stringify({ code: vnodeError?.code, outcomes }));
 `;
       try {
         const result = await spawnCapture([process.execPath, "-e", script]);
         expect(result.exit).toBe(0);
-        expect(JSON.parse(result.stdout)).toEqual({ refused: "InstallLockError", disturbed: true });
+        expect(JSON.parse(result.stdout)).toEqual({
+          code: "SQLITE_IOERR_VNODE",
+          outcomes: ["InstallLockError", "released", "InstallLockError", "released"],
+        });
         expect(await Bun.file(path).exists()).toBe(false);
       } finally {
         await rm(dir, { recursive: true, force: true });
