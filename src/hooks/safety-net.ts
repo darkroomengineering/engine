@@ -821,7 +821,8 @@ function classifySkillSource(source: string): SkillSource {
 const MAX_SHOWN_SOURCES = 5;
 const MAX_SHOWN_SOURCE_CHARS = 80;
 // The place a source comes from, which a cut keeps: a name has up to 253 characters.
-const SOURCE_HOST = /^(?:[a-z][a-z0-9+.-]*:[/\\]+[^/\\?#]{1,280}|[^/\\?#:]{1,280}(?=:))/i;
+const SOURCE_HOST =
+  /^(?:(?:npm|github|gitlab):)*(?:[a-z][a-z0-9+.-]*:[/\\]+[^/\\?#]{1,280}|[^/\\?#:]{1,280}(?=:))/i;
 
 // A branch, tag or commit is what the person decides on. A long run of letters
 // and digits that is no commit may be a token.
@@ -831,27 +832,33 @@ const PLAIN_REF = /^(?:[0-9a-f]{7,64}|(?!.*\w{24})[\w.@-]+(?:\/[\w.@-]+)*)$/;
 // The host stays readable: an `@` later in the source must not make a trusted
 // name look like the place it comes from. Every step reads the text once.
 function hideCredentials(source: string): string {
-  const scheme = /^(?:https?|ssh|git):[/\\]*|^[a-z][a-z0-9+.-]*:[/\\]+/i.exec(source)?.[0] ?? "";
-  const shorthand = scheme || (/^(?:npm|github|gitlab):/i.exec(source)?.[0] ?? "");
-  let rest = source.slice(shorthand.length);
+  // `github:` in front of an address says nothing about where it leads.
+  const prefix = /^(?:(?:npm|github|gitlab):(?![/\\]))*/i.exec(source)?.[0] ?? "";
+  let rest = source.slice(prefix.length);
+  const scheme = /^(?:https?|ssh|git):[/\\]*|^[a-z][a-z0-9+.-]*:[/\\]+/i.exec(rest)?.[0] ?? "";
+  rest = rest.slice(scheme.length);
   if (scheme) {
     const end = rest.search(/[/\\?#]/);
     const user = rest.slice(0, end === -1 ? undefined : end).lastIndexOf("@");
     if (user !== -1) rest = `***${rest.slice(user)}`;
+  } else {
+    // A path has to follow the host: `skills@1.10.1` is a version.
+    rest = rest.replace(/^[^/\\?#:]+@(?=[\w-]+(?:\.[\w-]+)+[/\\])/, "***@");
   }
   const hostStart = rest.startsWith("***@") ? 4 : 0;
   const colon = rest.indexOf(":", hostStart);
   const slash = rest.slice(hostStart).search(/[/\\?#]/);
   const inHost = colon !== -1 && (!scheme || slash === -1 || colon < slash + hostStart);
   if (inHost && rest.includes("@", colon))
-    return redactSecrets(`${shorthand}${rest.slice(0, colon)}:***`);
+    return redactSecrets(`${prefix}${scheme}${rest.slice(0, colon)}:***`);
   const [path = "", ...fragments] = rest.split("#");
   const fragment = fragments.join("#");
   const isRef =
     PLAIN_REF.test(fragment) && (!/^https?:/i.test(scheme) || /^git(?:hub|lab)\.com\//i.test(path));
   return redactSecrets(
     (
-      shorthand +
+      prefix +
+      scheme +
       path.replace(/\?.+$/s, "?***").replace(/([;&]).+$/s, "$1***") +
       (fragment && `#${isRef ? fragment : "***"}`)
     ).replace(/((?:^|\s)--?[\w-]+)[\s=].*$/s, "$1 ***"),
