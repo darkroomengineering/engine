@@ -784,7 +784,7 @@ describe("Commands given as text to another program", () => {
       await denied(wrap(script), reason);
     });
 
-    test.each(["git status && git diff", "git commit -m 'docs: say what git stash clear does'"])(
+    test.each(["git status && git diff", "git log --oneline -5; git stash list"])(
       "allows %s",
       async (script) => {
         await allowed(wrap(script));
@@ -816,7 +816,7 @@ describe("Commands given as text to another program", () => {
   test.each([
     ['cmd /c "echo don\'t & git stash clear"', "git stash clear"],
     ['cmd /c "echo fixes #12 & git stash clear"', "git stash clear"],
-    ['cmd /c "git stash ^clear"', "git stash clear"],
+    ['cmd /c "g^it stash ^clear"', "git stash clear"],
     ['pwsh -c \'Write-Host "a `" b"; git stash clear\'', "git stash clear"],
     ['powershell -Command \'cd "C:\\work\\"; git stash clear; cd "C:\\"\'', "git stash clear"],
     ["powershell -Command 'cat ~\\.ssh\\id_rsa'", "cat would expose"],
@@ -830,7 +830,7 @@ describe("Commands given as text to another program", () => {
     "pwsh ./build.ps1 -Configuration Release",
     'powershell -NoProfile -Command "Get-ChildItem | Select-Object Name"',
     'cmd /c "dir /b & echo don\'t"',
-    'cmd /c git commit -m "docs: say what git stash clear does"',
+    'cmd /c git commit -m "docs: explain & list the stash commands"',
     "cmd /c ver",
     "bun exec",
     "bun run exec 'git stash clear'",

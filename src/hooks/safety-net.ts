@@ -6765,9 +6765,10 @@ function groupTexts(group: string[], last: boolean): string[] | null {
 
 // Fast path: skip entirely if none of the high-risk verbs or secret-path
 // markers appear. The markers let a reader (`cat`, `<`, `curl @file`, ...) reach
-// the secret-reader rule without listing every reader here.
+// the secret-reader rule without listing every reader here. PowerShell can take
+// its command in base64, where none of the words show.
 const FAST_PATH_VERBS_RE =
-  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|skills?|alias|hash|[gs]?aliases|functions|commands|op|env|printenv)\b/i;
+  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|powershell|pwsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|skills?|alias|hash|[gs]?aliases|functions|commands|op|env|printenv)\b/i;
 // `export` and `set` alone, which list the environment.
 const ENV_DUMP_RE = /\b(?:export(?:[ \t]+-p)*|set)[ \t]*(?:$|[|;&)>\n])/;
 const SECRET_MARKER_RE =
@@ -6786,9 +6787,9 @@ export async function main(io: HookIO = processIO, allow?: string): Promise<void
     if (!COMMAND) return;
     allowedChecks = new Set(safetyNetAllow(allow));
     if (process.env.CC_SAFETY_TEST_CRASH) throw new Error("induced crash");
-    // Quotes and backslashes can split a name (`".e""nv"`, `.\env`), so the
-    // fast path also looks at the text with them removed.
-    const plain = COMMAND.replace(/\\\n/g, "").replace(/["'\\]/g, "");
+    // Quotes, backslashes and cmd's `^` can split a name (`".e""nv"`, `.\env`,
+    // `g^it`), so the fast path also looks at the text with them removed.
+    const plain = COMMAND.replace(/\\\n/g, "").replace(/["'\\^]/g, "");
     plainRmInvocation = /^[ \t]*rm(?:[ \t]|$)/.test(COMMAND) && !/[;&|\r\n$`()<>]/.test(COMMAND);
     const interesting = (text: string): boolean =>
       FAST_PATH_VERBS_RE.test(text) || SECRET_MARKER_RE.test(text) || ENV_DUMP_RE.test(text);
