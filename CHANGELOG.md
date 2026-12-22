@@ -4,6 +4,25 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.9.1] — 2026-12-22
+
+Auto-update works again on a Mac with two copies of Bun, and the instructions Engine installs are corrected after an audit.
+
+**Fixed:**
+- **Auto-update (OSS-455).** Setup rejected its own schedule file when the updater ran it under a different Bun, so a Mac with both Homebrew's Bun and `~/.bun` never installed an update. Setup accepts the file whichever of these wrote it, and still refuses an edited one (`src/lib/schedule.ts`, `setup.sh`, `src/scripts/auto-update.ts`).
+- **Third-party compaction consent (OSS-443).** A project's no to third-party compaction holds even when Claude Code can't read the settings file that says it, and `drift-fuse` never scores one project's text under another project's consent (`compaction-trigger` 0.3.1, `drift-fuse` 0.1.3, `src/lib/compaction-consent.ts`).
+- **`/handoff` (OSS-451).** It no longer reads a Linear ID in a branch name as a GitHub issue number.
+- **Skill and agent instructions (OSS-451).** Skills call scripts that exist in an installed copy, and the files agree on when to compact or hand off. Claude asks before a destructive action only when your instructions don't already allow it.
+
+**Changed:**
+- `planner` runs at `high` effort instead of `xhigh`. On three past tasks it scored the same for less.
+- `poke-holes`, `autoresearch`, `maestro`, `planner`, `triage`, `stories`, `context-doc` and `retro` are worded for the current models.
+
+**For Engine contributors:**
+- `eval-changed.ts --model <id>` runs skill evals on another model.
+- A pre-push eval run that hits its time limit is stopped, and the push goes ahead with a visible warning (OSS-453).
+- The `autoresearch-adds-held-out` eval runs on every push again (OSS-450).
+
 ## [17.9.0] — 2026-12-21
 
 Upstream sync with Claude Code v2.1.354 (from v2.1.353). Sessions now default to Opus 5.6 and subagents to Sonnet 5.6. Both need Claude Code v2.1.354 or later, so update Claude Code before running `setup.sh`.
