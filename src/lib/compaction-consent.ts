@@ -72,9 +72,37 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function pluginFlag(layer: unknown): boolean | undefined {
-  const flag = record(record(layer)?.enabledPlugins)?.[FAST_JEV_PLUGIN_ID];
-  return typeof flag === "boolean" ? flag : undefined;
+/** Pure: whether a plugin id is fast-jev-compaction, from any marketplace. */
+const isLegacy = (id: string): boolean => id.split("@")[0] === "fast-jev-compaction";
+
+/** Pure: what a file says about each fast-jev-compaction, as Claude Code reads it: `true`
+ *  or a list of versions, even an empty one, loads it. Any other value but `false` is
+ *  skipped as invalid. */
+function legacyEntries(layer: unknown): Array<[id: string, isOn: boolean]> {
+  return Object.entries(record(record(layer)?.enabledPlugins) ?? {})
+    .filter(([id, on]) => isLegacy(id) && (typeof on === "boolean" || Array.isArray(on)))
+    .map(([id, on]) => [id, on !== false]);
+}
+
+/** Pure: the scope that turns a fast-jev-compaction on, and the first that names one.
+ *  Each marketplace's copy is decided on its own. User scope is named first, because
+ *  it reaches every project. */
+function legacyAt(layers: ConsentLayers): { onAt?: SettingsScope; namedAt: SettingsScope | null } {
+  const decided = new Map<string, { scope: SettingsScope; isOn: boolean }>();
+  for (const [scope, files] of [
+    ["local", [layers.local]],
+    ["project", [layers.project]],
+    ["user", [layers.user]],
+  ] as const) {
+    const entries = files.flatMap(legacyEntries);
+    for (const [id] of entries) {
+      if (decided.has(id)) continue;
+      decided.set(id, { scope, isOn: entries.some(([other, isOn]) => other === id && isOn) });
+    }
+  }
+  const all = [...decided.values()];
+  const on = all.filter(({ isOn }) => isOn).map(({ scope }) => scope);
+  return { onAt: on.includes("user") ? "user" : on[0], namedAt: all[0]?.scope ?? null };
 }
 
 /**
@@ -127,9 +155,7 @@ function turnsLegacyOn(layer: unknown): boolean {
   const { enabledPlugins = {} } = record(layer) ?? {};
   const plugins = record(enabledPlugins);
   if (!plugins) return true;
-  return Object.entries(plugins).some(
-    ([id, on]) => id.split("@")[0] === "fast-jev-compaction" && on !== false,
-  );
+  return Object.entries(plugins).some(([id, on]) => isLegacy(id) && on !== false);
 }
 
 /** Pure: whether a file sets a TypeSafe key, whatever its value or its name's case. */
@@ -184,20 +210,19 @@ function engineJevAt(layers: ConsentLayers): ProjectScope | undefined {
 
 /** Pure: the compaction path a session in this project gets. */
 export function resolveCompactionConsent(layers: ConsentLayers): CompactionConsent {
-  const scopes: SettingsScope[] = ["local", "project", "user"];
-  const decidedAt = scopes.find((scope) => pluginFlag(layers[scope]) !== undefined);
-  if (!decidedAt || pluginFlag(layers[decidedAt]) === false) {
-    if (isHeld(layers)) return { kind: "native", offAt: decidedAt ?? null };
+  const { onAt, namedAt } = legacyAt(layers);
+  if (!onAt) {
+    if (isHeld(layers)) return { kind: "native", offAt: namedAt };
     const enabledAt = engineJevAt(layers);
     if (enabledAt) return { kind: "engine-jev", enabledAt };
     if (layers.repoLocal === NOT_FOUND_OUT) return { kind: "unknown" };
-    return { kind: "native", offAt: decidedAt ?? null };
+    return { kind: "native", offAt: namedAt };
   }
   const consented = projectConsented(layers.local, layers.project);
-  if (decidedAt === "user") return { kind: "global", consented };
+  if (onAt === "user") return { kind: "global", consented };
   return consented
-    ? { kind: "consented", enabledAt: decidedAt }
-    : { kind: "unconsented", enabledAt: decidedAt };
+    ? { kind: "consented", enabledAt: onAt }
+    : { kind: "unconsented", enabledAt: onAt };
 }
 
 /** What is at `path`, or null when nothing is. A link whose target is gone also
