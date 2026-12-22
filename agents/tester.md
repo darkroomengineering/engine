@@ -103,7 +103,6 @@ Every complex feature has an E2E test whose artifact a rerun reproduces. No line
 - Passed: X
 - Failed: X
 - Skipped: X
-- Coverage: X%
 
 ## Failed Tests
 [Details with fix suggestions]
