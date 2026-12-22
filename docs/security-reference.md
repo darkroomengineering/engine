@@ -297,10 +297,11 @@ A skill is text an agent follows, and it can tell the agent to run the scripts i
 ships. The `skills` CLI installs one from any GitHub repository or website, and a
 place near the top of a search says nothing about who made it. The safety net looks for
 a word that names the CLI (`skills`, `skills@1.10.1`, `npm:skills`, a path that ends in
-`skills`) with `add`, `install`, `use`, `update` or `sync` after it. It doesn't matter
+`skills`) with an installing subcommand as any later word: `add`, `a`, `install`, `i`, `use`,
+`update`, `upgrade`, `sync`, `experimental_install` or `experimental_sync`. It doesn't matter
 which program starts the command, so `bunx cross-env CI=1 skills add ...` asks too. For
-a package runner, a JavaScript runtime or a shell it also looks inside quoted text
-(`bun exec 'skills add ...'`).
+a package runner, a JavaScript runtime or a shell (`cmd` and PowerShell included) it also
+looks inside quoted text (`bun exec 'skills add ...'`).
 
 An install is silent only when the whole command has this form. Everything else asks:
 
@@ -312,7 +313,7 @@ An install is silent only when the whole command has this form. Everything else 
   `GIT_TERMINAL_PROMPT`. Any other variable set on the same line asks.
 - `LAUNCH` is `bunx`, `bun x`, `npx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec --`,
   `npm x --`, or nothing.
-- `SUBCOMMAND` is `add`, `install` or `use`.
+- `SUBCOMMAND` is `add`, `a`, `install`, `i` or `use`.
 - `ARGS` is plain sources and the flags `-g`, `-y`, `--global`, `--yes`, `-s`, `-a`,
   `--skill` and `--agent`, each written on its own.
 
@@ -326,22 +327,28 @@ repository asks, because GitHub serves commits from anyone's fork under the
 original repository's name. A restore or an update names no source, so it always asks.
 
 The rule doesn't work out what a launcher's words mean, so some harmless commands ask as
-well: a folder, workspace or script named `skills` with `add`, `install` or `update` after
-it (`pnpm --filter skills add react`, `npm run skills update`).
+well: a folder, workspace or script named `skills` with one of those subcommands after it
+(`pnpm --filter skills add react`, `npm run skills update`).
 
-The question hides user names, passwords, query values and everything after `#` in a URL,
-and shows the start and the end of a long source. To turn it off, add
+The question hides user names, passwords and query values in a URL, and the text after `#`
+unless it can be a branch, tag or commit. It always shows the host, and the start and the end
+of a long source. To turn it off, add
 `skill-install-unknown-source` to your [personal overrides](../SECURITY.md#personal-overrides).
 
 The question does not cover:
 
 - a skill copied by hand, or a `git clone` into a skills folder
 - an unknown skill that is cloned first and then installed from its local path
-- a trusted owner whose account is taken over
+- a trusted owner whose account is taken over, or a GitHub redirect for a repository a
+  trusted owner has moved to someone else
 - a command a person types in their own terminal
 - another installer, or a script or `package.json` entry that runs the CLI
 - a command that never spells the CLI's name: `bunx $TOOL add ...`,
   `cat words | xargs bunx`, or the CLI's tarball by URL
+- a quoted command that another program runs: `su -c '...'`, `ssh host '...'`, `tmux`,
+  `parallel`, `nodemon --exec '...'`, or PowerShell's `-EncodedCommand`
+- a variable already set in the session (`PATH`, a registry or a `GIT_` variable), except
+  `GH_HOST`
 - a subcommand the hook can't read behind other launcher words
   (`npx --prefix x skills $ACTION ...`)
 - a `skills` program or a registry setting already in the project folder, which `bunx`
