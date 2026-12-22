@@ -14,6 +14,7 @@ Function hooks run in process and require `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`.
 - [`compaction-trigger`](../plugins/compaction-trigger/) requests compaction at a fixed token count. Setting the upstream plugin's `compactAtPercent` to 100 disables its own percentage trigger, which requests compaction more often than intended on large context windows. The trigger copies the TypeSafe key from settings to the process environment before requesting compaction so key rotation works in a running session. In a project without consent it takes the key out, and requests nothing while the upstream plugin is on. It redirects the upstream per-item decisions to the debug log through `ui.log`, leaving the summary in the transcript.
 - [`context-report`](../plugins/context-report/) shows which instructions Claude Code actually loads. It reads `instructionFiles` after `next()` because the built-in `agents-md` mod adds project instructions inside that call. In headless sessions the report goes to the debug log.
 - [`drift-fuse`](../plugins/drift-fuse/) scores whether unattended turns serve the user's task. A user's prompt always passes and resets the fuse. See the data sent below before opting in.
+- [`engine-jev`](../plugins/engine-jev/) prunes tool history on `session.compact` with Jev, only in a project whose own settings approve it. Setup does not install or enable it. See [engine-jev](#engine-jev).
 
 Regenerate the shared plugin types with `/plugin-types` after a Claude Code upgrade that changes the function-hook surface. Run `bun run typecheck:plugins` and `claude plugin validate plugins/<name>`. The [built-in mods](https://github.com/anthropics/claude-code/tree/main/mods) show hook order and testing-kit usage.
 
@@ -25,6 +26,7 @@ A TypeSafe key enables sending session content to `api.typesafe.ai`, a third par
 |---|---|---|
 | `drift-fuse@cc-settings` | The task prompt, edited file paths, Bash command heads and the head of the answer, for each scored turn | `CC_TYPESAFE_PROJECT=1` in the current project's settings, with local settings taking precedence |
 | `fast-jev-compaction@fast-jev-compaction` | Conversation data, including messages and tool history, when a session compacts | The plugin being enabled. Engine's checks add project consent, but the plugin itself does not check it (OSS-412) |
+| `engine-jev@cc-settings` | The conversation's messages, tool names and tool inputs, with each tool result replaced by its length, when a session compacts. Long texts and inputs are shortened to fit | The plugin set to `true` and `CC_TYPESAFE_PROJECT=1`, both in the current project's settings, and `fast-jev-compaction` off everywhere |
 
 Approve a project in its own `.claude/settings.json` or `.claude/settings.local.json`:
 
@@ -91,6 +93,22 @@ Store a key in the plugin with `claude plugin configure fast-jev-compaction@fast
 ### Verbatim compaction with Jev
 
 The plugin sends user and assistant messages and an abbreviated tool history to Jev. It asks which calls to keep and which results need their full text. It can prune calls or shorten their results while preserving the user's and assistant's exact wording. This helps retain constraints and decisions that a native summary may omit. Scoring is probabilistic. Claude Code uses native compaction on scoring failure, without a key, or when there is too little to prune.
+
+### engine-jev
+
+`engine-jev@cc-settings` compacts the way the section above describes, and checks consent itself. It answers `session.compact` for a manual `/compact`, an automatic compaction, one a plugin requests and a precomputed one. It never requests a compaction: `compaction-trigger` does that. Setup does not install it, and installing it does not enable it (`defaultEnabled` is `false`).
+
+It sends only when all of this holds:
+
+- The project's own files set `"engine-jev@cc-settings": true` under `enabledPlugins` and `"CC_TYPESAFE_PROJECT": "1"` under `env`. Each is decided on its own: `.claude/settings.local.json` when it has a value, else `.claude/settings.json`. The files and the settings Claude Code has loaded must agree, by the rules in "How the plugins check" above. User settings, the shell and plugin options never count as approval.
+- `fast-jev-compaction` is off: in every settings scope, in the settings files on disk and among the plugins the session has loaded. An entry that cannot be read, or a Claude Code version that cannot list its plugins, counts as on. A `false` in the project does not make up for a `true` in user settings.
+- The conversation has been on one folder only. Consent belongs to a project, and a conversation that moved still holds what was said in the other folder. It compacts natively until `/clear` or a new session. A move is noticed at the start and end of a turn and at a compaction, so a move there and back within one turn goes unseen, and so does one from before the plugin was loaded.
+
+The check runs before the key is looked up and again before every request. A long conversation takes several requests, sent one after another, so a withdrawal stops the ones that have not left. The key comes from the settings `env` block, then the process env. The plugin has no options.
+
+In every other case Claude Code compacts natively, as it would without the plugin. That includes a failed or refused request, one that takes over 10 seconds, a redirect, a malformed reply and a result less than 25% smaller. Nothing is retried. The transcript gets one line when a pruned conversation is used. The reason for a native compaction goes to the debug log. Neither names conversation text, a path or a key.
+
+`bun test tests/engine-jev.test.ts` checks that its consent rules match those in compaction-trigger and drift-fuse. `claude plugin test plugins/engine-jev` runs the sending rules on Claude Code's own plugin host with a fake network. CI does not run the second one.
 
 ## Tool Input
 
