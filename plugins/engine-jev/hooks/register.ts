@@ -179,11 +179,16 @@ export const register: Register = (on: On) => {
     return next(event);
   });
 
-  // Both, so either is enough: Claude Code can cut session.end short before this
-  // plugin's hook runs, and session.load comes before the swap.
+  // Claude Code can cut session.end short before this plugin's hook runs. A row that
+  // joins between the first reset and the swap is taken for the newest, so a second
+  // one follows the swap.
   (on as unknown as OnNewer)("session.load", async (_$, event, next) => {
     leaveConversation();
-    return next(event);
+    try {
+      return await next(event);
+    } finally {
+      leaveConversation();
+    }
   });
   on("session.end", async (_$, event, next) => {
     leaveConversation();
