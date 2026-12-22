@@ -12,7 +12,7 @@
 // its own key out of a session without consent (compaction-trigger), and
 // reports a project that enables it without consent.
 
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
@@ -89,6 +89,22 @@ export function resolveCompactionConsent(layers: ConsentLayers): CompactionConse
     : { kind: "unconsented", enabledAt: decidedAt };
 }
 
+/** What is at `path`, or null when nothing is. A link whose target is gone also
+ *  stats as ENOENT, so lstat tells it apart from a missing path. */
+async function kindAt(path: string): Promise<"file" | "dir" | "other" | null> {
+  const isMissing = (err: NodeJS.ErrnoException) => err.code === "ENOENT";
+  try {
+    const found = await stat(path);
+    return found.isFile() ? "file" : found.isDirectory() ? "dir" : "other";
+  } catch (err) {
+    if (!isMissing(err as NodeJS.ErrnoException)) return "other";
+    return lstat(path).then(
+      () => "other" as const,
+      (gone) => (isMissing(gone) ? null : "other"),
+    );
+  }
+}
+
 /** Reads the three settings files for `projectDir`: null for a missing file,
  *  MALFORMED for one that cannot be read or does not parse, which withholds
  *  consent. */
@@ -96,32 +112,29 @@ export async function readConsentLayers(
   claudeDir: string,
   projectDir: string,
 ): Promise<ConsentLayers> {
-  const isMissing = (err: NodeJS.ErrnoException) => err.code === "ENOENT";
-  // Only ENOENT means missing: a file holding `null` or any other non-object
-  // JSON is present but malformed, and must not fall through to a lower layer.
-  // A link whose target is gone also reads as ENOENT, so lstat tells it apart.
-  const read = (path: string) =>
-    readFile(path, "utf8").then(
-      (raw) => {
-        try {
-          const value: unknown = JSON.parse(raw);
-          return record(value) ? value : MALFORMED;
-        } catch {
-          return MALFORMED;
-        }
-      },
-      (err) =>
-        isMissing(err)
-          ? lstat(path).then(
-              () => MALFORMED,
-              (gone) => (isMissing(gone) ? null : MALFORMED),
-            )
-          : MALFORMED,
-    );
+  // Only a missing file or folder is null: a file holding `null` or any other
+  // non-object JSON is present but malformed, and must not fall through to a
+  // lower layer. The kinds are checked first, because reading a named pipe would
+  // never return.
+  const read = async (folder: string, name: string) => {
+    const parent = await kindAt(folder);
+    if (parent === null) return null;
+    if (parent !== "dir") return MALFORMED;
+    const path = join(folder, name);
+    const kind = await kindAt(path);
+    if (kind === null) return null;
+    if (kind !== "file") return MALFORMED;
+    try {
+      const value: unknown = JSON.parse(await readFile(path, "utf8"));
+      return record(value) ? value : MALFORMED;
+    } catch {
+      return MALFORMED;
+    }
+  };
   const [user, project, local] = await Promise.all([
-    read(join(claudeDir, "settings.json")),
-    read(join(projectDir, ".claude", "settings.json")),
-    read(join(projectDir, ".claude", "settings.local.json")),
+    read(claudeDir, "settings.json"),
+    read(join(projectDir, ".claude"), "settings.json"),
+    read(join(projectDir, ".claude"), "settings.local.json"),
   ]);
   return { user, project, local };
 }
