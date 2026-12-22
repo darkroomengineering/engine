@@ -4,6 +4,16 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.9.2] — 2026-12-22
+
+Auto-update now brings Engine's Claude plugins and Antigravity up to date too.
+
+**Fixed:**
+- **Auto-update (OSS-459).** A scheduled run updated Claude Code and Codex, skipped Engine's Claude plugins and Antigravity, and still reported success. Setup finds `claude` and `agy` in `~/.local/bin`, where they are installed (`setup.sh`).
+
+**Changed:**
+- A scheduled run updates Codex and Antigravity only where Engine is already installed for them. To add one, run `bash setup.sh` yourself (`src/setup.ts`).
+
 ## [17.9.1] — 2026-12-22
 
 Auto-update works again on a Mac with two copies of Bun, and the instructions Engine installs are corrected after an audit.
