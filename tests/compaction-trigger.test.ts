@@ -7,8 +7,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   isDecisionDump,
+  projectConsent,
   register,
   resolveTriggerConfig,
+  senderHold,
   settingsTypesafeKey,
   shouldRequest,
   syncTypesafeKey,
@@ -146,6 +148,28 @@ function fakeOn(): { on: (event: string, handler: FakeHandler) => void; get: () 
     get: () => {
       if (!handler) throw new Error("turn.complete handler was never registered");
       return handler;
+    },
+  };
+}
+
+/** A project's settings files as `$.fs` finds them in the folder the session is
+ *  on: undefined for one that does not exist. */
+function filesFor(files: { project?: unknown; local?: unknown }) {
+  const fileAt = (path: string) =>
+    path === "/project/.claude/settings.local.json"
+      ? files.local
+      : path === "/project/.claude/settings.json"
+        ? files.project
+        : undefined;
+  return {
+    session: { root: async () => "/project", repo: async () => null },
+    fs: {
+      stat: async (path: string) => {
+        if (path === "/project/.claude") return { kind: "dir" };
+        if (fileAt(path) === undefined) throw new Error(`stat ${path} failed: ENOENT`);
+        return { kind: "file" };
+      },
+      read: async (path: string) => JSON.stringify(fileAt(path)),
     },
   };
 }
@@ -423,6 +447,9 @@ describe("register", () => {
 });
 
 describe("syncTypesafeKey", () => {
+  const sync = async ($: Parameters<typeof syncTypesafeKey>[0]) =>
+    syncTypesafeKey($, await projectConsent($));
+
   /**
    * `consent` is the project's own .claude/settings.json value (null: no
    * entry; undefined would take the default). `layers` overrides any source
@@ -437,6 +464,7 @@ describe("syncTypesafeKey", () => {
     layers: { user?: unknown; project?: unknown; local?: unknown } = {},
   ) => {
     const sets: Array<[string, string | undefined]> = [];
+    let heldKey = envKey;
     const user = layers.user ?? (settingsKey ? { env: { TYPESAFE_API_KEY: settingsKey } } : {});
     const project =
       "project" in layers
@@ -450,15 +478,17 @@ describe("syncTypesafeKey", () => {
         ? ((layer as { env?: unknown }).env ?? {})
         : {};
     const $ = {
+      ...filesFor({ project, local: layers.local }),
       env: {
         get: async (name: string) =>
           name === "TYPESAFE_API_KEY"
-            ? envKey
+            ? heldKey
             : name === "CC_TYPESAFE_PROJECT"
               ? sessionConsent
               : undefined,
         set: async (name: string, value: string | undefined) => {
           sets.push([name, value]);
+          if (name === "TYPESAFE_API_KEY") heldKey = value;
         },
       },
       settings: {
@@ -480,61 +510,61 @@ describe("syncTypesafeKey", () => {
 
   test("writes the settings key into env when the env holds a different (rotated-away) key", async () => {
     const { $, sets } = fake("new-key", "old-key");
-    expect(await syncTypesafeKey($)).toBe("refreshed");
+    expect(await sync($)).toBe("refreshed");
     expect(sets).toEqual([["TYPESAFE_API_KEY", "new-key"]]);
   });
 
   test("writes when env is unset", async () => {
     const { $, sets } = fake("new-key", undefined);
-    expect(await syncTypesafeKey($)).toBe("refreshed");
+    expect(await sync($)).toBe("refreshed");
     expect(sets).toEqual([["TYPESAFE_API_KEY", "new-key"]]);
   });
 
   test("no-op when env already matches settings", async () => {
     const { $, sets } = fake("same", "same");
-    expect(await syncTypesafeKey($)).toBe("unchanged");
+    expect(await sync($)).toBe("unchanged");
     expect(sets).toEqual([]);
   });
 
   test("opted in, settings has no key: keeps an env-only key", async () => {
     const { $, sets } = fake(undefined, "env-only");
-    expect(await syncTypesafeKey($)).toBe("unchanged");
+    expect(await sync($)).toBe("unchanged");
     expect(sets).toEqual([]);
   });
 
   test("without project consent, never copies the settings key into env", async () => {
     for (const consent of [null, "0", "true", ""]) {
       const { $, sets } = fake("settings-key", undefined, consent);
-      expect(await syncTypesafeKey($)).toBe("unchanged");
+      expect(await sync($)).toBe("unchanged");
       expect(sets).toEqual([]);
     }
   });
 
   test("without project consent, takes a key already in env out (withdrawn mid-session)", async () => {
     const { $, sets } = fake("settings-key", "settings-key", null);
-    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(await sync($)).toBe("withheld");
     expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
   test("a settings value withdrawing consent beats a stale session env 1", async () => {
     const { $, sets } = fake("settings-key", "settings-key", "0", "1");
-    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(await sync($)).toBe("withheld");
     expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
   test("a shell or session env 1 alone is not the project's approval", async () => {
     const copy = fake("settings-key", undefined, null, "1");
-    expect(await syncTypesafeKey(copy.$)).toBe("unchanged");
+    expect(await sync(copy.$)).toBe("unchanged");
     expect(copy.sets).toEqual([]);
     const held = fake("settings-key", "settings-key", null, "1");
-    expect(await syncTypesafeKey(held.$)).toBe("withheld");
+    expect(await sync(held.$)).toBe("withheld");
     expect(held.sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
   test("a user-scope (global) 1 is not the project's approval", async () => {
     const user = { env: { TYPESAFE_API_KEY: "settings-key", CC_TYPESAFE_PROJECT: "1" } };
     const { $, sets } = fake("settings-key", "settings-key", null, undefined, { user });
-    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(await sync($)).toBe("withheld");
     expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
@@ -542,11 +572,11 @@ describe("syncTypesafeKey", () => {
     const denied = fake("settings-key", "settings-key", "1", undefined, {
       local: { env: { CC_TYPESAFE_PROJECT: "0" } },
     });
-    expect(await syncTypesafeKey(denied.$)).toBe("withheld");
+    expect(await sync(denied.$)).toBe("withheld");
     const approved = fake("settings-key", undefined, null, undefined, {
       local: { env: { CC_TYPESAFE_PROJECT: "1" } },
     });
-    expect(await syncTypesafeKey(approved.$)).toBe("refreshed");
+    expect(await sync(approved.$)).toBe("refreshed");
   });
 
   test("malformed consent input withholds", async () => {
@@ -563,7 +593,7 @@ describe("syncTypesafeKey", () => {
     ];
     for (const layers of cases) {
       const { $, sets } = fake("settings-key", "settings-key", null, undefined, layers);
-      expect(await syncTypesafeKey($)).toBe("withheld");
+      expect(await sync($)).toBe("withheld");
       expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
     }
   });
@@ -577,18 +607,25 @@ describe("syncTypesafeKey", () => {
       if (args?.source === "project") throw new Error("unreadable");
       return read(args);
     };
-    expect(await syncTypesafeKey($)).toBe("refreshed");
+    expect(await sync($)).toBe("refreshed");
     expect(sets).toEqual([["TYPESAFE_API_KEY", "settings-key"]]);
   });
 
-  test("an unreadable settings source withholds", async () => {
+  test("a denial on disk beats the host's loaded grant", async () => {
+    const { $, sets } = fake("settings-key", "settings-key");
+    const denied = filesFor({ project: { env: { CC_TYPESAFE_PROJECT: "0" } } });
+    expect(await sync({ ...$, ...denied })).toBe("withheld");
+    expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
+  });
+
+  test("a settings read that fails withholds", async () => {
     const { $, sets } = fake("settings-key", "settings-key");
     const merged = $.settings.read;
     $.settings.read = async (args?: { source?: "project" | "local" }) => {
       if (args?.source) throw new Error("unreadable");
       return merged(args);
     };
-    expect(await syncTypesafeKey($)).toBe("withheld");
+    expect(await sync($)).toBe("withheld");
     expect(sets).toEqual([["TYPESAFE_API_KEY", undefined]]);
   });
 
@@ -627,6 +664,38 @@ describe("syncTypesafeKey", () => {
     await handler($, { turnId: "t2" }, (e: unknown) => e);
     expect(compactCalls).toBe(0);
     expect(logs.filter((l) => l.includes("key check failed")).length).toBe(2);
+  });
+});
+
+describe("senderHold", () => {
+  const ID = "fast-jev-compaction@fast-jev-compaction";
+  const ON = "fast-jev-compaction is on and would send the conversation";
+  const UNKNOWN = "could not tell whether fast-jev-compaction is on";
+  const settings = (enabledPlugins: Record<string, unknown>) => ({
+    settings: { read: async () => ({ enabledPlugins }) },
+  });
+  const state = (get: () => Promise<{ value?: unknown }>) => ({ state: { get } });
+
+  test("only a host without $.state lets the settings decide alone", async () => {
+    expect(await senderHold(settings({ [ID]: false }))).toBeUndefined();
+    expect(await senderHold(settings({ [ID]: true }))).toBe(ON);
+    const off = settings({ [ID]: false });
+    expect(await senderHold({ ...off, ...state(async () => ({ value: [] })) })).toBeUndefined();
+    expect(await senderHold({ ...off, ...state(async () => ({ value: undefined })) })).toBe(
+      UNKNOWN,
+    );
+  });
+
+  test("a TypeError from a host that has $.state is not an older host", async () => {
+    const fails = async () => {
+      throw new TypeError("not a function");
+    };
+    expect(await senderHold({ ...settings({ [ID]: false }), ...state(fails) })).toBe(UNKNOWN);
+  });
+
+  test("counts the plugin from any marketplace, and no other plugin", async () => {
+    expect(await senderHold(settings({ [ID]: false, "fast-jev-compaction@fork": true }))).toBe(ON);
+    expect(await senderHold(settings({ "other@fast-jev-compaction": true }))).toBeUndefined();
   });
 });
 

@@ -4,8 +4,9 @@
 // compaction plugins' percentage-of-window trigger (which fires far too often
 // on a 200K+ window model). Before requesting, it copies a rotated
 // TYPESAFE_API_KEY from settings into the process env for a project that set
-// CC_TYPESAFE_PROJECT=1, and takes it out for one that did not. See docs/hooks-reference.md
-// "Function hooks (early access)".
+// CC_TYPESAFE_PROJECT=1. For one that did not, it takes the key out and requests
+// nothing while fast-jev-compaction is on. See docs/hooks-reference.md "Function
+// hooks (early access)".
 //
 // Deliberately has NO runtime imports: `import type` erases at compile time,
 // so this module can be unit-tested under `bun test` without resolving the
@@ -68,43 +69,155 @@ export function settingsTypesafeKey(settings: Readonly<Record<string, unknown>>)
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-type SettingsLayer = Readonly<Record<string, unknown>>;
-type KeyEngine = {
-  env: { get: (name: string) => Promise<string | undefined>; set: (name: string, value: string | undefined) => Promise<void> };
-  settings: { read: (args?: { source?: "project" | "local" }) => Promise<SettingsLayer> };
+type ConsentEngine = {
+  settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
+  session: {
+    root: () => Promise<string>;
+    repo: () => Promise<{ root: string } | null>;
+    /** Older hosts have no such call. */
+    info?: () => Promise<{ configRoot?: string }>;
+  };
+  fs: { stat: (path: string) => Promise<{ kind: string }>; read: (path: string) => Promise<string> };
 };
 
-/**
- * True only when the project approved third-party compaction itself:
- * CC_TYPESAFE_PROJECT is exactly "1" in its .claude/settings.local.json or,
- * when local has no value, its .claude/settings.json. The local value decides,
- * so a local denial beats a project approval. ~/.claude/settings.json and the
- * process env (an inherited shell, or a value from before a withdrawal) are
- * never a project's approval. A malformed `env` block or value, or a source
- * that cannot be read, withholds. Mirrors Engine's projectConsented (plugins
- * cannot import Engine code).
- */
-export async function projectOptedIn($: KeyEngine): Promise<boolean> {
-  // Sequential: the project file is read only when local has no value, so an
-  // unreadable project file cannot override an explicit local decision.
-  for (const source of ["local", "project"] as const) {
-    let layer: SettingsLayer;
-    try {
-      layer = await $.settings.read({ source });
-    } catch {
-      return false;
-    }
-    if (!layer || typeof layer !== "object" || Array.isArray(layer)) return false;
-    const env = layer.env;
-    if (env === undefined) continue;
-    if (!env || typeof env !== "object" || Array.isArray(env)) return false;
-    if (!("CC_TYPESAFE_PROJECT" in env)) continue;
-    return (env as Record<string, unknown>).CC_TYPESAFE_PROJECT === "1";
-  }
-  return false;
+/** What the consent check found. `root` is the folder it checked. "declined" is
+ *  the project's own answer; "blocked" is a check that could not be trusted. A
+ *  reason never quotes a settings file or a host error. */
+export type Consent =
+  | { kind: "granted"; root: string }
+  | { kind: "declined"; reason: string }
+  | { kind: "blocked"; reason: string };
+
+const UNSET: Consent = { kind: "declined", reason: "this project has not set CC_TYPESAFE_PROJECT=1" };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** What one settings object decides about CC_TYPESAFE_PROJECT. Only the string
+ *  "1" grants; a malformed object, `env` block or value refuses. */
+function consentIn(settings: unknown): "granted" | "refused" | "none" {
+  if (!isRecord(settings)) return "refused";
+  if (settings.env === undefined) return "none";
+  if (!isRecord(settings.env)) return "refused";
+  if (!("CC_TYPESAFE_PROJECT" in settings.env)) return "none";
+  return settings.env.CC_TYPESAFE_PROJECT === "1" ? "granted" : "refused";
 }
 
-export type KeySync = "refreshed" | "withheld" | "unchanged";
+/**
+ * The kind of what is at `path`, or undefined when nothing is. Only an error
+ * that ends in ` failed: ENOENT`, which Claude Code gives for a missing path and
+ * never for a refusal, means nothing is there. A dead link has the kind `other`.
+ */
+async function kindAt($: Pick<ConsentEngine, "fs">, path: string): Promise<string | undefined> {
+  try {
+    return (await $.fs.stat(path)).kind;
+  } catch (error) {
+    const missing = / failed: ENOENT$/.test(error instanceof Error ? error.message : String(error));
+    return missing ? undefined : "unknown";
+  }
+}
+
+/**
+ * What the settings file `name` in `folder`'s .claude decides; "unusable" when
+ * something is there that cannot be read as a JSON object. The kinds are checked
+ * before the read, because reading a named pipe would never return.
+ */
+async function fileSays(
+  $: Pick<ConsentEngine, "fs">,
+  folder: string,
+  name: string,
+): Promise<"granted" | "refused" | "none" | "unusable"> {
+  const parent = await kindAt($, `${folder}/.claude`);
+  if (parent === undefined) return "none";
+  if (parent !== "dir") return "unusable";
+  const kind = await kindAt($, `${folder}/.claude/${name}`);
+  if (kind === undefined) return "none";
+  if (kind !== "file") return "unusable";
+  try {
+    const settings: unknown = JSON.parse(await $.fs.read(`${folder}/.claude/${name}`));
+    return isRecord(settings) ? consentIn(settings) : "unusable";
+  } catch {
+    return "unusable";
+  }
+}
+
+/** The folder Claude Code reads the project's settings from: `configRoot` when
+ *  it names another one, else the session's root. */
+async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+  let info: Promise<{ configRoot?: string }>;
+  try {
+    info = $.session.info!();
+  } catch (error) {
+    // A call the host does not have throws here; one that fails rejects below.
+    if (error instanceof TypeError) return root;
+    throw error;
+  }
+  return (await info).configRoot ?? root;
+}
+
+/**
+ * "granted" only when the project approved TypeSafe itself: CC_TYPESAFE_PROJECT is
+ * exactly "1" in its .claude/settings.local.json or, when local has no value,
+ * its .claude/settings.json. The local value decides, so a local "0" beats a
+ * project "1". ~/.claude/settings.json and the process env (an inherited shell,
+ * or a value from before a withdrawal) are never a project's approval.
+ *
+ * A grant needs both the settings Claude Code has loaded and a file on disk that
+ * still holds it. The loaded settings alone can outlive the file, and answer `{}`
+ * both for a missing file and for one that could not be loaded. A file alone
+ * never grants, and one that refuses or is unusable always refuses.
+ *
+ * settings.json is in the settings folder. settings.local.json can be there, at
+ * the session's root and at the top of the repository (the main working tree's,
+ * for a worktree), so all of them are checked.
+ *
+ * compaction-trigger and drift-fuse carry this block word for word, and it
+ * mirrors Engine's projectConsented: plugins cannot import Engine code.
+ */
+export async function projectConsent($: ConsentEngine): Promise<Consent> {
+  try {
+    const root = await $.session.root();
+    const repo = await $.session.repo();
+    const folder = await settingsFolder($, root);
+    const sources = [
+      { source: "local", name: "settings.local.json", folders: new Set([folder, root, repo?.root ?? root]) },
+      { source: "project", name: "settings.json", folders: new Set([folder]) },
+    ] as const;
+    // Sequential: the project file is read only when local has no value, so an
+    // unreadable project file cannot override an explicit local decision.
+    for (const { source, name, folders } of sources) {
+      const loaded = consentIn(await $.settings.read({ source }));
+      const files: Awaited<ReturnType<typeof fileSays>>[] = [];
+      for (const at of folders) files.push(await fileSays($, at, name));
+      if (files.includes("unusable")) {
+        return { kind: "blocked", reason: `.claude/${name} is there but cannot be read as settings` };
+      }
+      if (loaded === "refused" || files.includes("refused")) return UNSET;
+      if (loaded === "none") continue;
+      if (!files.includes("granted")) {
+        return {
+          kind: "blocked",
+          reason: `CC_TYPESAFE_PROJECT=1 is loaded from .claude/${name}, but that file does not set it`,
+        };
+      }
+      if ((await $.session.root()) !== root) {
+        return { kind: "blocked", reason: "the session moved to another folder during the check" };
+      }
+      return { kind: "granted", root };
+    }
+    return UNSET;
+  } catch {
+    return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
+  }
+}
+
+type KeyEngine = Omit<ConsentEngine, "settings"> & {
+  env: { get: (name: string) => Promise<string | undefined>; set: (name: string, value: string | undefined) => Promise<unknown> };
+  settings: { read: (args?: { source?: "project" | "local" }) => Promise<Readonly<Record<string, unknown>>> };
+};
+
+/** "stuck" is a key that is still in the env after the attempt to take it out. */
+export type KeySync = "refreshed" | "withheld" | "stuck" | "unchanged";
 
 /**
  * Before a compaction, puts the TypeSafe key in the process env only for a
@@ -112,15 +225,15 @@ export type KeySync = "refreshed" | "withheld" | "unchanged";
  * before it reads settings, so an opted-in session started before a key
  * rotation kept sending the stale key and fell back to the built-in summary
  * on every 401: copy the rotated key in. Without opt-in, take any key out of
- * the env ("withheld"), so a consent withdrawn mid-session stops the env
- * route. This closes only Engine's route: the plugin also reads the key setup
- * stored in its own `apiKey` option, which this hook cannot reach (OSS-412).
+ * the env ("withheld"). That closes the env route only: the plugin also reads
+ * the settings and its own `apiKey` option, so see senderHold (OSS-412).
  */
-export async function syncTypesafeKey($: KeyEngine): Promise<KeySync> {
-  if (!(await projectOptedIn($))) {
+export async function syncTypesafeKey($: KeyEngine, consent: Consent): Promise<KeySync> {
+  if (consent.kind !== "granted") {
     if ((await $.env.get("TYPESAFE_API_KEY")) === undefined) return "unchanged";
     await $.env.set("TYPESAFE_API_KEY", undefined);
-    return "withheld";
+    // Claude Code can answer a refused write without failing the call.
+    return (await $.env.get("TYPESAFE_API_KEY")) === undefined ? "withheld" : "stuck";
   }
   const fromSettings = settingsTypesafeKey(await $.settings.read());
   if (!fromSettings) return "unchanged";
@@ -128,6 +241,56 @@ export async function syncTypesafeKey($: KeyEngine): Promise<KeySync> {
   if (fromEnv === fromSettings) return "unchanged";
   await $.env.set("TYPESAFE_API_KEY", fromSettings);
   return "refreshed";
+}
+
+type SenderEngine = Pick<ConsentEngine, "settings"> & {
+  /** Older hosts have no such noun. */
+  state?: { get: (ref: { plugin: "engine"; key: "plugins" }) => Promise<{ value?: unknown }> };
+};
+
+/** The plugins the session has loaded, or "no list" on a host without $.state.
+ *  A host that has it answers undefined for a list it cannot give. */
+async function loadedPlugins($: Pick<SenderEngine, "state">): Promise<unknown> {
+  let read: Promise<{ value?: unknown }>;
+  try {
+    read = $.state!.get({ plugin: "engine", key: "plugins" });
+  } catch (error) {
+    // A call the host does not have throws here; one that fails rejects below.
+    if (error instanceof TypeError) return "no list";
+    throw error;
+  }
+  return (await read).value;
+}
+
+/** Whether a plugin id or name is fast-jev-compaction, from any marketplace. */
+const isSender = (id: unknown): boolean => String(id).split("@")[0] === "fast-jev-compaction";
+
+/**
+ * Why a compaction must not be requested without consent, or undefined when
+ * nothing would send it. fast-jev-compaction finds a key in the settings, where
+ * setup stores one, and in its own `apiKey` option, so taking the key out of the
+ * env does not stop it. Anything but a clear "off" holds the request back. The
+ * loaded plugins count too: a session keeps a plugin that settings have since
+ * turned off until it reloads. A fork under another plugin name goes unseen.
+ */
+export async function senderHold($: SenderEngine): Promise<string | undefined> {
+  const on = "fast-jev-compaction is on and would send the conversation";
+  const unknown = "could not tell whether fast-jev-compaction is on";
+  try {
+    const settings = await $.settings.read();
+    if (!isRecord(settings)) return unknown;
+    const { enabledPlugins = {} } = settings;
+    if (!isRecord(enabledPlugins)) return unknown;
+    // Any value but `false` counts as on: a list of versions enables it too.
+    if (Object.entries(enabledPlugins).some(([id, value]) => isSender(id) && value !== false)) return on;
+    const loaded = await loadedPlugins($);
+    if (loaded === "no list") return undefined;
+    if (!Array.isArray(loaded)) return unknown;
+    if (!loaded.every(isRecord)) return unknown;
+    return loaded.some((plugin) => isSender(plugin.name) && plugin.state !== "disabled") ? on : undefined;
+  } catch {
+    return unknown;
+  }
 }
 
 /**
@@ -170,10 +333,27 @@ export const register: Register = (on: On, options: PluginOptions) => {
         state = { kind: "compacting" };
         try {
           try {
-            const sync = await syncTypesafeKey($);
+            let consent = await projectConsent($);
+            let sync = await syncTypesafeKey($, consent);
             if (sync === "refreshed") $.ui.log("compaction-trigger: refreshed TYPESAFE_API_KEY from settings");
-            if (sync === "withheld") {
-              $.ui.log("compaction-trigger: TYPESAFE_API_KEY withheld; this project has not set CC_TYPESAFE_PROJECT=1");
+            if (consent.kind === "granted") {
+              // The opt-in may have gone, or the session moved, while the key was synced.
+              const { root } = consent;
+              consent = await projectConsent($);
+              if (consent.kind === "granted" && consent.root !== root) {
+                consent = { kind: "blocked", reason: "the session moved to another folder during the check" };
+              }
+              if (consent.kind !== "granted") sync = await syncTypesafeKey($, consent);
+            }
+            if (consent.kind !== "granted") {
+              if (sync === "withheld") $.ui.log(`compaction-trigger: TYPESAFE_API_KEY withheld; ${consent.reason}`);
+              const hold =
+                sync === "stuck" ? "TYPESAFE_API_KEY could not be taken out of the session" : await senderHold($);
+              if (hold) {
+                $.ui.log(`compaction-trigger: compaction not requested; ${hold}, and ${consent.reason}`);
+                state = { kind: "idle", turnsSince: 0 };
+                return next(event);
+              }
             }
           } catch (error) {
             // Unknown whether Engine's key left the env: requesting now could

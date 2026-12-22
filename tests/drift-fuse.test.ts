@@ -9,7 +9,7 @@ import {
   foldTurn,
   nextContract,
   parseOnTask,
-  projectOptedIn,
+  projectConsent,
   redirectLine,
   register,
   resolveFuseConfig,
@@ -142,8 +142,8 @@ function fakeOn(): { on: Any; handlers: Map<string, Handler> } {
   return { on: (event: string, h: Handler) => handlers.set(event, h), handlers };
 }
 
-/** One project's settings sources as `$.settings.read({ source })` answers
- *  them: `{}` for a missing file, a thrown error for an unreadable one. */
+/** One project's settings files by source: the JSON value each holds, an Error
+ *  for one that cannot be read, nothing for one that does not exist. */
 interface Layers {
   local?: unknown;
   project?: unknown;
@@ -152,11 +152,39 @@ interface Layers {
 
 const CONSENTED: Layers = { project: { env: { CC_TYPESAFE_PROJECT: "1" } } };
 
+/** What `$.settings.read({ source })` answers. Claude Code reports no error for
+ *  a file it could not load: one that is unreadable or is not a JSON object
+ *  answers `{}`, as a missing one does. */
 function layerFor(layers: Layers, source: string | undefined): unknown {
   const value =
     source === "local" ? layers.local : source === "project" ? layers.project : layers.user;
-  if (value instanceof Error) throw value;
-  return value === undefined ? {} : value;
+  const loads = value && typeof value === "object" && !Array.isArray(value);
+  return loads && !(value instanceof Error) ? value : {};
+}
+
+/** The same files as `$.fs` finds them in the folder the session is on. */
+function filesFor(layers: () => Layers) {
+  const fileAt = (path: string) =>
+    path === "/project/.claude/settings.local.json"
+      ? layers().local
+      : path === "/project/.claude/settings.json"
+        ? layers().project
+        : undefined;
+  return {
+    session: { root: async () => "/project", repo: async () => null },
+    fs: {
+      stat: async (path: string) => {
+        if (path === "/project/.claude") return { kind: "dir" };
+        if (fileAt(path) === undefined) throw new Error(`stat ${path} failed: ENOENT`);
+        return { kind: "file" };
+      },
+      read: async (path: string) => {
+        const value = fileAt(path);
+        if (value instanceof Error) throw value;
+        return JSON.stringify(value);
+      },
+    },
+  };
 }
 
 /** A fake engine: Jev answers `onTask` (or fails when null); the clock never
@@ -169,6 +197,7 @@ function fakeEngine(onTask: number | null, key: string | undefined, layers: Laye
   const reads: (string | undefined)[] = [];
   const state = { layers };
   const $ = {
+    ...filesFor(() => state.layers),
     env: {
       // The shell value of CC_TYPESAFE_PROJECT is "1" in every fake: it must
       // never count as a project's approval.
@@ -511,7 +540,7 @@ describe("register", () => {
     expect(logs.some((l) => l.text.includes(secret))).toBe(false);
   });
 
-  test("a failed settings read sends nothing and logs no key", async () => {
+  test("an unreadable local file sends nothing and logs no key", async () => {
     const { on, handlers } = fakeOn();
     register(on, {});
     const { $, bodies, logs } = fakeEngine(0.1, "ts-SECRET", {
@@ -525,9 +554,15 @@ describe("register", () => {
   });
 });
 
-describe("projectOptedIn", () => {
-  const optIn = (layers: Layers) =>
-    projectOptedIn({ settings: { read: async (args) => layerFor(layers, args?.source) } });
+describe("projectConsent", () => {
+  const optedIn = async ($: Parameters<typeof projectConsent>[0]) =>
+    (await projectConsent($)).kind === "granted";
+  /** `loaded` is what the host still answers when the files have changed. */
+  const hostFor = (layers: Layers, loaded = layers) => ({
+    ...filesFor(() => layers),
+    settings: { read: async (args?: { source?: string }) => layerFor(loaded, args?.source) },
+  });
+  const optIn = (layers: Layers) => optedIn(hostFor(layers));
 
   test.each([
     ["absent everywhere", {}, false],
@@ -597,9 +632,87 @@ describe("projectOptedIn", () => {
     expect(await optIn(layers)).toBe(expected);
   });
 
+  test("a denial on disk beats the host's loaded grant; a grant on disk adds nothing", async () => {
+    const denied = { env: { CC_TYPESAFE_PROJECT: "0" } };
+    const granted = { env: { CC_TYPESAFE_PROJECT: "1" } };
+    expect(await optedIn(hostFor({ local: denied }, { local: granted }))).toBe(false);
+    expect(await optedIn(hostFor({ project: denied }, { project: granted }))).toBe(false);
+    expect(await optedIn(hostFor({ local: denied, ...CONSENTED }, CONSENTED))).toBe(false);
+    expect(await optedIn(hostFor({ local: granted, ...CONSENTED }, {}))).toBe(false);
+  });
+
+  test("a call that fails withholds", async () => {
+    const works = hostFor(CONSENTED);
+    const fails = async () => {
+      throw new Error("unavailable");
+    };
+    expect(await optedIn(works)).toBe(true);
+    for (const $ of [
+      { ...works, settings: { read: fails } },
+      { ...works, session: { ...works.session, root: fails } },
+      { ...works, session: { ...works.session, repo: fails } },
+      // Not clearly "not found", so the file may be there.
+      { ...works, fs: { ...works.fs, stat: fails } },
+    ]) {
+      expect(await optedIn($)).toBe(false);
+    }
+  });
+
+  test("a session that moves while it is being checked is refused", async () => {
+    const works = hostFor(CONSENTED);
+    const at = await works.session.root();
+    const roots = [at, "/elsewhere"];
+    const moved = { ...works.session, root: async () => roots.shift() ?? "/elsewhere" };
+    expect(await projectConsent({ ...works, session: moved })).toEqual({
+      kind: "blocked",
+      reason: "the session moved to another folder during the check",
+    });
+    expect(await projectConsent(works)).toEqual({ kind: "granted", root: at });
+  });
+
+  test("a failed host call is blocked, and its message stays out of the reason", async () => {
+    const works = hostFor(CONSENTED);
+    const fails = async () => {
+      throw new Error("private text");
+    };
+    for (const $ of [
+      { ...works, settings: { read: fails } },
+      { ...works, session: { ...works.session, root: fails } },
+      { ...works, session: { ...works.session, info: fails } },
+    ]) {
+      expect(await projectConsent($)).toEqual({
+        kind: "blocked",
+        reason: "Claude Code could not answer the consent check",
+      });
+    }
+  });
+
+  test("a host without session.info uses the session's folder; a TypeError from one that has it blocks", async () => {
+    const works = hostFor(CONSENTED);
+    expect("info" in works.session).toBe(false);
+    expect((await projectConsent(works)).kind).toBe("granted");
+    const info = async () => {
+      throw new TypeError("not a function");
+    };
+    expect(await projectConsent({ ...works, session: { ...works.session, info } })).toEqual({
+      kind: "blocked",
+      reason: "Claude Code could not answer the consent check",
+    });
+  });
+
+  test("a project that never opted in is declined, not blocked", async () => {
+    for (const layers of [{}, { project: { env: { CC_TYPESAFE_PROJECT: "0" } } }]) {
+      expect(await projectConsent(hostFor(layers))).toEqual({
+        kind: "declined",
+        reason: "this project has not set CC_TYPESAFE_PROJECT=1",
+      });
+    }
+  });
+
   test("ignores CC_TYPESAFE_PROJECT in the process env", async () => {
     let envRead = false;
     const $ = {
+      ...filesFor(() => ({})),
       env: {
         get: async () => {
           envRead = true;
@@ -608,8 +721,73 @@ describe("projectOptedIn", () => {
       },
       settings: { read: async () => ({}) },
     };
-    expect(await projectOptedIn($)).toBe(false);
+    expect(await optedIn($)).toBe(false);
     expect(envRead).toBe(false);
+  });
+});
+
+describe("a session that moves", () => {
+  test("a trip in one project does not redirect a prompt in another", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $ } = fakeEngine(0.1, "k");
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    $.session.root = async () => "/elsewhere";
+    const prompt = { text: "tick", origin: SCHEDULED, wait: false };
+    expect(await handlers.get("prompt.submit")!($, prompt, passthrough)).toBe(prompt);
+  });
+
+  test("a prompt queued in one project is not scored in another that opted in", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies } = fakeEngine(0.1, "k");
+    await startTask(handlers, $);
+    const tick = { text: "tick", origin: SCHEDULED, wait: false };
+    await handlers.get("prompt.submit")?.($, tick, passthrough);
+    // The other project holds the same grant in its own files.
+    const { stat, read } = $.fs;
+    const moved = (path: string) => path.replace("/elsewhere", "/project");
+    $.session.root = async () => "/elsewhere";
+    $.fs = { stat: (path) => stat(moved(path)), read: (path) => read(moved(path)) };
+    expect((await projectConsent($)).kind).toBe("granted");
+    await handlers.get("turn.start")?.($, { text: "tick", turnId: "t1" }, passthrough);
+    await handlers.get("tool.call")?.($, EDIT, passthrough);
+    const end = { answer: "done", durationMs: 1, isAborted: false, turnId: "t1" };
+    await handlers.get("turn.complete")?.($, end, passthrough);
+    expect(bodies).toHaveLength(0);
+  });
+
+  test("coming back after a turn elsewhere finds the fuse armed", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $ } = fakeEngine(0.1, "k");
+    await startTask(handlers, $);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    const root = $.session.root;
+    $.session.root = async () => "/elsewhere";
+    await handlers.get("turn.start")?.($, { text: "tick", turnId: "t9" }, passthrough);
+    $.session.root = root;
+    const prompt = { text: "tick", origin: SCHEDULED, wait: false };
+    expect(await handlers.get("prompt.submit")?.($, prompt, passthrough)).toBe(prompt);
+  });
+
+  test("when the folder cannot be read, prompts and turns go on and nothing is scored", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, {});
+    const { $, bodies } = fakeEngine(0.1, "k");
+    const root = $.session.root;
+    $.session.root = async () => {
+      throw new Error("unavailable");
+    };
+    expect(await handlers.get("prompt.submit")!($, TASK, passthrough)).toBe(TASK);
+    await handlers.get("turn.start")!($, { text: TASK.text, turnId: "t0" }, passthrough);
+    // Readable again by the time the turn ends; the task's folder stays unknown.
+    $.session.root = root;
+    await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(bodies).toHaveLength(0);
   });
 });
 

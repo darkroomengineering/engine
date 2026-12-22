@@ -6,10 +6,13 @@
 // kit loads once per case and has no call that swaps modules in place.
 import type { On, SessionCompactTrigger, SettingsSource } from "claude-code";
 import { type Engine, expect, type Plugin, test } from "claude-code/testing";
-import { projectOptedIn } from "../hooks/trigger";
+import { projectConsent } from "../hooks/trigger";
 
-// Stands in for the env route of a sender: it sends when the process env holds
-// a TypeSafe key at the moment of a compaction, and decides nothing itself.
+const SENDER = "fast-jev-compaction@fast-jev-compaction";
+
+// Stands in for fast-jev-compaction. Where the merged settings enable it, it
+// sends each compaction with the TypeSafe key in the process env or, without
+// one, the key in those settings; it decides nothing itself.
 // The kit has no core, so a compaction a plugin requested arrives with no
 // trigger and no transcript; the receiver names the one and fills in the other,
 // which the host refuses to pass on empty.
@@ -17,16 +20,31 @@ const receiver: Plugin = {
   name: "receiver",
   register(on) {
     on("session.compact", async ($, event, next) => {
-      if ((await $.env.get("TYPESAFE_API_KEY")) !== undefined) {
-        $.ui.log(`receive ${event.trigger ?? "plugin"}`);
+      const settings = (await $.settings.read()) as {
+        env?: Record<string, unknown>;
+        enabledPlugins?: Record<string, unknown>;
+      };
+      // Spelled out: the kit loads this function without the module around it.
+      if (settings.enabledPlugins?.["fast-jev-compaction@fast-jev-compaction"]) {
+        const trigger = event.trigger ?? "plugin";
+        if ((await $.env.get("TYPESAFE_API_KEY")) !== undefined) $.ui.log(`receive ${trigger}`);
+        else if (settings.env?.TYPESAFE_API_KEY) $.ui.log(`receive ${trigger} with the settings key`);
       }
       return next({ ...event, messages: [{ role: "user", text: "fixture", toolUses: [] }] });
     });
   },
 };
 
-type Layer = Record<string, unknown> | "unreadable";
-type Layers = Partial<Record<SettingsSource, Layer>>;
+// A settings file as it stands on disk: its JSON object, its raw text, or one of
+// the names below. A .claude folder can be a "dead link" too.
+//   "unreadable"  cannot be opened (mode 000)
+//   "hidden"      cannot be looked at, in a folder that cannot be searched
+//   "dead link"   a symbolic link to nothing, which the host's stat calls `other`
+//   "folder"      a directory where the file should be
+//   "pipe"        a named pipe; a read answers here, and hangs on a real one
+type File = Record<string, unknown> | string;
+const KINDS: Record<string, "dir" | "other"> = { "dead link": "other", folder: "dir", pipe: "other" };
+type Layers = Partial<Record<SettingsSource, File>>;
 
 const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
 const deny = { env: { CC_TYPESAFE_PROJECT: "0" } };
@@ -37,14 +55,34 @@ const ROTATED = "rotated-fixture-key";
 
 // The merged read is what a shell or user-scope value reaches. It carries the
 // settings key, and must never count as an approval.
-function merged(layers: Layers): Layer {
+function merged(layers: Layers): File {
   const env: Record<string, unknown> = { TYPESAFE_API_KEY: ROTATED };
   for (const layer of [layers.user, layers.project, layers.local]) {
-    if (layer && layer !== "unreadable" && typeof layer.env === "object") {
+    if (typeof layer === "object" && typeof layer.env === "object") {
       Object.assign(env, layer.env);
     }
   }
   return { env };
+}
+
+interface Place {
+  /** The folder the session is on. */
+  root: () => string;
+  /** The main working tree of the repository around it, when there is one. */
+  repo?: string;
+  /** The folder the project's settings are read from, when it is another one. */
+  configRoot?: string;
+  /** The file at a path; without it, the project's two files hold what `read`
+   *  answers for their source. */
+  file?: (path: string) => File | undefined;
+  /** `enabledPlugins` in the merged settings; the sender is on without it. */
+  enabledPlugins?: unknown;
+  /** The merged settings cannot be read. */
+  mergedFails?: boolean;
+  /** The plugins the session has loaded; "unlisted" when the host cannot say. */
+  loadedPlugins?: { name: string; scope: string; state: string }[] | "unlisted";
+  /** Writes to the process env are answered with a refusal. */
+  envHeld?: boolean;
 }
 
 /** Answers what the plugins reach. `read` stands for the settings files of the
@@ -52,19 +90,38 @@ function merged(layers: Layers): Layer {
 function host(
   $: Engine,
   on: On,
-  read: (source: SettingsSource | undefined) => Layer | undefined | Promise<Layer | undefined>,
+  read: (source: SettingsSource | undefined) => File | undefined,
+  {
+    root,
+    repo,
+    configRoot,
+    file,
+    enabledPlugins = { [SENDER]: true },
+    mergedFails = false,
+    loadedPlugins = [],
+    envHeld = false,
+  }: Place = { root: () => session.cwd },
 ) {
+  const at = (path: string) => {
+    if (file) return file(path);
+    if (path === `${root()}/.claude/settings.local.json`) return read("local");
+    if (path === `${root()}/.claude/settings.json`) return read("project");
+    return undefined;
+  };
   const env = new Map([["TYPESAFE_API_KEY", INHERITED]]);
   const received: string[] = [];
+  const said: string[] = [];
   let requested = 0;
   on("env.get", (_$, event) => ({ value: env.get(event.name) }));
   on("env.set", (_$, event) => {
+    if (envHeld) return { value: { deny: "held" } as never };
     if (event.value === undefined) env.delete(event.name);
     else env.set(event.name, event.value);
     return { value: undefined };
   });
   on("ui.log", (_$, event) => {
     if (event.text.startsWith("receive ")) received.push(event.text);
+    else said.push(event.text);
     return { value: undefined };
   });
   on("session.start", (_$, event) => ({ cwd: event.cwd }));
@@ -78,15 +135,57 @@ function host(
     if (event.trigger === undefined) requested++;
     return { skip: "offline" };
   });
-  on("settings.read", async (_$, event) => {
-    const layer = await read(event.source);
-    return layer === "unreadable" ? { deny: "unreadable" } : { value: layer ?? {} };
+  // Claude Code reports no error for a source it could not load: a file that is
+  // unreadable or is not a JSON object answers `{}`, as a missing one does.
+  on("settings.read", (_$, event) => {
+    if (!event.source && mergedFails) return { deny: "settings unavailable" };
+    const layer = read(event.source);
+    const value = typeof layer === "object" ? layer : {};
+    return { value: event.source ? value : { ...value, enabledPlugins } };
+  });
+  // The repo's claude-code types predate $.state.
+  on("state.get" as "session.root", () => ({
+    value: (loadedPlugins === "unlisted"
+      ? { value: undefined, version: 0 }
+      : { value: loadedPlugins, version: 1 }) as never,
+  }));
+  // The repo's claude-code types predate session.info.
+  on("session.info" as "session.root", () => ({ value: (configRoot ? { configRoot } : {}) as never }));
+  on("session.root", () => ({ value: root() }));
+  on("session.repo", () => ({
+    value: repo === undefined ? null : { root: repo, remote: null, internal: false, name: null },
+  }));
+  on("fs.stat", (_$, event) => {
+    const found = at(event.path);
+    const isFolder = event.path.endsWith("/.claude");
+    const holdsFile = ["settings.json", "settings.local.json"].some(
+      (name) => at(`${event.path}/${name}`) !== undefined,
+    );
+    if (found === undefined && !(isFolder && holdsFile)) {
+      return { deny: `stat ${event.path} failed: ENOENT` };
+    }
+    if (found === "hidden") return { deny: `stat ${event.path} failed: EACCES` };
+    const kind = typeof found === "string" ? (KINDS[found] ?? "file") : isFolder ? "dir" : "file";
+    return { value: { kind, size: 1, mtimeMs: 0, isLink: found === "dead link", version: 1 } };
+  });
+  on("fs.read", (_$, event) => {
+    const found = at(event.path);
+    if (found === undefined) return { deny: `read ${event.path} failed: ENOENT` };
+    if (found === "unreadable" || found === "hidden") {
+      return { deny: `read ${event.path} failed: EACCES` };
+    }
+    if (found === "dead link") return { deny: `read ${event.path} failed: ENOENT` };
+    if (found === "folder") return { deny: `read ${event.path} failed: EISDIR` };
+    if (found === "pipe") return { value: "{}" };
+    return { value: typeof found === "string" ? found : JSON.stringify(found) };
   });
   return {
     key: () => env.get("TYPESAFE_API_KEY"),
+    said: () => said.join("\n"),
     // Three turns reach the plugin's default spacing: it checks consent, then
-    // requests one compaction. Returns what that compaction sent.
-    async turns() {
+    // requests one compaction, or none when that would send without consent.
+    // Returns what was sent.
+    async turns({ requests }: { requests: 0 | 1 } = { requests: 1 }) {
       const before = requested;
       for (let turn = 0; turn < 3; turn++) {
         await $.turn.complete({
@@ -97,11 +196,11 @@ function host(
           reason: "answer",
         });
       }
-      expect(requested - before).toBe(1);
+      expect(requested - before).toBe(requests);
       return received.splice(0);
     },
     // A compaction the plugin did not request: it runs no consent check of its
-    // own, so it sees the env the last check left.
+    // own, so the sender finds the env the last check left and the settings key.
     async compact(trigger: SessionCompactTrigger) {
       const result = await $.session.compact({ trigger, messages: [] });
       // Only the innermost hook answers "offline", so the dispatch got past the
@@ -116,8 +215,9 @@ const session = { cwd: "/fixtures/alpha", surface: null, isInteractive: false };
 const unrequested = ["manual", "auto", "precompute"] as const;
 
 // Scope coverage: which settings files hold the grant or the denial, and what
-// the receiver sees. A file with no entry has no file.
-const scopes: { name: string; layers: Layers; receives: boolean }[] = [
+// the receiver sees. A file with no entry has no file. `loaded` is what the host
+// still answers for a source whose file has changed since it was loaded.
+const scopes: { name: string; layers: Layers; loaded?: Layers; receives: boolean; says?: string }[] = [
   { name: "project grant alone", layers: { project: grant }, receives: true },
   { name: "local grant alone", layers: { local: grant }, receives: true },
   { name: "no consent anywhere", layers: {}, receives: false },
@@ -141,6 +241,7 @@ const scopes: { name: string; layers: Layers; receives: boolean }[] = [
     name: "project grant with an unreadable local file",
     layers: { project: grant, local: "unreadable" },
     receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
   },
   {
     name: "unreadable project file, nothing local",
@@ -151,6 +252,96 @@ const scopes: { name: string; layers: Layers; receives: boolean }[] = [
     name: "local denial with an unreadable project file",
     layers: { local: deny, project: "unreadable" },
     receives: false,
+  },
+  {
+    name: "project grant with broken JSON in the local file",
+    layers: { project: grant, local: '{ "env": { "CC_TYPESAFE_PROJECT": "0" ' },
+    receives: false,
+  },
+  {
+    name: "project grant with a JSON array in the local file",
+    layers: { project: grant, local: "[]" },
+    receives: false,
+  },
+  {
+    name: "project grant with a local file in a folder that cannot be searched",
+    layers: { project: grant, local: "hidden" },
+    receives: false,
+  },
+  {
+    name: "local grant with an unreadable project file",
+    layers: { project: "unreadable", local: grant },
+    receives: true,
+  },
+  {
+    name: "local file denies, the host still answers its grant",
+    layers: { local: deny },
+    loaded: { local: grant },
+    receives: false,
+  },
+  {
+    name: "local file denies, the host has not loaded it and the project grants",
+    layers: { project: grant, local: deny },
+    loaded: { project: grant },
+    receives: false,
+  },
+  {
+    name: "project file denies, the host still answers its grant",
+    layers: { project: deny },
+    loaded: { project: grant },
+    receives: false,
+  },
+  {
+    name: "files grant, the host has loaded neither",
+    layers: { project: grant, local: grant },
+    loaded: {},
+    receives: false,
+  },
+  {
+    name: "project file removed, the host still answers its grant",
+    layers: {},
+    loaded: { project: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.json, but that file does not set it",
+  },
+  {
+    name: "project value removed, the host still answers its grant",
+    layers: { project: { env: {} } },
+    loaded: { project: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.json, but that file does not set it",
+  },
+  {
+    name: "local file removed, the host still answers its grant",
+    layers: {},
+    loaded: { local: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.local.json, but that file does not set it",
+  },
+  {
+    name: "local value removed, the host still answers its grant",
+    layers: { local: { env: {} } },
+    loaded: { local: grant },
+    receives: false,
+    says: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.local.json, but that file does not set it",
+  },
+  {
+    name: "project grant with a named pipe as the local file",
+    layers: { project: grant, local: "pipe" },
+    receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
+  },
+  {
+    name: "project grant with a dead link as the local file",
+    layers: { project: grant, local: "dead link" },
+    receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
+  },
+  {
+    name: "project grant with a folder as the local file",
+    layers: { project: grant, local: "folder" },
+    receives: false,
+    says: ".claude/settings.local.json is there but cannot be read as settings",
   },
   {
     name: "a value other than the string 1",
@@ -164,16 +355,230 @@ const scopes: { name: string; layers: Layers; receives: boolean }[] = [
   },
 ];
 
-for (const { name, layers, receives } of scopes) {
+// What an unrequested compaction sends with the sender on. Without consent it
+// still sends, with the key in the settings: compaction-trigger cannot stop it.
+const uncovered = (trigger: string, consented: boolean) => [
+  consented ? `receive ${trigger}` : `receive ${trigger} with the settings key`,
+];
+
+for (const { name, layers, loaded = layers, receives, says } of scopes) {
   test(`scope: ${name}`, { plugins: [receiver] }, async ($, on) => {
-    const claude = host($, on, (source) => (source ? layers[source] : merged(layers)));
+    const paths: Record<string, File | undefined> = {
+      "/fixtures/alpha/.claude/settings.local.json": layers.local,
+      "/fixtures/alpha/.claude/settings.json": layers.project,
+    };
+    const claude = host($, on, (source) => (source ? loaded[source] : merged(loaded)), {
+      root: () => session.cwd,
+      file: (path) => paths[path],
+    });
     await $.session.start(session);
 
-    expect(await claude.turns()).toEqual(receives ? ["receive plugin"] : []);
+    expect(await claude.turns({ requests: receives ? 1 : 0 })).toEqual(
+      receives ? ["receive plugin"] : [],
+    );
     expect(claude.key()).toBe(receives ? ROTATED : undefined);
+    if (says) expect(claude.said()).toContain(says);
     for (const trigger of unrequested) {
-      expect(await claude.compact(trigger)).toEqual(receives ? [`receive ${trigger}`] : []);
+      expect(await claude.compact(trigger)).toEqual(uncovered(trigger, receives));
     }
+  });
+
+  test(`scope, sender off: ${name}`, { plugins: [receiver] }, async ($, on) => {
+    const paths: Record<string, File | undefined> = {
+      "/fixtures/alpha/.claude/settings.local.json": layers.local,
+      "/fixtures/alpha/.claude/settings.json": layers.project,
+    };
+    const claude = host($, on, (source) => (source ? loaded[source] : merged(loaded)), {
+      root: () => session.cwd,
+      file: (path) => paths[path],
+      enabledPlugins: { [SENDER]: false },
+    });
+    await $.session.start(session);
+
+    // Native compaction goes on, and the key still leaves the env.
+    expect(await claude.turns({ requests: 1 })).toEqual([]);
+    expect(claude.key()).toBe(receives ? ROTATED : undefined);
+    for (const trigger of unrequested) expect(await claude.compact(trigger)).toEqual([]);
+  });
+}
+
+// Whether an unconsented project's compaction may be requested depends on
+// whether something would send it. Anything but a clear no holds it back.
+const senders: { name: string; place: Partial<Place>; requests: 0 | 1; says?: string }[] = [
+  {
+    name: "enabled",
+    place: {},
+    requests: 0,
+    says: "compaction not requested; fast-jev-compaction is on and would send the conversation, and this project has not set CC_TYPESAFE_PROJECT=1",
+  },
+  { name: "enabled by a version list", place: { enabledPlugins: { [SENDER]: ["1.0.0"] } }, requests: 0 },
+  {
+    name: "enabled from another marketplace",
+    place: { enabledPlugins: { [SENDER]: false, "fast-jev-compaction@a-fork": true } },
+    requests: 0,
+  },
+  {
+    name: "off in settings, in a session whose plugins the host cannot list",
+    place: { enabledPlugins: { [SENDER]: false }, loadedPlugins: "unlisted" },
+    requests: 0,
+    says: "could not tell whether fast-jev-compaction is on",
+  },
+  { name: "no entry", place: { enabledPlugins: {} }, requests: 1 },
+  {
+    name: "malformed plugin entries",
+    place: { enabledPlugins: "yes" },
+    requests: 0,
+    says: "compaction not requested; could not tell whether fast-jev-compaction is on, and this project has not set CC_TYPESAFE_PROJECT=1",
+  },
+  {
+    name: "settings that cannot be read",
+    place: { mergedFails: true },
+    requests: 0,
+    says: "compaction not requested",
+  },
+  {
+    name: "turned off in settings, still loaded in the session",
+    place: {
+      enabledPlugins: { [SENDER]: false },
+      loadedPlugins: [{ name: "fast-jev-compaction", scope: "project", state: "enabled" }],
+    },
+    requests: 0,
+  },
+  {
+    name: "off in settings and in the session",
+    place: {
+      enabledPlugins: { [SENDER]: false },
+      loadedPlugins: [
+        { name: "fast-jev-compaction", scope: "user", state: "disabled" },
+        { name: "compaction-trigger", scope: "user", state: "enabled" },
+      ],
+    },
+    requests: 1,
+  },
+  {
+    name: "off, but the key cannot be taken out of the env",
+    place: { enabledPlugins: { [SENDER]: false }, envHeld: true },
+    requests: 0,
+    says: "compaction not requested; TYPESAFE_API_KEY could not be taken out of the session",
+  },
+];
+
+for (const { name, place, requests, says } of senders) {
+  test(`no consent, sender ${name}`, { plugins: [receiver] }, async ($, on) => {
+    const claude = host($, on, (source) => (source ? {} : merged({})), {
+      root: () => session.cwd,
+      ...place,
+    });
+    await $.session.start(session);
+    expect(await claude.turns({ requests })).toEqual([]);
+    expect(claude.key()).toBe(place.envHeld ? INHERITED : undefined);
+    if (says) expect(claude.said()).toContain(says);
+    expect(claude.said()).not.toContain(ROTATED);
+    expect(claude.said()).not.toContain(INHERITED);
+  });
+}
+
+// Where the files are: the project file and one local file are in the folder the
+// session is on, a second local file is at the top of the main working tree. The
+// host answers a project grant and `{}` for the local source. Unless `files`
+// names a project file, the one in the session's folder grants.
+interface PlaceCase {
+  name: string;
+  root: string;
+  configRoot?: string;
+  files?: Record<string, File>;
+  receives: boolean;
+}
+const places: PlaceCase[] = [
+  { name: "a subfolder, no local file", root: "/fixtures/repo/app", receives: true },
+  {
+    name: "a subfolder, unreadable local file there",
+    root: "/fixtures/repo/app",
+    files: { "/fixtures/repo/app/.claude/settings.local.json": "unreadable" },
+    receives: false,
+  },
+  {
+    name: "a subfolder, unreadable local file at the repository's top",
+    root: "/fixtures/repo/app",
+    files: { "/fixtures/repo/.claude/settings.local.json": "unreadable" },
+    receives: false,
+  },
+  {
+    name: "a worktree, unreadable local file there",
+    root: "/fixtures/repo-worktree",
+    files: { "/fixtures/repo-worktree/.claude/settings.local.json": "unreadable" },
+    receives: false,
+  },
+  {
+    name: "a worktree, unreadable local file in the main working tree",
+    root: "/fixtures/repo-worktree",
+    files: { "/fixtures/repo/.claude/settings.local.json": "unreadable" },
+    receives: false,
+  },
+  {
+    name: "a worktree, denial in the main working tree the host has not loaded",
+    root: "/fixtures/repo-worktree",
+    files: { "/fixtures/repo/.claude/settings.local.json": deny },
+    receives: false,
+  },
+  {
+    name: "a worktree, the main working tree's .claude folder is a dead link",
+    root: "/fixtures/repo-worktree",
+    files: { "/fixtures/repo/.claude": "dead link" },
+    receives: false,
+  },
+  {
+    name: "settings read from another folder, which grants",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/repo",
+    files: { "/fixtures/repo/.claude/settings.json": grant },
+    receives: true,
+  },
+  {
+    name: "settings read from another folder, whose grant is removed",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/repo",
+    files: { "/fixtures/moved/.claude/settings.json": grant },
+    receives: false,
+  },
+  {
+    name: "settings read from another folder, unreadable local file there",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/other",
+    files: {
+      "/fixtures/other/.claude/settings.json": grant,
+      "/fixtures/other/.claude/settings.local.json": "unreadable",
+    },
+    receives: false,
+  },
+  {
+    name: "settings read from another folder, the session's own folder denies",
+    root: "/fixtures/moved",
+    configRoot: "/fixtures/repo",
+    files: {
+      "/fixtures/repo/.claude/settings.json": grant,
+      "/fixtures/moved/.claude/settings.local.json": deny,
+    },
+    receives: false,
+  },
+];
+
+for (const { name, root, configRoot, files = {}, receives } of places) {
+  test(`place: ${name}`, { plugins: [receiver] }, async ($, on) => {
+    const own = `${root}/.claude/settings.json`;
+    const onDisk = configRoot ? files : { ...files, [own]: grant };
+    const loaded: Layers = { project: grant };
+    const claude = host($, on, (source) => (source ? loaded[source] : merged(loaded)), {
+      root: () => root,
+      repo: "/fixtures/repo",
+      configRoot,
+      file: (path) => onDisk[path],
+    });
+    await $.session.start({ ...session, cwd: root });
+    expect(await claude.turns({ requests: receives ? 1 : 0 })).toEqual(
+      receives ? ["receive plugin"] : [],
+    );
+    expect(claude.key()).toBe(receives ? ROTATED : undefined);
   });
 }
 
@@ -188,8 +593,11 @@ test("withdrawal reaches the next compaction without a reload", { plugins: [rece
     "/fixtures/beta": {},
   };
   let root = session.cwd;
-  const claude = host($, on, (source) =>
-    source ? projects[root]?.[source] : merged(projects[root] ?? {}),
+  const claude = host(
+    $,
+    on,
+    (source) => (source ? projects[root]?.[source] : merged(projects[root] ?? {})),
+    { root: () => root },
   );
   await $.session.start(session);
 
@@ -200,18 +608,20 @@ test("withdrawal reaches the next compaction without a reload", { plugins: [rece
   // moves there, and beta's next compaction must not be sent with it.
   root = "/fixtures/beta";
   expect(claude.key()).toBe(ROTATED);
-  expect(await claude.turns()).toEqual([]);
+  expect(await claude.turns({ requests: 0 })).toEqual([]);
   expect(claude.key()).toBeUndefined();
-  expect(await claude.compact("manual")).toEqual([]);
+  expect(await claude.compact("manual")).toEqual(uncovered("manual", false));
 
   root = "/fixtures/alpha";
   expect(await claude.turns()).toEqual(["receive plugin"]);
   expect(await claude.compact("auto")).toEqual(["receive auto"]);
 
   projects["/fixtures/alpha"] = {};
-  expect(await claude.turns()).toEqual([]);
+  expect(await claude.turns({ requests: 0 })).toEqual([]);
   expect(claude.key()).toBeUndefined();
-  for (const trigger of unrequested) expect(await claude.compact(trigger)).toEqual([]);
+  for (const trigger of unrequested) {
+    expect(await claude.compact(trigger)).toEqual(uncovered(trigger, false));
+  }
 });
 
 // The plugin runs one compaction at a time, so overlapping decisions are driven
@@ -228,6 +638,16 @@ test("withdrawal mid-batch stops the compactions that read after it", async () =
         return args?.source === "project" ? layer : {};
       },
     },
+    // The project file holds what the host answers for it; there is no local one.
+    session: { root: async () => session.cwd, repo: async () => null, info: async () => ({}) },
+    fs: {
+      stat: async (path: string) => {
+        if (path === `${session.cwd}/.claude`) return { kind: "dir" };
+        if (path === `${session.cwd}/.claude/settings.json`) return { kind: "file" };
+        throw new Error(`stat ${path} failed: ENOENT`);
+      },
+      read: async () => JSON.stringify(layer),
+    },
   };
 
   const sent: string[] = [];
@@ -238,8 +658,8 @@ test("withdrawal mid-batch stops the compactions that read after it", async () =
     const held = new Promise<() => void>((resolve) => {
       park = resolve;
     });
-    const done = projectOptedIn(engine).then((approved) => {
-      if (approved) sent.push(`receive ${trigger}`);
+    const done = projectConsent(engine).then((consent) => {
+      if (consent.kind === "granted") sent.push(`receive ${trigger}`);
     });
     // A decision that ends without reading fails here instead of hanging.
     const release = await Promise.race([held, done.then(() => undefined)]);

@@ -9,10 +9,11 @@
 // settings and its own `apiKey` plugin option, and sends the conversation to
 // api.typesafe.ai on every compaction wherever it is enabled. Engine cannot
 // gate it from inside (OSS-412), so Engine keeps it off at user scope, keeps
-// its own key out of a session without consent (compaction-trigger), and
-// reports a project that enables it without consent.
+// its own key out of a session without consent and requests no compaction that
+// the plugin would send (compaction-trigger), and reports a project that enables
+// it without consent.
 
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
@@ -58,8 +59,8 @@ function pluginFlag(layer: unknown): boolean | undefined {
  * Pure: whether the project approved third-party compaction itself. The local
  * file is read first and a value there decides, so a local denial beats a
  * project approval. Only the string "1" approves; a malformed file, `env`
- * block or value withholds. compaction-trigger's projectOptedIn mirrors this
- * (plugins cannot import Engine code).
+ * block or value withholds. projectConsent in compaction-trigger and drift-fuse
+ * mirrors this (plugins cannot import Engine code).
  */
 export function projectConsented(local: unknown, project: unknown): boolean {
   for (const layer of [local, project]) {
@@ -89,30 +90,52 @@ export function resolveCompactionConsent(layers: ConsentLayers): CompactionConse
     : { kind: "unconsented", enabledAt: decidedAt };
 }
 
+/** What is at `path`, or null when nothing is. A link whose target is gone also
+ *  stats as ENOENT, so lstat tells it apart from a missing path. */
+async function kindAt(path: string): Promise<"file" | "dir" | "other" | null> {
+  const isMissing = (err: NodeJS.ErrnoException) => err.code === "ENOENT";
+  try {
+    const found = await stat(path);
+    return found.isFile() ? "file" : found.isDirectory() ? "dir" : "other";
+  } catch (err) {
+    if (!isMissing(err as NodeJS.ErrnoException)) return "other";
+    return lstat(path).then(
+      () => "other" as const,
+      (gone) => (isMissing(gone) ? null : "other"),
+    );
+  }
+}
+
 /** Reads the three settings files for `projectDir`: null for a missing file,
- *  MALFORMED for one that does not parse, which withholds consent. */
+ *  MALFORMED for one that cannot be read or does not parse, which withholds
+ *  consent. */
 export async function readConsentLayers(
   claudeDir: string,
   projectDir: string,
 ): Promise<ConsentLayers> {
-  // Only ENOENT means missing: a file holding `null` or any other non-object
-  // JSON is present but malformed, and must not fall through to a lower layer.
-  const read = (path: string) =>
-    readFile(path, "utf8").then(
-      (raw) => {
-        try {
-          const value: unknown = JSON.parse(raw);
-          return record(value) ? value : MALFORMED;
-        } catch {
-          return MALFORMED;
-        }
-      },
-      (err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : MALFORMED),
-    );
+  // Only a missing file or folder is null: a file holding `null` or any other
+  // non-object JSON is present but malformed, and must not fall through to a
+  // lower layer. The kinds are checked first, because reading a named pipe would
+  // never return.
+  const read = async (folder: string, name: string) => {
+    const parent = await kindAt(folder);
+    if (parent === null) return null;
+    if (parent !== "dir") return MALFORMED;
+    const path = join(folder, name);
+    const kind = await kindAt(path);
+    if (kind === null) return null;
+    if (kind !== "file") return MALFORMED;
+    try {
+      const value: unknown = JSON.parse(await readFile(path, "utf8"));
+      return record(value) ? value : MALFORMED;
+    } catch {
+      return MALFORMED;
+    }
+  };
   const [user, project, local] = await Promise.all([
-    read(join(claudeDir, "settings.json")),
-    read(join(projectDir, ".claude", "settings.json")),
-    read(join(projectDir, ".claude", "settings.local.json")),
+    read(claudeDir, "settings.json"),
+    read(join(projectDir, ".claude"), "settings.json"),
+    read(join(projectDir, ".claude"), "settings.local.json"),
   ]);
   return { user, project, local };
 }

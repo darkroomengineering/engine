@@ -9,9 +9,23 @@
 // upstream plugin is not executed.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
-import { register, syncTypesafeKey } from "../plugins/compaction-trigger/hooks/trigger.ts";
+import {
+  projectConsent,
+  register,
+  syncTypesafeKey,
+} from "../plugins/compaction-trigger/hooks/trigger.ts";
 import {
   type CompactionConsent,
   describeCompactionConsent,
@@ -192,8 +206,9 @@ async function writeProject(project: string, settings: unknown, file = "settings
 }
 
 /** Settings as a session in `project` sees them, for the fake
- *  `$.settings.read()`: one source with `{ source }`, which throws for a file
- *  that does not parse, or the merge (local over project over user). */
+ *  `$.settings.read()`: one source with `{ source }`, or the merge (local over
+ *  project over user). Claude Code reports no error for a file it could not
+ *  load: it answers `{}`, as for a missing one. */
 async function sessionSettings(
   m: Machine,
   project: string,
@@ -202,8 +217,7 @@ async function sessionSettings(
   const layers = await readConsentLayers(m.claudeDir, project);
   if (args?.source) {
     const layer = layers[args.source];
-    if (layer === MALFORMED) throw new Error(`malformed ${args.source} settings`);
-    return (layer ?? {}) as Record<string, unknown>;
+    return (layer === MALFORMED ? {} : (layer ?? {})) as Record<string, unknown>;
   }
   const out: { env: Record<string, unknown>; enabledPlugins: Record<string, unknown> } = {
     env: {},
@@ -219,6 +233,19 @@ async function sessionSettings(
   }
   return out;
 }
+
+/** `$.fs` over the real files. A refusal ends in its errno, as Claude Code's does,
+ *  and a link to nothing is there, with the kind `other`. */
+const refuse = (path: string) => (error: NodeJS.ErrnoException) => {
+  throw new Error(`${path} failed: ${error.code}`);
+};
+const realFiles = {
+  stat: async (path: string) => {
+    const found = await stat(path).catch(() => lstat(path).catch(refuse(path)));
+    return { kind: found.isFile() ? "file" : found.isDirectory() ? "dir" : "other" };
+  },
+  read: (path: string) => readFile(path, "utf8").catch(refuse(path)),
+};
 
 // --- Fake transport -----------------------------------------------------------
 
@@ -246,8 +273,16 @@ afterAll(() => server.stop(true));
 async function runSession(
   m: Machine,
   project: string,
-  opts: { shellKey?: string; shellConsent?: string; turns?: number } = {},
+  opts: {
+    shellKey?: string;
+    shellConsent?: string;
+    turns?: number;
+    /** Runs once, while the key is being synced. Returns where the session is then. */
+    duringSync?: () => Promise<string>;
+  } = {},
 ) {
+  let at = project;
+  let duringSync = opts.duringSync;
   const env = new Map<string, string | undefined>([
     ["TYPESAFE_API_KEY", opts.shellKey],
     ["CC_TYPESAFE_PROJECT", opts.shellConsent],
@@ -259,7 +294,7 @@ async function runSession(
   ];
 
   const thirdPartyLoads = async () => {
-    const state = resolveCompactionConsent(await readConsentLayers(m.claudeDir, project));
+    const state = resolveCompactionConsent(await readConsentLayers(m.claudeDir, at));
     return state.kind === "consented" || state.kind === "unconsented" || state.kind === "global";
   };
   const pluginApiKey = PLUGIN_OPTION_KEY; // stored by setup in the plugin's own option
@@ -272,9 +307,20 @@ async function runSession(
       },
     },
     settings: {
-      read: async (args?: { source?: "project" | "local" }) => sessionSettings(m, project, args),
+      read: async (args?: { source?: "project" | "local" }) => {
+        const settings = await sessionSettings(m, at, args);
+        if (!args?.source && duringSync) {
+          const change = duringSync;
+          duringSync = undefined;
+          at = await change();
+        }
+        return settings;
+      },
     },
+    fs: realFiles,
     session: {
+      root: async () => at,
+      repo: async () => null,
       usage: async () => ({ context: { tokens: 200_000, window: 1_000_000 } }),
       compact: async () => {
         if (await thirdPartyLoads()) {
@@ -358,12 +404,62 @@ describe("session against a local fake transport", () => {
     expect(s.env.get("TYPESAFE_API_KEY")).toBe(DUMMY_KEY);
     await writeProject(m.projectA, {}); // project removes both entries
     const sent = await requestsDuring(async () => {
-      expect(await syncTypesafeKey(s.$)).toBe("withheld");
+      expect(await syncTypesafeKey(s.$, await projectConsent(s.$))).toBe("withheld");
       await s.$.session.compact();
     });
     expect(sent).toHaveLength(0);
     expect(s.env.get("TYPESAFE_API_KEY")).toBeUndefined();
   });
+
+  test("a local file that cannot be loaded keeps the key out despite the project's grant", async () => {
+    const local = join(m.projectA, ".claude", "settings.local.json");
+    await writeProject(m.projectA, both(true, "1"));
+    const keyAfterSession = async () =>
+      (await runSession(m, m.projectA, { shellKey: DUMMY_KEY })).env.get("TYPESAFE_API_KEY");
+    expect(await keyAfterSession()).toBe(DUMMY_KEY);
+    for (const text of ['{ "env": { "CC_TYPESAFE_PROJECT": "0" ', "[]", ""]) {
+      await writeFile(local, text);
+      expect(await keyAfterSession()).toBeUndefined();
+    }
+    // Where mode 000 does not stop the read (Windows, root), the denial does.
+    await writeFile(local, JSON.stringify(consent("0")));
+    await chmod(local, 0o000);
+    expect(await keyAfterSession()).toBeUndefined();
+    await rm(local, { force: true });
+    expect(await keyAfterSession()).toBe(DUMMY_KEY);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a dead link or a folder in place of the local file, or of .claude, keeps the key out",
+    async () => {
+      const folder = join(m.projectA, ".claude");
+      const local = join(folder, "settings.local.json");
+      await writeProject(m.projectA, both(true, "1"));
+      const keyAfterSession = async () =>
+        (await runSession(m, m.projectA, { shellKey: DUMMY_KEY })).env.get("TYPESAFE_API_KEY");
+      expect(await keyAfterSession()).toBe(DUMMY_KEY);
+      await symlink(join(m.projectA, "gone"), local);
+      expect(await keyAfterSession()).toBeUndefined();
+      await rm(local);
+      await mkdir(local);
+      expect(await keyAfterSession()).toBeUndefined();
+      await rm(local, { recursive: true });
+      expect(await keyAfterSession()).toBe(DUMMY_KEY);
+
+      await rm(folder, { recursive: true });
+      await symlink(join(m.projectA, "gone"), folder);
+      try {
+        const { $ } = await runSession(m, m.projectA);
+        expect(await projectConsent($)).toEqual({
+          kind: "blocked",
+          reason: ".claude/settings.local.json is there but cannot be read as settings",
+        });
+      } finally {
+        await rm(folder);
+        await mkdir(folder);
+      }
+    },
+  );
 
   test("withdrawn consent but plugin left enabled is reported, not silently allowed", async () => {
     await writeProject(m.projectA, on(true));
@@ -375,6 +471,53 @@ describe("session against a local fake transport", () => {
     // warning is for.
     const s = await runSession(m, m.projectA, { shellKey: DUMMY_KEY });
     expect(s.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+  });
+
+  test("enabled without consent, with a key in settings: no compaction is requested", async () => {
+    await writeProject(m.projectA, on(true));
+    const sent = await requestsDuring(async () => {
+      const s = await runSession(m, m.projectA, { shellKey: DUMMY_KEY, turns: 2 });
+      expect((await s.$.settings.read()).env).toEqual({ TYPESAFE_API_KEY: DUMMY_KEY });
+      expect(s.outcomes).toEqual([]);
+      expect(s.logs.some((l) => l.includes("compaction not requested"))).toBe(true);
+    });
+    expect(sent).toHaveLength(0);
+  });
+
+  describe("a change while the key is synced takes the key out and sends nothing", () => {
+    // `change` runs between the first consent check and the request.
+    const sessionWith = async (duringSync: () => Promise<string>) => {
+      await writeProject(m.projectA, both(true, "1"));
+      let s: Awaited<ReturnType<typeof runSession>> | undefined;
+      const sent = await requestsDuring(async () => {
+        s = await runSession(m, m.projectA, { duringSync });
+      });
+      expect(sent).toHaveLength(0);
+      expect(s?.env.get("TYPESAFE_API_KEY")).toBeUndefined();
+      return s?.outcomes;
+    };
+
+    test("consent withdrawn, plugin still on: not requested", async () => {
+      const change = async () => {
+        await writeProject(m.projectA, on(true));
+        return m.projectA;
+      };
+      expect(await sessionWith(change)).toEqual([]);
+    });
+
+    test("consent and plugin both withdrawn: native compaction goes on", async () => {
+      const change = async () => {
+        await writeProject(m.projectA, {});
+        return m.projectA;
+      };
+      expect(await sessionWith(change)).toEqual(["native"]);
+    });
+
+    test("moved to another project that opted in too: not requested", async () => {
+      await writeProject(m.projectB, both(true, "1"));
+      await writeProject(m.projectB, {}, "settings.local.json");
+      expect(await sessionWith(async () => m.projectB)).toEqual([]);
+    });
   });
 
   test("switching projects: approval in A does not carry to B", async () => {
@@ -504,6 +647,69 @@ describe("session against a local fake transport", () => {
       await writeProject(m.projectA, {}, "settings.local.json");
     }
   });
+
+  // Mode 000 and symlinks need POSIX; root reads through mode 000.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a local settings file that is there but cannot be read withholds the project's approval",
+    async () => {
+      const local = join(m.projectA, ".claude", "settings.local.json");
+      await writeProject(m.projectA, both(true, "1"));
+      const stateNow = async () =>
+        resolveCompactionConsent(await readConsentLayers(m.claudeDir, m.projectA)).kind;
+      await rm(local, { force: true });
+      expect(await stateNow()).toBe("consented");
+      await writeFile(local, "{}");
+      await chmod(local, 0o000);
+      expect(await stateNow()).toBe("unconsented");
+      await rm(local, { force: true });
+      await symlink(join(m.home, "gone.json"), local);
+      expect(await stateNow()).toBe("unconsented");
+      await rm(local, { force: true });
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a .claude folder that is a dead link reads as malformed, not missing",
+    async () => {
+      const folder = join(m.projectA, ".claude");
+      await rm(folder, { recursive: true });
+      expect(await readConsentLayers(m.claudeDir, m.projectA)).toMatchObject({
+        local: null,
+        project: null,
+      });
+      await symlink(join(m.home, "gone"), folder);
+      try {
+        expect(await readConsentLayers(m.claudeDir, m.projectA)).toMatchObject({
+          local: MALFORMED,
+          project: MALFORMED,
+        });
+      } finally {
+        await rm(folder);
+        await mkdir(folder);
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a named pipe in place of the local file is malformed, and nothing waits on it",
+    async () => {
+      const local = join(m.projectA, ".claude", "settings.local.json");
+      await writeProject(m.projectA, both(true, "1"));
+      await rm(local, { force: true });
+      expect(Bun.spawnSync(["mkfifo", local]).exitCode).toBe(0);
+      try {
+        const layers = await Promise.race([
+          readConsentLayers(m.claudeDir, m.projectA),
+          Bun.sleep(1000).then(() => "still waiting on the pipe" as const),
+        ]);
+        expect(layers).toMatchObject({ local: MALFORMED });
+      } finally {
+        // Opening both ends lets a read that did wait finish.
+        await (await open(local, "r+")).close();
+        await rm(local);
+      }
+    },
+  );
 });
 
 describe("setup --status (doctor) reports the project's compaction state", () => {

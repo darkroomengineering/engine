@@ -6,7 +6,9 @@
 // (configurable) trip the fuse. A tripped fuse redirects the next prompt that
 // no person typed (a loop wakeup, a routine, a task notification) with a
 // context line naming the drift, or drops it when `onTrip` is "pause"; a
-// prompt a person types always passes and resets the contract. Fail-open:
+// prompt a person types always passes and resets the contract. The contract
+// and the turn's record belong to the folder the session was on and are dropped
+// when it moves. Fail-open:
 // without a TYPESAFE_API_KEY, in a project that has not set
 // CC_TYPESAFE_PROJECT=1 in its own settings, or on any Jev failure, nothing
 // is scored. See
@@ -150,14 +152,27 @@ export function parseOnTask(text: string): number | null {
   }
 }
 
-/** Armed counts consecutive drift turns; tripped keeps the trip's own data,
- *  which no later turn rewrites, until a prompt resets the fuse. */
-interface QueuedPrompt {
-  origin: PromptOrigin;
+/** The contract, with the folder it was typed in: a project's text is scored
+ *  only under that project's own opt-in. */
+interface Task {
   contract: string;
+  /** Undefined when the host could not say; such a task is never scored. */
+  root: string | undefined;
+  /** Counts the session's moves. A task from before the last one is never
+   *  scored, so coming back to its folder does not revive it. */
+  stay: number;
+  /** Bumped by every person's prompt and every move; a turn scored against an
+   *  older task than the current one is discarded (the person moved on). */
   generation: number;
 }
 
+interface QueuedPrompt {
+  origin: PromptOrigin;
+  task: Task;
+}
+
+/** Armed counts consecutive drift turns; tripped keeps the trip's own data,
+ *  which no later turn rewrites, until a prompt resets the fuse. */
 export type FuseState =
   | { kind: "armed"; strikes: number }
   | { kind: "tripped"; strikesAtTrip: number; actionsAtTrip: readonly string[] };
@@ -199,57 +214,177 @@ export function settingsTypesafeKey(settings: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-type Engine = {
+type Engine = ConsentEngine & {
   env: { get: (name: string) => Promise<string | undefined> };
-  settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
   http: { fetch: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{ ok: boolean; text: string }> };
   clock: { sleep: (ms: number) => Promise<void> };
 };
 
-/**
- * True only when the project approved TypeSafe calls itself:
- * CC_TYPESAFE_PROJECT is exactly "1" in its .claude/settings.local.json or,
- * when local has no value, its .claude/settings.json. The local value decides,
- * so a local "0" beats a project "1". ~/.claude/settings.json and the process
- * env (an inherited shell, or a value from before a withdrawal) apply to every
- * project, so they are never a project's approval. A malformed `env` block or
- * value, or a source that cannot be read, withholds. Use the host's loaded
- * settings on each attempt. Mirrors Engine's projectConsented because
- * plugins cannot import Engine code.
- */
-export async function projectOptedIn($: Pick<Engine, "settings">): Promise<boolean> {
-  // Sequential: the project file is read only when local has no value, so an
-  // unreadable project file cannot override an explicit local decision.
-  for (const source of ["local", "project"] as const) {
-    let layer: unknown;
-    try {
-      layer = await $.settings.read({ source });
-    } catch {
-      return false;
-    }
-    if (!layer || typeof layer !== "object" || Array.isArray(layer)) return false;
-    if (!("env" in layer)) continue;
-    const env = layer.env;
-    if (!env || typeof env !== "object" || Array.isArray(env)) return false;
-    if (!("CC_TYPESAFE_PROJECT" in env)) continue;
-    return env.CC_TYPESAFE_PROJECT === "1";
-  }
-  return false;
+type ConsentEngine = {
+  settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
+  session: {
+    root: () => Promise<string>;
+    repo: () => Promise<{ root: string } | null>;
+    /** Older hosts have no such call. */
+    info?: () => Promise<{ configRoot?: string }>;
+  };
+  fs: { stat: (path: string) => Promise<{ kind: string }>; read: (path: string) => Promise<string> };
+};
+
+/** What the consent check found. `root` is the folder it checked. "declined" is
+ *  the project's own answer; "blocked" is a check that could not be trusted. A
+ *  reason never quotes a settings file or a host error. */
+export type Consent =
+  | { kind: "granted"; root: string }
+  | { kind: "declined"; reason: string }
+  | { kind: "blocked"; reason: string };
+
+const UNSET: Consent = { kind: "declined", reason: "this project has not set CC_TYPESAFE_PROJECT=1" };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** What one settings object decides about CC_TYPESAFE_PROJECT. Only the string
+ *  "1" grants; a malformed object, `env` block or value refuses. */
+function consentIn(settings: unknown): "granted" | "refused" | "none" {
+  if (!isRecord(settings)) return "refused";
+  if (settings.env === undefined) return "none";
+  if (!isRecord(settings.env)) return "refused";
+  if (!("CC_TYPESAFE_PROJECT" in settings.env)) return "none";
+  return settings.env.CC_TYPESAFE_PROJECT === "1" ? "granted" : "refused";
 }
 
-/** The key from the process env, else from settings; undefined when unset and
- *  undefined when the project has not opted in, so nothing is scored or sent. */
-export async function typesafeKey($: Pick<Engine, "env" | "settings">): Promise<string | undefined> {
-  if (!(await projectOptedIn($))) return undefined;
+/**
+ * The kind of what is at `path`, or undefined when nothing is. Only an error
+ * that ends in ` failed: ENOENT`, which Claude Code gives for a missing path and
+ * never for a refusal, means nothing is there. A dead link has the kind `other`.
+ */
+async function kindAt($: Pick<ConsentEngine, "fs">, path: string): Promise<string | undefined> {
+  try {
+    return (await $.fs.stat(path)).kind;
+  } catch (error) {
+    const missing = / failed: ENOENT$/.test(error instanceof Error ? error.message : String(error));
+    return missing ? undefined : "unknown";
+  }
+}
+
+/**
+ * What the settings file `name` in `folder`'s .claude decides; "unusable" when
+ * something is there that cannot be read as a JSON object. The kinds are checked
+ * before the read, because reading a named pipe would never return.
+ */
+async function fileSays(
+  $: Pick<ConsentEngine, "fs">,
+  folder: string,
+  name: string,
+): Promise<"granted" | "refused" | "none" | "unusable"> {
+  const parent = await kindAt($, `${folder}/.claude`);
+  if (parent === undefined) return "none";
+  if (parent !== "dir") return "unusable";
+  const kind = await kindAt($, `${folder}/.claude/${name}`);
+  if (kind === undefined) return "none";
+  if (kind !== "file") return "unusable";
+  try {
+    const settings: unknown = JSON.parse(await $.fs.read(`${folder}/.claude/${name}`));
+    return isRecord(settings) ? consentIn(settings) : "unusable";
+  } catch {
+    return "unusable";
+  }
+}
+
+/** The folder Claude Code reads the project's settings from: `configRoot` when
+ *  it names another one, else the session's root. */
+async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+  let info: Promise<{ configRoot?: string }>;
+  try {
+    info = $.session.info!();
+  } catch (error) {
+    // A call the host does not have throws here; one that fails rejects below.
+    if (error instanceof TypeError) return root;
+    throw error;
+  }
+  return (await info).configRoot ?? root;
+}
+
+/**
+ * "granted" only when the project approved TypeSafe itself: CC_TYPESAFE_PROJECT is
+ * exactly "1" in its .claude/settings.local.json or, when local has no value,
+ * its .claude/settings.json. The local value decides, so a local "0" beats a
+ * project "1". ~/.claude/settings.json and the process env (an inherited shell,
+ * or a value from before a withdrawal) are never a project's approval.
+ *
+ * A grant needs both the settings Claude Code has loaded and a file on disk that
+ * still holds it. The loaded settings alone can outlive the file, and answer `{}`
+ * both for a missing file and for one that could not be loaded. A file alone
+ * never grants, and one that refuses or is unusable always refuses.
+ *
+ * settings.json is in the settings folder. settings.local.json can be there, at
+ * the session's root and at the top of the repository (the main working tree's,
+ * for a worktree), so all of them are checked.
+ *
+ * compaction-trigger and drift-fuse carry this block word for word, and it
+ * mirrors Engine's projectConsented: plugins cannot import Engine code.
+ */
+export async function projectConsent($: ConsentEngine): Promise<Consent> {
+  try {
+    const root = await $.session.root();
+    const repo = await $.session.repo();
+    const folder = await settingsFolder($, root);
+    const sources = [
+      { source: "local", name: "settings.local.json", folders: new Set([folder, root, repo?.root ?? root]) },
+      { source: "project", name: "settings.json", folders: new Set([folder]) },
+    ] as const;
+    // Sequential: the project file is read only when local has no value, so an
+    // unreadable project file cannot override an explicit local decision.
+    for (const { source, name, folders } of sources) {
+      const loaded = consentIn(await $.settings.read({ source }));
+      const files: Awaited<ReturnType<typeof fileSays>>[] = [];
+      for (const at of folders) files.push(await fileSays($, at, name));
+      if (files.includes("unusable")) {
+        return { kind: "blocked", reason: `.claude/${name} is there but cannot be read as settings` };
+      }
+      if (loaded === "refused" || files.includes("refused")) return UNSET;
+      if (loaded === "none") continue;
+      if (!files.includes("granted")) {
+        return {
+          kind: "blocked",
+          reason: `CC_TYPESAFE_PROJECT=1 is loaded from .claude/${name}, but that file does not set it`,
+        };
+      }
+      if ((await $.session.root()) !== root) {
+        return { kind: "blocked", reason: "the session moved to another folder during the check" };
+      }
+      return { kind: "granted", root };
+    }
+    return UNSET;
+  } catch {
+    return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
+  }
+}
+
+/** The folder the session is on, or undefined when the host cannot say. */
+async function sessionRoot($: Pick<ConsentEngine, "session">): Promise<string | undefined> {
+  try {
+    return await $.session.root();
+  } catch {
+    return undefined;
+  }
+}
+
+/** The key from the process env, else from settings. Its caller checks consent. */
+async function typesafeKey($: Pick<Engine, "env" | "settings">): Promise<string | undefined> {
   const fromEnv = await $.env.get("TYPESAFE_API_KEY");
   if (fromEnv) return fromEnv;
   return settingsTypesafeKey(await $.settings.read());
 }
 
-/** One scoring call through the host; null on any failure or past the timeout. */
-export async function scoreTurn($: Engine, key: string, state: Record<string, string>): Promise<number | null> {
-  // Consent may have changed while the host resolved the key.
-  if (!(await projectOptedIn($))) return null;
+/** One scoring call through the host; null on any failure or past the timeout.
+ *  Its caller checks consent. */
+async function scoreTurn(
+  $: Pick<Engine, "http" | "clock">,
+  key: string,
+  state: Record<string, string>,
+): Promise<number | null> {
   const call = $.http
     .fetch(JEV_ENDPOINT, {
       method: "POST",
@@ -266,18 +401,27 @@ export async function scoreTurn($: Engine, key: string, state: Record<string, st
 // it to read as `$.noun.event(...)` at the call site.
 export const register: Register = (on: On, options: PluginOptions) => {
   const config = resolveFuseConfig(options);
-  let contract = "";
-  // Bumped by every person's prompt; a turn scored against an older contract
-  // than the current one is discarded (the person moved on mid-turn).
-  let contractGeneration = 0;
-  let turnContract = "";
-  let turnGeneration = 0;
+  let task: Task = { contract: "", root: undefined, stay: 0, generation: 0 };
+  let turnTask = task;
+  // Where the turn started: its paths and commands belong to that project.
+  let turnRoot: string | undefined;
   let fuse: FuseState = { kind: "armed", strikes: 0 };
   // One entry per prompt that starts its own turn, in submit order; shifted
   // by turn.start.
   const queued: QueuedPrompt[] = [];
   let turnUnattended = false;
   let turn: TurnRecord = { actions: [], toolCalls: 0 };
+
+  // The last reason logged, so one that lasts is not repeated every turn.
+  let blockedReason: string | undefined;
+
+  // Called wherever the session's folder is read: a task and its strikes end
+  // when the session leaves the folder they belong to.
+  const settle = (root: string | undefined): void => {
+    if (root === task.root) return;
+    task = { contract: "", root, stay: task.stay + 1, generation: task.generation + 1 };
+    fuse = { kind: "armed", strikes: 0 };
+  };
 
   // A prompt takes a queue slot only once the rest of the chain accepts it:
   // one dropped (here or below) or whose chain throws starts no turn.
@@ -290,20 +434,18 @@ export const register: Register = (on: On, options: PluginOptions) => {
     return out;
   };
 
-  on("prompt.submit", ($, event: PromptSubmitInput, next) => {
+  on("prompt.submit", async ($, event: PromptSubmitInput, next) => {
+    settle(await sessionRoot($));
     if (isPersonOrigin(event.origin)) {
       // A person redirecting is never drift: the contract follows them.
-      contract = nextContract(contract, event.text);
-      contractGeneration += 1;
+      task = { ...task, contract: nextContract(task.contract, event.text), generation: task.generation + 1 };
       fuse = { kind: "armed", strikes: 0 };
-      return admit(next(event), { origin: event.origin, contract, generation: contractGeneration });
+      return admit(next(event), { origin: event.origin, task });
     }
     // A non-person prompt carrying a turnId is delivered into the running turn.
-    const slot = event.turnId
-      ? undefined
-      : { origin: event.origin, contract, generation: contractGeneration };
+    const slot = event.turnId ? undefined : { origin: event.origin, task };
     if (fuse.kind === "armed") return admit(next(event), slot);
-    const line = redirectLine(contract, fuse.strikesAtTrip, fuse.actionsAtTrip);
+    const line = redirectLine(task.contract, fuse.strikesAtTrip, fuse.actionsAtTrip);
     fuse = { kind: "armed", strikes: 0 };
     if (config.onTrip === "pause") {
       $.ui.log(`drift-fuse: paused a ${event.origin.kind} prompt after ${config.tripAfter} off-task turns`);
@@ -313,12 +455,14 @@ export const register: Register = (on: On, options: PluginOptions) => {
     return admit(next({ ...event, context: [...(event.context ?? []), line] }), slot);
   });
 
-  on("turn.start", ($, event: TurnStartInput, next) => {
+  on("turn.start", async ($, event: TurnStartInput, next) => {
     const entry = queued.shift();
     turnUnattended = !isPersonOrigin(entry?.origin);
-    turnContract = entry?.contract ?? contract;
-    turnGeneration = entry?.generation ?? contractGeneration;
+    turnTask = entry?.task ?? task;
     turn = { actions: [], toolCalls: 0 };
+    turnRoot = undefined;
+    turnRoot = await sessionRoot($);
+    settle(turnRoot);
     return next(event);
   });
 
@@ -332,16 +476,27 @@ export const register: Register = (on: On, options: PluginOptions) => {
   });
 
   on("turn.complete", async ($, event: TurnCompleteInput, next) => {
+    if (event.agentId) return next(event);
+    settle(await sessionRoot($));
     const scored =
-      !event.agentId && !event.isAborted && turnContract && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
+      !event.isAborted && turnTask.contract && turnTask.stay === task.stay && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
     if (scored) {
       try {
-        const key = await typesafeKey($);
-        if (key) {
-          const onTask = await scoreTurn($, key, scoringState(turnContract, turn, event.answer));
+        let consent = await projectConsent($);
+        const key = consent.kind === "granted" ? await typesafeKey($) : undefined;
+        // Consent may have changed while the host resolved the key.
+        if (key) consent = await projectConsent($);
+        // A project that did not opt in is passed over in silence.
+        const reason = consent.kind === "blocked" ? consent.reason : undefined;
+        if (reason && reason !== blockedReason) $.ui.log(`drift-fuse: turn not scored; ${reason}`);
+        blockedReason = reason;
+        if (consent.kind === "granted") settle(consent.root);
+        // An opt-in covers only what was recorded in the folder it is for.
+        if (key && consent.kind === "granted" && consent.root === turnRoot && turnTask.stay === task.stay) {
+          const onTask = await scoreTurn($, key, scoringState(turnTask.contract, turn, event.answer));
           // A person's prompt during the turn replaced the contract; this
           // turn served the old one and must not count against the new.
-          if (onTask !== null && turnGeneration === contractGeneration) {
+          if (onTask !== null && turnTask.generation === task.generation) {
             const before = fuse;
             fuse = foldTurn(fuse, onTask, turn.actions, config);
             if (fuse.kind === "tripped" && before.kind === "armed") {

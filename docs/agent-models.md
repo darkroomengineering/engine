@@ -58,7 +58,7 @@ Claude Code also offers an optional same-family advisor. It reads the entire tra
 - On Fable, `low` is viable for routine turns, but at `low` it answers from memory instead of searching.
 - `ultracode` is its own `/effort` toggle for automatic dynamic workflows at any effort level; pair it with `xhigh` when the run needs depth.
 - Treat 200K tokens as a cost signal. Opus 5.6, Sonnet 5.6 and Fable 5.2 bill a 1M window at standard rates, so attention and usage limits guide when to compact.
-- With `TYPESAFE_API_KEY` set, the `compaction-trigger` plugin requests a verbatim Jev compaction near 150K tokens. Past 200K, native idle compaction summarizes a conversation left idle about 54 minutes, before its one-hour cache expires.
+- The `compaction-trigger` plugin requests a compaction near 150K tokens. It is a verbatim Jev compaction only with a TypeSafe key, `fast-jev-compaction` on and the project's own `CC_TYPESAFE_PROJECT=1`; with that plugin off it is native, and with it on but no opt-in nothing is requested. Past 200K, native idle compaction summarizes a conversation left idle about 54 minutes, before its one-hour cache expires.
 - Output is 64K tokens by default, 128K maximum.
 
 ## Automated quota steering
