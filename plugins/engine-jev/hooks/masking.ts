@@ -10,23 +10,14 @@ const MASK_LIMIT = 100_000;
 // The repo's claude-code types predate $.session.redact.
 export type MaskEngine = { session: { redact?: (text: string) => Promise<unknown> } };
 
-/** The text in pieces the host takes, each ending at a line where one ends. */
-function pieces(text: string): string[] {
-  const parts: string[] = [];
-  let rest = text;
-  while (rest.length > MASK_LIMIT) {
-    const end = rest.lastIndexOf("\n", MASK_LIMIT - 1) + 1 || MASK_LIMIT;
-    parts.push(rest.slice(0, end));
-    rest = rest.slice(end);
-  }
-  return [...parts, rest];
-}
-
+/** The text, masked in one call. A longer one is refused, not cut: a credential on
+ *  the cut, such as a private key over many lines, is recognized in neither part. */
 async function maskText($: MaskEngine, text: string): Promise<string> {
   if (text.trim().length === 0) return text;
-  const parts = await Promise.all(pieces(text).map((piece) => $.session.redact!(piece)));
-  if (!parts.every((part) => typeof part === "string")) throw new TypeError("the host did not mask a text");
-  return parts.join("");
+  if (text.length > MASK_LIMIT) throw new RangeError("a text is too long to mask");
+  const masked = await $.session.redact!(text);
+  if (typeof masked !== "string") throw new TypeError("the host did not mask a text");
+  return masked;
 }
 
 /** The value, or the text `{"name": value}` masks to when the name gives it away. */
