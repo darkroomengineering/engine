@@ -9,7 +9,7 @@
 // upstream plugin is not executed.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { register, syncTypesafeKey } from "../plugins/compaction-trigger/hooks/trigger.ts";
 import {
@@ -534,6 +534,26 @@ describe("session against a local fake transport", () => {
       await writeProject(m.projectA, {}, "settings.local.json");
     }
   });
+
+  // Mode 000 and symlinks need POSIX; root reads through mode 000.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a local settings file that is there but cannot be read withholds the project's approval",
+    async () => {
+      const local = join(m.projectA, ".claude", "settings.local.json");
+      await writeProject(m.projectA, both(true, "1"));
+      const stateNow = async () =>
+        resolveCompactionConsent(await readConsentLayers(m.claudeDir, m.projectA)).kind;
+      await rm(local, { force: true });
+      expect(await stateNow()).toBe("consented");
+      await writeFile(local, "{}");
+      await chmod(local, 0o000);
+      expect(await stateNow()).toBe("unconsented");
+      await rm(local, { force: true });
+      await symlink(join(m.home, "gone.json"), local);
+      expect(await stateNow()).toBe("unconsented");
+      await rm(local, { force: true });
+    },
+  );
 });
 
 describe("setup --status (doctor) reports the project's compaction state", () => {
