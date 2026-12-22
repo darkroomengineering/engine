@@ -303,7 +303,8 @@ A local path and these GitHub owners install without a question: `benjitaylor`,
 `darkroomengineering`, `rauchg`, `typesafe-ai` and `vercel`. The owner must match
 exactly, in any letter case. Every other source asks, and so does a source the hook
 can't read as text, such as a variable. A restore or an update names no source, so it
-always asks. To turn the question off, add `skill-install-unknown-source` to your
+always asks. The question hides user names, passwords and query values in a URL. To
+turn the question off, add `skill-install-unknown-source` to your
 [personal overrides](../SECURITY.md#personal-overrides).
 
 The question does not cover:
