@@ -1494,7 +1494,7 @@ export async function runStageChecks(
         await proc.exited;
         throw error;
       }
-      proc.stdin.write(`${nonce}\n`);
+      void proc.stdin.write(`${nonce}\n`);
       await proc.stdin.end();
       const out = collectText(proc.stdout);
       const err = collectText(proc.stderr);

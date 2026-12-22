@@ -358,7 +358,7 @@ async function probeCodex(
   const decoder = new TextDecoder();
 
   async function writeMessage(payload: Record<string, unknown>): Promise<void> {
-    proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    void proc.stdin.write(`${JSON.stringify(payload)}\n`);
     await proc.stdin.flush();
   }
 
@@ -438,7 +438,7 @@ async function probeCodex(
     return unverifiableEvidence("codex");
   } finally {
     try {
-      proc.stdin.end();
+      void proc.stdin.end();
     } catch {
       // Stdin may already be closed.
     }
