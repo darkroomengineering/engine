@@ -349,6 +349,14 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
       if (!prompt) throw new Error("no prompt to rewind to");
       await swap("rewind", world.conversation.slice(0, at), keptAt.get(prompt));
     },
+    /** "Summarize from here" on the newest prompt: the summary takes the place of
+     *  what follows, behind the rows that stay. No session.load comes with it. */
+    async summarize() {
+      const summary = row("PRIVATE summary");
+      await raise(summary, "compaction");
+      const at = world.conversation.findLastIndex((message) => keptAt.has(message));
+      world.conversation = [...world.conversation.slice(0, at), summary];
+    },
     /** One turn. The prompt is in the conversation before turn.start runs. */
     async turn(during?: () => void) {
       const prompt = row("PRIVATE prompt");

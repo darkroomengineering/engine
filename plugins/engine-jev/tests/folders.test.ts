@@ -385,6 +385,43 @@ test("swap: a rewind to a prompt that followed a local command, with a compactio
   expect(await claude.compact()).toMatchObject(NOTHING);
 });
 
+test("swap: a swap refused after a local command leaves the conversation native", async ($, on) => {
+  const claude = await begin($, on);
+  await claude.append("<command-name>/context</command-name>");
+  expect(await claude.compact()).toMatchObject(ONCE);
+  // Nothing is set to be swapped in, so this one is refused.
+  await ($.session as unknown as { load: (event: object) => Promise<unknown> }).load({ id: "session" });
+  expect(await claude.compact()).toMatchObject(NOTHING);
+  await claude.turn();
+  expect(await claude.compact()).toMatchObject(NOTHING);
+});
+
+test("summary: one made in another folder, by \"Summarize from here\", stands after the noted row and is never sent", async ($, on) => {
+  const claude = host($, on, { conversation: [...seen, row("PRIVATE summary of beta")], note: noted(last) });
+  expect(await claude.compact()).toMatchObject(NOTHING);
+  await claude.turn();
+  expect(await claude.compact()).toMatchObject(NOTHING);
+});
+
+for (const isTurnFirst of [false, true]) {
+  test(`summary: after "Summarize from here" in this folder it still sends, and once left and resumed ${isTurnFirst ? "after a turn, too" : "without a turn, sends nothing"}`, async ($, on) => {
+    const claude = await begin($, on);
+    await claude.turn();
+    await claude.summarize();
+    expect(await claude.compact()).toMatchObject(ONCE);
+    if (isTurnFirst) await claude.turn();
+    await claude.resume(await claude.clear());
+    expect(await claude.compact()).toMatchObject(isTurnFirst ? ONCE : NOTHING);
+  });
+}
+
+test("folders: a conversation resumed and compacted before a turn can send without the line that says so first", async ($, on) => {
+  const claude = host($, on, { conversation: [...seen], note: noted(last) });
+  expect(await claude.compact()).toMatchObject(ONCE);
+  expect(claude.offers()).toEqual([]);
+  expect(claude.told()).toHaveLength(1);
+});
+
 test("swap: two rows in a row on the same folder change nothing, and the second is known without a read", async ($, on) => {
   const claude = host($, on, { conversation: [...seen], note: noted(last) });
   await claude.append("<bash-stdout>PRIVATE from alpha</bash-stdout>");
