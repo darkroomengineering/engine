@@ -18,8 +18,8 @@ Engine runs on your computer. It has no analytics. Darkroom Engineering runs no 
 
 **Connected tools.** Engine sets up MCP servers that you sign in to. Context7 receives your agent’s questions about library documentation. Figma receives requests for the files you specify. When you use `/share-learning`, the GitHub CLI sends your team notes to a GitHub repository through your account.
 
-**Optional services.** The drift check and Jev’s verbatim compaction can send session content to TypeSafe’s API for scoring. Both require a TypeSafe key. If you enable Jev, it can use a saved key even after you remove the project’s consent setting. The Codex bridge sends work to your Codex CLI only if you’ve installed it and signed in.
+**Optional services.** The drift check and Jev’s verbatim compaction can send session content to TypeSafe’s API for scoring. Both require a TypeSafe key. The drift check and Engine’s own Jev plugin, `engine-jev`, send only while the project’s settings allow it. The separate `fast-jev-compaction` plugin doesn’t check that setting. It can keep using a saved key until you turn it off and start a new session. The Codex bridge sends work to your Codex CLI only if you’ve installed it and signed in.
 
 For privacy questions, [open an issue on GitHub](https://github.com/darkroomengineering/engine/issues).
 
-Last updated November 12, 2026.
+Last updated December 22, 2026.

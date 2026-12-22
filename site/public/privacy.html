@@ -91,8 +91,11 @@
           <p>
             <strong>Optional services.</strong> The drift check and Jev’s verbatim
             compaction can send session content to TypeSafe’s API for scoring.
-            Both require a TypeSafe key. If you enable Jev, it can use a saved key
-            even after you remove the project’s consent setting.
+            Both require a TypeSafe key. The drift check and Engine’s own Jev
+            plugin, <code>engine-jev</code>, send only while the project’s settings
+            allow it. The separate <code>fast-jev-compaction</code> plugin doesn’t
+            check that setting. It can keep using a saved key until you turn it off
+            and start a new session.
             The Codex bridge sends work to your Codex CLI only if you’ve installed
             it and signed in.
           </p>
@@ -104,7 +107,7 @@
               >open an issue on GitHub</a
             >.
           </p>
-          <p>Last updated November 12, 2026.</p>
+          <p>Last updated December 22, 2026.</p>
         </article>
       </div>
     </main>
