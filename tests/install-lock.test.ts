@@ -138,4 +138,49 @@ await acquireInstallLock(${JSON.stringify(path)});
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  // Apple's SQLite fails a connection when its file gains or loses a hard link, and the
+  // transition guard links and unlinks its own database while other processes have it open.
+  test.skipIf(process.platform !== "darwin")(
+    "a hard link changing under an open connection counts as contention",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "cc-lock-vnode-"));
+      const path = join(dir, "install.lock");
+      const script = `
+import { mock } from "bun:test";
+import { linkSync, rmSync } from "node:fs";
+import * as sqlite from "bun:sqlite";
+const original = { ...sqlite };
+let disturb = false;
+mock.module("bun:sqlite", () => ({ ...original,
+  Database: class extends original.Database {
+    run(...args) {
+      if (disturb) {
+        disturb = false;
+        linkSync(this.filename, this.filename + ".other");
+        rmSync(this.filename + ".other");
+        Bun.sleepSync(50);
+      }
+      return super.run(...args);
+    }
+  },
+}));
+const { acquireInstallLock } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/lib/install-lock.ts"))});
+disturb = true;
+const refused = await acquireInstallLock(${JSON.stringify(path)}).then(() => "acquired", (error) => error.name);
+const release = await acquireInstallLock(${JSON.stringify(path)});
+disturb = true;
+await release();
+console.log(JSON.stringify({ refused, disturbed: !disturb }));
+`;
+      try {
+        const result = await spawnCapture([process.execPath, "-e", script]);
+        expect(result.exit).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual({ refused: "InstallLockError", disturbed: true });
+        expect(await Bun.file(path).exists()).toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
