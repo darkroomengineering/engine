@@ -4,6 +4,11 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [Unreleased]
+
+**Added:**
+- **Installed plugins (OSS-470).** Claude asks before it edits a file under `~/.claude/plugins`, because that code runs in your next session. It covers Claude's file tools, not shell commands that write there. To turn it off, add `Edit(~/.claude/plugins/**)` to `permissions.dropAsk` in your personal overrides (`config/30-permissions.json`).
+
 ## [17.10.0] — 2026-12-22
 
 Engine asks before an agent installs a third-party skill, because a skill can tell the agent to run its scripts. Codex shows why Engine stopped a command.

@@ -138,6 +138,10 @@ describe("config/30-permissions.json ask rules", () => {
     expect(ask.filter((r) => r.startsWith("Write("))).toEqual([]);
   });
 
+  test("Edit asks on the code of an installed plugin", async () => {
+    expect((await config()).ask).toContain("Edit(~/.claude/plugins/**)");
+  });
+
   test.each([
     ["claude mcp add foo -- npx bar", "Bash(claude mcp add:*)"],
     ["claude mcp add-json foo '{}'", "Bash(claude mcp add-json:*)"],

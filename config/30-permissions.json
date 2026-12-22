@@ -83,6 +83,7 @@
 			"Edit(**/.mcp.json)",
 			"Edit(**/.claude-plugin/plugin.json)",
 			"Edit(**/.claude-plugin/marketplace.json)",
+			"Edit(~/.claude/plugins/**)",
 			"Bash(cp * *.mcp.json*)",
 			"Bash(mv * *.mcp.json*)",
 			"Bash(ln * *.mcp.json*)",
