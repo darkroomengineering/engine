@@ -12,7 +12,7 @@
 // its own key out of a session without consent (compaction-trigger), and
 // reports a project that enables it without consent.
 
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
@@ -58,8 +58,8 @@ function pluginFlag(layer: unknown): boolean | undefined {
  * Pure: whether the project approved third-party compaction itself. The local
  * file is read first and a value there decides, so a local denial beats a
  * project approval. Only the string "1" approves; a malformed file, `env`
- * block or value withholds. compaction-trigger's projectOptedIn mirrors this
- * (plugins cannot import Engine code).
+ * block or value withholds. projectOptedIn in compaction-trigger and drift-fuse
+ * mirrors this (plugins cannot import Engine code).
  */
 export function projectConsented(local: unknown, project: unknown): boolean {
   for (const layer of [local, project]) {
@@ -90,13 +90,16 @@ export function resolveCompactionConsent(layers: ConsentLayers): CompactionConse
 }
 
 /** Reads the three settings files for `projectDir`: null for a missing file,
- *  MALFORMED for one that does not parse, which withholds consent. */
+ *  MALFORMED for one that cannot be read or does not parse, which withholds
+ *  consent. */
 export async function readConsentLayers(
   claudeDir: string,
   projectDir: string,
 ): Promise<ConsentLayers> {
+  const isMissing = (err: NodeJS.ErrnoException) => err.code === "ENOENT";
   // Only ENOENT means missing: a file holding `null` or any other non-object
   // JSON is present but malformed, and must not fall through to a lower layer.
+  // A link whose target is gone also reads as ENOENT, so lstat tells it apart.
   const read = (path: string) =>
     readFile(path, "utf8").then(
       (raw) => {
@@ -107,7 +110,13 @@ export async function readConsentLayers(
           return MALFORMED;
         }
       },
-      (err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : MALFORMED),
+      (err) =>
+        isMissing(err)
+          ? lstat(path).then(
+              () => MALFORMED,
+              (gone) => (isMissing(gone) ? null : MALFORMED),
+            )
+          : MALFORMED,
     );
   const [user, project, local] = await Promise.all([
     read(join(claudeDir, "settings.json")),
