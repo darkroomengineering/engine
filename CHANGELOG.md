@@ -4,6 +4,15 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.9.3] — 2026-12-22
+
+Codex and Antigravity hooks keep running after `brew upgrade bun`, and installs on macOS stop failing with a disk error.
+
+**Fixed:**
+- **Codex and Antigravity hooks (OSS-457).** Setup saved the path of the exact Bun version Homebrew had installed, so every hook failed after `brew upgrade bun` until setup ran again. It saves the path Homebrew keeps across upgrades (`src/lib/platform.ts`).
+- **Install lock on macOS (OSS-441).** Two processes taking the lock at the same moment, such as two sessions creating worktrees, could fail with "disk I/O error". The second one waits its turn (`src/lib/install-lock.ts`).
+- **`/context-doc` (OSS-458).** With no code to read, it starts by asking how your own terms relate instead of asking for a repo. The smaller models often got this wrong.
+
 ## [17.9.2] — 2026-12-22
 
 Auto-update now brings Engine's Claude plugins and Antigravity up to date too.
