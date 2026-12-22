@@ -206,6 +206,8 @@ public static class EngineCheckJob {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
     [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(IntPtr process, SafeFileHandle job, out bool member);
+    [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting info, int length, IntPtr returned);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool TerminateJobObject(SafeFileHandle job, uint code);
@@ -256,7 +258,11 @@ public static class EngineCheckJob {
             using (var launcher = Process.Start(start))
             using (var input = launcher.StandardInput) {
                 Require(AssignProcessToJobObject(job, launcher.Handle), "AssignProcessToJobObject");
-                if (Active(job) != 1) throw new InvalidOperationException("Job membership not confirmed");
+                // Ask about the launcher itself: its console host joins the job a moment
+                // later, so a member count here can be one or two.
+                bool member;
+                Require(IsProcessInJob(launcher.Handle, job, out member), "IsProcessInJob");
+                if (!member || launcher.HasExited) throw new InvalidOperationException("Job membership not confirmed");
                 var clock = Stopwatch.StartNew();
                 if (!input.BaseStream.WriteAsync(argv, 0, argv.Length).Wait(timeout)) {
                     throw new TimeoutException("Check launcher did not accept its command");
