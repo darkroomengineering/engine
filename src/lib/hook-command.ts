@@ -240,7 +240,7 @@ export function joinContinuations(text: string): string {
   let out = "";
   let from = 0;
   let quote = "";
-  for (let i = 0; i < n; ) {
+  for (let i = 0; i < n;) {
     const c = text[i] as string;
     if (quote === "'") {
       if (c === "'") quote = "";
@@ -397,9 +397,11 @@ export function scanShell(cmd: string, options: ScanOptions = {}): ShellScan {
   const scope = heredoc.scopeParents.length;
   const extra = shifted.segments
     .filter((s) => !known.has(s.clean))
-    .map(
-      ({ feed: _feed, pipedIn: _pipedIn, ...s }): ShellSegment => ({ ...s, scope, joiner: "\n" }),
-    );
+    .map(({ feed: _feed, pipedIn: _pipedIn, ...s }): ShellSegment => ({
+      ...s,
+      scope,
+      joiner: "\n",
+    }));
   return {
     unterminated: heredoc.unterminated,
     ambiguousForm: heredoc.ambiguousForm || shifted.ambiguousForm,

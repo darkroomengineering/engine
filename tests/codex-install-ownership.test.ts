@@ -868,9 +868,8 @@ describe("Codex installer lifecycle", () => {
   // A new file goes into a new version; never update these hashes.
   test("shipped Claude and Codex manifest versions never change", async () => {
     const { createHash } = await import("node:crypto");
-    const { claudeManagedManifestPaths } = await import(
-      "../src/lib/claude-managed-file-manifests.ts"
-    );
+    const { claudeManagedManifestPaths } =
+      await import("../src/lib/claude-managed-file-manifests.ts");
     const hash = (paths: readonly string[]) =>
       createHash("sha256").update(JSON.stringify(paths)).digest("hex").slice(0, 16);
     const shipped: Record<string, string> = {

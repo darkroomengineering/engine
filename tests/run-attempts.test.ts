@@ -3,7 +3,7 @@ import { deepStrictEqual } from "node:assert/strict";
 import { appendFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AttemptSummarySchema, attemptPatch, attemptSummary } from "../src/lib/run-attempts.ts";
+import { attemptPatch, attemptSummary, AttemptSummarySchema } from "../src/lib/run-attempts.ts";
 import { appendRun, getRun, ledgerJsonlPath, recordRun } from "../src/lib/run-ledger.ts";
 import { RunLedgerEntrySchema } from "../src/schemas/run-ledger.ts";
 import invalid from "./fixtures/run-ledger/attempts-invalid.json";

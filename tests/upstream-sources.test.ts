@@ -17,12 +17,12 @@ import {
   hasSourceDrift,
   parseAntigravityChangelog,
   releaseDrift,
-  SOURCE_PAGE_SIZE,
-  type Source,
-  type SourceDrift,
-  SourcesFile,
   safeReleaseUrl,
   scanVerdict,
+  type Source,
+  SOURCE_PAGE_SIZE,
+  type SourceDrift,
+  SourcesFile,
 } from "../src/upstream/scan.ts";
 
 const REPO = resolve(import.meta.dir, "..");

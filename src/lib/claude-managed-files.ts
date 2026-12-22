@@ -1,8 +1,8 @@
 import { lstat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
-  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
   claudeManagedManifestPaths,
+  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
 } from "./claude-managed-file-manifests.ts";
 import { CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import type { Profile } from "./light-profile.ts";

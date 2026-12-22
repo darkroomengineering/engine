@@ -19,8 +19,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { currentClaudeManagedSourceFiles } from "../src/lib/claude-managed-file-manifests.ts";
 import {
-  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
   claudeManagedAllowedPaths,
+  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
 } from "../src/lib/claude-managed-files.ts";
 import { verifySrcManifest } from "../src/lib/hooks-fingerprint.ts";
 import { AUDIT_PERFORMANCE_RESOURCES } from "../src/lib/install-source-inventory.ts";

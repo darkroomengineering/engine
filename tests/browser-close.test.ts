@@ -24,9 +24,9 @@ import {
   decide,
   forgetTabs,
   hookOwner,
+  parsePs,
   type ProcInfo,
   type ProcTable,
-  parsePs,
   WAIT_MS,
   waitForExit,
 } from "../src/hooks/browser-close.ts";

@@ -3,10 +3,10 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type BackupPluginState,
+  codexCliAvailable,
   type CodexInstallPaths,
   type CodexPluginState,
   type CodexSentinel,
-  codexCliAvailable,
   contentHash,
   isCodexCliSkippedForTests,
   lstatOrNull,

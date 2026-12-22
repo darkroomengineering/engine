@@ -64,12 +64,7 @@ const CONTROL_RE = new RegExp(
  * first three; `no-access` and `rate-limited` come only from a real L2 call.
  */
 export type CodexState =
-  | "available"
-  | "not-installed"
-  | "unauthenticated"
-  | "no-access"
-  | "rate-limited"
-  | "unknown";
+  "available" | "not-installed" | "unauthenticated" | "no-access" | "rate-limited" | "unknown";
 
 const CodexVerdictSchema = z.object({
   state: z.enum([
@@ -558,8 +553,7 @@ export type ReviewScope =
   | { kind: "commit"; sha: string };
 
 export type ParseReviewArgsResult =
-  | { ok: true; scope: ReviewScope; force: boolean; model?: string }
-  | { ok: false; error: string };
+  { ok: true; scope: ReviewScope; force: boolean; model?: string } | { ok: false; error: string };
 
 // `--base`/`--commit` values are interpolated verbatim into the review
 // instruction text that Codex reads and acts on (see reviewScopeStepTexts

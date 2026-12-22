@@ -769,31 +769,35 @@ await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
   }
 
   for (const s of scenarios) {
-    test(s.name, async () => {
-      const full = await run(s, null);
-      expect(full.exit).toBe(0);
-      expect(full.violations).toEqual([]);
-      // Setup touches only user scope; a project's own choice is never written.
-      expect(full.commands.filter((c) => /--scope (project|local)/.test(c))).toEqual([]);
-      // The Engine marketplace verified, so the interruptions below also land
-      // inside its refresh and plugin installs.
-      expect(full.commands).toContain("plugin marketplace update cc-settings");
-      expect(full.commands).toContain("plugin install compaction-trigger@cc-settings");
-      expect(full.commands).toContain("plugin install drift-fuse@cc-settings");
-      if (s.installed) expect(full.user[FAST_JEV_PLUGIN_ID]).toBe(false);
-      else expect(full.user[FAST_JEV_PLUGIN_ID]).toBeUndefined();
-      // Kill setup inside each command in turn.
-      for (let k = 1; k <= full.commands.length; k++) {
-        const cut = await run(s, k);
-        expect(cut.exit).toBe(137);
-        expect({ k, violations: cut.violations }).toEqual({ k, violations: [] });
-        // Never turned on; only an install that was already on can still be on.
-        expect({ k, on: cut.user[FAST_JEV_PLUGIN_ID] === true }).toEqual({
-          k,
-          on: s.enabled && cut.user[FAST_JEV_PLUGIN_ID] === true,
-        });
-      }
-    }, 60_000);
+    test(
+      s.name,
+      async () => {
+        const full = await run(s, null);
+        expect(full.exit).toBe(0);
+        expect(full.violations).toEqual([]);
+        // Setup touches only user scope; a project's own choice is never written.
+        expect(full.commands.filter((c) => /--scope (project|local)/.test(c))).toEqual([]);
+        // The Engine marketplace verified, so the interruptions below also land
+        // inside its refresh and plugin installs.
+        expect(full.commands).toContain("plugin marketplace update cc-settings");
+        expect(full.commands).toContain("plugin install compaction-trigger@cc-settings");
+        expect(full.commands).toContain("plugin install drift-fuse@cc-settings");
+        if (s.installed) expect(full.user[FAST_JEV_PLUGIN_ID]).toBe(false);
+        else expect(full.user[FAST_JEV_PLUGIN_ID]).toBeUndefined();
+        // Kill setup inside each command in turn.
+        for (let k = 1; k <= full.commands.length; k++) {
+          const cut = await run(s, k);
+          expect(cut.exit).toBe(137);
+          expect({ k, violations: cut.violations }).toEqual({ k, violations: [] });
+          // Never turned on; only an install that was already on can still be on.
+          expect({ k, on: cut.user[FAST_JEV_PLUGIN_ID] === true }).toEqual({
+            k,
+            on: s.enabled && cut.user[FAST_JEV_PLUGIN_ID] === true,
+          });
+        }
+      },
+      60_000,
+    );
   }
 });
 

@@ -13,8 +13,8 @@ import { NON_NOTE_FILES } from "./knowledge-index.ts";
 import {
   formatLintFindings,
   hasLintErrors,
-  type LintSeverity,
   lintFrontmatterCore,
+  type LintSeverity,
 } from "./lint-frontmatter.ts";
 
 export type KnowledgeSeverity = LintSeverity;

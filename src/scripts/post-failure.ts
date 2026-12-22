@@ -14,8 +14,8 @@ import { claudePath, isoNow } from "../lib/platform.ts";
 import {
   computeSignatureKey,
   recordSignature,
-  type SignatureMap,
   sanitizeSample,
+  type SignatureMap,
 } from "../lib/problem-signature.ts";
 import { appendEntries, failureEntry, isSafeSessionId } from "../lib/session-ledger.ts";
 

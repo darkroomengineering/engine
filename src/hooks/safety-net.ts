@@ -54,19 +54,19 @@ import {
   opensExpansion,
   opRunCommandStart,
   type ParsedShellCommand,
-  PROCESS_SUBSTITUTION_RE,
   parseShellCommand,
+  PROCESS_SUBSTITUTION_RE,
   readHeredocWord,
+  safetyNetAllow,
+  scanShell,
   type SegmentRange,
+  shellCommandString,
   SHELLS,
   type ShellScan,
   type ShellSegment,
-  SUBSTITUTION,
-  safetyNetAllow,
-  scanShell,
-  shellCommandString,
   shellWords,
   splitPipes,
+  SUBSTITUTION,
 } from "../lib/hook-command.ts";
 import { type HookIO, processIO } from "../lib/hook-runtime.ts";
 import { claudePath, isoNow } from "../lib/platform.ts";
@@ -2167,7 +2167,7 @@ function globNames(word: string, names: readonly string[]): string[] {
 function globMatches(glob: string, name: string): boolean {
   // reach[j]: the glob read so far matches the first j characters of `name`.
   let reach = Array.from({ length: name.length + 1 }, (_, j) => j === 0);
-  for (let i = 0; i < glob.length; ) {
+  for (let i = 0; i < glob.length;) {
     const char = glob[i] as string;
     const token = (char === "[" ? glob.slice(i).match(GLOB_BRACKET_RE)?.[0] : undefined) ?? char;
     i += token.length;
@@ -3789,7 +3789,7 @@ function braceExpand(word: string): string[] | null {
   if ((word.match(/\{/g)?.length ?? 0) > MAX_BRACE_WORDS) return null;
   const words = [word];
   // Words before `at` hold no list, so each word is read once.
-  for (let at = 0; at < words.length; ) {
+  for (let at = 0; at < words.length;) {
     const w = words[at] as string;
     const list = braceList(w);
     if (list === null) {

@@ -35,9 +35,9 @@ import {
   expectSuccess,
   INSTALL_TIMEOUT_MS,
   runCodex,
-  START,
   sharedBackupIds,
   snapshotPaths,
+  START,
 } from "./support/codex-install.ts";
 import { prependTestPath } from "./support/portable-process.ts";
 

@@ -93,8 +93,7 @@ export interface RunCommandPacketOptions {
 }
 
 export type RunCommandPacketResult =
-  | { ok: true; exitCode: 0; stdout: string; stderr: string }
-  | { ok: false; packet: FailurePacket };
+  { ok: true; exitCode: 0; stdout: string; stderr: string } | { ok: false; packet: FailurePacket };
 
 // Keep LF and HT for readable logs/diffs; strip NUL and other C0/DEL control bytes.
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping control bytes from untrusted subprocess output

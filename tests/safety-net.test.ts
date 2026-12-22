@@ -20,8 +20,8 @@ import { join, resolve } from "node:path";
 import { main as safetyNetMain } from "../src/hooks/safety-net.ts";
 import {
   parseShellCommand,
-  type ShellScan,
   scanShell,
+  type ShellScan,
   splitPipes,
 } from "../src/lib/hook-command.ts";
 import { captureIO, HookBlocked } from "../src/lib/hook-runtime.ts";

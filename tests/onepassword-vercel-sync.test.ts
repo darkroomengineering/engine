@@ -3,9 +3,9 @@ import {
   type Options,
   parseArgs,
   parseEnvOp,
+  redact,
   type Runner,
   type RunResult,
-  redact,
   sync,
 } from "../skills/1password/scripts/vercel-sync.ts";
 

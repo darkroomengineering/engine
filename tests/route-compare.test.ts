@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { resolveProjectAuditRoute } from "../src/lib/audit-routing.ts";
-import { type Comparison, compareScenario, Scenario } from "../src/lib/eval-route-compare.ts";
+import { compareScenario, type Comparison, Scenario } from "../src/lib/eval-route-compare.ts";
 import { routeExample } from "../src/lib/eval-route-example.ts";
 import { NOW, scenarios } from "../src/lib/eval-route-scenarios.ts";
 import { decideRoute } from "../src/lib/route-decision.ts";

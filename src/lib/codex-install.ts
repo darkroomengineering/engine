@@ -20,27 +20,27 @@ import {
   assertCodexExplicitStateUnchanged,
   assertCodexSentinelUnchanged,
   assertManagedAgentBoundaries,
-  BROWSEE_MCP_SERVER,
   backupRelativePath,
+  BROWSEE_MCP_SERVER,
   browseeConfigState,
   browseeHelperPath,
   browseeMcpBlock,
+  captureCodexExplicitState,
+  captureCodexExplicitStateDrift,
+  codexCliAvailable,
   type CodexDryRunOptions,
   type CodexExplicitStateDrift,
   type CodexInstallOptions,
   type CodexInstallPaths,
+  codexInstallPaths,
   type CodexProfile,
   type CodexRollbackOptions,
   type CodexRollbackResult,
   type CodexSentinel,
+  codexSentinelDarkroom,
   type CodexStatus,
   type CodexStatusOptions,
   type CodexUninstallOptions,
-  captureCodexExplicitState,
-  captureCodexExplicitStateDrift,
-  codexCliAvailable,
-  codexInstallPaths,
-  codexSentinelDarkroom,
   commitConfigText,
   contentHash,
   copyIfPresent,
@@ -81,6 +81,7 @@ import {
   warnOnConfigTomlHooks,
   writeUserHooks,
 } from "./codex-plugin.ts";
+import { CURRENT_RUNTIME_MANIFEST_VERSION, runtimeSourceFiles } from "./codex-runtime-manifests.ts";
 import {
   assertPreviousManagedContentUnmodified,
   installPreparedManagedSource,
@@ -88,7 +89,6 @@ import {
   prepareManagedSource,
   runtimeManifestHashes,
 } from "./codex-runtime.ts";
-import { CURRENT_RUNTIME_MANIFEST_VERSION, runtimeSourceFiles } from "./codex-runtime-manifests.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { formatLegacyCodexSkillOverlap, scanLegacyCodexSkills } from "./managed-skills.ts";
 import { isPlainObject } from "./merge-keyed.ts";

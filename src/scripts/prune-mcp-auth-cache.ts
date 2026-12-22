@@ -77,8 +77,7 @@ type AuthBackoff =
   | { kind: "awaiting-retry"; strikes: number; prunedAt: number; absentRuns: number };
 
 type CacheEvent =
-  | { kind: "observed"; entry: CacheEntry | undefined; now: number }
-  | { kind: "committed" };
+  { kind: "observed"; entry: CacheEntry | undefined; now: number } | { kind: "committed" };
 
 function parseKeepList(raw: string | undefined): Set<string> {
   if (!raw) return new Set();

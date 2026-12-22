@@ -6,15 +6,15 @@ import {
   assertManagedAgentBoundaries,
   type BackupManifest,
   type BackupPluginState,
-  BROWSEE_MCP_SERVER,
   backupRelativePath,
+  BROWSEE_MCP_SERVER,
+  codexCliAvailable,
   type CodexExplicitStateDrift,
   type CodexExplicitStateFile,
   type CodexInstallPaths,
+  codexInstallPaths,
   type CodexPluginState,
   type CodexSentinel,
-  codexCliAvailable,
-  codexInstallPaths,
   codexSentinelDarkroom,
   contentHash,
   copyIfPresent,
@@ -51,6 +51,7 @@ import {
   restorePluginState,
   stripManagedHooks,
 } from "./codex-plugin.ts";
+import { RUNTIME_SOURCE_FILES, runtimePathsForVersion } from "./codex-runtime-manifests.ts";
 import {
   assertPreviousManagedContentUnmodified,
   copyRuntimeManifest,
@@ -58,7 +59,6 @@ import {
   prepareManagedSource,
   runtimeManifestHashes,
 } from "./codex-runtime.ts";
-import { RUNTIME_SOURCE_FILES, runtimePathsForVersion } from "./codex-runtime-manifests.ts";
 import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { isPlainObject } from "./merge-keyed.ts";
 import { getTimestamp } from "./platform.ts";
