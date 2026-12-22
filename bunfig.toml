@@ -3,3 +3,42 @@
 # 2.1.277 public build); bun cannot resolve that module and must not try.
 [test]
 root = "tests"
+
+[fmt]
+printWidth = 100
+tabWidth = 2
+useTabs = false
+semi = true
+singleQuote = false
+trailingComma = "all"
+endOfLine = "lf"
+embeddedLanguageFormatting = "off"
+ignorePatterns = [
+  "/**",
+  "!/**/",
+  "!/src/**/*.ts",
+  "!/tests/**/*.ts",
+  "!/npm-installer/bin/*.js",
+  "/plans",
+  "/.claude",
+  "*.md",
+  "*.mdx",
+  "*.markdown",
+  "*.yml",
+  "*.yaml",
+  "*.toml",
+  "*.html",
+  "*.vue",
+  "*.svelte",
+  "*.astro",
+  "*.scss",
+  "*.less",
+  "*.hbs",
+]
+
+[fmt.sortImports]
+groups = ["protocol", ["builtin", "external"], ["internal", "subpath"], "parent", ["sibling", "index"], "unknown"]
+customGroups = [{ groupName = "protocol", elementNamePattern = ["node:*", "node:*/**", "bun:*"] }]
+internalPattern = ["@/", "~/", "#", "$", "%"]
+newlinesBetween = false
+partitionByNewline = true
