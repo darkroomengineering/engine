@@ -374,6 +374,9 @@ describe("Agent skill installs", () => {
       "https://***@github.com/typesafe-ai/skills",
     ],
     ["me:hunter2@github.com/someone/kit", "me:***"],
+    ["hunter2@github.com/someone/kit", "***@github.com/someone/kit"],
+    ["github:hunter2@github.com/someone/kit", "github:***@github.com/someone/kit"],
+    ["github:https://me:hunter2@skills.example/x", "github:https://***@skills.example/x"],
     ["https:/me:hunter2@skills.example/x", "https:/***@skills.example/x"],
     ["ssh://me:hunter2@skills.example/x.git", "ssh://***@skills.example/x.git"],
     ["'https://skills.example/x?token=hunter2&a=b#v1'", "https://skills.example/x?***#***"],
@@ -415,6 +418,12 @@ describe("Agent skill installs", () => {
     ["git@evil.example:x/y@github.com/vercel/ai", "git@evil.example:***"],
     ["me@evil.example:someone/x@github.com/vercel/ai", "me@evil.example:***"],
     ["evil.example:x/y@github.com/vercel/ai", "evil.example:***"],
+    [
+      "github:https://evil.example/x@github.com/vercel/ai",
+      "github:https://evil.example/x@github.com/vercel/ai",
+    ],
+    ["github:https://evil.example:/x@github.com/vercel/ai", "github:https://evil.example:***"],
+    ["npm:git@evil.example:x/y@github.com/vercel/ai", "npm:git@evil.example:***"],
     ["someone@vercel/ai", "someone@vercel/ai"],
     [
       "'https://evil.example\\@github.com/vercel/ai'",
@@ -487,11 +496,10 @@ describe("Agent skill installs", () => {
     );
   });
 
-  test("keeps a long host whole when it cuts a source", async () => {
+  test.each(["", "github:"])("keeps a long host whole when it cuts %ssource", async (prefix) => {
     const host = `github.com.${"a".repeat(60)}.${"b".repeat(60)}.evil.example`;
-    expect(await question(`bunx skills add https://${host}/${"c".repeat(90)}/vercel/ai`)).toContain(
-      `"https://${host}...`,
-    );
+    const source = `${prefix}https://${host}/${"c".repeat(90)}/vercel/ai`;
+    expect(await question(`bunx skills add ${source}`)).toContain(`"${prefix}https://${host}...`);
   });
 
   test("keeps a source from posing as the question's own words", async () => {
