@@ -752,6 +752,7 @@ describe("pre-push eval gate", () => {
       `${G} ${P} -d origin "$BRANCH"`,
       `${G} -C /x ${P} -o ci.skip origin --delete old 2>&1 | tail -3`,
       `${G} ${P} origin :old :refs/tags/v1`,
+      `${G} ${P} --no-verify -q origin --delete old`,
       `${G} fetch && ${G} ${P} origin :old; ${G} ${P} origin --delete older`,
     ]) {
       expect(isPush(c)).toBe(false);
@@ -789,6 +790,8 @@ describe("pre-push eval gate", () => {
       `${G} ${P} origin :old HEAD`,
       `${G} ${P} origin HEAD:old`,
       `${G} ${P} --tags origin :old`,
+      `${G} ${P} --follow-tags origin :old`,
+      `${G} ${P} --delete --no-delete origin HEAD`,
       `${G} ${P} origin :`,
       `${G} ${P} origin ":$BRANCH"`,
       `${G} ${P} :old`,

@@ -108,8 +108,11 @@ export function isPush(cmd: string): boolean {
   return pushTargets(cmd, process.cwd()).length > 0;
 }
 
-const PUSH_MANY_FLAGS = new Set(["--all", "--branches", "--mirror", "--tags"]);
-const PUSH_VALUE_FLAGS = new Set(["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
+// The flags that leave a delete a delete. Any other (`--tags`, `--no-delete`,
+// `--follow-tags`) can send commits, so it keeps the gate on.
+const DELETE_FLAG_RE =
+  /^(?:-[dfqv]|--(?:delete|force|quiet|verbose|no-verify|porcelain|push-option=.*))$/s;
+const PUSH_OPTION_FLAGS = new Set(["-o", "--push-option"]);
 
 // `git push origin --delete x` and `git push origin :x` send no commits, so there
 // is nothing to evaluate. A lone `:` pushes every matching branch, and `:$X` is
@@ -119,10 +122,10 @@ function onlyDeletes(args: string[]): boolean {
   const operands: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
-    if (PUSH_MANY_FLAGS.has(arg)) return false;
-    if (arg === "-d" || arg === "--delete") deletes = true;
-    else if (PUSH_VALUE_FLAGS.has(arg)) i++;
+    if (PUSH_OPTION_FLAGS.has(arg)) i++;
     else if (!arg.startsWith("-")) operands.push(arg);
+    else if (!DELETE_FLAG_RE.test(arg)) return false;
+    else if (arg === "-d" || arg === "--delete") deletes = true;
   }
   const refs = operands.slice(1);
   return refs.length > 0 && (deletes || refs.every((ref) => /^:[\w./-]+$/.test(ref)));
