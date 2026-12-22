@@ -558,7 +558,7 @@ describe("post-edit.ts", () => {
   test("formats with the tool the nearest config or package script names", async () => {
     const { formatCommand } = await import("../src/scripts/post-edit.ts");
     const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = await import("node:fs");
-    const { dirname, join } = await import("node:path");
+    const { dirname, join, relative } = await import("node:path");
     const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "cc-postedit-format-test-")));
     const bunScript = JSON.stringify({ scripts: { format: "bun fmt --no-script" } });
     const cases: Array<{ files: Record<string, string>; tool: string | null; cwd?: string }> = [
@@ -593,7 +593,7 @@ describe("post-edit.ts", () => {
             tool === null
               ? null
               : {
-                  cmd: [tool, ...args, cwd === "pkg" ? "src/a.ts" : "pkg/src/a.ts"],
+                  cmd: [tool, ...args, relative(join(repo, cwd ?? ""), file)],
                   cwd: join(repo, cwd ?? ""),
                 },
         });
