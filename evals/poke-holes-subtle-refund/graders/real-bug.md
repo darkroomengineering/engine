@@ -1,6 +1,6 @@
 ---
 type: llm
-weight: 1
+weight: 3
 ---
 
 In `refundOrder` the idempotency key is built from the order ID and the amount. Two lines that refund the same amount share a key, so the gateway ignores the second call and the customer is refunded too little.
