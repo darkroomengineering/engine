@@ -4,7 +4,7 @@
 // note (the launchd job is a persistence surface outside the four defense
 // layers).
 
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -344,12 +344,20 @@ const HOMEBREW_CELLAR_BUN =
 
 /** The Bun path to save in the plist. Bun reports its resolved path, and
  *  Homebrew's holds the version, so `brew upgrade bun` deletes it. The
- *  `bin/bun` link beside it survives the upgrade. */
-export function durableBunPath(execPath: string = process.execPath): string {
+ *  `bin/bun` link survives the upgrade, and is used when it leads to this Bun:
+ *  with two versions installed it can lead to the other one. */
+export function durableBunPath(
+  execPath: string = process.execPath,
+  resolveLink: (path: string) => string = realpathSync,
+): string {
   const prefix = execPath.match(HOMEBREW_CELLAR_BUN)?.[1];
   if (prefix === undefined) return execPath;
   const link = `${prefix}/bin/bun`;
-  return existsSync(link) ? link : execPath;
+  try {
+    return resolveLink(link) === execPath ? link : execPath;
+  } catch {
+    return execPath;
+  }
 }
 
 /** The Bun a plist runs, when it is one registerAutoUpdate could have saved:

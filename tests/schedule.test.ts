@@ -490,18 +490,26 @@ describe("launchctl bootout absence — ESRCH (real macOS response for an unload
 });
 
 describe("durableBunPath", () => {
-  test("keeps a path that survives upgrades, and a versioned one with no link beside it", () => {
-    for (const path of ["/Users/x/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/bin/bun"]) {
-      expect(durableBunPath(path)).toBe(path);
-    }
-    if (!existsSync("/usr/local/bin/bun")) {
-      const versioned = "/usr/local/Cellar/bun/1.0.0/bin/bun";
-      expect(durableBunPath(versioned)).toBe(versioned);
-    }
+  const versioned = "/opt/homebrew/Cellar/bun/1.4.5/bin/bun";
+
+  test("saves Homebrew's link when it leads to the running Bun", () => {
+    expect(durableBunPath(versioned, () => versioned)).toBe("/opt/homebrew/bin/bun");
   });
 
-  test.skipIf(!existsSync("/opt/homebrew/bin/bun"))("drops Homebrew's version number", () => {
-    expect(durableBunPath("/opt/homebrew/Cellar/bun/1.0.0/bin/bun")).toBe("/opt/homebrew/bin/bun");
+  test("keeps the running Bun's path when the link leads elsewhere or is missing", () => {
+    expect(durableBunPath(versioned, () => "/opt/homebrew/Cellar/bun/1.5.0/bin/bun")).toBe(
+      versioned,
+    );
+    const missing = () => {
+      throw new Error("ENOENT");
+    };
+    expect(durableBunPath(versioned, missing)).toBe(versioned);
+  });
+
+  test("leaves a path outside Homebrew's versioned folders alone", () => {
+    for (const path of ["/Users/x/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/bin/bun"]) {
+      expect(durableBunPath(path, () => path)).toBe(path);
+    }
   });
 });
 
