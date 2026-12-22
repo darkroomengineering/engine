@@ -15,6 +15,7 @@ import {
   toPluginState,
 } from "./codex-install-state.ts";
 import { isPlainObject } from "./merge-keyed.ts";
+import { durableBunPath } from "./platform.ts";
 
 function nestedString(value: unknown, objectKey: string, stringKey: string): string | null {
   if (!isPlainObject(value)) return null;
@@ -354,11 +355,11 @@ function rewriteHookCommands(value: unknown, managedSource: string, bunPath: str
 
 /** Turn the plugin's `codex/hooks.json` template into the user-level file.
  *  `bunPath` is the Bun executable the `command` field runs; the installer runs
- *  under Bun, so its own executable is the default. */
+ *  under Bun, so the lasting path to its own executable is the default. */
 export function serializeUserHooks(
   template: string,
   managedSource: string,
-  bunPath: string = process.execPath,
+  bunPath: string = durableBunPath(),
 ): string {
   if (UNSAFE_HOOK_PATH_CHARACTERS.test(managedSource)) {
     throw new Error(`Managed Codex source path cannot be used in a hook command: ${managedSource}`);

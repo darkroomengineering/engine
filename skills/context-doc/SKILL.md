@@ -18,7 +18,7 @@ Interview the user about the plan, terminology, or area in question until you re
 
 **Ask in rounds** (AGENTS.md "Ask Through the Question Tool"): at most 4 related questions per round through the host's question tool, recommended answer first. The first round is exactly one question, the one that most reduces ambiguity, with no side requests for examples or other repos; later rounds ask only what earlier answers opened.
 
-If a question can be answered by reading code, read the code instead. Don't ask the user what `git blame` will tell you.
+If a question can be answered by reading code, read the code instead. Don't ask the user what `git blame` will tell you. When there is no code to read, the first question is how the user's own terms relate to each other (for a single term, what it means), and the reply neither asks for a repo nor offers to check one.
 
 ### During the session
 

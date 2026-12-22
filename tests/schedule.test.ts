@@ -13,7 +13,6 @@ import {
   autoUpdateStatus,
   buildPlist,
   decideAutoUpdate,
-  durableBunPath,
   isAbsentBootoutResult,
   isAllowedPullSource,
   isExactAbsentLaunchctlResult,
@@ -486,30 +485,6 @@ describe("launchctl bootout absence — ESRCH (real macOS response for an unload
     ["clean exit 0", { exit: 0, stdout: "", stderr: "" }],
   ])("%s is not treated as absence", (_label, result) => {
     expect(isAbsentBootoutResult(result, uid)).toBe(false);
-  });
-});
-
-describe("durableBunPath", () => {
-  const versioned = "/opt/homebrew/Cellar/bun/1.4.5/bin/bun";
-
-  test("saves Homebrew's link when it leads to the running Bun", () => {
-    expect(durableBunPath(versioned, () => versioned)).toBe("/opt/homebrew/bin/bun");
-  });
-
-  test("keeps the running Bun's path when the link leads elsewhere or is missing", () => {
-    expect(durableBunPath(versioned, () => "/opt/homebrew/Cellar/bun/1.5.0/bin/bun")).toBe(
-      versioned,
-    );
-    const missing = () => {
-      throw new Error("ENOENT");
-    };
-    expect(durableBunPath(versioned, missing)).toBe(versioned);
-  });
-
-  test("leaves a path outside Homebrew's versioned folders alone", () => {
-    for (const path of ["/Users/x/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/bin/bun"]) {
-      expect(durableBunPath(path, () => path)).toBe(path);
-    }
   });
 });
 

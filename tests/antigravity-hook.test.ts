@@ -6,6 +6,7 @@ import {
   type AntigravityHookArg,
   antigravityHookDefinition,
 } from "../src/lib/antigravity-hooks.ts";
+import { durableBunPath } from "../src/lib/platform.ts";
 
 const REPO = resolve(import.meta.dir, "..");
 
@@ -263,7 +264,7 @@ test("hook commands use the absolute install root, since Antigravity runs them f
   const root = join(tmpdir(), "cc-settings-runtime");
   const definition = antigravityHookDefinition(root);
   const command = definition.PreToolUse[0]?.hooks[0]?.command;
-  expect(command).toContain(process.execPath);
+  expect(command).toContain(durableBunPath());
   expect(command).toContain(join(root, "src", "scripts", "antigravity-hook.ts"));
   expect(command).toContain(`--config=${join(root, "src", "bunfig.toml")}`);
   expect(() => antigravityHookDefinition(".")).toThrow(/absolute/);

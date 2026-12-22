@@ -141,17 +141,27 @@ function releaser(lockPath: string, token: string): () => Promise<void> {
 }
 
 function tryTransitionLock(path: string): Database | null {
-  const db = new Database(
-    path,
-    constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE | constants.SQLITE_OPEN_NOFOLLOW,
-  );
+  let db: Database | undefined;
   try {
+    db = new Database(
+      path,
+      constants.SQLITE_OPEN_READWRITE |
+        constants.SQLITE_OPEN_CREATE |
+        constants.SQLITE_OPEN_NOFOLLOW,
+    );
     // Reserve SQLite's OS write lock for the transition without writing any pages.
     db.run("BEGIN IMMEDIATE");
     return db;
   } catch (err) {
-    db.close();
-    if (err instanceof SQLiteError && err.code === "SQLITE_BUSY") return null;
+    db?.close();
+    // Apple's SQLite fails an open or a statement with IOERR_VNODE when the file gains or loses a
+    // hard link. tryLegacyGuard links this file, so the error means another process is mid-transition.
+    if (
+      err instanceof SQLiteError &&
+      (err.code === "SQLITE_BUSY" || err.code === "SQLITE_IOERR_VNODE")
+    ) {
+      return null;
+    }
     throw err;
   }
 }
