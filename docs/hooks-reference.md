@@ -36,7 +36,9 @@ Approve a project in its own `.claude/settings.json` or `.claude/settings.local.
 
 The value must be exactly `1`. Claude Code exposes the merged settings to plugins and passes these variables to hook processes.
 
-**Compaction consent is project-specific.** Engine's compaction checks (compaction-trigger, `setup --status` and the SessionStart banner) count only the value in the project's `.claude/settings.local.json`, then its `.claude/settings.json`. A value in `settings.local.json` decides, so a local `"0"` overrides a project `"1"`. A value in the shell or in `~/.claude/settings.json` applies to every project, so these checks ignore it. A settings file that exists but cannot be read, or a file, `env` block or value that does not parse as expected, withholds consent. A missing file decides nothing.
+**Compaction consent is project-specific.** Engine's compaction checks (compaction-trigger, `setup --status` and the SessionStart banner) count only the value in the project's `.claude/settings.local.json`, then its `.claude/settings.json`. A value in `settings.local.json` decides, so a local `"0"` overrides a project `"1"`. A value in the shell or in `~/.claude/settings.json` applies to every project, so these checks ignore it. A settings file that exists but cannot be read, or a file, `env` block or value that does not parse as expected, withholds consent, and `setup --status` and the banner say it is unknown whether `fast-jev-compaction` can send, unless a file they can read turns it on. A missing file decides nothing.
+
+**What status cannot see.** `setup --status` and the banner read the user, project and local settings files. They can say native while `fast-jev-compaction` is loaded another way: by managed settings, by `--settings` or `--plugin-dir`, or as a copy in a `.claude/skills/` folder, which loads without a settings entry.
 
 **Drift scoring** checks the project's settings before each scoring attempt. An explicit local value takes precedence. An unreadable or malformed settings file, a malformed value or a missing opt-in leaves scoring off. A value inherited from the shell or user settings cannot authorize a project.
 
