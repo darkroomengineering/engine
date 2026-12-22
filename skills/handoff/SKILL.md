@@ -261,7 +261,8 @@ Before loading the local handoff, check for a linked GitHub Issue:
 
 ```bash
 BRANCH=$(git branch --show-current)
-ISSUE_NUM=$(echo "$BRANCH" | grep -oE '[0-9]+' | head -1)
+# A bare number right after the slash is a GitHub issue; `oss-444` is a Linear ID.
+ISSUE_NUM=$(echo "$BRANCH" | grep -oE '(^|/)[0-9]+(-|$)' | grep -oE '[0-9]+' | head -1)
 
 if [[ -n "$ISSUE_NUM" ]]; then
   gh issue view "$ISSUE_NUM" --comments
