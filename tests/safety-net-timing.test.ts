@@ -266,6 +266,33 @@ describe("TS safety-net — brace expansion stays bounded in time", () => {
   );
 });
 
+describe("TS safety-net — Windows deletes stay bounded in time", () => {
+  // A switch that can match two ways doubles the work with each one: 24 of them
+  // would cost 16 times as much as 20.
+  test(
+    "many joined cmd switches",
+    async () => {
+      const switches: Sizes = [20, 24];
+      const result = await scaling((n) => `rd ${"/a".repeat(n)}!`, switches);
+      expectNearLinear(result, switches, 8);
+      expect(result.decisions).toEqual(["allow", "allow"]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  // Each `rm` in PowerShell text looks for one `-r`, found once per command.
+  test(
+    "many rm words in PowerShell text",
+    async () => {
+      const sizes: Sizes = [8000, 32000];
+      const result = await scaling((n) => `pwsh -c "echo ${"rm a ".repeat(n)}"`, sizes);
+      expectNearLinear(result, sizes);
+      expect(result.decisions).toEqual(["allow", "allow"]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
 describe("TS safety-net — line continuations stay bounded in time", () => {
   // The scanner steps over each backslash-newline instead of cutting it out of
   // the text, which would copy the whole line once per continuation. At 512 KB
