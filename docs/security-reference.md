@@ -291,6 +291,30 @@ It also blocks process kills chosen by search rather than by PID: `pkill`,
 `lsof -ti :<port>` lists the browser that has the page open, so killing its
 output takes the browser down. `kill <pid>` and listener-only lsof stay allowed.
 
+#### Agent skill installs
+
+A skill is text an agent follows, and it can tell the agent to run the scripts it
+ships. The `skills` CLI installs one from any GitHub repository or website, and a
+place near the top of a search says nothing about who made it. The safety net asks
+before `skills add`, `install`, `use`, `update` or `sync`, whether the command
+starts with `bunx`, `npx`, another package manager or `skills` itself.
+
+A local path and these GitHub owners install without a question: `benjitaylor`,
+`darkroomengineering`, `rauchg`, `typesafe-ai` and `vercel`. The owner must match
+exactly, in any letter case. Every other source asks, and so does a source the hook
+can't read as text, such as a variable. A restore or an update names no source, so it
+always asks. To turn the question off, add `skill-install-unknown-source` to your
+[personal overrides](../SECURITY.md#personal-overrides).
+
+The question does not cover:
+
+- a skill copied by hand, or a `git clone` into a skills folder
+- an unknown skill that is cloned first and then installed from its local path
+- a trusted owner whose account is taken over
+- a command a person types in their own terminal
+- another installer, or a script that runs the CLI
+- Codex, which runs the command after a hook asks
+
 Hook audits resolve source integrity from the installation being audited, including
 when only a custom settings path is supplied. MCP installation validates existing
 server definitions without stripping unknown user fields before writing them back.
