@@ -39,6 +39,7 @@ afterAll(() => {
 });
 
 const { main: safetyNetMain } = await import("../src/hooks/safety-net.ts");
+const { parseShellCommand } = await import("../src/lib/hook-command.ts");
 const { captureIO, HookBlocked } = await import("../src/lib/hook-runtime.ts");
 
 type Decision = "allow" | "ask" | "block";
@@ -276,6 +277,32 @@ describe("TS safety-net — Windows deletes stay bounded in time", () => {
       const result = await scaling((n) => `rd ${"/a".repeat(n)}!`, switches);
       expectNearLinear(result, switches, 8);
       expect(result.decisions).toEqual(["allow", "allow"]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  // Each path joins one list. Copying the list for every path reads over
+  // 10x here. The parser is timed alone: the rules that check each path cost more
+  // than the copies do.
+  test(
+    "many paths in one PowerShell delete",
+    async () => {
+      const sizes: Sizes = [16000, 64000];
+      const cpuMs = (n: number): number => {
+        const command = `Remove-Item -Recurse ${"a ".repeat(n)}`;
+        let fastest = Number.POSITIVE_INFINITY;
+        for (let run = 0; run < MIN_RUNS; run++) {
+          const started = process.cpuUsage();
+          expect(parseShellCommand(command).args).toHaveLength(n + 2);
+          const cpu = process.cpuUsage(started);
+          fastest = Math.min(fastest, (cpu.user + cpu.system) / 1000);
+        }
+        return fastest;
+      };
+      const small = cpuMs(sizes[0]);
+      const large = cpuMs(sizes[1]);
+      const ratio = large / Math.max(small, FLOOR_MS);
+      expectNearLinear({ decisions: ["allow", "allow"], small, large, slowest: 0, ratio }, sizes);
     },
     TEST_TIMEOUT_MS,
   );

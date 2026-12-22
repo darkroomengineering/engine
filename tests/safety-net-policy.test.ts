@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { GIT_ISOLATION_ENV } from "./support/git.ts";
 
@@ -910,6 +910,18 @@ describe("Windows program names", () => {
     git(onFeature, "init", "--quiet", "--initial-branch=feature");
     await allowed("git.exe push -u origin $(git.exe branch --show-current)", onFeature);
   });
+
+  // `.exe` comes off the program a rule looks for, never off a file it acts on.
+  test("keeps .exe in the name of a file git restores", async () => {
+    await denied("chronic git checkout node.exe", "git checkout <path> discards");
+  });
+
+  test.skipIf(process.platform === "win32")("sees a link whose name ends in .exe", async () => {
+    const dir = mkdtempSync("/tmp/cc-safety-policy-");
+    fixtures.push(dir);
+    symlinkSync(homedir(), join(dir, "git.exe"));
+    await denied("rm -rf git.exe/", "rm -rf through a temp dir symlink", dir);
+  });
 });
 
 // Each deletes a folder with all it holds, so the path rules of `rm -rf` apply.
@@ -952,6 +964,12 @@ describe("Windows recursive deletes", () => {
     "powershell -Command 'Remove-Item -Recurse HKCU:\\Software'",
     "powershell -Command 'Get-ChildItem bin | Remove-Item -Recurse -Force'",
     "powershell -Command 'if (Test-Path x) { rm -r .. }'",
+    "powershell -Command 'rm –r ..'",
+    "powershell -Command 'rm —r ..'",
+    "powershell -Command 'rm ―r ..'",
+    "cmd /v:on /c 'rd /s /q !TARGET!'",
+    "cmd /V /c 'rd /s /q !TARGET!'",
+    "cmd /v:on/c'rd /s /q !TARGET!'",
   ])("blocks %s", async (command) => {
     await denied(command, "rm -rf");
   });
@@ -961,10 +979,16 @@ describe("Windows recursive deletes", () => {
     "Remove-Item -Recurse -Force ./dist, ./coverage",
     "powershell -Command 'Remove-Item .\\dist -Recurse -Force -ErrorAction SilentlyContinue'",
     "cmd /c 'del /s /q logs\\*.tmp'",
+    "cmd /v:off /c 'rd /s /q old!'",
+    "cmd /c 'rd /s /q !old!'",
     "rmdir -p a/b",
     "git commit -m 'docs: explain rd /s /q C:/ and Remove-Item -Recurse ~'",
   ])("allows %s", async (command) => {
-    await allowed(command);
+    // Linux keeps the default fixture under /tmp, where a path with a folder in
+    // it is only deleted by a lone rm.
+    const outsideTemp = mkdtempSync(join(homedir(), ".cc-safety-policy-"));
+    fixtures.push(outsideTemp);
+    await allowed(command, outsideTemp);
   });
 });
 
