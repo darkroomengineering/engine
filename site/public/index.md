@@ -30,7 +30,7 @@ Add `--dry-run` to the npx command to preview changes. Restart each tool after s
 
 ## What Engine installs
 
-- Each tool reads Darkroom’s coding standards. File-specific rules cover topics like security and accessibility. Stack profiles add guidance for [Swift](https://github.com/darkroomengineering/engine/blob/main/profiles/swift.md), [Android](https://github.com/darkroomengineering/engine/blob/main/profiles/android.md) and other platforms.
+- Each tool reads Darkroom’s coding standards. File-specific rules cover topics like security and accessibility. Stack profiles add guidance for [Android](https://github.com/darkroomengineering/engine/blob/main/profiles/android.md), [Swift](https://github.com/darkroomengineering/engine/blob/main/profiles/swift.md) and other platforms.
 - Describe a fix, build, review, audit or handoff in plain language. Engine picks the skill for the job.
 - On larger tasks, specialist agents can explore the code, plan a change, implement it, run tests and review the diff.
 - Hooks block destructive commands like `rm -rf`. A permission rule blocks force pushes to `main`. Claude Code gets the full set of hooks. In Codex, review the supported hooks once with `/hooks`.
