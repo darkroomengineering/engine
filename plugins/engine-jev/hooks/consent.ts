@@ -12,11 +12,12 @@ import { type ConsentEngine, isRecord, type SettingsFile, type Snapshot, takeSna
 /** The id this plugin is enabled under. Another marketplace's copy is not it. */
 const PLUGIN_ID = "engine-jev@cc-settings";
 
-/** What the check found. `root` is the folder it checked. "declined" is the
- *  project's own answer; "blocked" is anything else that stops a send. A reason
- *  is a fixed phrase that names no path, key or settings value. */
+/** What the check found. `root` is the folder it checked, and `userKey` the TypeSafe
+ *  key it saw, if any. "declined" is the project's own answer; "blocked" is anything
+ *  else that stops a send. A reason is a fixed phrase that names no path, key or
+ *  settings value. */
 export type Consent =
-  | { kind: "granted"; root: string }
+  | { kind: "granted"; root: string; userKey?: string }
   | { kind: "declined"; reason: string }
   | { kind: "blocked"; reason: string };
 
@@ -59,6 +60,16 @@ function holdsKey(settings: unknown): boolean {
   if (!isRecord(settings)) return true;
   const { env = {} } = settings;
   return !isRecord(env) || Object.keys(env).some((name) => name.toUpperCase() === "TYPESAFE_API_KEY");
+}
+
+/** The TypeSafe key in user settings: nothing unless what Claude Code has loaded and
+ *  the file on disk hold the same one. */
+function userKey({ loaded, userFile }: Snapshot): string | undefined {
+  const keyIn = (settings: unknown): unknown =>
+    isRecord(settings) && isRecord(settings.env) ? settings.env.TYPESAFE_API_KEY : undefined;
+  const key = keyIn(loaded.user);
+  const isOnDisk = userFile.kind === "settings" && keyIn(userFile.settings) === key;
+  return typeof key === "string" && isOnDisk ? key : undefined;
 }
 
 /** The contents of the files that have any. */
@@ -169,5 +180,6 @@ export async function maySend($: ConsentEngine): Promise<Consent> {
   const hold = HOLDS.find(({ applies }) => applies(seen));
   if (hold) return { kind: "blocked", reason: hold.reason };
   const enabled = projectSays(seen, ENABLED);
-  return enabled.kind === "granted" ? projectSays(seen, CONSENT) : enabled;
+  const consent = enabled.kind === "granted" ? projectSays(seen, CONSENT) : enabled;
+  return consent.kind === "granted" ? { ...consent, userKey: userKey(seen) } : consent;
 }

@@ -56,14 +56,17 @@ type SendEngine = Omit<ConsentEngine, "state" | "session"> &
     state?: { get: NonNullable<FolderEngine["state"]>["get"] & NonNullable<ConsentEngine["state"]>["get"] };
   };
 
-/** Returns when a send is approved right now, and throws when it is not. */
-async function approve($: SendEngine): Promise<void> {
+/** Returns when a send is approved right now, and throws when it is not. A person who
+ *  removes or replaces their key means the one in use to stop, so a send with `key`
+ *  needs user settings to hold it still. */
+async function approve($: SendEngine, key?: string): Promise<void> {
   const root = await $.session.root();
   if (!(await isFrom($, root))) throw new PruningFailure("this conversation is not known to be from this folder alone");
   // Last, so nothing else is awaited between the settings and the request.
   const consent = await maySend($);
   if (consent.kind !== "granted") throw new PruningFailure(consent.reason);
   if (consent.root !== root) throw new PruningFailure("the session moved to another folder");
+  if (key !== undefined && consent.userKey !== key) throw new PruningFailure("the key in user settings was removed or changed");
 }
 
 /** The TypeSafe key, from the user's settings alone. Merged settings can hold a
@@ -91,7 +94,7 @@ type Tally = { requests: number };
 /**
  * The conversation without what Jev lets go. Throws when it must not or cannot
  * be sent, or when too little would go. Batches run one after another, so a
- * consent withdrawn between two of them stops the rest.
+ * consent or a key withdrawn between two of them stops the rest.
  */
 async function prune(
   $: SendEngine,
@@ -105,7 +108,7 @@ async function prune(
   const verdicts: Verdicts = new Map();
   for (const batch of batches) {
     const body = requestBody(state, batch);
-    await approve($);
+    await approve($, key);
     // Claude Code has gone on without this hook: nothing would use the answer.
     if (signal.aborted) throw new PruningFailure("Claude Code stopped waiting for it");
     tally.requests++;
