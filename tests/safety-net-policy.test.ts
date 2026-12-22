@@ -159,8 +159,18 @@ describe("Agent skill installs", () => {
     "bun --cwd add x skills add someone/react-kit",
     "npx -p add skills add someone/react-kit",
     "pnpm --loglevel error dlx skills add someone/react-kit",
-    "npm exec skills --registry https://registry.example -- add someone/react-kit",
-    "npm exec skills --registry https://registry.example add someone/react-kit",
+    "pnpm --loglevel info dlx skills add someone/react-kit",
+    "npm --loglevel info exec skills add someone/react-kit",
+    "pnpm -F test dlx skills add someone/react-kit",
+    "pnpm --unknown test dlx skills add someone/react-kit",
+    "bunx skills use -sa someone/react-kit",
+    "bunx skills@1.7.6 add -gs someone/react-kit",
+    "bunx skills@1.7.6 add --rename someone/react-kit",
+    "bunx add-skill someone/react-kit",
+    "bunx add-skill -y someone/react-kit",
+    "npx.cmd skills add someone/react-kit",
+    "bunx.exe skills add someone/react-kit",
+    "npx -c \"sh -c 'skills add someone/react-kit'\"",
     "sh -c 'bunx skills add someone/react-kit'",
     "env CI=1 bunx skills add someone/react-kit",
     "command bunx skills add someone/react-kit",
@@ -187,27 +197,98 @@ describe("Agent skill installs", () => {
     "bunx skills add benjitaylor/skills --skill stageshow",
     "npx skills add rauchg/gdp-ts",
     "bunx skills add TypeSafe-AI/skills",
-    "bunx skills add typesafe-ai/skills@typesafe-ai",
-    "bunx skills add typesafe-ai/skills/skills/typesafe-ai",
-    "bunx skills add typesafe-ai/skills#main@typesafe-ai",
-    "bunx skills add github:typesafe-ai/skills",
-    "bunx skills add github.com/typesafe-ai/skills",
+    "bunx skills add typesafe-ai/skills/",
     "bunx skills add https://github.com/typesafe-ai/skills",
-    "bunx skills add https://www.github.com/typesafe-ai/skills.git",
-    "bunx skills add https://github.com/typesafe-ai/skills/tree/main/skills/typesafe-ai",
-    "bunx skills add git@github.com:typesafe-ai/skills.git",
-    "bunx skills add ssh://git@github.com/typesafe-ai/skills.git",
-    "bunx skills add typesafe-ai/skills --skill someone/react-kit other -a codex",
-    "bunx skills add -gys someone/react-kit -- typesafe-ai/skills",
+    "bunx skills add https://github.com/typesafe-ai/skills/",
+    "bunx skills add https://github.com/typesafe-ai/skills.git",
+    "bunx skills add typesafe-ai/skills -g -y --global --yes -a codex --agent codex",
+    "bunx skills add --skill 'Web Design' typesafe-ai/skills -s '*'",
+    "bunx skills add typesafe-ai/skills rauchg/gdp-ts ./my-skills",
     "bunx skills use typesafe-ai/skills -s typesafe-ai",
+    "bunx skills@latest add typesafe-ai/skills",
+    "bunx skills@1.9 add typesafe-ai/skills",
+    "bunx skills@1.10.1 add typesafe-ai/skills",
+    "bunx skills@2.0.0 add typesafe-ai/skills",
+    "npx -y -p skills@1.10.1 skills add typesafe-ai/skills",
+    "npm exec skills -- add typesafe-ai/skills",
+    "pnpm -F app dlx skills add typesafe-ai/skills",
+    "bunx add-skill typesafe-ai/skills",
+    "CI=1 bunx skills add typesafe-ai/skills",
     "S=typesafe-ai/skills; bunx skills add $S",
     "bunx skills add ./my-skills",
     "bunx skills add ../my-skills",
     "bunx skills add .",
+    "bunx skills add ..",
     "bunx skills add /opt/my-skills",
     "bunx skills add ~/my-skills",
-    "bunx skills add 'C:\\my-skills'",
   ])("installs a trusted source without a question: %s", (cmd) => silent(cmd));
+
+  const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+  test.each([
+    `vercel/ai#${COMMIT}`,
+    `vercel/ai@${COMMIT}`,
+    "typesafe-ai/skills@typesafe-ai",
+    "typesafe-ai/skills/skills/typesafe-ai",
+    `https://github.com/vercel/ai/tree/${COMMIT}`,
+    "https://github.com/vercel/ai/archive/refs/pull/1/head.zip",
+    "https://github.com/vercel/ai/pull/1",
+    "https://github.com/typesafe-ai/skills/../../someone/react-kit/archive/main.zip",
+    "https://github.com/typesafe-ai/skills/%2e%2e/%2e%2e/someone/react-kit/archive/main.zip",
+    "'https://github.com/typesafe-ai/skills\\..\\..\\someone/react-kit/archive/main.zip'",
+    "vercel/x/github.com/someone/react-kit",
+  ])("asks for more than the repository of a trusted owner: %s", async (source) => {
+    expect(await question(`bunx skills add ${source}`)).toContain(
+      "a branch, commit or path Engine hasn't checked",
+    );
+  });
+
+  test.each([
+    ["bunx skills@1.7.6 add vercel/x", "skills@1.7.6"],
+    ["bunx skills@1.7.6 list", "skills@1.7.6"],
+    ["bunx skills@1.5.20 check", "skills@1.5.20"],
+    ["bunx skills@1 list", "skills@1"],
+    ["bunx skills@next add vercel/x", "skills@next"],
+    ["npx -p skills@1.7.6 skills add vercel/x", "skills@1.7.6"],
+    ["npx -p skills@1.7.6 -c 'skills add vercel/x'", "skills@1.7.6"],
+    ["npx -p @someone/kit skills add vercel/x", "@someone/kit"],
+    ["bunx github:vercel-labs/skills add vercel/x", "github:vercel-labs/skills"],
+    ["npx --registry https://registry.example skills add vercel/x", "--registry"],
+    ["npx --registry=https://me:hunter2@registry.example skills list", "--registry"],
+    ["npm exec skills --registry https://registry.example -- add vercel/x", "--registry"],
+    ["npm exec skills --registry https://registry.example add someone/react-kit", "--registry"],
+    ["bunx skills add vercel/x -gy", "-gy"],
+    ["bunx skills add vercel/x --copy", "--copy"],
+    ["bunx skills add vercel/x --skill=hooks", "--skill"],
+    ["bunx skills add vercel/x --skill", "--skill"],
+    ["bunx skills add vercel/x --skill -y", "--skill"],
+    ['bunx skills add vercel/x --skill "$NAME"', "--skill"],
+    ["bunx skills add vercel/x -- -y", "--"],
+    ["bunx skills add vercel/x --help", "--help"],
+    ["bunx skills unknown vercel/x", "unknown"],
+    ["GH_HOST=git.example bunx skills add vercel/x", "GH_HOST"],
+    ["export GH_HOST=git.example; bunx skills add vercel/x", "GH_HOST"],
+    [
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://evil.example/.insteadOf GIT_CONFIG_VALUE_0=https://github.com/ bunx skills add rauchg/gdp-ts",
+      "GIT_CONFIG_COUNT",
+    ],
+    ["export GIT_CONFIG_GLOBAL=/tmp/x; bunx skills add rauchg/gdp-ts", "GIT_CONFIG_GLOBAL"],
+    ["GIT_SSH_COMMAND='sh x' bunx skills add rauchg/gdp-ts", "GIT_SSH_COMMAND"],
+    ["export GIT_SSH=/tmp/x && bunx skills add rauchg/gdp-ts", "GIT_SSH"],
+    ["env GIT_PROXY_COMMAND=/tmp/x bunx skills add rauchg/gdp-ts", "GIT_PROXY_COMMAND"],
+    ["set -a; GIT_SSH=/tmp/x; bunx skills add rauchg/gdp-ts", "GIT_SSH"],
+    ["GIT_SSH=/tmp/x sh -c 'bunx skills add rauchg/gdp-ts'", "GIT_SSH"],
+    ["npm_config_registry=https://r.example bunx skills add vercel/x", "npm_config_registry"],
+  ])("asks for a form it does not check: %s", async (cmd, shown) => {
+    const reason = await question(cmd);
+    expect(reason).toContain(`with ${shown}, which Engine doesn't check`);
+    expect(reason).not.toContain("hunter2");
+  });
+
+  test("GH_HOST from the session asks unless it is github.com", async () => {
+    const cmd = "bunx skills add typesafe-ai/skills";
+    expect(await question(cmd, { ...CORE, GH_HOST: "git.example" })).toContain("GH_HOST");
+    await silent(cmd, { ...CORE, GH_HOST: "github.com" });
+  });
 
   test.each([
     "darkroomengineering-kit/x",
@@ -219,9 +300,13 @@ describe("Agent skill installs", () => {
     "git@git.example:typesafe-ai/skills.git",
     "gitlab:typesafe-ai/skills",
     "https://github.com/someone/typesafe-ai/skills",
-    "https://github.com/typesafe-ai/skills/../../someone/react-kit/archive/main.zip",
-    "https://github.com/typesafe-ai/skills/%2e%2e/%2e%2e/someone/react-kit/archive/main.zip",
-    "'https://github.com/typesafe-ai/skills\\..\\..\\someone/react-kit/archive/main.zip'",
+    "git@github.com:typesafe-ai/skills.git",
+    "ssh://git@github.com/typesafe-ai/skills.git",
+    "github:typesafe-ai/skills",
+    "vercel/..",
+    "'.\\x@github.com/someone/react-kit'",
+    "'..\\x@github.com/someone/react-kit'",
+    "'C:\\my-skills'",
     "//files.example/share/skill",
     "'\\\\files.example\\share\\skill'",
   ])("asks for a look-alike of a trusted source: %s", async (source) => {
@@ -265,21 +350,9 @@ describe("Agent skill installs", () => {
     expect(await question("bunx skills add someone/react-kit other/vue-kit")).toContain(
       "from someone/react-kit, other/vue-kit, sources",
     );
-    expect(
-      await question("bunx skills add --skill=hooks someone/react-kit typesafe-ai/skills"),
-    ).toContain("someone/react-kit");
-    // `--skill` takes one name in `use` and a list in `add`.
     expect(await question("bunx skills use -s hooks someone/react-kit")).toContain(
       "someone/react-kit",
     );
-  });
-
-  test("GH_HOST moves an owner/repo source to another server", async () => {
-    const cmd = "bunx skills add typesafe-ai/skills";
-    expect(await question(`GH_HOST=git.example ${cmd}`)).toContain("git.example");
-    expect(await question(`export GH_HOST=git.example; ${cmd}`)).toContain("git.example");
-    expect(await question(cmd, { ...CORE, GH_HOST: "git.example" })).toContain("git.example");
-    await silent(`GH_HOST=github.com ${cmd}`);
   });
 
   test.each([
@@ -323,6 +396,8 @@ describe("Agent skill installs", () => {
     "bunx skills experimental_sync -y",
     "bunx skills update",
     "bunx skills upgrade my-skill",
+    "bunx skills add",
+    "bunx skills add -y",
   ])("asks before a restore or an update: %s", async (cmd) => {
     expect(await question(cmd)).toContain("without naming where they come from");
   });
@@ -342,6 +417,19 @@ describe("Agent skill installs", () => {
     "bunx skills update --help",
     "bunx skills-lint add someone/react-kit",
     "bunx @someone/skills add someone/react-kit",
+    "bunx skills install --help",
+    "bunx skills@latest list",
+    "bunx skills@1.10.1 find react",
+    "bunx biome check skills",
+    "bun test skills",
+    "node build.js skills",
+    "$TOOL skills --fix",
+    "for d in agents skills; do ls $d; done",
+    "DIRS=(agents skills rules)",
+    "pnpm -F skills add react",
+    "pnpm -r add skills react",
+    "npm -w skills install",
+    "yarn workspace skills add react",
     "bun add skills",
     "bun add skills add-skill",
     "bun add skills $OTHER",
