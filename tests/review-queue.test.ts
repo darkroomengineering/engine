@@ -2,7 +2,7 @@
 // (spawned with a sandboxed HOME so its ~/.claude/tmp/ state is isolated — the
 // HOME-sandbox pattern from tests/scripts-smoke.test.ts).
 
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,9 +32,6 @@ import { GIT_ISOLATION_ENV } from "./support/git.ts";
 // A Bash tool_response that looks like a successful `git commit` (the
 // locale-independent `[branch sha]` summary line git prints on success).
 const OK_COMMIT = { stdout: "[main 1a2b3c4] wip\n 1 file changed, 2 insertions(+)", stderr: "" };
-
-// Some cases start four hooks in sequence. A cold Windows process can take over a second.
-if (process.platform === "win32") setDefaultTimeout(30_000);
 
 describe("review-queue lib", () => {
   test("disk states parse into the union and serialize with the existing fields", () => {
