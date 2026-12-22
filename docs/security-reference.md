@@ -333,8 +333,8 @@ These follow the path rules of `rm -rf`, typed on their own or inside `cmd` and 
 | `rd`, `rmdir`, `del`, `erase` | With `/s` |
 
 A path on a Windows drive outside the current folder, a PowerShell drive such as `HKCU:`, a
-`%VARIABLE%` and paths that come from a pipe are blocked. The rules follow `cd`, not
-`Set-Location` or `Push-Location`.
+`%VARIABLE%` (or `!VARIABLE!` after `cmd /v:on`) and paths that come from a pipe are blocked.
+The rules follow `cd`, not `Set-Location` or `Push-Location`.
 
 #### Agent skill installs
 
