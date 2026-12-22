@@ -399,9 +399,42 @@ exit $rc
 
   test("installs bootstrap dependencies from the frozen lockfile without lifecycle scripts", async () => {
     const bootstrap = await readFile(join(REPO, "setup.sh"), "utf8");
-    expect(bootstrap).toContain("bun install --frozen-lockfile --ignore-scripts");
-    expect(bootstrap).not.toMatch(/\|\|\s*\(cd .*bun install(?!.*--frozen-lockfile)/);
+    expect(bootstrap).toContain('&& "$BUN" install --frozen-lockfile --ignore-scripts');
+    expect(bootstrap).not.toMatch(/\(cd .*(?:bun|"\$BUN") install(?!.*--frozen-lockfile)/);
   });
+
+  test.skipIf(process.platform === "win32")(
+    "runs under the Bun the auto-updater names, not the first on PATH",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "cc-setup-bun-"));
+      try {
+        const bin = join(root, "bin");
+        const named = join(root, "named-bun");
+        await Promise.all([mkdir(bin), mkdir(join(root, "src"))]);
+        await Promise.all([
+          cp(join(REPO, "setup.sh"), join(root, "setup.sh")),
+          writeFile(join(root, "src", "setup.ts"), ""),
+          writeFile(join(root, "package.json"), "{}"),
+          writeFile(join(bin, "bun"), '#!/bin/sh\necho "PATH-BUN $1"\n', { mode: 0o755 }),
+          writeFile(named, '#!/bin/sh\necho "NAMED-BUN $1"\n', { mode: 0o755 }),
+        ]);
+        const run = (extra: Record<string, string>) =>
+          Bun.spawnSync(["bash", join(root, "setup.sh")], {
+            env: { ...process.env, HOME: root, PATH: prependTestPath(bin), ...extra },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+        const stdout = (extra: Record<string, string>) => run(extra).stdout.toString();
+        expect(stdout({ CC_SETTINGS_BUN: named })).toContain(`NAMED-BUN ${root}/src/setup.ts`);
+        expect(stdout({ CC_SETTINGS_BUN: "" })).toContain(`PATH-BUN ${root}/src/setup.ts`);
+        const missing = run({ CC_SETTINGS_BUN: join(root, "gone") });
+        expect(missing.exitCode).toBe(1);
+        expect(missing.stderr.toString()).toContain("CC_SETTINGS_BUN names a Bun that cannot run");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test.skipIf(process.platform === "win32")(
     "installs from a durable managed checkout",
