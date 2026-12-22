@@ -38,8 +38,15 @@ function shellPath(arg: string, base: string): string | null {
  * path, else the directory the preceding `cd` commands moved to, else `cwd`.
  * An entry is null when only a running shell could tell (`$VAR`, `cd -`,
  * `--git-dir`, a wrapped command). An empty list means `cmd` runs no `git <sub>`.
+ * `ignore` gets the arguments after `<sub>` and leaves that command out when it
+ * returns true; a wrapped command is never left out.
  */
-export function gitTargets(cmd: string, sub: string, cwd: string): Array<string | null> {
+export function gitTargets(
+  cmd: string,
+  sub: string,
+  cwd: string,
+  ignore: (args: string[]) => boolean = () => false,
+): Array<string | null> {
   const targets: Array<string | null> = [];
   const { segments, scopeParents } = scanShell(cmd);
   // A subshell starts in its parent's directory and its `cd` never leaks out.
@@ -80,7 +87,7 @@ export function gitTargets(cmd: string, sub: string, cwd: string): Array<string 
         } else if (a.startsWith("--git-dir=") || a.startsWith("--work-tree=")) at = null;
         else if (a.startsWith("-")) continue;
         else {
-          if (a === sub) targets.push(at);
+          if (a === sub && !ignore(args.slice(i + 1))) targets.push(at);
           break;
         }
       }

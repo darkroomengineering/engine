@@ -3,7 +3,7 @@
 // never installed). On `git push`, run the `claude plugin eval` cases for the
 // skills changed since the upstream branch (src/scripts/eval-changed.ts) and
 // block the push when a changed skill has no case or a case fails. Pushes that
-// touch no skill pass through with no model calls.
+// touch no skill, or only delete branches or tags, pass through with no model calls.
 //
 // Exit 0 allows. Exit 2 blocks with the reason on stderr. Infrastructure
 // errors and a run that hits the time limit fail open. Claude Code hides the
@@ -105,12 +105,36 @@ function readCommand(fromStdin: unknown): string {
 // grep pattern or commit message must not spend eval money, and env prefixes
 // (`GIT_SSH_COMMAND=... git push`, `env git push`) must not skip the gate.
 export function isPush(cmd: string): boolean {
-  return gitTargets(cmd, "push", process.cwd()).length > 0;
+  return pushTargets(cmd, process.cwd()).length > 0;
+}
+
+const PUSH_MANY_FLAGS = new Set(["--all", "--branches", "--mirror", "--tags"]);
+const PUSH_VALUE_FLAGS = new Set(["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
+
+// `git push origin --delete x` and `git push origin :x` send no commits, so there
+// is nothing to evaluate. A lone `:` pushes every matching branch, and `:$X` is
+// that when X is empty, so both keep the gate on.
+function onlyDeletes(args: string[]): boolean {
+  let deletes = false;
+  const operands: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (PUSH_MANY_FLAGS.has(arg)) return false;
+    if (arg === "-d" || arg === "--delete") deletes = true;
+    else if (PUSH_VALUE_FLAGS.has(arg)) i++;
+    else if (!arg.startsWith("-")) operands.push(arg);
+  }
+  const refs = operands.slice(1);
+  return refs.length > 0 && (deletes || refs.every((ref) => /^:[\w./-]+$/.test(ref)));
+}
+
+function pushTargets(cmd: string, cwd: string): Array<string | null> {
+  return gitTargets(cmd, "push", cwd, onlyDeletes);
 }
 
 if (import.meta.main) {
   const { command, cwd } = await readInput();
-  const targets = gitTargets(command, "push", cwd);
+  const targets = pushTargets(command, cwd);
   if (targets.length === 0) process.exit(0);
   // A push to another repository (Programa, a client repo) runs no evals.
   const root = gatedCheckout(targets, process.env.CLAUDE_PROJECT_DIR ?? process.cwd());

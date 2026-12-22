@@ -744,6 +744,36 @@ describe("pre-push eval gate", () => {
       expect(isPush(c)).toBe(false);
     }
   });
+  test("skips a push that only deletes branches or tags", async () => {
+    const { isPush } = await import("../.claude/hooks/pre-push-evals.ts");
+    for (const c of [
+      `${G} ${P} origin --delete old`,
+      `${G} ${P} --delete origin old older`,
+      `${G} ${P} -d origin "$BRANCH"`,
+      `${G} -C /x ${P} -o ci.skip origin --delete old 2>&1 | tail -3`,
+      `${G} ${P} origin :old :refs/tags/v1`,
+      `${G} fetch && ${G} ${P} origin :old; ${G} ${P} origin --delete older`,
+    ]) {
+      expect(isPush(c)).toBe(false);
+    }
+  });
+  test("runs when a push beside or after a delete sends commits", async () => {
+    const { isPush } = await import("../.claude/hooks/pre-push-evals.ts");
+    for (const c of [
+      `${G} ${P} origin --delete old && ${G} ${P} origin HEAD`,
+      `${G} ${P} origin HEAD; ${G} ${P} origin :old`,
+      `${G} ${P} origin :old HEAD`,
+      `${G} ${P} origin HEAD:old`,
+      `${G} ${P} --tags origin :old`,
+      `${G} ${P} origin :`,
+      `${G} ${P} origin ":$BRANCH"`,
+      `${G} ${P} :old`,
+      `${G} ${P} -o --delete origin HEAD`,
+      `bash -c '${G} ${P} origin --delete old'`,
+    ]) {
+      expect(isPush(c)).toBe(true);
+    }
+  });
 });
 
 describe("pre-push eval run", () => {
