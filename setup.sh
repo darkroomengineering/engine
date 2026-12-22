@@ -291,6 +291,11 @@ ensure_bun() {
 
 ensure_bun
 
+# Claude Code and Antigravity install their commands here, and the auto-update
+# job's PATH leaves it out. It goes last so nothing in it can shadow a system
+# command.
+export PATH="$PATH:$HOME/.local/bin"
+
 # --- delegate to src/setup.ts ------------------------------------------------
 
 # Install/refresh deps under the source repo. The lockfile is authoritative and

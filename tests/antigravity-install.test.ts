@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { copyRuntimeManifest } from "../src/lib/codex-runtime.ts";
+import { CURRENT_RUNTIME_MANIFEST_VERSION } from "../src/lib/codex-runtime-manifests.ts";
 import { REPO } from "./support/codex-install.ts";
 import { runInstall } from "./support/install-e2e.ts";
 
@@ -337,6 +338,49 @@ test.skipIf(process.platform === "win32")(
       expect(await Bun.file(join(backups, emptySnapshots[0] ?? "")).json()).toEqual({
         release: null,
       });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a scheduled update keeps to the products Engine is already installed for",
+  async () => {
+    const { home, bin, setup } = await fixture();
+    try {
+      const codexHome = join(home, ".codex");
+      await mkdir(codexHome);
+      await Promise.all([
+        writeFile(join(bin, "agy"), STUB, { mode: 0o755 }),
+        writeFile(join(bin, "codex"), "#!/bin/sh\necho 'codex-cli 0.179.0'\n", { mode: 0o755 }),
+      ]);
+      const planned = async (extraEnv: Record<string, string> = {}) => {
+        const output = await setup(["--dry-run"], "auto", 0, {
+          CODEX_HOME: codexHome,
+          ...extraEnv,
+        });
+        return ["Codex", "Antigravity"].filter((name) => output.includes(`${name} dry run:`));
+      };
+      const scheduled = { CC_SETTINGS_ENROLLED_REPO: REPO, CC_EXPECTED_REPO: REPO };
+
+      expect(await planned()).toEqual(["Codex", "Antigravity"]);
+      expect(await planned(scheduled)).toEqual([]);
+      await setup();
+      expect(await planned(scheduled)).toEqual(["Antigravity"]);
+      await writeFile(
+        join(codexHome, ".cc-settings-version"),
+        JSON.stringify({
+          version: "17.0.0",
+          installed_at: "2026-12-01T00:00:00.000Z",
+          profile: "full",
+          repo_path: REPO,
+          managed_agents: [],
+          runtime_manifest_version: CURRENT_RUNTIME_MANIFEST_VERSION,
+        }),
+      );
+      expect(await planned(scheduled)).toEqual(["Codex", "Antigravity"]);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

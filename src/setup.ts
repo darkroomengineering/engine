@@ -163,7 +163,7 @@ import type { PersonalOverrides } from "./schemas/personal-overrides.ts";
 
 export type { InstallTarget } from "./lib/install-types.ts";
 
-const VERSION = "17.9.1";
+const VERSION = "17.9.2";
 const STRICT_VERSION = /^\d+\.\d+\.\d+$/;
 
 export function parseArgs(argv: string[]): InstallArgs {
@@ -320,10 +320,18 @@ async function cmdStatus(sourceDir: string): Promise<number> {
  * piped input) fall through to the default silently — never Codex without
  * explicit consent.
  *
+ * The auto-updater has nobody to ask, so its runs (CC_SETTINGS_ENROLLED_REPO is
+ * set) keep to the products Engine is already installed for.
+ *
  * Explicit targets bypass the prompts.
  */
 async function resolveInstallTarget(target: InstallTarget): Promise<ResolvedInstallTarget> {
   if (target !== "auto") return target;
+  if (process.env.CC_SETTINGS_ENROLLED_REPO) {
+    const codex = codexCliAvailable() && (await readCodexInstalledVersion()) !== null;
+    const antigravity = antigravityCliAvailable() && (await readAntigravityRelease()) !== null;
+    return combineTargets(codex, antigravity);
+  }
   const codexLooksInstalled = codexCliAvailable();
   const wantsCodex = await promptYn(
     codexLooksInstalled
@@ -331,13 +339,16 @@ async function resolveInstallTarget(target: InstallTarget): Promise<ResolvedInst
       : "Also install Engine for the Codex CLI? (only if you use Codex)",
     codexLooksInstalled,
   );
-  if (
+  const wantsAntigravity =
     antigravityCliAvailable() &&
-    (await promptYn("Antigravity detected. Install Engine for Antigravity too?", true))
-  ) {
-    return wantsCodex ? "all" : "claude-antigravity";
-  }
-  return wantsCodex ? "both" : "claude";
+    (await promptYn("Antigravity detected. Install Engine for Antigravity too?", true));
+  return combineTargets(wantsCodex, wantsAntigravity);
+}
+
+/** Claude Code plus the chosen products. */
+function combineTargets(codex: boolean, antigravity: boolean): ResolvedInstallTarget {
+  if (antigravity) return codex ? "all" : "claude-antigravity";
+  return codex ? "both" : "claude";
 }
 
 interface ClaudeInstalledVersionForGuard {

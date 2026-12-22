@@ -437,6 +437,31 @@ exit $rc
   );
 
   test.skipIf(process.platform === "win32")(
+    "searches ~/.local/bin after every system folder",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "cc-setup-path-"));
+      try {
+        const bun = join(root, "bun");
+        await mkdir(join(root, "src"));
+        await Promise.all([
+          cp(join(REPO, "setup.sh"), join(root, "setup.sh")),
+          writeFile(join(root, "src", "setup.ts"), ""),
+          writeFile(join(root, "package.json"), "{}"),
+          writeFile(bun, '#!/bin/sh\necho "PATH=$PATH"\n', { mode: 0o755 }),
+        ]);
+        const run = Bun.spawnSync(["/bin/bash", join(root, "setup.sh")], {
+          env: { HOME: root, PATH: "/usr/bin:/bin", CC_SETTINGS_BUN: bun },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(run.stdout.toString()).toContain(`PATH=/usr/bin:/bin:${root}/.local/bin\n`);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
     "installs from a durable managed checkout",
     async () => {
       const home = await mkdtemp(join(tmpdir(), "cc-bootstrap-durable-"));
