@@ -144,11 +144,13 @@
     {
       "repo": "tamaratran/fast-jev-compaction",
       "kind": "tool",
-      "took": "The compaction plugin that drops stale tool calls and keeps every message verbatim, registered as a plugin marketplace.",
+      "took": "The compaction plugin that drops stale tool calls and keeps every message verbatim, registered as a plugin marketplace. engine-jev adapts its transcript pruning and request format from commit e3f262a7f4d42bd8dd32ced30d26176f7cb545b0 (MIT).",
       "where": [
         "config/10-core.json",
         "src/lib/claude-install-settings.ts",
         "plugins/compaction-trigger/hooks/trigger.ts",
+        "plugins/engine-jev/hooks/pruning.ts",
+        "plugins/engine-jev/LICENSE-fast-jev-compaction",
         "docs/hooks-reference.md"
       ],
       "lastReviewed": { "date": "2026-09-18", "commit": "e3f262a7f4d42bd8dd32ced30d26176f7cb545b0" }

@@ -66,6 +66,21 @@
         "loop",
         "jev"
       ]
+    },
+    {
+      "name": "engine-jev",
+      "source": "./plugins/engine-jev",
+      "description": "Compacts a session by dropping the tool calls and results TypeSafe's Jev model says are no longer needed. Sends the conversation only while the project's own settings approve it, and compacts natively otherwise.",
+      "author": {
+        "name": "Darkroom Engineering",
+        "url": "https://darkroom.engineering"
+      },
+      "category": "workflow",
+      "tags": [
+        "compaction",
+        "context",
+        "jev"
+      ]
     }
   ]
 }
