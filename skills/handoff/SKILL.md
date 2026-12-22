@@ -215,14 +215,8 @@ The artifact trail (which files were touched, what changed) is universally the w
 
 #### Post-compaction validation
 
-After compaction, probe 3–5 critical facts before continuing work:
-
-1. "What files have I modified in this session?"
-2. "What was the last error I encountered?"
-3. "What approach did I decide on and why?"
-4. "What are the remaining next steps?"
-
-If any probe returns vague or incorrect answers, re-read the handoff file (`/handoff` resume mode) to restore critical context.
+Follow AGENTS.md "Post-Compaction Recovery". If the summary is missing the plan or a
+modified file, re-read the handoff with `/handoff resume`.
 
 #### Reducing context proactively
 
