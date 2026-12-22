@@ -18,7 +18,7 @@
 // The plugin reads no options: a key or a consent stored in one is ignored.
 import type { On, Register, SessionMessage } from "claude-code";
 import { maySend } from "./consent";
-import { type FolderEngine, isFrom, noteFolder, noteRow } from "./folders";
+import { type FolderEngine, isFrom, leaveConversation, noteFolder, noteRow } from "./folders";
 import { type MaskEngine, maskMessages } from "./masking";
 import {
   applyVerdicts,
@@ -176,6 +176,11 @@ export const register: Register = (on: On) => {
   // What joins between turns, such as a ! command, can come from another folder.
   (on as unknown as OnAppend)("session.append", async ($, event, next) => {
     if (!isSubagent(event)) await noteRow($);
+    return next(event);
+  });
+
+  on("session.end", async (_$, event, next) => {
+    leaveConversation();
     return next(event);
   });
 

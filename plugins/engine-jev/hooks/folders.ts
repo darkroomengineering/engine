@@ -13,7 +13,7 @@
 // process does. A resume or a rewind inside a running process loads nothing: it swaps
 // the conversation and its note beneath the plugin. So the note names the newest row
 // the plugin knows, and unless that is the row this load is at, the note counts only
-// when no row came after it.
+// when no row came after it. Leaving a conversation forgets that row.
 import type { SessionMessage } from "claude-code";
 import { isRecord } from "./snapshot";
 import type { Folders } from "./state";
@@ -50,6 +50,13 @@ let caughtUpTo: string | undefined;
 /** How many times this load has taken up a conversation: one it saw begin, or one
  *  whose rows it had to check. */
 let takenUp = 0;
+
+/** Forgets the row this load is at: this process is leaving the conversation, and
+ *  another can add to it, without the plugin, before it is resumed here. Not called
+ *  when another plugin's session.end hook uses up the time that event has. */
+export function leaveConversation(): void {
+  caughtUpTo = undefined;
+}
 
 type Row = Pick<SessionMessage, "role" | "text"> & { uuid: string };
 const isRow = (row: unknown): row is Row =>
