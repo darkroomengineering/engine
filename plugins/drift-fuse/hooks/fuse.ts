@@ -207,12 +207,18 @@ type Engine = ConsentEngine & {
 
 type ConsentEngine = {
   settings: { read: (args?: { source?: "project" | "local" }) => Promise<unknown> };
-  session: { root: () => Promise<string>; repo: () => Promise<{ root: string } | null> };
-  fs: { stat: (path: string) => Promise<unknown>; read: (path: string) => Promise<string> };
+  session: {
+    root: () => Promise<string>;
+    repo: () => Promise<{ root: string } | null>;
+    /** Older hosts have no such call. */
+    info?: () => Promise<{ configRoot?: string }>;
+  };
+  fs: { stat: (path: string) => Promise<{ kind: string }>; read: (path: string) => Promise<string> };
 };
 
 /** What the consent check found. `root` is the folder it checked. "declined" is
- *  the project's own answer; "blocked" is a check that could not be trusted. */
+ *  the project's own answer; "blocked" is a check that could not be trusted. A
+ *  reason never quotes a settings file or a host error. */
 export type Consent =
   | { kind: "granted"; root: string }
   | { kind: "declined"; reason: string }
@@ -220,33 +226,66 @@ export type Consent =
 
 const UNSET: Consent = { kind: "declined", reason: "this project has not set CC_TYPESAFE_PROJECT=1" };
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** What one settings object decides about CC_TYPESAFE_PROJECT. Only the string
  *  "1" grants; a malformed object, `env` block or value refuses. */
 function consentIn(settings: unknown): "granted" | "refused" | "none" {
-  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return "refused";
-  const env = "env" in settings ? settings.env : undefined;
-  if (env === undefined) return "none";
-  if (!env || typeof env !== "object" || Array.isArray(env)) return "refused";
-  if (!("CC_TYPESAFE_PROJECT" in env)) return "none";
-  return env.CC_TYPESAFE_PROJECT === "1" ? "granted" : "refused";
+  if (!isRecord(settings)) return "refused";
+  if (settings.env === undefined) return "none";
+  if (!isRecord(settings.env)) return "refused";
+  if (!("CC_TYPESAFE_PROJECT" in settings.env)) return "none";
+  return settings.env.CC_TYPESAFE_PROJECT === "1" ? "granted" : "refused";
 }
 
 /**
- * True when the settings file at `path` denies consent, or exists and cannot be
- * read as a JSON object. Only a stat that ends in ` failed: ENOENT`, which
- * Claude Code gives for a missing path and never for a refusal, means there is
- * no file; any other error refuses.
+ * The kind of what is at `path`, or undefined when nothing is. Only an error
+ * that ends in ` failed: ENOENT`, which Claude Code gives for a missing path and
+ * never for a refusal, means nothing is there. A dead link has the kind `other`.
  */
-async function fileRefuses($: Pick<ConsentEngine, "fs">, path: string): Promise<boolean> {
+async function kindAt($: Pick<ConsentEngine, "fs">, path: string): Promise<string | undefined> {
   try {
-    await $.fs.stat(path);
+    return (await $.fs.stat(path)).kind;
   } catch (error) {
-    return !/ failed: ENOENT$/.test(error instanceof Error ? error.message : String(error));
+    const missing = / failed: ENOENT$/.test(error instanceof Error ? error.message : String(error));
+    return missing ? undefined : "unknown";
   }
+}
+
+/**
+ * What the settings file `name` in `folder`'s .claude decides; "unusable" when
+ * something is there that cannot be read as a JSON object. The kinds are checked
+ * before the read, because reading a named pipe would never return.
+ */
+async function fileSays(
+  $: Pick<ConsentEngine, "fs">,
+  folder: string,
+  name: string,
+): Promise<"granted" | "refused" | "none" | "unusable"> {
+  const parent = await kindAt($, `${folder}/.claude`);
+  if (parent === undefined) return "none";
+  if (parent !== "dir") return "unusable";
+  const kind = await kindAt($, `${folder}/.claude/${name}`);
+  if (kind === undefined) return "none";
+  if (kind !== "file") return "unusable";
   try {
-    return consentIn(JSON.parse(await $.fs.read(path))) === "refused";
+    const settings: unknown = JSON.parse(await $.fs.read(`${folder}/.claude/${name}`));
+    return isRecord(settings) ? consentIn(settings) : "unusable";
   } catch {
-    return true;
+    return "unusable";
+  }
+}
+
+/** The folder Claude Code reads the project's settings from: `configRoot` when
+ *  it names another one, else the session's root. */
+async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+  try {
+    return (await $.session.info!()).configRoot ?? root;
+  } catch (error) {
+    // Calling what an older host does not have is a TypeError.
+    if (error instanceof TypeError) return root;
+    throw error;
   }
 }
 
@@ -257,13 +296,14 @@ async function fileRefuses($: Pick<ConsentEngine, "fs">, path: string): Promise<
  * project "1". ~/.claude/settings.json and the process env (an inherited shell,
  * or a value from before a withdrawal) are never a project's approval.
  *
- * The host answers `{}` both for a missing file and for one it could not load,
- * so each source's files are checked on disk too. They can only refuse: a grant
- * counts only when the host's loaded settings hold it.
+ * A grant needs both the settings Claude Code has loaded and a file on disk that
+ * still holds it. The loaded settings alone can outlive the file, and answer `{}`
+ * both for a missing file and for one that could not be loaded. A file alone
+ * never grants, and one that refuses or is unusable always refuses.
  *
- * Claude Code reads settings.json from the session's root. It reads
- * settings.local.json from the top of the repository (the main working tree's,
- * for a worktree) and also from the root, so both are checked and either refuses.
+ * settings.json is in the settings folder. settings.local.json can be there, at
+ * the session's root and at the top of the repository (the main working tree's,
+ * for a worktree), so all of them are checked.
  *
  * compaction-trigger and drift-fuse carry this block word for word, and it
  * mirrors Engine's projectConsented: plugins cannot import Engine code.
@@ -272,38 +312,53 @@ export async function projectConsent($: ConsentEngine): Promise<Consent> {
   try {
     const root = await $.session.root();
     const repo = await $.session.repo();
-    const localRoots = new Set([root, repo?.root ?? root]);
+    const folder = await settingsFolder($, root);
     const sources = [
-      { source: "local", files: [...localRoots].map((dir) => `${dir}/.claude/settings.local.json`) },
-      { source: "project", files: [`${root}/.claude/settings.json`] },
+      { source: "local", name: "settings.local.json", folders: new Set([folder, root, repo?.root ?? root]) },
+      { source: "project", name: "settings.json", folders: new Set([folder]) },
     ] as const;
     // Sequential: the project file is read only when local has no value, so an
     // unreadable project file cannot override an explicit local decision.
-    for (const { source, files } of sources) {
+    for (const { source, name, folders } of sources) {
       const loaded = consentIn(await $.settings.read({ source }));
-      if (loaded === "refused") return UNSET;
-      for (const file of files) if (await fileRefuses($, file)) return UNSET;
-      if (loaded === "granted") return { kind: "granted", root };
+      const files: Awaited<ReturnType<typeof fileSays>>[] = [];
+      for (const at of folders) files.push(await fileSays($, at, name));
+      if (files.includes("unusable")) {
+        return { kind: "blocked", reason: `.claude/${name} is there but cannot be read as settings` };
+      }
+      if (loaded === "refused" || files.includes("refused")) return UNSET;
+      if (loaded === "none") continue;
+      if (!files.includes("granted")) {
+        return {
+          kind: "blocked",
+          reason: `CC_TYPESAFE_PROJECT=1 is loaded from .claude/${name}, but that file does not set it`,
+        };
+      }
+      if ((await $.session.root()) !== root) {
+        return { kind: "blocked", reason: "the session moved to another folder during the check" };
+      }
+      return { kind: "granted", root };
     }
     return UNSET;
   } catch {
-    return UNSET;
+    return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
   }
 }
 
-/** The key from the process env, else from settings; undefined when unset and
- *  undefined when the project has not opted in, so nothing is scored or sent. */
-export async function typesafeKey($: ConsentEngine & Pick<Engine, "env">): Promise<string | undefined> {
-  if ((await projectConsent($)).kind !== "granted") return undefined;
+/** The key from the process env, else from settings. Its caller checks consent. */
+async function typesafeKey($: Pick<Engine, "env" | "settings">): Promise<string | undefined> {
   const fromEnv = await $.env.get("TYPESAFE_API_KEY");
   if (fromEnv) return fromEnv;
   return settingsTypesafeKey(await $.settings.read());
 }
 
-/** One scoring call through the host; null on any failure or past the timeout. */
-export async function scoreTurn($: Engine, key: string, state: Record<string, string>): Promise<number | null> {
-  // Consent may have changed while the host resolved the key.
-  if ((await projectConsent($)).kind !== "granted") return null;
+/** One scoring call through the host; null on any failure or past the timeout.
+ *  Its caller checks consent. */
+async function scoreTurn(
+  $: Pick<Engine, "http" | "clock">,
+  key: string,
+  state: Record<string, string>,
+): Promise<number | null> {
   const call = $.http
     .fetch(JEV_ENDPOINT, {
       method: "POST",
@@ -332,6 +387,9 @@ export const register: Register = (on: On, options: PluginOptions) => {
   const queued: QueuedPrompt[] = [];
   let turnUnattended = false;
   let turn: TurnRecord = { actions: [], toolCalls: 0 };
+
+  // The last reason logged, so one that lasts is not repeated every turn.
+  let blockedReason: string | undefined;
 
   // A prompt takes a queue slot only once the rest of the chain accepts it:
   // one dropped (here or below) or whose chain throws starts no turn.
@@ -390,8 +448,15 @@ export const register: Register = (on: On, options: PluginOptions) => {
       !event.agentId && !event.isAborted && turnContract && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
     if (scored) {
       try {
-        const key = await typesafeKey($);
-        if (key) {
+        let consent = await projectConsent($);
+        const key = consent.kind === "granted" ? await typesafeKey($) : undefined;
+        // Consent may have changed while the host resolved the key.
+        if (key) consent = await projectConsent($);
+        // A project that did not opt in is passed over in silence.
+        const reason = consent.kind === "blocked" ? consent.reason : undefined;
+        if (reason && reason !== blockedReason) $.ui.log(`drift-fuse: turn not scored; ${reason}`);
+        blockedReason = reason;
+        if (key && consent.kind === "granted") {
           const onTask = await scoreTurn($, key, scoringState(turnContract, turn, event.answer));
           // A person's prompt during the turn replaced the contract; this
           // turn served the old one and must not count against the new.
