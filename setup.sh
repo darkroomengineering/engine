@@ -261,8 +261,11 @@ fi
 
 # --- ensure Bun --------------------------------------------------------------
 
+# The auto-updater names the Bun it runs under, so its installs use that one.
+BUN="${CC_SETTINGS_BUN:-bun}"
+
 ensure_bun() {
-    if command -v bun >/dev/null 2>&1; then
+    if command -v "$BUN" >/dev/null 2>&1; then
         return 0
     fi
     echo "Bun not found — installing via https://bun.sh/install..."
@@ -273,6 +276,7 @@ ensure_bun() {
     fi
     curl -fsSL https://bun.sh/install | bash
     # The installer writes to ~/.bun/bin. Add it for this session.
+    BUN="bun"
     export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
     export PATH="$BUN_INSTALL/bin:$PATH"
     if ! command -v bun >/dev/null 2>&1; then
@@ -294,10 +298,10 @@ ensure_bun
 PRODUCTION_FLAG=""
 if [[ "${CC_SETTINGS_BOOTSTRAPPED:-}" == "1" ]]; then PRODUCTION_FLAG="--production"; fi
 echo "Installing installer dependencies..."
-if ! (cd "$SCRIPT_DIR" && bun install --frozen-lockfile --ignore-scripts ${PRODUCTION_FLAG:+"$PRODUCTION_FLAG"} >/dev/null 2>&1); then
+if ! (cd "$SCRIPT_DIR" && "$BUN" install --frozen-lockfile --ignore-scripts ${PRODUCTION_FLAG:+"$PRODUCTION_FLAG"} >/dev/null 2>&1); then
     echo "ERROR: dependency install failed with the frozen lockfile." >&2
     echo "Run 'bun install --frozen-lockfile --ignore-scripts' in $SCRIPT_DIR for details." >&2
     exit 1
 fi
 
-exec bun "$SCRIPT_DIR/src/setup.ts" --source="$SCRIPT_DIR" "$@"
+exec "$BUN" "$SCRIPT_DIR/src/setup.ts" --source="$SCRIPT_DIR" "$@"

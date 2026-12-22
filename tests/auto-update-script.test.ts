@@ -360,7 +360,7 @@ esac
         await writeFile(
           stagedSetup,
           `#!/bin/bash
-printf '%s\n%s\n' "$CC_SETTINGS_ENROLLED_REPO" "$CC_EXPECTED_REPO" > "$HOME/setup-env"
+printf '%s\n%s\n%s\n' "$CC_SETTINGS_ENROLLED_REPO" "$CC_EXPECTED_REPO" "$CC_SETTINGS_BUN" > "$HOME/setup-env"
 printf '{"version":"2.0.0","repo_path":"%s","auto_update":true}\n' "$CC_SETTINGS_ENROLLED_REPO" > "$HOME/.claude/.cc-settings-version"
 mkdir -p "$HOME/.claude/backups" && printf 'mine\n' > "$HOME/.claude/backups/CLAUDE.md.user-edit-20260929000000000"
 `,
@@ -416,7 +416,7 @@ esac
           "local reflog\n",
         );
         expect(await readFile(join(fakeHome, "setup-env"), "utf8")).toBe(
-          `${gitBashPath(repoDir)}\n${gitBashPath(repoDir)}\n`,
+          `${gitBashPath(repoDir)}\n${gitBashPath(repoDir)}\n${process.execPath}\n`,
         );
         expect((await readLastRun(fakeHome))?.toVersion).toBe("2.0.0");
         // Setup saved a hand-edited CLAUDE.md during the run; the run reports it.

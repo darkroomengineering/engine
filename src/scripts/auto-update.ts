@@ -574,6 +574,9 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
     // user-writable ~/.bun/bin comes LAST — a planted binary earlier in a
     // user-writable dir must never shadow the real bash/git/bun. bash is
     // invoked by absolute path for the same reason (no PATH lookup at all).
+    // CC_SETTINGS_BUN hands setup.sh the Bun running this job: a PATH lookup
+    // finds Homebrew's first, and setup saves its Bun's path in the hooks and
+    // the plist it writes.
     const editsBefore = await userEditBackups(claudeDir);
     const fd = openSync(logPath, "a");
     let setupExit: number;
@@ -590,6 +593,7 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
           HOME: shellPath(process.env.HOME ?? homedir()),
           USERPROFILE: shellPath(process.env.USERPROFILE ?? homedir()),
           PATH: `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${shellPath(homedir())}/.bun/bin`,
+          CC_SETTINGS_BUN: process.execPath,
           CC_SETTINGS_ENROLLED_REPO: shellPath(repoPath),
           CC_EXPECTED_REPO: shellPath(repoPath),
         },
