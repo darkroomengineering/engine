@@ -366,6 +366,16 @@ for (const isEndCut of [false, true]) {
   });
 }
 
+// The one resumed is the one on screen, or a /branch copy of it, which keeps its ids.
+for (const isEndCut of [false, true]) {
+  test(`swap: a row joins just before the same conversation${isEndCut ? ", session.end cut at its time limit," : ""} is resumed with rows from another process, which sends nothing`, async ($, on) => {
+    const claude = await begin($, on, { isEndCut });
+    claude.world.onSwap = () => claude.append("<bash-stdout>PRIVATE from alpha</bash-stdout>");
+    await claude.resume({ rows: claude.world.conversation, note: claude.note() }, [row(FROM_BETA)]);
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+}
+
 test("swap: a rewind to a prompt that followed a local command, with a compaction right after it, sends nothing", async ($, on) => {
   const claude = await begin($, on);
   await claude.append("<command-name>/context</command-name>");

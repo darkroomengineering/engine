@@ -104,6 +104,8 @@ export interface World {
   broken: Set<string>;
   /** Whether another plugin's hook uses up the time session.end has. */
   isEndCut: boolean;
+  /** Runs once the plugin has heard of a swap, just before it happens. */
+  onSwap?: () => Promise<void>;
   /** Runs when request `n` (from 1) arrives, and answers it. */
   reply: (n: number, body: string) => Reply | undefined | Promise<Reply | undefined>;
   /** Masks a text, or answers undefined when it cannot. */
@@ -161,6 +163,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
       // Cut at its time limit, session.end never reaches the plugin.
       if (reason !== "rewind" && !world.isEndCut)
         await $.session.end({ reason, sessionId: "session", resume: { id: "session" } } as never);
+      await world.onSwap?.();
       putBack(rows, note);
     };
     const { load: swapTo } = $.session as unknown as { load: (event: object) => Promise<unknown> };
