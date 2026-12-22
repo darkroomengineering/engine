@@ -52,8 +52,7 @@ let caughtUpTo: string | undefined;
 let takenUp = 0;
 
 /** Forgets the row this load is at: this process is leaving the conversation, and
- *  another can add to it, without the plugin, before it is resumed here. Not called
- *  when another plugin's session.end hook uses up the time that event has. */
+ *  another can add to it, without the plugin, before it is resumed here. */
 export function leaveConversation(): void {
   caughtUpTo = undefined;
 }

@@ -133,9 +133,9 @@ async function prune(
  *  claude-code types predate the field on these events. */
 const isSubagent = (event: object): boolean => "agentId" in event && event.agentId !== undefined;
 
-// The repo's claude-code types predate session.append.
-type OnAppend = (
-  name: "session.append",
+// The repo's claude-code types predate these two events.
+type OnNewer = (
+  name: "session.append" | "session.load",
   hook: ($: FolderEngine, event: object, next: (event: object) => Promise<unknown>) => Promise<unknown>,
 ) => unknown;
 
@@ -174,11 +174,17 @@ export const register: Register = (on: On) => {
   });
 
   // What joins between turns, such as a ! command, can come from another folder.
-  (on as unknown as OnAppend)("session.append", async ($, event, next) => {
+  (on as unknown as OnNewer)("session.append", async ($, event, next) => {
     if (!isSubagent(event)) await noteRow($);
     return next(event);
   });
 
+  // Both, so either is enough: Claude Code can cut session.end short before this
+  // plugin's hook runs, and session.load comes before the swap.
+  (on as unknown as OnNewer)("session.load", async (_$, event, next) => {
+    leaveConversation();
+    return next(event);
+  });
   on("session.end", async (_$, event, next) => {
     leaveConversation();
     return next(event);
