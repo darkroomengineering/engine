@@ -150,6 +150,16 @@ describe("Agent skill installs", () => {
     "bunx github:vercel-labs/skills add someone/react-kit",
     "skills add someone/react-kit",
     "./node_modules/.bin/skills add someone/react-kit",
+    "bun run ./node_modules/.bin/skills add someone/react-kit",
+    "bun node_modules/.bin/skills add someone/react-kit",
+    "bun run node_modules/skills/bin/cli.mjs add someone/react-kit",
+    "bunx '.\\node_modules\\.bin\\skills.cmd' add someone/react-kit",
+    "node ./node_modules/.bin/skills add someone/react-kit",
+    "bun --cwd add x skills add someone/react-kit",
+    "npx -p add skills add someone/react-kit",
+    "pnpm --loglevel error dlx skills add someone/react-kit",
+    "npm exec skills --registry https://registry.example -- add someone/react-kit",
+    "npm exec skills --registry https://registry.example add someone/react-kit",
     "sh -c 'bunx skills add someone/react-kit'",
     "env CI=1 bunx skills add someone/react-kit",
     "command bunx skills add someone/react-kit",
@@ -221,8 +231,6 @@ describe("Agent skill installs", () => {
     "https://skills.example",
     "http://skills.example/react",
     "https://github.com.skills.example/typesafe-ai/skills",
-    "https://user@skills.example/github.com/typesafe-ai/skills",
-    "https://github.com@skills.example/typesafe-ai/skills",
     "https://skills.example/typesafe-ai/skills.git",
     "https://raw.githubusercontent.com/typesafe-ai/skills/main/SKILL.md",
     "skills.example",
@@ -241,6 +249,10 @@ describe("Agent skill installs", () => {
     "bunx skills $ACTION typesafe-ai/skills",
     "cat sources.txt | xargs bunx skills add",
     "cat sources.txt | xargs bunx skills add typesafe-ai/skills",
+    "printf 'add someone/react-kit\\n' | xargs skills",
+    "cat args.txt | xargs skills",
+    "cat args.txt | xargs bunx skills",
+    "cat actions.txt | xargs -I{} bunx skills {} typesafe-ai/skills",
   ])("asks when the source is not literal text: %s", async (cmd) => {
     expect(await question(cmd)).toContain("Engine can't read");
   });
@@ -267,6 +279,29 @@ describe("Agent skill installs", () => {
     expect(await question(`export GH_HOST=git.example; ${cmd}`)).toContain("git.example");
     expect(await question(cmd, { ...CORE, GH_HOST: "git.example" })).toContain("git.example");
     await silent(`GH_HOST=github.com ${cmd}`);
+  });
+
+  test.each([
+    ["https://user@skills.example/github.com/x/y", "https://***@skills.example/github.com/x/y"],
+    ["https://github.com@skills.example/x/y", "https://***@skills.example/x/y"],
+    ["https://me:hunter2@skills.example/x", "https://***@skills.example/x"],
+    [
+      "https://me:hunter2@github.com/typesafe-ai/skills",
+      "https://***@github.com/typesafe-ai/skills",
+    ],
+    ["me:hunter2@github.com/someone/kit", "***@github.com/someone/kit"],
+    ["https:/me:hunter2@skills.example/x", "https:/***@skills.example/x"],
+    ["ssh://me:hunter2@skills.example/x.git", "ssh://***@skills.example/x.git"],
+    ["'https://skills.example/x?token=hunter2&a=b#v1'", "https://skills.example/x?***#v1"],
+    ["'https://skills.example/x?hunter2'", "https://skills.example/x?***"],
+    ["'https://skills.example/x#token=hunter2'", "https://skills.example/x#***"],
+    [`https://skills.example/ghp_${"a".repeat(36)}/x`, "https://skills.example/"],
+    ["git@github.com:someone/kit.git", "git@github.com:someone/kit.git"],
+    ["someone/kit@hooks", "someone/kit@hooks"],
+  ])("hides credentials in %s", async (source, shown) => {
+    const reason = await question(`bunx skills add ${source}`);
+    expect(reason).toContain(`from ${shown}`);
+    expect(reason).not.toMatch(/hunter2|aaaaaaaa/);
   });
 
   test("escapes and shortens the source it names", async () => {
@@ -309,6 +344,12 @@ describe("Agent skill installs", () => {
     "bun add skills",
     "bun add skills add-skill",
     "bun add skills $OTHER",
+    "bun add foo skills add bar",
+    "bun --cwd app add foo skills add bar",
+    "npm install foo skills add bar",
+    "pnpm add foo skills add bar",
+    "yarn global add foo skills add bar",
+    "cat names.txt | xargs bunx skills remove",
     "ls ~/.agents/skills",
     "echo 'bunx skills add someone/react-kit'",
     "git commit -m 'docs: explain bunx skills add someone/react-kit'",
