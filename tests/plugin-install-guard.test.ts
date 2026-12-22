@@ -349,9 +349,9 @@ describe("decidePluginCommands", () => {
 });
 
 describe("marketplaceCloneMatchesSource", () => {
-  const plugins = ["compaction-trigger", "context-report", "drift-fuse"] as const;
+  type PluginName = "compaction-trigger" | "context-report" | "drift-fuse";
 
-  async function sourceWith(versions: Partial<Record<(typeof plugins)[number], string>>) {
+  async function sourceWith(versions: Partial<Record<PluginName, string>>) {
     const dir = await mkdtemp(join(tmpdir(), "cc-mkt-src-"));
     for (const [name, version] of Object.entries(versions)) {
       const manifestDir = join(dir, "plugins", name, ".claude-plugin");

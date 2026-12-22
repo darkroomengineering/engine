@@ -3995,7 +3995,7 @@ function checkRefUpdate(
   let forcedSpec = false;
   // A refspec without a destination goes where the remote's `push` lines map
   // it, so check every configured destination too.
-  if (u.refspecs !== null && u.refspecs.some((r) => !r.includes(":"))) {
+  if (u.refspecs?.some((r) => !r.includes(":"))) {
     const r = target();
     const mapped = r === null ? undefined : config()?.get(`remote.${r}.push`);
     if (mapped?.length) specs = [...specs, ...mapped];
