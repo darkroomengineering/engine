@@ -23,9 +23,16 @@ jobs:
     with:
       runs-on: '"ubuntu-latest"'
       lint: bun run lint:all
-      # bun-ci checks out one commit on a push; install-e2e reads historical
-      # commits with git, so the tests need the full history and its file contents.
-      setup: if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --quiet --unshallow --refetch --no-filter; fi
+      # bun-ci checks out one commit on a push, and the full history without old
+      # file contents on a pull request. install-e2e searches historical commits
+      # with git, which downloads missing contents one file at a time, so fetch
+      # them all first.
+      setup: >-
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+        git fetch --quiet --unshallow --refetch --no-filter;
+        elif git config --get remote.origin.partialclonefilter >/dev/null; then
+        git fetch --quiet --refetch --no-filter;
+        fi
       shards: 4
       # Tests read the repo's own files and run its scripts, which
       # `bun test --changed` cannot see through imports.
