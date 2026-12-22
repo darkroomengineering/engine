@@ -12,11 +12,17 @@
 // its own key out of a session without consent and requests no compaction that
 // the plugin would send (compaction-trigger), and reports a project that enables
 // it without consent.
+//
+// engine-jev is Engine's own sender. It checks the project's approval itself and
+// stays off beside fast-jev-compaction, so it needs no warning, only saying that
+// it can send.
 
 import { lstat, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { runGit } from "./git.ts";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
+export const ENGINE_JEV_PLUGIN_ID = "engine-jev@cc-settings";
 export const CONSENT_ENV_KEY = "CC_TYPESAFE_PROJECT";
 
 /** Settings files Claude Code reads for a project, lowest precedence first. */
@@ -31,10 +37,13 @@ export interface ConsentLayers {
   user: unknown;
   project: unknown;
   local: unknown;
+  /** settings.local.json at the top of the repository (the main working tree's,
+   *  for a worktree). Claude Code can load it as the project's local settings. */
+  repoLocal?: unknown;
 }
 
 export type CompactionConsent =
-  /** The plugin does not load here; Claude Code compacts natively. */
+  /** Neither plugin sends here; Claude Code compacts natively. */
   | { kind: "native"; offAt: SettingsScope | null }
   /** Enabled in ~/.claude/settings.json: it sends in every project that does
    *  not turn it off itself, whatever this project decided. */
@@ -42,7 +51,10 @@ export type CompactionConsent =
   /** This project enables it without its own CC_TYPESAFE_PROJECT=1. */
   | { kind: "unconsented"; enabledAt: ProjectScope }
   /** This project enables it and set CC_TYPESAFE_PROJECT=1 itself. */
-  | { kind: "consented"; enabledAt: ProjectScope };
+  | { kind: "consented"; enabledAt: ProjectScope }
+  /** fast-jev-compaction is off, and this project turned on engine-jev and set
+   *  CC_TYPESAFE_PROJECT=1 itself. */
+  | { kind: "engine-jev"; enabledAt: ProjectScope };
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -76,11 +88,44 @@ export function projectConsented(local: unknown, project: unknown): boolean {
   return false;
 }
 
+/** Pure: the project file that grants `block.key`, a local value deciding first. */
+function grantedAt(
+  { local, repoLocal, project }: ConsentLayers,
+  block: string,
+  key: string,
+  grant: unknown,
+): ProjectScope | undefined {
+  for (const [scope, files] of [
+    ["local", [local, repoLocal]],
+    ["project", [project]],
+  ] as const) {
+    const values = files.flatMap((file) => {
+      const settings = record(record(file)?.[block]);
+      return settings && key in settings ? [settings[key]] : [];
+    });
+    if (values.length > 0) return values.every((value) => value === grant) ? scope : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Pure: the project file that turns engine-jev on, when the project also consents.
+ * The plugin refuses for more reasons than these files show (a data rule, a
+ * malformed file, a key in project settings), so this can say it sends where it
+ * would not, and never the reverse.
+ */
+function engineJevAt(layers: ConsentLayers): ProjectScope | undefined {
+  const enabledAt = grantedAt(layers, "enabledPlugins", ENGINE_JEV_PLUGIN_ID, true);
+  return enabledAt && grantedAt(layers, "env", CONSENT_ENV_KEY, "1") ? enabledAt : undefined;
+}
+
 /** Pure: the compaction path a session in this project gets. */
 export function resolveCompactionConsent(layers: ConsentLayers): CompactionConsent {
   const scopes: SettingsScope[] = ["local", "project", "user"];
   const decidedAt = scopes.find((scope) => pluginFlag(layers[scope]) !== undefined);
   if (!decidedAt || pluginFlag(layers[decidedAt]) === false) {
+    const enabledAt = engineJevAt(layers);
+    if (enabledAt) return { kind: "engine-jev", enabledAt };
     return { kind: "native", offAt: decidedAt ?? null };
   }
   const consented = projectConsented(layers.local, layers.project);
@@ -106,7 +151,16 @@ async function kindAt(path: string): Promise<"file" | "dir" | "other" | null> {
   }
 }
 
-/** Reads the three settings files for `projectDir`: null for a missing file,
+/** The top of the repository `dir` is in, the main working tree's for a worktree;
+ *  undefined outside one. */
+async function repoTop(dir: string): Promise<string | undefined> {
+  const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
+  const [top, common] = (await runGit(args, { cwd: dir }).catch(() => "")).split("\n");
+  // A submodule's common folder is inside its parent's .git, so its own top counts.
+  return (common?.endsWith("/.git") ? dirname(common) : top) || undefined;
+}
+
+/** Reads the settings files for `projectDir`: null for a missing file,
  *  MALFORMED for one that cannot be read or does not parse, which withholds
  *  consent. */
 export async function readConsentLayers(
@@ -132,12 +186,14 @@ export async function readConsentLayers(
       return MALFORMED;
     }
   };
-  const [user, project, local] = await Promise.all([
+  const top = await repoTop(projectDir);
+  const [user, project, local, repoLocal] = await Promise.all([
     read(claudeDir, "settings.json"),
     read(join(projectDir, ".claude"), "settings.json"),
     read(join(projectDir, ".claude"), "settings.local.json"),
+    top === undefined ? null : read(join(top, ".claude"), "settings.local.json"),
   ]);
-  return { user, project, local };
+  return { user, project, local, repoLocal };
 }
 
 const SCOPE_FILE: Record<SettingsScope, string> = {
@@ -174,6 +230,11 @@ export function describeCompactionConsent(consent: CompactionConsent): {
     case "consented":
       return {
         line: `third-party compaction on for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): conversations go to api.typesafe.ai when it compacts`,
+        warn: false,
+      };
+    case "engine-jev":
+      return {
+        line: `engine-jev is on for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): it can send conversations to api.typesafe.ai when they compact`,
         warn: false,
       };
   }
