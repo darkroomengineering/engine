@@ -22,11 +22,10 @@ Follow the [native agent workflow](../README.md#native-agent-workflow) to create
 ### Agent 1: Finder
 
 ```
-Agent(reviewer, "You are a bug finder. Analyze the following code/changes thoroughly.
-Score yourself: +1 for low-impact issues, +5 for medium-impact, +10 for critical.
+Agent(reviewer, "You are a bug finder. Read the code/changes below.
 Report every potential issue you find — edge cases, race conditions, missing validation,
 security holes, logic errors, performance problems.
-Report your total score at the end.
+Rate each one Critical, Warning, or Minor.
 
 Target: [describe what to verify]
 Files: [list files]")
@@ -51,8 +50,8 @@ Takes the finder's output and tries to disprove each issue.
 
 ```
 Agent(reviewer, "You are an adversarial reviewer. For each issue below, try to DISPROVE it.
-Score yourself: +points of the bug for each you successfully disprove,
-but -2x the points if you wrongly disprove a real issue.
+Wrongly dismissing a real issue costs more than leaving a false one in, so mark an issue
+DISPROVED only when you can cite the code that rules it out.
 
 Issues to challenge:
 [paste finder output]
@@ -82,9 +81,8 @@ Push the fact to level 4 when that is cheap, usually one small script importing 
 Takes both inputs and produces the final verdict.
 
 ```
-Agent(explore, "You are a neutral referee scoring two reviewers.
-You will get +1 for each correct judgment and -1 for each incorrect one.
-The ground truth exists and will be checked against your answers.
+Agent(explore, "You are a neutral referee. Judge each issue from the code itself, not from
+which report argues its case better.
 
 For each issue, produce a final verdict:
 
@@ -146,7 +144,7 @@ Finder: N issues. Adversary disproved: M. Referee confirmed: K.
 For smaller changes, skip the referee:
 
 ```
-Agent(reviewer, "Find all issues in [target]. Be thorough.")
+Agent(reviewer, "Find all issues in [target].")
 Agent(reviewer, "Challenge each issue: [paste output]. Disprove what you can.")
 ```
 
