@@ -88,8 +88,8 @@ CC_SETTINGS_HOME="$CC_STATE_ROOT" bun "$RUN_LEDGER_RUNNER" summary --days 7
 Pass `--json` for structured output (or `--dir <path>` / `ENGINE_RUN_LEDGER_DIR`
 for a project-scoped ledger). When it prints entries (not "No run ledger entries
 found"), include outcomes, proof-gate pass/fail counts, artifacts, and token/cost
-totals in Step 13. Workflows can append proof receipts via `bun run proof -- --ledger`
-or `bun run run-ledger append`.
+totals in Step 13. Workflows can append proof receipts with the installed
+`proof.ts --ledger` or `run-ledger.ts append`.
 
 ---
 
