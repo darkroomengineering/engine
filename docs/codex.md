@@ -118,6 +118,30 @@ skills, hooks, runtime `src/` files, and package metadata needed after installat
 instructions are generated separately in `agents/*.toml`. User-created files, ignored files, and
 unrelated repository content are not copied into the managed runtime.
 
+## What stops a command in Codex
+
+A full install checks shell commands in two places: the Safety Net hook and Codex's own command
+policy.
+
+| Rule | What Codex does |
+|---|---|
+| A Safety Net block, such as a force push to `main` | Doesn't run the command and shows the reason. |
+| A Safety Net question, such as a push to `main`, a push the hook can't read, or `git checkout -- <file>` | Doesn't run the command. The message gives the reason and tells the agent to leave it to you: run it in your own terminal if you want it. |
+| `forbidden` in `darkroom.rules`, such as `git push --force` | Doesn't run the command. |
+| `prompt` in `darkroom.rules`, such as `git push`, `sudo` or `rm -rf` | Asks you before running it. `codex exec` has nobody to ask, so it refuses. |
+
+Claude Code shows Safety Net questions as a permission prompt. Codex hooks have no way to ask, so
+`src/scripts/codex-hook.ts` turns every question into a block. If Safety Net crashes or times out,
+Codex blocks the command and says only that the hook failed.
+
+These don't protect Codex:
+
+- Claude Code's permission rules (`config/30-permissions.json`) and its other hooks, including the
+  browser and model-switch checks.
+- Safety Net for anything other than a shell command, such as a file edit or an MCP call.
+- Safety Net until you trust it in `/hooks`. Codex skips a hook you haven't reviewed.
+- Both checks in a [light install](#light-profile), which has neither the hooks nor the command policy.
+
 ## If Codex says skill descriptions were shortened
 
 A full install checks `~/.agents/skills` for names that duplicate skills already supplied by the
@@ -285,6 +309,7 @@ Codex light is intentionally different from Claude light.
 | `darkroom@cc-settings` plugin | No | Yes |
 | Native role agents | No | Yes |
 | Native command policy at `$CODEX_HOME/rules/darkroom.rules` | No | Yes |
+| Safety Net and handoff hooks in `$CODEX_HOME/hooks.json` | No | Yes |
 
 Claude light remains raw Claude Code plus its statusline and `share-learning` skill. The two light
 profiles are not exact equivalents because each product has different native configuration
