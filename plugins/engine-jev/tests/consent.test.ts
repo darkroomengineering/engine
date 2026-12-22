@@ -276,6 +276,28 @@ test("one set of reads: a data rule that arrives at any point of the check", asy
   for (const result of results.slice(0, -1)) expect(result).toEqual(NOTHING);
 });
 
+// Each answer changes for one call alone, and is back to what it was by the next.
+for (const [what, event, flash] of [
+  ["data rule", "session.info", (world: World, isOn: boolean) => { world.dataRules = isOn ? ["zdr"] : []; }],
+  ["move to a folder that consented", "session.root", (world: World, isOn: boolean) => { world.root = isOn ? BETA : ALPHA; }],
+] as const) {
+  test(`one set of reads: a ${what} seen in a single answer of the check sends nothing`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.files[betaFile] = both;
+    let calls = 0;
+    claude.world.onCall = (name) => void (name === event && calls++);
+    expect(await claude.compact()).toMatchObject(ONCE);
+    const asked = calls;
+    expect(asked).toBeGreaterThan(5);
+    for (let at = 1; at <= asked; at++) {
+      calls = 0;
+      claude.world.onCall = (name) => flash(claude.world, name === event && ++calls === at);
+      expect(await claude.compact(), `answer ${at}`).toMatchObject(NOTHING);
+      flash(claude.world, false);
+    }
+  });
+}
+
 test("projects: one's grant and denial never reach the other", async ($, on) => {
   const claude = await begin($, on);
   const { world } = claude;

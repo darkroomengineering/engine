@@ -113,7 +113,7 @@ export interface World {
   /** Runs when the key is looked up. */
   onKeyRead?: () => void;
   /** Runs before each call the plugin makes to the host is answered. */
-  onCall?: () => void;
+  onCall?: (event: string) => void;
 }
 
 export function host($: Engine, on: On, start: Partial<World> = {}) {
@@ -172,7 +172,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   };
 
   const fails = (event: string) => {
-    world.onCall?.();
+    world.onCall?.(event);
     return world.broken.has(event) ? { deny: `${event} refused at ${ALPHA}` } : undefined;
   };
   const load = (source: SettingsSource): Settings => {
@@ -278,7 +278,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     return { value: { kind, size: 1, mtimeMs: 0, isLink: file === "dead link" || event.path in world.links, ...landing } };
   });
   on("fs.read", (_$, event) => {
-    world.onCall?.();
+    world.onCall?.("fs.read");
     const file = world.files[event.path];
     if (file === undefined) return { deny: `read ${event.path} failed: ENOENT` };
     if (file === "unreadable") return { deny: `read ${event.path} failed: EACCES` };
