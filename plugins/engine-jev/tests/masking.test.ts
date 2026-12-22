@@ -78,23 +78,29 @@ test("masking: a host that cannot mask sends nothing", async ($, on) => {
   expect(claude.keyReads).toEqual([]);
 });
 
-test("masking: a long text goes in pieces that end at a line, and comes back whole", async ($, on) => {
-  const claude = await begin($, on);
-  const line = `${"word ".repeat(200)}SECRET-line\n`;
-  const text = line.repeat(300);
-  expect((await claude.compact("manual", secrets({}, text))).sent).toBe(1);
-  const pieces = claude.masked.filter((piece) => piece.includes("SECRET-line"));
-  expect(pieces.length).toBeGreaterThan(2);
-  expect(pieces.join("")).toBe(text);
-  for (const piece of pieces) {
-    expect(piece.length).toBeLessThanOrEqual(100_000);
-    expect(piece.endsWith("\n")).toBe(true);
-  }
-});
+// A credential cut in two is recognized in neither half, wherever the cut is: a
+// private key runs over many lines.
+const LIMIT = 100_000;
+const BLOCK = `-----BEGIN FIXTURE-----\n${"PRIVATE-line\n".repeat(20)}-----END FIXTURE-----\n`;
+const maskBlock = (text: string) => text.replace(/-----BEGIN FIXTURE-----[^]*?-----END FIXTURE-----/g, "[REDACTED]");
+const over = {
+  "in one long line": `${"x".repeat(LIMIT - 5)}SECRET-token ${"x".repeat(50)}`,
+  "over several lines": `${"word\n".repeat(LIMIT / 5 - 10)}${BLOCK}`,
+};
+for (const [name, text] of Object.entries(over)) {
+  test(`masking: a text too long to mask at once, with a credential where it would be cut ${name}, sends nothing`, async ($, on) => {
+    const mask = (part: string) => maskBlock(part).replace(/SECRET-\w+/g, "[REDACTED]");
+    const claude = await begin($, on, { mask });
+    expect(await claude.compact("manual", secrets({}, text))).toMatchObject(NOTHING);
+    expect(await claude.compact("manual", secrets({ content: text }, "plain"))).toMatchObject(NOTHING);
+    expect(claude.keyReads).toEqual([]);
+  });
+}
 
-test("masking: a line over the limit is split, not refused", async ($, on) => {
+test("masking: a text as long as can be masked at once is sent", async ($, on) => {
   const claude = await begin($, on);
-  const text = "x".repeat(250_000);
+  const text = `SECRET-token ${"x".repeat(LIMIT)}`.slice(0, LIMIT);
+  // It outweighs what is dropped, so only the request counts here.
   expect((await claude.compact("manual", secrets({}, text))).sent).toBe(1);
-  expect(claude.masked.filter((piece) => piece.startsWith("xx") && piece.length > 40_000)).toHaveLength(3);
+  expect(claude.masked).toContain(text);
 });
