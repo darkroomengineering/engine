@@ -393,8 +393,8 @@ async function repairCheckout(): Promise<number> {
       throw new Error("Installed updater does not match the managed Claude install.");
     }
 
-    const old = canonicalPlistCandidates(homedir(), CLAUDE_DIR, alias);
-    const next = canonicalPlistCandidates(homedir(), CLAUDE_DIR, repo);
+    const old = canonicalPlistCandidates(homedir(), CLAUDE_DIR, alias, plist.bytes);
+    const next = canonicalPlistCandidates(homedir(), CLAUDE_DIR, repo, plist.bytes);
     const matches = (text: string) => plist.bytes.equals(Buffer.from(text));
     const replacement = next[old.findIndex(matches)];
     const verify = async () => {

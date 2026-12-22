@@ -13,6 +13,7 @@ import {
   autoUpdateStatus,
   buildPlist,
   decideAutoUpdate,
+  durableBunPath,
   isAbsentBootoutResult,
   isAllowedPullSource,
   isExactAbsentLaunchctlResult,
@@ -488,6 +489,22 @@ describe("launchctl bootout absence — ESRCH (real macOS response for an unload
   });
 });
 
+describe("durableBunPath", () => {
+  test("keeps a path that survives upgrades, and a versioned one with no link beside it", () => {
+    for (const path of ["/Users/x/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/bin/bun"]) {
+      expect(durableBunPath(path)).toBe(path);
+    }
+    if (!existsSync("/usr/local/bin/bun")) {
+      const versioned = "/usr/local/Cellar/bun/1.0.0/bin/bun";
+      expect(durableBunPath(versioned)).toBe(versioned);
+    }
+  });
+
+  test.skipIf(!existsSync("/opt/homebrew/bin/bun"))("drops Homebrew's version number", () => {
+    expect(durableBunPath("/opt/homebrew/Cellar/bun/1.0.0/bin/bun")).toBe("/opt/homebrew/bin/bun");
+  });
+});
+
 describe("snapshotAutoUpdateState — canonical plist ownership", () => {
   // A crashed registration leaves the canonical plist with no managed
   // sentinel. Byte-exact canonical orphans are ours to reclaim; anything
@@ -557,6 +574,50 @@ describe("snapshotAutoUpdateState — canonical plist ownership", () => {
       );
     },
   );
+
+  // The updater's PATH finds Homebrew's Bun first, so the Bun checking the
+  // plist is often not the one that wrote it.
+  async function enrolledWith(bunPath: (home: string) => string, edit = (plist: string) => plist) {
+    return withCanonicalPlist(
+      async ({ home, plist, repo }) => {
+        const claudeDir = join(home, ".claude");
+        await mkdir(claudeDir);
+        await writeSentinel(claudeDir, {
+          auto_update: true,
+          repo_path: repo,
+          ownership: { kind: "legacy" },
+        });
+        const text = await readFile(plist, "utf8");
+        await writeFile(plist, edit(text.replace(process.execPath, bunPath(home))));
+        await chmod(plist, 0o600);
+      },
+      (home) => snapshotAutoUpdateState(home),
+    );
+  }
+
+  test.skipIf(process.platform !== "darwin").each([
+    ["~/.bun", (home: string) => join(home, ".bun", "bin", "bun")],
+    ["Homebrew's link", () => "/opt/homebrew/bin/bun"],
+    ["a Homebrew version since upgraded", () => "/opt/homebrew/Cellar/bun/1.0.0/bin/bun"],
+  ] as const)("an enrolled plist written by %s is still ours", async (_label, bunPath) => {
+    expect((await enrolledWith(bunPath))?.restoreMode).toBe("managed-restorable");
+  });
+
+  test.skipIf(process.platform !== "darwin").each([
+    ["an unknown Bun", "/tmp/bun", "auto-update.ts"],
+    [
+      "a path climbing out of Homebrew",
+      "/opt/homebrew/Cellar/bun/1/../../x/bin/bun",
+      "auto-update.ts",
+    ],
+    ["a known Bun but another script", "/opt/homebrew/bin/bun", "other.ts"],
+  ])("an enrolled plist with %s is refused", async (_label, bunPath, script) => {
+    const snapshot = enrolledWith(
+      () => bunPath,
+      (plist) => plist.replace("auto-update.ts", script),
+    );
+    await expect(snapshot).rejects.toThrow("not the canonical");
+  });
 
   test.skipIf(process.platform !== "darwin")(
     "a mode other than 0600 stays independent-preserve-only",

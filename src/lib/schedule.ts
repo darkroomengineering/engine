@@ -339,16 +339,54 @@ async function readScheduledOwnership(
   };
 }
 
-/** The exact plist texts registerAutoUpdate could have written on this
- *  machine for a given repo path: plain bun, and bun exec'd through the
- *  Darkroom Helpers wrapper. */
+const HOMEBREW_CELLAR_BUN =
+  /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/bun(?:@[\w.-]+)?\/\d[\w.-]*\/bin\/bun$/;
+
+/** The Bun path to save in the plist. Bun reports its resolved path, and
+ *  Homebrew's holds the version, so `brew upgrade bun` deletes it. The
+ *  `bin/bun` link beside it survives the upgrade. */
+export function durableBunPath(execPath: string = process.execPath): string {
+  const prefix = execPath.match(HOMEBREW_CELLAR_BUN)?.[1];
+  if (prefix === undefined) return execPath;
+  const link = `${prefix}/bin/bun`;
+  return existsSync(link) ? link : execPath;
+}
+
+/** The Bun a plist runs, when it is one registerAutoUpdate could have saved:
+ *  the running Bun, or a standard install of it. The Bun checking the plist can
+ *  differ from the Bun that wrote it, because the updater and the user's shell
+ *  search PATH in a different order. Any other path returns null. */
+function registeredBunPath(plist: Uint8Array, homeDir: string): string | null {
+  const args = Buffer.from(plist)
+    .toString("utf8")
+    .match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1];
+  const paths = [...(args ?? "").matchAll(/<string>([^<]*)<\/string>/g)].map((m) =>
+    xmlUnescape(m[1] ?? ""),
+  );
+  const bunPath = paths.at(-2);
+  if (bunPath === undefined) return null;
+  const supported =
+    bunPath === process.execPath ||
+    bunPath === join(homeDir, ".bun", "bin", "bun") ||
+    bunPath === "/opt/homebrew/bin/bun" ||
+    bunPath === "/usr/local/bin/bun" ||
+    HOMEBREW_CELLAR_BUN.test(bunPath);
+  return supported ? bunPath : null;
+}
+
+/** The exact texts registerAutoUpdate could have written on this machine for a
+ *  given repo path, with the Bun that `plist` names: plain bun, and bun exec'd
+ *  through the Darkroom Helpers wrapper. Empty when that Bun is not one of ours. */
 export function canonicalPlistCandidates(
   homeDir: string,
   claudeDir: string,
   repoPath: string,
+  plist: Uint8Array,
 ): string[] {
+  const bunPath = registeredBunPath(plist, homeDir);
+  if (bunPath === null) return [];
   const common = {
-    bunPath: process.execPath,
+    bunPath,
     scriptPath: join(claudeDir, "src", "scripts", "auto-update.ts"),
     logPath: autoUpdateLogPath(claudeDir),
     repoPath,
@@ -369,7 +407,7 @@ function isCanonicalPlist(
   claudeDir: string,
   repoPath: string,
 ): boolean {
-  return canonicalPlistCandidates(homeDir, claudeDir, repoPath).some((candidate) =>
+  return canonicalPlistCandidates(homeDir, claudeDir, repoPath, bytes).some((candidate) =>
     Buffer.from(bytes).equals(Buffer.from(candidate)),
   );
 }
@@ -635,7 +673,7 @@ export async function registerAutoUpdate(
   const plist = plistPath(homeDir);
   try {
     await mkdir(dirname(plist), { recursive: true });
-    const bunPath = process.execPath;
+    const bunPath = durableBunPath();
     const scriptPath = join(claudeDir, "src", "scripts", "auto-update.ts");
     const logPath = autoUpdateLogPath(claudeDir);
     await mkdir(dirname(logPath), { recursive: true });
