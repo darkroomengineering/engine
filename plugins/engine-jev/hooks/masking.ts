@@ -29,25 +29,38 @@ async function maskText($: MaskEngine, text: string): Promise<string> {
   return parts.join("");
 }
 
-/** The value with every string in it masked on its own, before it goes into JSON. */
-async function maskStrings($: MaskEngine, value: unknown): Promise<unknown> {
-  if (typeof value === "string") return maskText($, value);
-  if (Array.isArray(value)) return Promise.all(value.map((item) => maskStrings($, item)));
-  if (!isRecord(value)) return value;
-  const entries = Object.entries(value).map(async ([key, item]) => [key, await maskStrings($, item)] as const);
-  return Object.fromEntries(await Promise.all(entries));
+/** The value, or the text `{"name": value}` masks to when the name gives it away. */
+async function maskBeside($: MaskEngine, name: string, value: unknown): Promise<unknown> {
+  const json = JSON.stringify({ [name]: value });
+  const masked = await maskText($, json);
+  return masked === json ? value : masked;
 }
 
-/** A tool input, masked. Some secrets show only beside their field's name, so
- *  each field is masked again as JSON; one that changes stays as that text. */
-async function maskInput($: MaskEngine, input: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const fields = Object.entries(input).map(async ([key, value]) => {
-    const item = await maskStrings($, value);
-    const json = JSON.stringify({ [key]: item });
-    const masked = await maskText($, json);
-    return [key, masked === json ? item : masked] as const;
+/** The value with every string in it masked on its own, before it goes into JSON,
+ *  and every field masked beside its name. A `value` field is masked beside what its
+ *  record calls it too, as in `{ name: "DB_PASSWORD", value: "..." }`. */
+async function maskValue($: MaskEngine, value: unknown): Promise<unknown> {
+  if (typeof value === "string") return maskText($, value);
+  if (Array.isArray(value)) return Promise.all(value.map((item) => maskValue($, item)));
+  return isRecord(value) ? maskRecord($, value) : value;
+}
+
+async function maskRecord($: MaskEngine, record: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const label = record.name ?? record.key;
+  const fields = Object.entries(record).map(async ([key, value]) => {
+    const item = await maskBeside($, key, await maskValue($, value));
+    return [key, key === "value" && typeof label === "string" ? await maskBeside($, label, item) : item] as const;
   });
   return Object.fromEntries(await Promise.all(fields));
+}
+
+/** A tool input, masked field by field and then as one JSON text, for a secret
+ *  only the whole gives away. One the last pass changes stays as that text. */
+async function maskInput($: MaskEngine, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const fields = await maskRecord($, input);
+  const json = JSON.stringify(fields);
+  const masked = await maskText($, json);
+  return masked === json ? fields : { input: masked };
 }
 
 /** A copy of the conversation to plan requests from. Tool results are left as they

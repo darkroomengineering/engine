@@ -28,12 +28,8 @@ export const consent = (value: unknown) => ({ env: { CC_TYPESAFE_PROJECT: value 
 export const enable = (value: unknown) => ({ enabledPlugins: { [ID]: value } });
 export const both = { ...consent("1"), ...enable(true) };
 export const keyed = { TYPESAFE_API_KEY: KEY };
-/** ~/.claude/settings.json with the legacy plugin off. The key is in the shell,
- *  so looking it up shows in `keyReads`: reading user settings alone does not
- *  tell a key lookup from a consent check. */
-export const USER = { enabledPlugins: { [LEGACY]: false } };
-/** What setup leaves there: the same, with a key. */
-export const USER_WITH_KEY = { ...USER, env: keyed };
+/** What setup leaves in ~/.claude/settings.json: a key, the legacy plugin off. */
+export const USER = { enabledPlugins: { [LEGACY]: false }, env: keyed };
 
 /** The row /clear leaves at the start of the new conversation. */
 const CLEAR_ROW: SessionMessage = {
@@ -61,6 +57,17 @@ export function transcript(calls = 3): SessionMessage[] {
 /** Enough calls that their questions do not fit one request. */
 export const LONG = 600;
 
+const OFFER = /can send/;
+
+const ids = new WeakMap<SessionMessage, string>();
+let nextId = 0;
+/** The id Claude Code gives a row of the conversation. */
+export function rowId(message: SessionMessage): string {
+  const id = ids.get(message) ?? `row-${nextId++}`;
+  ids.set(message, id);
+  return id;
+}
+
 type Reply = { status?: number; text?: string } | "reject";
 /** Jev letting everything go. */
 export function dropAll(body: string): string {
@@ -77,6 +84,8 @@ export interface World {
   dataRules: unknown;
   /** The main conversation, as the host lists it. */
   conversation: SessionMessage[];
+  /** The plugin's note about folders, as an earlier load of it left one. */
+  note?: unknown;
   /** Files by path. */
   files: Record<string, File | undefined>;
   /** Where a path lands when it is a link; null when the host does not say. */
@@ -94,7 +103,7 @@ export interface World {
   reply: (n: number, body: string) => Reply | undefined | Promise<Reply | undefined>;
   /** Masks a text, or answers undefined when it cannot. */
   mask: (text: string) => string | undefined;
-  /** Runs when the key is looked up in the shell. */
+  /** Runs when the key is looked up. */
   onKeyRead?: () => void;
   /** Runs before each call the plugin makes to the host is answered. */
   onCall?: () => void;
@@ -117,10 +126,14 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   };
   const requests: { url: string; init: Record<string, unknown>; body: string }[] = [];
   const keyReads: string[] = [];
+  // A check reads every source twice. A third read of user settings in one
+  // compaction is the key lookup.
+  let userReads = 0;
   const said: { text: string; isTranscript: boolean }[] = [];
   const masked: string[] = [];
   const native: object[] = [];
   let state: { value?: unknown; version: number } = { version: 0 };
+  if (start.note !== undefined) state = { value: start.note, version: 1 };
 
   const fails = (event: string) => {
     world.onCall?.();
@@ -144,16 +157,17 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   on("env.get", async (_$, event) => {
     const failed = fails("env.get");
     if (failed) return failed;
-    if (event.name === "TYPESAFE_API_KEY") {
-      keyReads.push("env");
-      world.onKeyRead?.();
-    }
+    if (event.name === "TYPESAFE_API_KEY") keyReads.push("env");
     return { value: await world.variables[event.name] };
   });
   // The merged read is where a project's key would replace the user's.
   on("settings.read", (_$, event) => {
     const failed = fails(`settings.read ${event.source ?? "merged"}`);
     if (failed) return failed;
+    if (event.source === "user" && ++userReads === 3) {
+      keyReads.push("user settings");
+      world.onKeyRead?.();
+    }
     if (event.source) return { value: load(event.source) };
     keyReads.push("merged settings");
     const merged = {};
@@ -166,12 +180,25 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
       value: world.repo ? { root: world.repo, remote: null, internal: false, name: null } : null,
     },
   );
-  on("session.messages", () => fails("session.messages") ?? { value: [...world.conversation] });
+  // A read of part of the conversation carries each row's id. One that goes on from
+  // a row Claude Code does not have is denied.
+  on("session.messages", (_$, event) => {
+    const failed = fails("session.messages");
+    if (failed) return failed;
+    const { last, after } = event as { last?: number; after?: string };
+    if (last === undefined && after === undefined) return { value: [...world.conversation] };
+    const rows = world.conversation.map((message) => ({ ...message, uuid: rowId(message) }));
+    if (after === undefined) return { value: rows.slice(-(last ?? 0)) };
+    const at = rows.findIndex((message) => message.uuid === after);
+    return at < 0 ? { deny: "no such row" } : { value: rows.slice(at + 1) };
+  });
   // The repo's claude-code types predate session.info, session.redact and $.state.
   on("session.info" as "session.root", () => {
+    const failed = fails("session.info");
+    if (failed) return failed;
     const { configRoot, dataRules } = world;
     const info = { ...(configRoot ? { configRoot } : {}), ...(dataRules === undefined ? {} : { dataRules }) };
-    return fails("session.info") ?? { value: info as never };
+    return { value: info as never };
   });
   on("session.redact" as "session.root", (_$, event) => {
     const { text } = event as unknown as { text: string };
@@ -236,14 +263,32 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     return { skip: "native" };
   });
 
+  const transcriptLines = () => said.filter((line) => line.isTranscript).map((line) => line.text);
+
   return {
     world,
     requests,
     keyReads,
     /** Every text the plugin asked the host to mask. */
     masked,
-    /** The lines a person sees in the transcript. */
-    told: () => said.filter((line) => line.isTranscript).map((line) => line.text),
+    /** The transcript lines about what was sent. */
+    told: () => transcriptLines().filter((text) => !OFFER.test(text)),
+    /** The transcript lines that say, ahead of any send, that there can be one. */
+    offers: () => transcriptLines().filter((text) => OFFER.test(text)),
+    /** Something other than a prompt joins the conversation, such as a ! command:
+     *  Claude Code raises session.append for it, and need not start a turn. */
+    async append(text: string, agentId?: string) {
+      const event = {
+        message: { type: "user", role: "user", content: [{ type: "text", text }] },
+        door: "command",
+        origin: { kind: "unclassified" },
+        uuid: `row-${world.conversation.length}`,
+        ...(agentId ? { agentId } : {}),
+      };
+      const { append } = $.session as unknown as { append: (event: object) => Promise<unknown> };
+      await append(event);
+      if (!agentId) world.conversation.push(row(text));
+    },
     /** The plugin's note about folders, as the host keeps it. */
     note: () => state.value,
     /** /clear: a new conversation, in the same session. */
@@ -263,6 +308,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     async compact(trigger: (typeof TRIGGERS)[number] = "manual", messages = transcript(), agentId?: string) {
       const before = requests.length;
       const nativeBefore = native.length;
+      userReads = 0;
       const toldBefore = this.told().length;
       const event = { trigger, messages, ...(agentId ? { agentId } : {}) };
       const result = await $.session.compact(event);

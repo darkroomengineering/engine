@@ -36,6 +36,30 @@ test("masking: a secret only its field name gives away is masked with the name b
   expect(claude.requests[0]?.body).not.toContain("hunter2");
 });
 
+// As on the real host: a secret beside its name is seen, one in a field called
+// "value" is not.
+const besideName = (text: string) => text.replace(/("DB_PASSWORD":\s*")[^"]+"/g, '$1[REDACTED]"');
+for (const input of [
+  { name: "DB_PASSWORD", value: "hunter2" },
+  { value: "hunter2", key: "DB_PASSWORD" },
+  { variables: [{ name: "DB_PASSWORD", value: "hunter2" }] },
+]) {
+  test(`masking: ${JSON.stringify(input)} is masked by the name beside it`, async ($, on) => {
+    const claude = await begin($, on, { mask: besideName });
+    expect(await claude.compact("manual", secrets(input))).toMatchObject(ONCE);
+    expect(claude.requests[0]?.body).toContain("[REDACTED]");
+    expect(claude.requests[0]?.body).not.toContain("hunter2");
+  });
+}
+
+test("masking: a secret only the whole input gives away is masked", async ($, on) => {
+  const mask = (text: string) => text.replace(/("flag":"--password","text":")[^"]+"/g, '$1[REDACTED]"');
+  const claude = await begin($, on, { mask });
+  expect(await claude.compact("manual", secrets({ flag: "--password", text: "hunter2" }))).toMatchObject(ONCE);
+  expect(claude.requests[0]?.body).toContain("[REDACTED]");
+  expect(claude.requests[0]?.body).not.toContain("hunter2");
+});
+
 test("masking: a text that cannot be masked sends nothing", async ($, on) => {
   const claude = await begin($, on, { mask: (text) => (text.includes("SECRET") ? undefined : text) });
   expect(await claude.compact("manual", secrets({}))).toMatchObject(NOTHING);
