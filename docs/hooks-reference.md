@@ -116,15 +116,15 @@ In every other case Claude Code compacts natively, as it would without the plugi
 
 #### Confirming a folder
 
-A project's settings can only ask. Nothing leaves until you type `/engine-jev on` at the terminal and touch the sensor, once for each folder. Each git worktree is a folder of its own. While only that is missing, the transcript gets one line for each conversation that says so.
+A project's settings can only ask. Nothing leaves until `/engine-jev on` is typed at the terminal and you touch the sensor, once for each folder. Each git worktree is a folder of its own. While only that is missing, the transcript gets one line for each conversation that says so.
 
-- **When it asks.** Only for a command you typed yourself, at this Mac and not over SSH, and only when everything else in the list above already allows a send. So send a message first: a conversation that opens with a command always compacts natively. A cancelled dialog, or one left alone for 60 seconds, changes nothing and does not come back by itself.
+- **When it asks.** Only for `/engine-jev on` typed at this Mac's terminal, not over SSH, and only when everything else in the list above already allows a send. Claude or another program can open a session and type it too, so cancel a dialog you didn't ask for. Send a message first: a conversation that opens with a command always compacts natively. A cancelled dialog, or one left alone for 60 seconds, changes nothing and does not come back by itself.
 - **What the dialog says.** The folder's full path in quotes, `api.typesafe.ai`, and what is sent. macOS names `osascript` as the program that asks, because the plugin uses it to reach Touch ID. Anything but plain ASCII in the path is spelt out, such as `\u{e9}` for é, so that two folders never look the same. A path over 120 characters, `/`, your home folder and any folder above it are refused.
 - **What it covers.** The folder, not what is in it: another repository pulled into it stays confirmed. Moving the folder, replacing it or changing Macs asks again. A confirmed folder also counts in a session without the sensor, such as one over SSH or with the lid closed.
 - **Where it is kept.** In the plugin's own store under `~/.claude/plugins/store/`, as the path, the folder's file ID and creation time, a hash of the Mac's hardware ID and the address. A record that is missing, damaged or for anything else counts as no confirmation.
 - **Taking it back.** `/engine-jev off` deletes the record, and requests that have not left stay on this Mac. A program that kept a copy of the record could put it back. `"CC_TYPESAFE_PROJECT": "0"` under `env` in the project's `.claude/settings.local.json` is the refusal a restored record cannot undo.
 
-Touch ID stops a project's settings, a scheduled prompt or Claude's use of the command from confirming a folder for you. It does not stop code you have already trusted: a project's hooks or plugins, or a shell command you allowed, can fake or write the confirmation. Such code could also read the conversation and send it itself. A plugin that answers in place of the sensor cannot be detected, because it can also hide from the list of loaded plugins.
+Touch ID stops a project's settings, a scheduled prompt or Claude's use of the command from confirming a folder for you. It does not stop code you have already trusted: a project's hooks or plugins, or a shell command you allowed, can fake or write the confirmation. Such code could also read the conversation and send it itself. You trust a project's hooks and plugins when you accept Claude Code's trust question for its folder. A plugin that answers in place of the sensor cannot be detected, because it can also hide from the list of loaded plugins.
 
 #### What it tells you
 
