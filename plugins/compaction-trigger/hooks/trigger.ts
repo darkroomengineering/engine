@@ -333,9 +333,18 @@ export const register: Register = (on: On, options: PluginOptions) => {
         state = { kind: "compacting" };
         try {
           try {
-            const consent = await projectConsent($);
-            const sync = await syncTypesafeKey($, consent);
+            let consent = await projectConsent($);
+            let sync = await syncTypesafeKey($, consent);
             if (sync === "refreshed") $.ui.log("compaction-trigger: refreshed TYPESAFE_API_KEY from settings");
+            if (consent.kind === "granted") {
+              // The opt-in may have gone, or the session moved, while the key was synced.
+              const { root } = consent;
+              consent = await projectConsent($);
+              if (consent.kind === "granted" && consent.root !== root) {
+                consent = { kind: "blocked", reason: "the session moved to another folder during the check" };
+              }
+              if (consent.kind !== "granted") sync = await syncTypesafeKey($, consent);
+            }
             if (consent.kind !== "granted") {
               if (sync === "withheld") $.ui.log(`compaction-trigger: TYPESAFE_API_KEY withheld; ${consent.reason}`);
               const hold =
