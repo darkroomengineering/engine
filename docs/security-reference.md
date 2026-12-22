@@ -291,6 +291,31 @@ It also blocks process kills chosen by search rather than by PID: `pkill`,
 `lsof -ti :<port>` lists the browser that has the page open, so killing its
 output takes the browser down. `kill <pid>` and listener-only lsof stay allowed.
 
+#### Commands given as text to another program
+
+Some programs take a command as text and run it. The safety net checks that text with
+the same rules as a command typed on its own:
+
+| Program | What is checked |
+|---|---|
+| `bash`, `sh`, `zsh` and other shells | The text after `-c` |
+| `npx`, `npm exec`, `pnpm` | The text after `-c` or `--call` |
+| `bun exec` | Every word after `exec` that isn't a flag |
+| `cmd` | Everything after `/c`, `/k` or `/r`, including `//c`, the Git Bash spelling |
+| `powershell`, `pwsh` | Everything after `-Command`, or text sent to `-Command -`. For `powershell`, also text with no flag |
+| `powershell`, `pwsh` with `-EncodedCommand` | The decoded text |
+
+For `bun`, `cmd` and PowerShell, `.exe` names, any letter case and flags in front of the
+text make no difference.
+
+These aren't checked:
+
+- Text the hook can't see, such as `sh -c "$SCRIPT"` or `pwsh -EncodedCommand "$TEXT"`,
+  when nothing on the same line sets the variable.
+- Commands that exist only in PowerShell or `cmd`, such as `Remove-Item -Recurse` or
+  `rd /s`. The rules know the Unix commands, `git` and `gh`.
+- A script file (`pwsh -File build.ps1`, `cmd /c build.bat`).
+
 #### Agent skill installs
 
 A skill is text an agent follows, and it can tell the agent to run the scripts it
