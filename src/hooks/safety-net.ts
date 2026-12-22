@@ -56,6 +56,7 @@ import {
   type ParsedShellCommand,
   PROCESS_SUBSTITUTION_RE,
   parseShellCommand,
+  programName,
   readHeredocWord,
   type SegmentRange,
   SHELLS,
@@ -362,6 +363,11 @@ function analyzeRmTarget(
   if (isExactHomePath(target)) {
     block("rm -rf targeting home directory", cmd);
   }
+
+  // A Windows drive, or a PowerShell one such as `HKLM:/`, is outside every folder
+  // the rules below allow. Windows itself reads `C:/` as an absolute path.
+  if (/^[a-z]\w*:\//i.test(target) && !isAbsolute(target))
+    block(`rm -rf with unrecognized target path: ${target}`, cmd);
 
   // Shell expansion cannot be resolved safely without executing the command.
   if (/[$`\\]/.test(target) || target.startsWith("~")) {
@@ -705,13 +711,13 @@ interface SkillsCall {
   command: number;
 }
 
-function programName(word: string): string {
+function launcherName(word: string): string {
   return (word.split(/[/\\]/).at(-1) ?? "").replace(WINDOWS_ENDING, "");
 }
 
 function namesSkills(word: string): boolean {
   // `@scope/skills` is another package.
-  return !/^[-@]/.test(word) && (SKILLS_NAME.test(programName(word)) || SKILLS_PACKAGE.test(word));
+  return !/^[-@]/.test(word) && (SKILLS_NAME.test(launcherName(word)) || SKILLS_PACKAGE.test(word));
 }
 
 function installsSkills(word: string | undefined): boolean {
@@ -727,7 +733,7 @@ function findSkillsCall(words: string[]): SkillsCall | null {
     (word, at) => at > name && (installsSkills(word) || (pinned && word === "check")),
   );
   if (command !== -1) return { words, name, command };
-  const alone = names.find((at) => /^add-skill/i.test(programName(words[at] as string)));
+  const alone = names.find((at) => /^add-skill/i.test(launcherName(words[at] as string)));
   if (alone === undefined) return null;
   const operand = words.slice(alone + 1).find((word) => !word.startsWith("-"));
   return operand === undefined || SKILLS_QUIET_COMMAND.test(operand)
@@ -739,7 +745,7 @@ function findSkillsCall(words: string[]): SkillsCall | null {
 // the pair is inside one word, after a program that may run that word.
 function findScriptedSkillsCall(words: string[]): SkillsCall | null {
   const runner = words.findIndex((word) => {
-    const name = programName(word).toLowerCase();
+    const name = launcherName(word).toLowerCase();
     return SCRIPT_RUNNER.test(name) || SHELLS.has(name);
   });
   if (runner === -1) return null;
@@ -1712,7 +1718,8 @@ function stageCommand(stage: string): { word: string; args: string } {
   return { word: (m?.[1] ?? "").toLowerCase(), args: m?.[2] ?? "" };
 }
 
-function isProcessSearch(text: string): boolean {
+function isProcessSearch(typed: string): boolean {
+  const text = withoutExe(typed);
   if (/(^|[ \t\n|(`])(pgrep|pidof|ps|fuser)([ \t\n]|$)/i.test(text)) return true;
   return /(^|[ \t\n|(`])lsof([ \t\n]|$)/i.test(text) && !LISTEN_ONLY_RE.test(text);
 }
@@ -3718,7 +3725,7 @@ function isLocalRemote(remote: string | null, config: GitConfig | null): boolean
 
 // `$(git branch --show-current)` and its equivalents name the current branch.
 const CURRENT_BRANCH_SUB_RE =
-  /^[ \t\n]*git[ \t]+(?:branch[ \t]+--show-current|rev-parse[ \t]+--abbrev-ref[ \t]+HEAD|symbolic-ref[ \t]+--short[ \t]+HEAD)[ \t\n]*$/;
+  /^[ \t\n]*git(?:\.exe)?[ \t]+(?:branch[ \t]+--show-current|rev-parse[ \t]+--abbrev-ref[ \t]+HEAD|symbolic-ref[ \t]+--short[ \t]+HEAD)[ \t\n]*$/;
 
 // A word with its `$NAME` / `${NAME}` expanded from assignments made earlier on
 // the line; null when an expansion is left that the hook cannot read. Bash
@@ -3836,7 +3843,7 @@ function checkMainPush(
   // git among the arguments, as `git submodule foreach git push` does. Past
   // MAX_NESTED_GIT such words the rest is not read, so the command asks.
   if (c.word !== "echo" && c.word !== "printf") {
-    const nested = c.args.flatMap((t, at) => (basename(t).toLowerCase() === "git" ? [at] : []));
+    const nested = c.args.flatMap((t, at) => (commandName(t) === "git" ? [at] : []));
     if (nested.length > MAX_NESTED_GIT) pendingAsks.push(UNKNOWN_PUSH_ASK);
     for (const at of nested.slice(0, MAX_NESTED_GIT)) {
       checkGitPush(reparse(c.args.slice(at), c), ctx, previous, seg, cmd);
@@ -4337,11 +4344,11 @@ function maskInlineReaderOperands(cmd: string): string {
     if (first === undefined) return;
     const literal = tokens[first]?.[0] ?? "";
     // sed and awk stay in the scan: their programs read files (`r`, `e`, getline, system()).
-    if (!/^(?:[\w./-]+\/)?g?(?:grep|egrep|fgrep|rg|ag|ack|jq)$/i.test(literal)) return;
+    if (!/^(?:[\w./-]+\/)?g?(?:grep|egrep|fgrep|rg|ag|ack|jq)(?:\.exe)?$/i.test(literal)) return;
     const args = stage.slice(1);
     const rawArgs = args.map((i) => tokens[i]?.[0] ?? "");
     const values = rawArgs.map((arg) => shellWords(arg)[0] ?? "");
-    for (const i of inlineReaderOperands(basename(literal).toLowerCase(), values, rawArgs)) {
+    for (const i of inlineReaderOperands(commandName(literal), values, rawArgs)) {
       const at = args[i];
       if (at !== undefined) blank.add(at);
     }
@@ -4615,7 +4622,7 @@ function checkFlatWords(cmd: string): void {
   const masked = maskInlineReaderOperands(cmd).replace(OUTPUT_REDIRECT_RE, " ");
   const braced = braceView(masked);
   for (const words of [...flatWordLists(masked), braced.words]) {
-    const reader = words.find((w) => SECRET_READERS.has(basename(w).toLowerCase()));
+    const reader = words.find((w) => SECRET_READERS.has(commandName(w)));
     const file = words.find(isSecretEnvWord);
     if (reader && file) block(`${basename(reader)} would expose the contents of ${file}`, cmd);
     if (reader && braced.unread) {
@@ -4744,10 +4751,7 @@ function writesOutFile(args: string[]): boolean {
   return args.some((a) => /^--out-file(?:=|$)/.test(a) || /^-[fn]*o/.test(a));
 }
 
-const commandName = (w: string): string =>
-  basename(w)
-    .toLowerCase()
-    .replace(/\.exe$/, "");
+const commandName = (w: string): string => basename(programName(w)).toLowerCase();
 
 // The value of an option written `-X V`, `-XV`, `--long V` or `--long=V`.
 function optionValue(args: string[], short: string, long: string): string | undefined {
@@ -5298,7 +5302,8 @@ function checkInterpreterOneliners(cmd: string, depth: number): void {
 //     text), so a commit message or comment body that merely mentions a flag
 //     or URL does not trigger them.
 
-function analyzeFullString(cmd: string): void {
+function analyzeFullString(typed: string): void {
+  const cmd = withoutExe(typed);
   // The shell scanner splits parentheses, including zsh path qualifiers.
   checkRmRf(cmd, true);
   checkAiAttribution(cmd);
@@ -5959,11 +5964,20 @@ function unwrapShellStage(
   }
 }
 
+// The programs the rules that read text look for, with the `.exe` Windows adds.
+const TEXT_RULE_EXE_RE =
+  /\b(rm|git|gh|find|xargs|bash|sh|zsh|python3?|node|ruby|perl|p?kill|killall|fuser|lsof|pgrep|pidof|ps|sudo|env|nohup|timeout)\.exe\b/gi;
+
+function withoutExe(text: string): string {
+  return text.replace(TEXT_RULE_EXE_RE, "$1");
+}
+
 function checkSegmentText(
-  text: string,
+  typed: string,
   seg: ShellSegment,
   dirs?: readonly (string | null)[],
 ): void {
+  const text = withoutExe(typed);
   checkRmRf(text, false, dirs);
   checkGitDestructive(text, seg.clean);
   checkGhApiRepoDelete(text);
@@ -6768,7 +6782,7 @@ function groupTexts(group: string[], last: boolean): string[] | null {
 // the secret-reader rule without listing every reader here. PowerShell can take
 // its command in base64, where none of the words show.
 const FAST_PATH_VERBS_RE =
-  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|powershell|pwsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|skills?|alias|hash|[gs]?aliases|functions|commands|op|env|printenv)\b/i;
+  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|powershell|pwsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|skills?|alias|hash|[gs]?aliases|functions|commands|op|env|printenv|remove-item|ri|rd|rmdir|del|erase)\b/i;
 // `export` and `set` alone, which list the environment.
 const ENV_DUMP_RE = /\b(?:export(?:[ \t]+-p)*|set)[ \t]*(?:$|[|;&)>\n])/;
 const SECRET_MARKER_RE =
@@ -6790,7 +6804,8 @@ export async function main(io: HookIO = processIO, allow?: string): Promise<void
     // Quotes, backslashes and cmd's `^` can split a name (`".e""nv"`, `.\env`,
     // `g^it`), so the fast path also looks at the text with them removed.
     const plain = COMMAND.replace(/\\\n/g, "").replace(/["'\\^]/g, "");
-    plainRmInvocation = /^[ \t]*rm(?:[ \t]|$)/.test(COMMAND) && !/[;&|\r\n$`()<>]/.test(COMMAND);
+    plainRmInvocation =
+      /^[ \t]*rm(?:\.exe)?(?:[ \t]|$)/.test(COMMAND) && !/[;&|\r\n$`()<>]/.test(COMMAND);
     const interesting = (text: string): boolean =>
       FAST_PATH_VERBS_RE.test(text) || SECRET_MARKER_RE.test(text) || ENV_DUMP_RE.test(text);
     // A `$` or a backtick can build any of those words at run time (`$A$B`
