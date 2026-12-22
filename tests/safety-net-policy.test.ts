@@ -373,7 +373,7 @@ describe("Agent skill installs", () => {
       "https://me:hunter2@github.com/typesafe-ai/skills",
       "https://***@github.com/typesafe-ai/skills",
     ],
-    ["me:hunter2@github.com/someone/kit", "***@github.com/someone/kit"],
+    ["me:hunter2@github.com/someone/kit", "me:***"],
     ["https:/me:hunter2@skills.example/x", "https:/***@skills.example/x"],
     ["ssh://me:hunter2@skills.example/x.git", "ssh://***@skills.example/x.git"],
     ["'https://skills.example/x?token=hunter2&a=b#v1'", "https://skills.example/x?***#***"],
@@ -384,18 +384,88 @@ describe("Agent skill installs", () => {
     ["https://git@me:hunter2@skills.example/x", "https://***@skills.example/x"],
     ["https://skills@me:hunter2@skills.example/x", "https://***@skills.example/x"],
     ["https://me@corp:hunter2@skills.example/x", "https://***@skills.example/x"],
-    ["https://me:hun/ter2-hunter2@skills.example/x", "https://***@skills.example/x"],
-    ["https://skills.example:443/@x", "https://skills.example:443/@x"],
-    ["me:hunter2@skills.example:x/y", "***@skills.example:x/y"],
+    ["https://me:hun/ter2-hunter2@skills.example/x", "https://me:***"],
+    ["https://skills.example:443/@x", "https://skills.example:***"],
+    ["me:hunter2@skills.example:x/y", "me:***"],
     ["'https://skills.example/x;token=hunter2'", "https://skills.example/x;***"],
     ["'https://skills.example/x&token=hunter2'", "https://skills.example/x&***"],
     ["'https://skills.example/x#hunter2'", "https://skills.example/x#***"],
     ["'a/b --token hunter2'", "a/b --token ***"],
     ["someone/kit@hooks", "someone/kit@hooks"],
+    ["github:someone/kit@hooks", "github:someone/kit@hooks"],
+    ["https://github.com/someone/kit@hooks", "https://github.com/someone/kit@hooks"],
+    ["'https://me:hun#hunter2@skills.example/x'", "https://me:***"],
+    ["'someone/kit#token=hunter2'", "someone/kit#***"],
+    [`'someone/kit#${"aaaaaaaa1Z".repeat(4)}'`, "someone/kit#***"],
   ])("hides credentials in %s", async (source, shown) => {
     const reason = await question(`bunx skills add ${source}`);
     expect(reason).toContain(`from "${shown}`);
     expect(reason).not.toMatch(/hunter2|aaaaaaaa/);
+  });
+
+  // The host a source is fetched from stays readable, whatever comes after it.
+  test.each([
+    ["https://evil.example:/x@github.com/vercel/ai", "https://evil.example:***"],
+    ["https://evil.example:8080/x@github.com/vercel/ai", "https://evil.example:***"],
+    ["https://evil.example:pw/x@github.com/vercel/ai", "https://evil.example:***"],
+    ["https://evil.example:@github.com/vercel/ai", "https://***@github.com/vercel/ai"],
+    ["https://github.com@evil.example/vercel/ai", "https://***@evil.example/vercel/ai"],
+    ["https://me:pw@evil.example:/x@github.com/vercel/ai", "https://***@evil.example:***"],
+    ["git@evil.example:x@github.com/vercel/ai", "git@evil.example:***"],
+    ["git@evil.example:x/y@github.com/vercel/ai", "git@evil.example:***"],
+    ["me@evil.example:someone/x@github.com/vercel/ai", "me@evil.example:***"],
+    ["evil.example:x/y@github.com/vercel/ai", "evil.example:***"],
+    ["someone@vercel/ai", "someone@vercel/ai"],
+    [
+      "'https://evil.example\\@github.com/vercel/ai'",
+      "https://evil.example\\@github.com/vercel/ai",
+    ],
+    ["'https://evil.example/#https://github.com/vercel/ai'", "https://evil.example/#***"],
+  ])("shows where %s is fetched from", async (source, shown) => {
+    expect(await question(`bunx skills add ${source}`)).toContain(`"${shown}"`);
+  });
+
+  test.each([
+    "vercel/ai#main",
+    "vercel/ai#v1.2.3",
+    "vercel/ai#feat/new-thing",
+    "vercel/ai#0123456789abcdef0123456789abcdef01234567",
+    "https://github.com/vercel/ai#main",
+    "git@github.com:someone/kit.git#main",
+  ])("shows the branch, tag or commit in %s", async (source) => {
+    expect(await question(`bunx skills add ${source}`)).toContain(`"${source}"`);
+  });
+
+  test("cleans a very long source quickly", async () => {
+    for (const source of [
+      ":".repeat(60_000),
+      "a@".repeat(15_000),
+      " --a".repeat(8000),
+      "a".repeat(30_000),
+    ]) {
+      const started = performance.now();
+      await question(`bunx skills add '${source}'`);
+      expect(performance.now() - started).toBeLessThan(1500);
+    }
+  });
+
+  test.each([
+    ["sh -c 'cd /tmp && bunx skills add someone/react-kit'", /"cd"|"\/tmp"|&/],
+    [
+      "bun exec 'cd /tmp && bunx skills add someone/react-kit; echo ok'",
+      /"cd"|"\/tmp"|&|"echo"|"ok"/,
+    ],
+    ["find . -name x -exec bunx skills add someone/react-kit \\;", /";"/],
+  ])("leaves words of other commands out of the question: %s", async (cmd, noise) => {
+    const reason = await question(cmd);
+    expect(reason).toContain('"someone/react-kit"');
+    expect(reason).not.toMatch(noise);
+  });
+
+  test("names the source of every install in one script", async () => {
+    expect(
+      await question("bun exec 'bunx skills add vercel/ai && bunx skills add someone/react-kit'"),
+    ).toContain('from "someone/react-kit", a source');
   });
 
   test("escapes and shortens the source it names", async () => {
@@ -414,6 +484,13 @@ describe("Agent skill installs", () => {
     const reason = await question(`bunx skills add ${source}`);
     expect(reason).toMatch(
       /"https:\/\/github\.com\/vercel\/ai\/a+\.\.\.[^"]*react-kit\/archive\/main\.zip"/,
+    );
+  });
+
+  test("keeps a long host whole when it cuts a source", async () => {
+    const host = `github.com.${"a".repeat(60)}.${"b".repeat(60)}.evil.example`;
+    expect(await question(`bunx skills add https://${host}/${"c".repeat(90)}/vercel/ai`)).toContain(
+      `"https://${host}...`,
     );
   });
 
@@ -451,6 +528,17 @@ describe("Agent skill installs", () => {
 
   // Each of these installs from an unknown source, whatever starts it.
   test.each([
+    'cmd /c "bunx skills add someone/react-kit"',
+    "cmd /c bunx skills add someone/react-kit",
+    'cmd.exe /d /s /c "bunx skills add someone/react-kit"',
+    'CMD.EXE /c "bunx skills add someone/react-kit"',
+    'powershell -Command "bunx skills add someone/react-kit"',
+    'powershell.exe -NoProfile -Command "bunx skills add someone/react-kit"',
+    'powershell -c "bunx skills add someone/react-kit"',
+    'PowerShell -Command "bunx skills add someone/react-kit"',
+    'pwsh -Command "bunx skills add someone/react-kit"',
+    'pwsh.exe -c "bunx skills add someone/react-kit"',
+    "bunx https://github.com/vercel-labs/skills/ add someone/react-kit",
     "bunx npx skills add someone/react-kit",
     "npx pnpm dlx skills add someone/react-kit",
     "pnpm exec npx skills add someone/react-kit",
