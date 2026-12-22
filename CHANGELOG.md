@@ -4,6 +4,19 @@ All notable changes to Engine are documented here.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
 
+## [17.10.0] — 2026-12-22
+
+Engine asks before an agent installs a third-party skill, because a skill can tell the agent to run its scripts. Codex shows why Engine stopped a command.
+
+**Added:**
+- **Skill installs (OSS-461).** The safety net asks before the `skills` CLI adds, updates or loads a skill, unless it comes from a local path or a GitHub owner Darkroom already uses. It asks whichever program starts the CLI. A branch, commit or path after the repository asks too, and so do extra launcher flags, other variables and a CLI version older than 1.9. A folder or workspace named `skills` before `add` or `install` also asks (`pnpm --filter skills add react`). The question names the source and says when it is a website. It works with and without the Darkroom layer. Codex can't show a question from a hook, so it blocks the command instead (`src/hooks/safety-net.ts`).
+- The safety net also reads what `npx -c` (also `-yc`) and `pnpm dlx -c` run, so its other checks apply inside them.
+- To turn the question off, add `skill-install-unknown-source` to your personal overrides (`SECURITY.md`).
+- **Engine's own Jev plugin (OSS-466).** `engine-jev` is in the marketplace so it can be tested. Setup doesn't install it, and it sends nothing unless someone enables it and the project's own files allow it. Don't enable it yet: a confirmation by each person is still missing (`plugins/engine-jev/`).
+
+**Fixed:**
+- **Stopped commands in Codex (OSS-463).** Codex shows the reason when the safety net stops a command. It was already stopping them, but only said that a hook had failed. For a question, it tells the agent to leave the command to you, to run in your own terminal if you want it (`src/scripts/codex-hook.ts`).
+
 ## [17.9.4] — 2026-12-22
 
 Blueprint checks on Windows stop failing at random before they start.
