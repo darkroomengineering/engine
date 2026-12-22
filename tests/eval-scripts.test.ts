@@ -746,6 +746,58 @@ describe("pre-push eval gate", () => {
   });
 });
 
+describe("pre-push eval run", () => {
+  test("a run past its limit is stopped with its children, and the push gets a warning", async () => {
+    const { decidePush, runEvals } = await import("../.claude/hooks/pre-push-evals.ts");
+    const dir = mkdtempSync(join(tmpdir(), "cc-push-evals-"));
+    try {
+      // The hook starts bun, bun starts the paid CLI: the pid that matters is the grandchild's.
+      const inner = `const c = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        await Bun.write("child.pid", String(c.pid)); console.error("running evals for: fix"); await c.exited;`;
+      const run = await runEvals([process.execPath, "-e", inner], dir, 1_500);
+      expect(run).toMatchObject({ kind: "timed-out", output: "running evals for: fix" });
+      const pid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
+      const alive = () => {
+        try {
+          return process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      };
+      for (let i = 0; i < 40 && alive(); i++) await Bun.sleep(50);
+      expect(alive()).toBe(false);
+
+      const decision = decidePush({ kind: "timed-out", limitMs: 840_000, output: "running" });
+      expect(decision.kind).toBe("allow-with-notice");
+      expect(decision).toMatchObject({
+        notice: expect.stringContaining("did not finish within 14 minutes"),
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("only a failed eval blocks; every other unchecked push says so", async () => {
+    const { decidePush, runEvals } = await import("../.claude/hooks/pre-push-evals.ts");
+    expect(decidePush({ kind: "exited", code: 0, output: "" })).toEqual({ kind: "allow" });
+    expect(decidePush({ kind: "exited", code: 0, output: "eval run incomplete" })).toEqual({
+      kind: "allow-with-notice",
+      notice: "eval run incomplete",
+    });
+    expect(decidePush({ kind: "exited", code: 1, output: "FAIL 0.50  fix-x" })).toMatchObject({
+      kind: "block",
+      reason: expect.stringContaining("FAIL 0.50  fix-x"),
+    });
+    expect(decidePush({ kind: "exited", code: 134, output: "" })).toMatchObject({
+      kind: "allow-with-notice",
+      notice: expect.stringContaining("exit 134"),
+    });
+    const missing = await runEvals(["cc-no-such-command"], tmpdir(), 1_000);
+    expect(missing.kind).toBe("not-started");
+    expect(decidePush(missing).kind).toBe("allow-with-notice");
+  });
+});
+
 describe("repo-local git hooks gate only cc-settings", () => {
   const G = "git";
   const C = "commit";
