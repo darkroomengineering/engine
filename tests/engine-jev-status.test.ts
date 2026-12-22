@@ -47,7 +47,7 @@ describe("resolveCompactionConsent with engine-jev", () => {
 
   test("half an approval, a local no or user settings alone leave it native", () => {
     const native = { kind: "native", offAt: "user" } as const;
-    for (const project of [enable(true), consent("1"), { ...both, ...consent(1) }, MALFORMED]) {
+    for (const project of [enable(true), consent("1"), { ...both, ...consent(1) }]) {
       expect(at(project)).toEqual(native);
     }
     expect(at(both, consent("0"))).toEqual(native);
@@ -61,21 +61,25 @@ describe("resolveCompactionConsent with engine-jev", () => {
   });
 
   test("a main folder git could not name leaves it unknown, unless the rest already sends", () => {
-    expect(at(null, null, NOT_FOUND_OUT)).toEqual({ kind: "unknown" });
+    expect(at(null, null, NOT_FOUND_OUT)).toEqual({ kind: "unknown", because: "main folder" });
     expect(at(both, null, NOT_FOUND_OUT).kind).toBe("engine-jev");
-    const { line, warn } = describeCompactionConsent({ kind: "unknown" });
+    const { line, warn } = describeCompactionConsent({
+      kind: "unknown",
+      because: "main folder",
+    });
     expect(line).toContain("unknown");
     expect(line).not.toContain("native");
     expect(warn).toBe(true);
   });
 
-  test("a settings file that cannot be read leaves it native, as it does the plugin", () => {
-    const native = { kind: "native", offAt: "user" } as const;
-    expect(at(both, MALFORMED)).toEqual(native);
-    expect(at(both, null, MALFORMED)).toEqual(native);
-    expect(at(MALFORMED, both)).toEqual(native);
+  test("a settings file that cannot be read stops it, and leaves fast-jev-compaction unknown", () => {
+    const unknown = { kind: "unknown", because: "unreadable file" } as const;
+    expect(at(MALFORMED)).toEqual(unknown);
+    expect(at(both, MALFORMED)).toEqual(unknown);
+    expect(at(both, null, MALFORMED)).toEqual(unknown);
+    expect(at(MALFORMED, both)).toEqual(unknown);
     const broken = { user: MALFORMED, project: both, local: null };
-    expect(resolveCompactionConsent(broken)).toEqual({ kind: "native", offAt: null });
+    expect(resolveCompactionConsent(broken)).toEqual(unknown);
   });
 
   test("a refusal in user settings leaves it native, whatever the project says", () => {
@@ -83,7 +87,7 @@ describe("resolveCompactionConsent with engine-jev", () => {
       const user = { ...USER, ...consent(value) };
       expect(at(both, null, null, user)).toEqual({ kind: "native", offAt: "user" });
       // It does not stop fast-jev-compaction, which the main folder could turn on.
-      expect(at(null, null, NOT_FOUND_OUT, user)).toEqual({ kind: "unknown" });
+      expect(at(null, null, NOT_FOUND_OUT, user).kind).toBe("unknown");
     }
   });
 
@@ -243,7 +247,7 @@ describe("on disk", () => {
     await mkdir(inside, { recursive: true });
     await writeFile(join(broken, ".git"), "gitdir: /nowhere/at/all\n");
     const data = await gatherStatus(home, installPaths(claudeDir, home), "0.0.0", inside);
-    expect(data.compaction.consent).toEqual({ kind: "unknown" });
+    expect(data.compaction.consent).toEqual({ kind: "unknown", because: "main folder" });
     expect(await banner(inside)).toMatch(/^Compaction: unknown whether .*engine-jev can send/m);
     // Outside any repository there is no such file to miss.
     const loose = join(home, "work", "loose");

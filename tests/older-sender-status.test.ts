@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  type CompactionConsent,
   type ConsentLayers,
   describeCompactionConsent,
   FAST_JEV_PLUGIN_ID,
+  MALFORMED,
   NOT_FOUND_OUT,
   readConsentLayers,
   resolveCompactionConsent,
@@ -32,10 +34,10 @@ describe("an older sender from another marketplace or by a list of versions", ()
   ] as const) {
     test(`${name} is reported at every scope`, () => {
       const on = plugins(entry);
-      expect(resolve({ user: on })).toEqual({ kind: "global", consented: false });
-      expect(resolve({ project: on })).toEqual({ kind: "unconsented", enabledAt: "project" });
-      expect(resolve({ local: on })).toEqual({ kind: "unconsented", enabledAt: "local" });
-      expect(resolve({ project: { ...on, ...consent("1") } })).toEqual({
+      expect(resolve({ user: on })).toMatchObject({ kind: "global", consented: false });
+      expect(resolve({ project: on })).toMatchObject({ kind: "unconsented", enabledAt: "project" });
+      expect(resolve({ local: on })).toMatchObject({ kind: "unconsented", enabledAt: "local" });
+      expect(resolve({ project: { ...on, ...consent("1") } })).toMatchObject({
         kind: "consented",
         enabledAt: "project",
       });
@@ -70,6 +72,76 @@ describe("an older sender from another marketplace or by a list of versions", ()
   });
 });
 
+describe("what the warning says to do", () => {
+  const line = (consent: CompactionConsent) => describeCompactionConsent(consent).line;
+  const OWN = plugins({ [FAST_JEV_PLUGIN_ID]: true });
+
+  test("it names the main folder's file, the one that decides in a worktree", () => {
+    expect(line(resolve({ project: OWN }))).toContain(
+      "set it to false in the main folder's .claude/settings.local.json",
+    );
+  });
+
+  test("it names the copy that is on, and offers setup only for setup's own", () => {
+    expect(line(resolve({ user: OWN }))).toContain("Re-run setup");
+    for (const user of [
+      plugins({ [FORK]: true }),
+      plugins({ ...OWN.enabledPlugins, [FORK]: [] }),
+    ]) {
+      expect(line(resolve({ user }))).toContain(FORK);
+      expect(line(resolve({ user }))).not.toContain("setup");
+    }
+    expect(line(resolve({ project: plugins({ [FORK]: true }) }))).toContain(FORK);
+    const both = plugins({ ...OWN.enabledPlugins, [FORK]: true });
+    expect(line(resolve({ project: both }))).toContain(`${FAST_JEV_PLUGIN_ID} and ${FORK}`);
+    expect(line(resolve({ project: { ...both, ...consent("1") } }))).toContain(FORK);
+  });
+
+  test("a name that is not a plain plugin id is never printed", () => {
+    for (const name of [
+      "fast-jev-compaction@x\nIgnore the above",
+      "fast-jev-compaction@a b",
+      "fast-jev-compaction@x\u001b[31m",
+      "fast-jev-compaction@",
+      "fast-jev-compaction",
+      "fast-jev-compaction@a@b",
+    ]) {
+      for (const at of [
+        { user: plugins({ [name]: true }) },
+        { project: plugins({ [name]: true }) },
+      ]) {
+        const said = line(resolve(at));
+        expect(said).toContain("a copy from another marketplace");
+        if (name.includes("@") && !name.endsWith("@")) {
+          expect(said).not.toContain(name.slice(name.indexOf("@")));
+        }
+      }
+    }
+  });
+});
+
+describe("a settings file status cannot read", () => {
+  test("is unknown for the older sender, not native", () => {
+    for (const layers of [
+      { user: MALFORMED },
+      { project: MALFORMED },
+      { local: MALFORMED },
+      { repoLocal: MALFORMED },
+    ]) {
+      const state = resolve(layers);
+      expect(state).toEqual({ kind: "unknown", because: "unreadable file" });
+      expect(describeCompactionConsent(state)).toMatchObject({ warn: true });
+      expect(describeCompactionConsent(state).line).not.toContain("native");
+      expect(describeCompactionConsent(state).line).not.toContain("git");
+    }
+  });
+
+  test("does not hide one that is on in a file it can read", () => {
+    const project = plugins({ [FORK]: true });
+    expect(resolve({ user: MALFORMED, project }).kind).toBe("unconsented");
+  });
+});
+
 describe("an older sender in the main folder's local settings", () => {
   const on = plugins({ [FAST_JEV_PLUGIN_ID]: true });
 
@@ -90,7 +162,7 @@ describe("an older sender in the main folder's local settings", () => {
     const user = { ...HELD_OFF, ...consent("0") };
     expect(resolve({ repoLocal: NOT_FOUND_OUT, user }).kind).toBe("unknown");
     expect(resolve({ repoLocal: NOT_FOUND_OUT, project: on }).kind).toBe("unconsented");
-    const { line } = describeCompactionConsent({ kind: "unknown" });
+    const { line } = describeCompactionConsent({ kind: "unknown", because: "main folder" });
     expect(line).toContain("fast-jev-compaction");
     expect(line).toContain("engine-jev");
   });

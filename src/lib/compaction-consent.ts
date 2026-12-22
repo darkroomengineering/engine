@@ -49,22 +49,28 @@ export interface ConsentLayers {
   usersOwn?: readonly ProjectFile[];
 }
 
+/** The fast-jev-compaction entries that are on, as the settings spell them. Absent when
+ *  the only one is the copy setup holds off. */
+interface Copies {
+  ids?: readonly string[];
+}
+
 export type CompactionConsent =
   /** Neither plugin sends here; Claude Code compacts natively. */
   | { kind: "native"; offAt: SettingsScope | null }
   /** Enabled in ~/.claude/settings.json: it sends in every project that does
    *  not turn it off itself, whatever this project decided. */
-  | { kind: "global"; consented: boolean }
+  | ({ kind: "global"; consented: boolean } & Copies)
   /** This project enables it without its own CC_TYPESAFE_PROJECT=1. */
-  | { kind: "unconsented"; enabledAt: ProjectScope }
+  | ({ kind: "unconsented"; enabledAt: ProjectScope } & Copies)
   /** This project enables it and set CC_TYPESAFE_PROJECT=1 itself. */
-  | { kind: "consented"; enabledAt: ProjectScope }
+  | ({ kind: "consented"; enabledAt: ProjectScope } & Copies)
   /** fast-jev-compaction is off, and this project turned on engine-jev and set
    *  CC_TYPESAFE_PROJECT=1 itself. */
   | { kind: "engine-jev"; enabledAt: ProjectScope }
   /** Neither plugin is on in the files that were read, and one that can turn on
-   *  either could not be looked for. */
-  | { kind: "unknown" };
+   *  fast-jev-compaction could not be looked for, or could not be read. */
+  | { kind: "unknown"; because: "main folder" | "unreadable file" };
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -84,12 +90,15 @@ function legacyEntries(layer: unknown): Array<[id: string, isOn: boolean]> {
     .map(([id, on]) => [id, on !== false]);
 }
 
-/** Pure: the scope that turns a fast-jev-compaction on, and the first that names one.
+/** Pure: the scope that turns a fast-jev-compaction on, with the copies on there, and
+ *  the first scope that names one.
  *  Each marketplace's copy is decided on its own. User scope is named first, because
  *  it reaches every project. Claude Code can load either local file, so a `false` in
  *  one does not make up for the other. */
-function legacyAt(layers: ConsentLayers): { onAt?: SettingsScope; namedAt: SettingsScope | null } {
-  const decided = new Map<string, { scope: SettingsScope; isOn: boolean }>();
+function legacyAt(
+  layers: ConsentLayers,
+): { onAt?: SettingsScope; namedAt: SettingsScope | null } & Copies {
+  const decided = new Map<string, { id: string; scope: SettingsScope; isOn: boolean }>();
   for (const [scope, files] of [
     ["local", [layers.local, layers.repoLocal]],
     ["project", [layers.project]],
@@ -98,12 +107,18 @@ function legacyAt(layers: ConsentLayers): { onAt?: SettingsScope; namedAt: Setti
     const entries = files.flatMap(legacyEntries);
     for (const [id] of entries) {
       if (decided.has(id)) continue;
-      decided.set(id, { scope, isOn: entries.some(([other, isOn]) => other === id && isOn) });
+      decided.set(id, { id, scope, isOn: entries.some(([other, isOn]) => other === id && isOn) });
     }
   }
   const all = [...decided.values()];
-  const on = all.filter(({ isOn }) => isOn).map(({ scope }) => scope);
-  return { onAt: on.includes("user") ? "user" : on[0], namedAt: all[0]?.scope ?? null };
+  const on = all.filter(({ isOn }) => isOn);
+  const onAt = on.some(({ scope }) => scope === "user") ? "user" : on[0]?.scope;
+  const ids = on.filter(({ scope }) => scope === onAt).map(({ id }) => id);
+  return {
+    onAt,
+    namedAt: all[0]?.scope ?? null,
+    ...(ids.some((id) => id !== FAST_JEV_PLUGIN_ID) && { ids }),
+  };
 }
 
 const PROJECT_FILES = ["local", "repoLocal", "project"] as const;
@@ -200,18 +215,21 @@ function engineJevAt(layers: ConsentLayers): ProjectScope | undefined {
 
 /** Pure: the compaction path a session in this project gets. */
 export function resolveCompactionConsent(layers: ConsentLayers): CompactionConsent {
-  const { onAt, namedAt } = legacyAt(layers);
+  const { onAt, namedAt, ...copies } = legacyAt(layers);
   if (!onAt) {
     const enabledAt = isHeld(layers) ? undefined : engineJevAt(layers);
     if (enabledAt) return { kind: "engine-jev", enabledAt };
-    if (layers.repoLocal === NOT_FOUND_OUT) return { kind: "unknown" };
+    if ([layers.user, ...PROJECT_FILES.map((name) => layers[name])].includes(MALFORMED)) {
+      return { kind: "unknown", because: "unreadable file" };
+    }
+    if (layers.repoLocal === NOT_FOUND_OUT) return { kind: "unknown", because: "main folder" };
     return { kind: "native", offAt: namedAt };
   }
   const consented = projectConsented(layers);
-  if (onAt === "user") return { kind: "global", consented };
+  if (onAt === "user") return { kind: "global", consented, ...copies };
   return consented
-    ? { kind: "consented", enabledAt: onAt }
-    : { kind: "unconsented", enabledAt: onAt };
+    ? { kind: "consented", enabledAt: onAt, ...copies }
+    : { kind: "unconsented", enabledAt: onAt, ...copies };
 }
 
 /** What is at `path`, or null when nothing is. A link whose target is gone also
@@ -296,8 +314,18 @@ const SCOPE_FILE: Record<SettingsScope, string> = {
   local: ".claude/settings.local.json",
 };
 
+/** Pure: the copies that are on, in words. Their names come from settings a repository
+ *  can commit, and Claude reads the line, so only a plain plugin id is repeated. */
+function named({ ids }: Copies): string {
+  const isPlain = (id: string) => /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/.test(id);
+  const names = ids?.map((id) =>
+    isPlain(id) ? id : "fast-jev-compaction (a copy from another marketplace)",
+  );
+  return names ? [...new Set(names)].join(" and ") : "fast-jev-compaction";
+}
+
 /** One line describing the state, and whether it needs action. Never
- *  includes a key or any settings value besides the plugin flag. */
+ *  includes a key or any settings value besides the plugin flag and a plain id. */
 export function describeCompactionConsent(consent: CompactionConsent): {
   line: string;
   warn: boolean;
@@ -313,17 +341,17 @@ export function describeCompactionConsent(consent: CompactionConsent): {
       };
     case "global":
       return {
-        line: `fast-jev-compaction is enabled in ${SCOPE_FILE.user} and sends conversations to api.typesafe.ai from every project. Re-run setup, or set it to false there and enable it per project`,
+        line: `${named(consent)} on in ${SCOPE_FILE.user}: it sends conversations to api.typesafe.ai from every project. ${consent.ids ? "Set every copy" : "Re-run setup, or set it"} to false there and enable it per project`,
         warn: true,
       };
     case "unconsented":
       return {
-        line: `fast-jev-compaction is enabled in ${SCOPE_FILE[consent.enabledAt]} without ${CONSENT_ENV_KEY}=1 in this project's own settings, so it can send conversations to api.typesafe.ai without this project's consent. Set ${CONSENT_ENV_KEY}=1 here, or set the plugin to false in ${SCOPE_FILE.local}`,
+        line: `${named(consent)} on in ${SCOPE_FILE[consent.enabledAt]} without ${CONSENT_ENV_KEY}=1 in this project's own settings, so it can send conversations to api.typesafe.ai without this project's consent. Set ${CONSENT_ENV_KEY}=1 here, or set ${consent.ids ? "every copy" : "it"} to false in the main folder's ${SCOPE_FILE.local}`,
         warn: true,
       };
     case "consented":
       return {
-        line: `third-party compaction on for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): conversations go to api.typesafe.ai when it compacts`,
+        line: `third-party compaction on for this project (${consent.ids ? `${named(consent)} in ` : ""}${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): conversations go to api.typesafe.ai when it compacts`,
         warn: false,
       };
     case "engine-jev":
@@ -333,7 +361,10 @@ export function describeCompactionConsent(consent: CompactionConsent): {
       };
     case "unknown":
       return {
-        line: "unknown whether fast-jev-compaction or engine-jev can send this project's conversations to api.typesafe.ai: git could not say where this repository's main folder is, and its .claude/settings.local.json can turn either on",
+        line:
+          consent.because === "main folder"
+            ? "unknown whether fast-jev-compaction or engine-jev can send this project's conversations to api.typesafe.ai: git could not say where this repository's main folder is, and its .claude/settings.local.json can turn either on"
+            : "unknown whether fast-jev-compaction can send this project's conversations to api.typesafe.ai: a settings file that can turn it on could not be read. Check that ~/.claude/settings.json and the project's .claude/settings.json and .claude/settings.local.json hold valid JSON",
         warn: true,
       };
   }
