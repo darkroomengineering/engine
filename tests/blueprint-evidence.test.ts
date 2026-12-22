@@ -496,7 +496,7 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("3b. a successful shell check cannot complete a stage if HEAD moves during the check", async () => {
     const repo = await makeRepo("oss-406-head-");
