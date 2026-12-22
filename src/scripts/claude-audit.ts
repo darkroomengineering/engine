@@ -461,7 +461,7 @@ function parseGateLines(text: string): GateLogLine[] {
     // Strip control characters and bound the length before anything downstream
     // aggregates or renders it.
     const reason = r.reason
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping control chars from untrusted log text
+      // eslint-disable-next-line no-control-regex -- intentionally stripping control chars from untrusted log text
       .replace(/[\x00-\x1F\x7F]/g, " ")
       .replace(/\s+/g, " ")
       .trim()

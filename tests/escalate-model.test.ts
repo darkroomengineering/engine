@@ -482,7 +482,7 @@ describe("post-failure.ts — signature hashing and sample sanitization", () => 
       const sigs = await readSignatures(home, "sess-multiline");
       const [, entry] = Object.entries(sigs)[0] as [string, SignatureMapFixture[string]];
       expect(entry.sample).not.toMatch(/[\n\r]/);
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting control chars were stripped from untrusted tool output
+      // eslint-disable-next-line no-control-regex -- asserting control chars were stripped from untrusted tool output
       expect(entry.sample).not.toMatch(/[\x00-\x1F\x7F]/);
       expect(entry.sample).toContain("line one failed line two");
     } finally {

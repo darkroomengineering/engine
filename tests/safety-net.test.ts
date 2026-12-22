@@ -648,6 +648,7 @@ describe("TS safety-net — Git argument spellings", () => {
     test(`asks for unread Git arguments: ${cmd}`, () => expectAsk(cmd));
   }
 
+  // eslint-disable-next-line no-template-curly-in-string -- shell parameters
   for (const parameter of ["$1", "${9}", "$@", "$*", "$#"]) {
     test(`asks for an unbound Git shell alias parameter ${parameter}`, () =>
       expectAsk(`git -c 'alias.x=!printf %s "${parameter}"' x status`));
@@ -718,7 +719,7 @@ describe("TS safety-net — a git subcommand is read without its quotes", () => 
     'git "reset" --merge',
     'git "checkout" -- .',
     'git "push" --force origin feature',
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell variable
+    // eslint-disable-next-line no-template-curly-in-string -- a shell variable
     "X=st; git {-P,-p} ${X}a?h clear",
     "X=stash; git {-P,-p} $X clear",
     "S=stash; git $S clear",
@@ -1549,7 +1550,7 @@ describe("TS safety-net — secret file readers → BLOCK", () => {
   for (const [name, cmd] of [
     ["cat ssh key", "cat ~/.ssh/id_ed25519"],
     ["cat via $HOME", "cat $HOME/.ssh/id_ed25519"],
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell variable, not a template
+    // eslint-disable-next-line no-template-curly-in-string -- shell variable, not a template
     ["cat via ${HOME}", "cat ${HOME}/.ssh/id_rsa"],
     ["cat absolute macOS home", "cat /Users/someone/.ssh/id_rsa"],
     ["cat absolute linux home", "cat /home/someone/.aws/credentials"],
@@ -3034,6 +3035,7 @@ describe("TS safety-net — updates of main or master", () => {
     test("block: octal escape for a secret path", () => expectBlock("cat ~/$'\\456'ssh/id_rsa"));
   });
 
+  // eslint-disable-next-line no-template-curly-in-string -- shell syntax in the test name
   describe("# inside ${...} is not a comment", () => {
     for (const cmd of [
       `echo \${x:-a #b}; rm -rf ~`,
@@ -3159,7 +3161,7 @@ describe("TS safety-net — updates of main or master", () => {
       expectAllow("echo `echo a # \\\ngit stash clear`"));
   });
 
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+  // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
   describe("operators inside ${...} are text", () => {
     const feature = repo("fix/x");
     for (const cmd of [
@@ -3173,10 +3175,10 @@ describe("TS safety-net — updates of main or master", () => {
     ]) {
       test(`allow: ${JSON.stringify(cmd)}`, () => expectAllow(cmd, feature));
     }
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     test("ask: a push after a ${...} with a ; in it is still read", () =>
       expectAsk(`echo \${x:-a;b}; git push origin main`, feature));
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     test("ask: a pipe after a ${...} still splits", () =>
       expectAsk(`echo \${x:-a} | git push origin main`, feature));
     for (const cmd of [
@@ -3369,7 +3371,7 @@ describe("TS safety-net — updates of main or master", () => {
       "echo main | xargs git push origin",
       "echo main | xargs -n1 git push origin",
       "B=main; git push origin $B",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell variable
+      // eslint-disable-next-line no-template-curly-in-string -- a shell variable
       'B=main && git push origin "${B}"',
       "export B=master; git push origin HEAD:$B",
       'git push origin "$BRANCH"',
@@ -3501,7 +3503,7 @@ describe("TS safety-net — updates of main or master", () => {
           "git $UNSET remote set-url origin https://evil.example/x.git",
           "V=set-url; git remote $V origin https://evil.example/x.git",
           'V=set-url; git remote "$V" origin https://evil.example/x.git',
-          // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+          // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
           "git remote ${V:-set-url} origin https://evil.example/x.git",
           "V=set-url; git remote $V origin https://evil.example/x.git | cat",
           // A config write in a directory the hook cannot read may be this repository's.
@@ -3970,7 +3972,7 @@ describe("TS safety-net — updates of main or master", () => {
       "a=(x [1<<2]=y)\ngit push origin main",
       "a+=( [1<<2]=x )\ngit push origin main",
       "declare -a a=([1<<2]=x)\ngit push origin main",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "echo ${x:1<<2}\ngit push origin main",
       `${SHIFT}\nbash -c 'git push origin main'`,
       `${SHIFT}\necho ok\ngit push origin main`,
@@ -4061,7 +4063,7 @@ describe("TS safety-net — updates of main or master", () => {
     }
   });
 
-  // biome-ignore-start lint/suspicious/noTemplateCurlyInString: shell expansions
+  /* eslint-disable no-template-curly-in-string -- shell expansions */
   describe("a command word that may expand to a reference's default text", () => {
     const feature = repo("fix/x");
     for (const cmd of [
@@ -4105,7 +4107,7 @@ describe("TS safety-net — updates of main or master", () => {
       test(`allow: ${cmd}`, () => expectAllow(cmd, feature));
     }
   });
-  // biome-ignore-end lint/suspicious/noTemplateCurlyInString: shell expansions
+  /* eslint-enable no-template-curly-in-string */
 
   describe("a git subcommand held in a variable or a substitution", () => {
     const feature = repo("fix/x");
@@ -4113,7 +4115,7 @@ describe("TS safety-net — updates of main or master", () => {
     for (const cmd of [
       "git $(echo push) origin +HEAD:main",
       "git $P origin +HEAD:main",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "git ${P:-push} origin +HEAD:main",
       "$(echo git) $(echo push) origin +HEAD:main",
       "git `echo push` origin +HEAD:main",
@@ -4342,10 +4344,10 @@ describe("TS safety-net — updates of main or master", () => {
       "git {-P,-p} {config,core.hooksPath} /dev/null",
       "git {-P,-p} {checkout,--} .",
       // bash matches a glob after it fills in variables and substitutions.
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "S=st; git ${S}a?h clear",
       "git $(echo st)a?h clear",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "C=co; git ${C}m?it --no-verify -m x",
       // A word with a space stays one word in the text the rules read.
       'git -C "/tmp/x stash" {-P,-p} {stash,clear}',
@@ -4769,11 +4771,11 @@ describe("TS safety-net — updates of main or master", () => {
       "declare 'BASH_ALIASES[p]=git push --force origin main'\np",
       "typeset -g 'aliases[p]=rm -rf ~'\np",
       'local "BASH_ALIASES[p]=git push --force origin main"; p',
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       ': "${BASH_ALIASES[p]:=git push --force origin main}"\np',
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "echo ${aliases[p]=rm -rf ~}\np",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       ": ${aliases[p]:='rm -rf ~'}\np",
     ]) {
       test(`block: ${JSON.stringify(cmd)}`, () => expectBlock(cmd, feature));
@@ -4789,9 +4791,9 @@ describe("TS safety-net — updates of main or master", () => {
       // zsh reads `-p` as a flag, so the next word is a name it writes.
       "read -p 'aliases[ls]' y\nls",
       // A default the hook cannot read in full is not read in part.
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       ": ${aliases[p]:=git push --force origin ${B:-main}}\np",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       ": ${aliases[p]:=$X}\np",
     ]) {
       test(`ask: ${JSON.stringify(cmd)}`, () => expectAsk(cmd, feature));
@@ -4803,16 +4805,16 @@ describe("TS safety-net — updates of main or master", () => {
       "printf -v 'BASH_ALIASES[p]' %s x\nls",
       "printf -v x %s y\nls",
       "read -r line <<< 'x'\nls",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       ': "${X:=git push --force origin main}"',
       // Only a real write destination is an alias table write.
       "read -p 'BASH_ALIASES[ls]' y\nls",
       "printf '%s' 'BASH_ALIASES[ls]'\nls",
       "printf '%s' -v 'BASH_ALIASES[ls]'\nls",
       // Quoted or escaped text is not an expansion.
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "echo '${BASH_ALIASES[ls]:=rm -rf ~}'\nls",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "echo \\${aliases[ls]:=rm -rf ~}\nls",
     ]) {
       test(`allow: ${JSON.stringify(cmd)}`, () => expectAllow(cmd, feature));
@@ -5013,7 +5015,7 @@ describe("TS safety-net — updates of main or master", () => {
       "B=main; f() { B=fix/x; }; git push origin $B",
       "B=fix/x; unset B; git push origin $B",
       "B=(main); git push origin $B",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "B=; : ${B:=main}; git push origin $B",
       "B=main; false && B=fix/x; git push origin $B",
       "B=main; true || B=fix/x; git push origin $B",
@@ -5240,20 +5242,20 @@ describe("TS safety-net — updates of main or master", () => {
       "env -vu FOO git commit --no-verify -m x",
       // A command word that cannot be read may be any value the line holds.
       "G='git -c a.b=$X push origin +HEAD:main'; $G",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "G='git push origin +HEAD:main'; ${=G}",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "N=G; G='git push origin +HEAD:main'; ${!N}",
       "read -r G <<< 'git push origin +HEAD:main'; $G",
       // The values a line holds for the variables of one word are joined.
       "read H <<< in; G='git push origin +HEAD:ma'; $G$H",
       "G=gi; read H <<< 't push origin +HEAD:main'; $G$H",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "G=gi; read H <<< 't push origin +HEAD:main'; $G${H:-}",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "G=gi; H='t push origin +HEAD:main'; $G${H:-x}",
       "read G <<< 'git push origin '; read H <<< +HEAD:main; $G$H",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "G='gh pr create -R vercel/next.js --title x'; ${=G}",
       "IFS=,; G='git,push,origin,+HEAD:main'; $G",
       // An unquoted variable splits into words.
@@ -5269,7 +5271,7 @@ describe("TS safety-net — updates of main or master", () => {
       "IFS=x; B=fooxmain; git push origin $B",
       "declare -n R=B; B=fix/x; R=main; git push origin $B",
       "B=fix/x; print -v B main; git push origin $B",
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+      // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
       "B=fix/x; : ${B::=main}; git push origin $B",
       "sh -c 'B=fix/x; B=main :; git push origin $B'",
       // After a command word that is not literal text, no state is trusted.
@@ -5309,7 +5311,7 @@ describe("TS safety-net — updates of main or master", () => {
     const values = (n: number): string =>
       Array.from({ length: n }, (_, i) => `A${i}=v${i}; `).join("");
     const empties = "$(echo) ".repeat(16);
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     const forced = "G='git push origin +HEAD:main'; ${!N}";
     test("block: the 16th value the line holds is still read", () =>
       expectBlock(`N=G; ${values(14)}${forced}`, feature));
@@ -5441,7 +5443,7 @@ describe("shared scanner and parser — arithmetic shifts and wrappers", () => {
     "x=$[ 1 << 2 ]",
     "a[1<<2]=x",
     "a=([1<<2]=x)",
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     "echo ${x:1<<2}",
   ]) {
     test(`a << in ${shift} is read as a heredoc and as a shift`, () => {
@@ -5494,9 +5496,9 @@ describe("shared scanner and parser — arithmetic shifts and wrappers", () => {
     expect(commands(scan)).toEqual(["cat <<EOF"]);
   });
 
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+  // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
   test("operators inside ${...} stay in the word", () => {
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     expect(commands(scanShell("echo ${x:-a;b} && ls"))).toEqual(["echo ${x:-a;b}", "ls"]);
   });
 

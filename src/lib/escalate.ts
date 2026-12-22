@@ -139,7 +139,7 @@ export function buildEscalateMessage(
   sessionModel?: string | null,
 ): string {
   const flat = top.entry.sample
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping control chars from untrusted tool output
+    // eslint-disable-next-line no-control-regex -- intentionally stripping control chars from untrusted tool output
     .replace(/[\x00-\x1F\x7F]/g, " ")
     .replace(/\s+/g, " ")
     .trim()

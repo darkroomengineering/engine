@@ -17,7 +17,7 @@ import {
   scoringState,
 } from "../plugins/drift-fuse/hooks/fuse.ts";
 
-// biome-ignore lint/suspicious/noExplicitAny: test doubles for the engine surface
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- test doubles for the engine surface
 type Any = any;
 
 const CONFIG = {

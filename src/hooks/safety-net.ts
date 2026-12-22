@@ -207,7 +207,7 @@ function extractRmTargets(args: string, literal = false): string[] {
 
 // Six literal forms of "the user's home dir" that rm -rf must reject. Used
 // both for the explicit BLOCK list (equality) and the ALLOW list (startsWith).
-// biome-ignore lint/suspicious/noTemplateCurlyInString: bash var string
+// eslint-disable-next-line no-template-curly-in-string -- bash var string
 const HOME_PATH_PREFIXES = ["$HOME", "${HOME}"] as const;
 
 function isExactHomePath(target: string): boolean {
@@ -512,7 +512,7 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
   // shell-aware tokenizer (DT1 follow-up), not a wider regex.
   const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?rm[ \t]+([^;&|\n]+)/gi;
   let m: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
+  // eslint-disable-next-line extra/no-assign-in-expressions -- regex exec loop idiom
   while ((m = re.exec(cmd))) {
     const rmPortion = (m[2] ?? "").trim();
     if (qualifiersOnly) {
@@ -1667,7 +1667,7 @@ function checkGitDestructive(cmd: string, segment: string): void {
   const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?git[ \t]+/gi;
   let m: RegExpExecArray | null;
   let seen = 0;
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
+  // eslint-disable-next-line extra/no-assign-in-expressions -- regex exec loop idiom
   while ((m = re.exec(cmd))) {
     // Each occurrence reads the rest of the command, so the work grows with
     // the square of their number. Past the cap the rest goes unread: block.

@@ -40,7 +40,7 @@ const MAX_EXEC_TIMEOUT_MS = 15 * 60 * 1000; // hard cap so a hung call can't run
 const AVAILABLE_TTL_MS = 60_000;
 
 // Terminal-control stripping. All patterns are built from charCode() rather than
-// literal control chars so the regexes don't trip biome's noControlCharactersInRegex
+// literal control chars so the regexes don't trip the linter's no-control-regex
 // rule. We strip the full ANSI/control surface — not just SGR colors — so a buggy or
 // hostile Codex can't smuggle a cursor-move, screen-clear, hyperlink, or title-set
 // payload into a cached verdict detail, the statusline, or echoed CLI output.

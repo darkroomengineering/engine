@@ -96,7 +96,7 @@ export type RunCommandPacketResult =
   { ok: true; exitCode: 0; stdout: string; stderr: string } | { ok: false; packet: FailurePacket };
 
 // Keep LF and HT for readable logs/diffs; strip NUL and other C0/DEL control bytes.
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping control bytes from untrusted subprocess output
+// eslint-disable-next-line no-control-regex -- intentionally stripping control bytes from untrusted subprocess output
 const NON_PRINTABLE_CONTROL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 
 const ISO_TIMESTAMP_RE =

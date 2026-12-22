@@ -951,7 +951,7 @@ describe("claude-audit.ts — analyzeGateLog / renderGateSection (pure)", () => 
     const output = renderGateSection({
       total: 1,
       byReason: [{ reason: "sudo usage", count: 1 }],
-      // biome-ignore lint/suspicious/noExplicitAny: intentionally malformed test input
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- intentionally malformed test input
       recent: [{ timestamp: "t1", reason: "sudo usage", command: "sudo rm -rf /" } as any],
     });
     expect(output).toContain("sudo usage");

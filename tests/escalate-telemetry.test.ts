@@ -352,7 +352,7 @@ describe("escalate-acted.ts", () => {
 
       const lines = await readTelemetryLog(home);
       expect(lines.length).toBe(2); // one fired + one acted
-      // biome-ignore lint/suspicious/noExplicitAny: test-only JSONL parsing
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test-only JSONL parsing
       const events = lines.map((l) => JSON.parse(l) as any);
       const acted = events.find((e) => e.kind === "acted");
       expect(acted).toBeDefined();
@@ -380,7 +380,7 @@ describe("escalate-acted.ts", () => {
       await runEscalateModel(home);
       await runEscalateActed(home, { toolInput: { subagent_type: "implementer" } });
       const lines = await readTelemetryLog(home);
-      // biome-ignore lint/suspicious/noExplicitAny: test-only JSONL parsing
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test-only JSONL parsing
       const events = lines.map((l) => JSON.parse(l) as any);
       const acted = events.find((e) => e.kind === "acted");
       expect(acted.model).toBeNull();
@@ -459,7 +459,7 @@ describe("escalate-acted.ts", () => {
 
       await runEscalateActed(home);
       const lines = await readTelemetryLog(home);
-      // biome-ignore lint/suspicious/noExplicitAny: test-only JSONL parsing
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test-only JSONL parsing
       const events = lines.map((l) => JSON.parse(l) as any);
       const acted = events.find((e) => e.kind === "acted");
       expect(acted.sig).toBe("second222");
@@ -888,7 +888,7 @@ describe("escalate-acted.ts — delegation pairing", () => {
 
       const lines = await readTelemetryLog(home);
       expect(lines.length).toBe(2); // one fired + one acted
-      // biome-ignore lint/suspicious/noExplicitAny: test-only JSONL parsing
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test-only JSONL parsing
       const events = lines.map((l) => JSON.parse(l) as any);
       const acted = events.find((e) => e.kind === "acted" && e.advisory === "delegation");
       expect(acted).toBeDefined();
@@ -929,7 +929,7 @@ describe("escalate-acted.ts — delegation pairing", () => {
       await runEscalateActed(home);
       const lines = await readTelemetryLog(home);
       expect(lines.length).toBe(4); // 2 fired + 2 acted
-      // biome-ignore lint/suspicious/noExplicitAny: test-only JSONL parsing
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test-only JSONL parsing
       const events = lines.map((l) => JSON.parse(l) as any);
       const actedEvents = events.filter((e) => e.kind === "acted");
       expect(actedEvents.length).toBe(2);
