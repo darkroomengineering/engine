@@ -12,13 +12,13 @@
     "hook-dispatch-pretooluse": {
       "local-mac": {
         "cold": {
-          "coldStart": { "limit": 20, "unit": "ms" },
-          "p95Latency": { "limit": 25, "unit": "ms" },
+          "coldStart": { "limit": 10, "unit": "ms" },
+          "p95Latency": { "limit": 20, "unit": "ms", "percentile": 95 },
           "binarySize": { "limit": 1048576, "unit": "bytes" }
         },
         "warm": {
-          "coldStart": { "limit": 15, "unit": "ms" },
-          "p95Latency": { "limit": 20, "unit": "ms" },
+          "coldStart": { "limit": 10, "unit": "ms" },
+          "p95Latency": { "limit": 25, "unit": "ms", "percentile": 95 },
           "binarySize": { "limit": 1048576, "unit": "bytes" }
         }
       }

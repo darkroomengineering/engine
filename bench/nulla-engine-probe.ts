@@ -73,17 +73,17 @@ const CASES: readonly Case[] = [
 ];
 
 function commandForBuild(build: string): string[] {
-  if (build === "bun-baseline") {
+  if (build === "original" || build === "bun-baseline") {
     return [process.execPath, "--no-env-file", BUN_DISPATCH, "PreToolUse"];
   }
-  if (build === "rust-simd" || build === "local") {
+  if (build === "local" || build === "rust-simd") {
     return [RUST_BIN, "dispatch", "PreToolUse"];
   }
   throw new Error(`Unknown NULLA_BUILD: ${build}`);
 }
 
 function artifactBytesForBuild(build: string): number {
-  if (build === "bun-baseline") {
+  if (build === "original" || build === "bun-baseline") {
     return statSync(process.execPath).size;
   }
   return statSync(RUST_BIN).size;

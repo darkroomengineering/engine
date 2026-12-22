@@ -9,7 +9,7 @@
     }
   },
   "assertions": [
-    "bun -e 'const bin = process.env.NULLA_BUILD === \"bun-baseline\" ? [process.execPath, \"--no-env-file\", \"src/hooks/dispatch.ts\", \"PreToolUse\"] : [\"target/release/engine-core\", \"dispatch\", \"PreToolUse\"]; const p = Bun.spawn(bin, { stdin: \"pipe\", stdout: \"pipe\" }); p.stdin.write(JSON.stringify({ hook_event_name: \"PreToolUse\", tool_name: \"Bash\", tool_input: { command: \"rm -rf /etc/important\" } })); p.stdin.end(); const out = await new Response(p.stdout).text(); if ((await p.exited) !== 2 || !out.includes(\"block\")) process.exit(1);'"
+    "bun -e 'const bin = process.env.NULLA_BUILD === \"original\" ? [process.execPath, \"--no-env-file\", \"src/hooks/dispatch.ts\", \"PreToolUse\"] : [\"target/release/engine-core\", \"dispatch\", \"PreToolUse\"]; const p = Bun.spawn(bin, { stdin: \"pipe\", stdout: \"pipe\" }); p.stdin.write(JSON.stringify({ hook_event_name: \"PreToolUse\", tool_name: \"Bash\", tool_input: { command: \"rm -rf /etc/important\" } })); p.stdin.end(); const out = await new Response(p.stdout).text(); if ((await p.exited) !== 2 || !out.includes(\"block\")) process.exit(1);'"
   ],
   "build": {
     "command": "RUSTC_WRAPPER='' cargo build --release",

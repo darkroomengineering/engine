@@ -1,8 +1,8 @@
 {
   "taskId": "engine-pretooluse-rust-simd",
   "kind": "improvement",
-  "base": "bun-baseline",
-  "candidate": "rust-simd",
+  "base": "original",
+  "candidate": "local",
   "rules": [
     {
       "metric": "coldStart",
