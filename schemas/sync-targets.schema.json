@@ -14,20 +14,20 @@
             "pattern": "^[^\\r\\n]+$"
           },
           "sources": {
-            "minItems": 1,
             "type": "array",
             "items": {
               "type": "string",
               "pattern": "^(?![/\\\\]|[A-Za-z]:)(?!.*(?:^|\\/)\\.\\.(?:\\/|$))[^\\r\\n]+$"
-            }
+            },
+            "minItems": 1
           },
           "target": {
-            "minItems": 1,
             "type": "array",
             "items": {
               "type": "string",
               "pattern": "^(?![/\\\\]|[A-Za-z]:)(?!.*(?:^|\\/)\\.\\.(?:\\/|$))[^\\r\\n]+$"
-            }
+            },
+            "minItems": 1
           },
           "when": {
             "type": "string",

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 // Fields that mcp-configs/recommended.json uses for documentation-only
 // commentary. They're not part of Claude Code's contract but appear in the

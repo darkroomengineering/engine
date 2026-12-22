@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 import { HooksBlock } from "./hooks.ts";
 import { McpServers } from "./mcp.ts";
 import { Permissions } from "./permissions.ts";

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "./schema.ts";
 
 /** Reasons that deny the whole project request. One of these skips every option. */
 export const ProjectDenial = z.enum([

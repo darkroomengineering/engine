@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 export const PersonalOverridesSchema = z.strictObject({
   safetyNet: z.strictObject({ allow: z.array(z.string()).optional() }).optional(),

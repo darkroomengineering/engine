@@ -7,10 +7,10 @@
 import { spawn } from "node:child_process";
 import { open, readdir, readFile, stat, unlink, utimes } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import { isPlainObject, readState, withStateLock, writeState } from "./hook-runtime.ts";
 import { CLAUDE_DIR, claudePath, hookBunArgv } from "./platform.ts";
 import { proseQuestionLine } from "./prose-question.ts";
+import { z } from "./schema.ts";
 
 // Claude Code keeps one `<pid>.json` per running session here (interactive and
 // background); `claude agents --json` reads the same files but takes ~2 s.

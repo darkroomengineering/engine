@@ -4,7 +4,7 @@
 // tests (McNemar, bootstrap CIs) are left out because at 1-3 runs per case
 // they cannot reach significance.
 
-import { z } from "zod";
+import { z } from "./schema.ts";
 
 export const CRITICAL_TAG = "critical";
 

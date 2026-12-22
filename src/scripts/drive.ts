@@ -17,8 +17,8 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { parentPort, Worker, workerData } from "node:worker_threads";
-import { z } from "zod";
 import { withStateLockSync } from "../lib/hook-runtime.ts";
+import { z } from "../lib/schema.ts";
 
 const platformSchema = z.enum(["ios", "android", "macos"]);
 type Platform = z.infer<typeof platformSchema>;

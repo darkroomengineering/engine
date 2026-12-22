@@ -1,10 +1,10 @@
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { z } from "zod";
 import { type OwnedSettings, type Release, safeAntigravityPath } from "./antigravity-state.ts";
 import { assertRuntimeSourceFile } from "./codex-install-state.ts";
 import { atomicWriteString, readJsonOrNull } from "./json-io.ts";
 import { isWindows } from "./platform.ts";
+import { z } from "./schema.ts";
 
 type Json = z.infer<ReturnType<typeof z.json>>;
 const jsonObject = z.record(z.string(), z.json());

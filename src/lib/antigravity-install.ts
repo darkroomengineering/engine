@@ -1,6 +1,5 @@
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { z } from "zod";
 import { antigravityHookDefinition, antigravityStatusLineDefinition } from "./antigravity-hooks.ts";
 import { assertAntigravityRuleSize, buildAntigravityPackage } from "./antigravity-package.ts";
 import {
@@ -24,6 +23,7 @@ import {
 import { lstatOrNull } from "./codex-install-state.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { createInstallBackupId, whichCommand } from "./platform.ts";
+import { z } from "./schema.ts";
 
 export function antigravityCliAvailable(): boolean {
   return whichCommand("agy") !== null;

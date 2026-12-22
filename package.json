@@ -9,7 +9,7 @@
 	},
 	"scripts": {
 		"typecheck": "bun check",
-		"typecheck:plugins": "tsc -p plugins/compaction-trigger/tsconfig.json && tsc -p plugins/context-report/tsconfig.json && tsc -p plugins/drift-fuse/tsconfig.json && tsc -p plugins/engine-jev/tsconfig.json",
+		"typecheck:plugins": "bun check --project plugins/compaction-trigger/tsconfig.json && bun check --project plugins/context-report/tsconfig.json && bun check --project plugins/drift-fuse/tsconfig.json && bun check --project plugins/engine-jev/tsconfig.json",
 		"test": "bun test --parallel --path-ignore-patterns '**/*.acceptance.test.ts' && bun run test:acceptance",
 		"test:acceptance": "bun test tests/codex-package.acceptance.test.ts tests/antigravity-package.acceptance.test.ts",
 		"test:safety-net": "bun test tests/safety-net.test.ts",
@@ -56,12 +56,10 @@
 		"needs-me": "bun src/scripts/needs-me.ts",
 		"worktrees:stale": "bun --no-env-file src/scripts/worktrees-stale.ts"
 	},
-	"dependencies": {
-		"typescript": "6.0.3",
-		"zod": "4.6.7"
-	},
+	"dependencies": {},
 	"devDependencies": {
 		"@biomejs/biome": "2.5.4",
-		"@types/bun": "1.3.14"
+		"@types/bun": "1.3.14",
+		"typescript": "6.0.3"
 	}
 }

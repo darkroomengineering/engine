@@ -11,5 +11,6 @@
 hooks-config.local.json
 plans/
 node_modules/
+/target/
 evals/results/
 evals/*/*.jsonl

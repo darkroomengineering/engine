@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+import { z } from "../lib/schema.ts";
 import { AgentEffort, AgentModel, AgentPermissionMode } from "./agent.ts";
 
 // Profile frontmatter lives at the top of each profiles/<name>.md file.

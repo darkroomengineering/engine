@@ -555,6 +555,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["skills/research-sources/references/rednote.md"], removed: [] },
     light: { added: [], removed: [] },
   },
+  {
+    version: 97,
+    full: { added: ["src/lib/schema.ts"], removed: [] },
+    light: { added: ["src/lib/schema.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -863,4 +868,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
     removed: [],
   },
   { version: 80, added: ["skills/research-sources/references/rednote.md"], removed: [] },
+  { version: 81, added: ["src/lib/schema.ts"], removed: [] },
 ];

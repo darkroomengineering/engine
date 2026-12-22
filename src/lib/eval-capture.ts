@@ -9,8 +9,8 @@
 import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import { measurementEnv } from "./process-tree.ts";
+import { z } from "./schema.ts";
 
 export const CAPTURE_FILE = "capture.json";
 export const HISTORY_FILE = "history.jsonl";

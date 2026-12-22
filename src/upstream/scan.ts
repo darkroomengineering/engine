@@ -45,7 +45,7 @@
 
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 import { AgentIsolation, AgentMemory } from "../schemas/agent.ts";
 import {
   AgentHook,

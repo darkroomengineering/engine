@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 export const KnowledgeNoteSchema = z.object({
   name: z.string(),

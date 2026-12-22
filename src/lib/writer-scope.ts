@@ -1,7 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { z } from "zod";
 import {
   type Blueprint,
   type BlueprintRunState,
@@ -12,6 +11,7 @@ import { isStageSatisfied, type NextAction } from "./blueprints.ts";
 import { withStateLock } from "./hook-runtime.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { sha256 } from "./platform.ts";
+import { z } from "./schema.ts";
 
 // Writer scope normalization, overlap detection, fenced lease tracking,
 // pre-integration edit reconciliation, and scope-aware mission sizing.

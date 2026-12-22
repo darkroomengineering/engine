@@ -7,9 +7,9 @@
 // on every SessionStart. Permissions/hooks retain their existing merge policy.
 
 import { join } from "node:path";
-import { z } from "zod";
 import { type PersonalOverrides, PersonalOverridesSchema } from "../schemas/personal-overrides.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
+import { z } from "./schema.ts";
 
 /**
  * Canonical schema for `~/.claude/.cc-settings-baseline.json`.

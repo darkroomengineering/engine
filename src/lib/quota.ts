@@ -1,9 +1,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import type { CodexState } from "./codex.ts";
 import { readValidatedState, writeState } from "./hook-runtime.ts";
 import { readJsonOrNull } from "./json-io.ts";
+import { z } from "./schema.ts";
 
 export type QuotaBand = "normal" | "elevated" | "critical" | "exhausted";
 

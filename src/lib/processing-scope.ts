@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "./schema.ts";
 
 export const Workload = z.enum(["review", "implementation", "summarization"]);
 export const DataClass = z.enum(["source-code", "documents", "transcripts"]);

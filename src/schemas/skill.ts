@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+import { z } from "../lib/schema.ts";
 
 // Skill frontmatter lives at the top of each skills/<name>/SKILL.md file.
 // The content between the `---` delimiters is YAML, parsed separately (Phase 3

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 // --- Hook events ---------------------------------------------------------
 // Complete list as of Claude Code 2.1.150 per docs.claude.com/en/docs/claude-code/hooks.

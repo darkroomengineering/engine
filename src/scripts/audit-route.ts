@@ -3,7 +3,6 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import {
   AuditAccountError,
   assertVerifiedAccountEvidence,
@@ -30,6 +29,7 @@ import {
   verifyLedgerApprovalForAudit,
 } from "../lib/processing-approval.ts";
 import { decideRoute } from "../lib/route-decision.ts";
+import { z } from "../lib/schema.ts";
 import { consultPinned } from "./independent-review.ts";
 
 const Settings = ProjectAuditInput.omit({ now: true, expectedRevision: true }).extend({

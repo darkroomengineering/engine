@@ -1,4 +1,3 @@
-import { z } from "zod";
 import {
   capacityFor,
   Destination,
@@ -13,6 +12,7 @@ import {
 } from "./audit-routing.ts";
 import { type DataClass, DataClasses, scopePermits, Workload } from "./processing-scope.ts";
 import { type ProjectDenial, REASONS, type ReasonCode } from "./route-reasons.ts";
+import { z } from "./schema.ts";
 
 // Offline decision preview. Nothing here reads the clock, the network or a
 // provider: the caller supplies `now` and every observation, so the same input

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 import { McpServers } from "./mcp.ts";
 
 // ~/.claude.json is **Claude-Code-owned**. We write to it (via lib/mcp during

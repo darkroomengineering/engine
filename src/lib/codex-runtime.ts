@@ -281,6 +281,14 @@ export async function ensureRuntimeDependencies(
   codexHome?: string,
 ): Promise<void> {
   if (process.env.CC_SKIP_DEPS === "1") return;
+  try {
+    const pkg = JSON.parse(await readFile(join(sourcePath, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+    };
+    if (Object.keys(pkg.dependencies ?? {}).length === 0) return;
+  } catch {
+    // Fall through to bun install when package.json cannot be read.
+  }
   const result = await runCommand(
     ["bun", "install", "--production", "--frozen-lockfile", "--ignore-scripts"],
     codexHome,

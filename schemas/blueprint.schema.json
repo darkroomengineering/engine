@@ -9,7 +9,6 @@
       "minLength": 1
     },
     "version": {
-      "type": "number",
       "const": 1
     },
     "name": {
@@ -22,7 +21,6 @@
       "minLength": 1
     },
     "skills": {
-      "minItems": 1,
       "type": "array",
       "items": {
         "type": "string",
@@ -32,7 +30,8 @@
           "fleet",
           "orchestrate"
         ]
-      }
+      },
+      "minItems": 1
     },
     "defaults": {
       "type": "object",
@@ -51,7 +50,6 @@
       "additionalProperties": false
     },
     "stages": {
-      "minItems": 1,
       "type": "array",
       "items": {
         "anyOf": [
@@ -91,7 +89,6 @@
                 "pattern": "^[^\\r\\n]+$"
               },
               "requiredOutputs": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "anyOf": [
@@ -109,7 +106,6 @@
                           "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
                         },
                         "kind": {
-                          "type": "string",
                           "const": "proof_receipt"
                         },
                         "gate": {
@@ -150,7 +146,8 @@
                       "additionalProperties": false
                     }
                   ]
-                }
+                },
+                "minItems": 1
               },
               "role": {
                 "type": "string",
@@ -160,13 +157,13 @@
                 ]
               },
               "paths": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "type": "string",
                   "minLength": 1,
                   "pattern": "^(?:[^A-Za-z.\\r\\n\\0/\\\\\\s][^\\r\\n\\0/\\\\]*|[A-Za-z](?:[^:\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*)?|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)(?:[/\\\\]+(?:[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.))*[/\\\\]*$"
-                }
+                },
+                "minItems": 1
               },
               "kind": {
                 "type": "string",
@@ -178,7 +175,6 @@
                 ]
               },
               "checks": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "type": "object",
@@ -208,7 +204,8 @@
                     "command"
                   ],
                   "additionalProperties": false
-                }
+                },
+                "minItems": 1
               }
             },
             "required": [
@@ -253,7 +250,6 @@
                 "pattern": "^[^\\r\\n]+$"
               },
               "requiredOutputs": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "anyOf": [
@@ -271,7 +267,6 @@
                           "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
                         },
                         "kind": {
-                          "type": "string",
                           "const": "proof_receipt"
                         },
                         "gate": {
@@ -312,7 +307,8 @@
                       "additionalProperties": false
                     }
                   ]
-                }
+                },
+                "minItems": 1
               },
               "role": {
                 "type": "string",
@@ -322,20 +318,18 @@
                 ]
               },
               "paths": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "type": "string",
                   "minLength": 1,
                   "pattern": "^(?:[^A-Za-z.\\r\\n\\0/\\\\\\s][^\\r\\n\\0/\\\\]*|[A-Za-z](?:[^:\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*)?|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)(?:[/\\\\]+(?:[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.))*[/\\\\]*$"
-                }
+                },
+                "minItems": 1
               },
               "kind": {
-                "type": "string",
                 "const": "verify"
               },
               "checks": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "type": "object",
@@ -365,7 +359,8 @@
                     "command"
                   ],
                   "additionalProperties": false
-                }
+                },
+                "minItems": 1
               }
             },
             "required": [
@@ -401,7 +396,6 @@
                 }
               },
               "kind": {
-                "type": "string",
                 "const": "approve"
               },
               "prompt": {
@@ -409,13 +403,13 @@
                 "minLength": 1
               },
               "approvers": {
-                "minItems": 1,
                 "type": "array",
                 "items": {
                   "type": "string",
                   "minLength": 1,
                   "pattern": "^[^\\r\\n]+$"
-                }
+                },
+                "minItems": 1
               },
               "requireReason": {
                 "type": "boolean"
@@ -429,7 +423,8 @@
             "additionalProperties": false
           }
         ]
-      }
+      },
+      "minItems": 1
     }
   },
   "required": [

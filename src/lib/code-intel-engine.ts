@@ -20,9 +20,9 @@
 // deferred to a future MCP proxy — not built here.
 
 import { join } from "node:path";
-import { z } from "zod";
 import { ensurePythonPackage } from "./packages.ts";
 import { CLAUDE_DIR, hasCommand } from "./platform.ts";
+import { z } from "./schema.ts";
 import { readSentinelInfo, type SentinelInfo } from "./version-delta.ts";
 
 // How an engine is provisioned. Discriminated on `method`:

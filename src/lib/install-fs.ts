@@ -8,7 +8,7 @@
 // the disk work.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import {
   chmod,
   cp,
@@ -87,15 +87,17 @@ export function preflightInstallSource(sourceDir: string, profile: Profile, dark
       problems.push(`${relativePath}${detail}`);
     }
   }
-  try {
-    const dependencies = lstatSync(join(resolve(sourceDir), "node_modules"));
-    if (dependencies.isSymbolicLink() || !dependencies.isDirectory()) {
-      problems.push("node_modules: not a real directory");
-    }
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-    if (!(process.env.NODE_ENV === "test" && process.env.CC_SKIP_DEPS === "1")) {
-      problems.push("node_modules: missing runtime dependencies");
+  if (hasRuntimeDependencies(resolve(sourceDir))) {
+    try {
+      const dependencies = lstatSync(join(resolve(sourceDir), "node_modules"));
+      if (dependencies.isSymbolicLink() || !dependencies.isDirectory()) {
+        problems.push("node_modules: not a real directory");
+      }
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+      if (!(process.env.NODE_ENV === "test" && process.env.CC_SKIP_DEPS === "1")) {
+        problems.push("node_modules: missing runtime dependencies");
+      }
     }
   }
   if (problems.length > 0) {
@@ -104,6 +106,16 @@ export function preflightInstallSource(sourceDir: string, profile: Profile, dark
         `Missing, unsafe, or wrong type: ${problems.sort().join(", ")}. Refusing to install — the ` +
         "destructive clean phase would wipe your working install and then have nothing to copy.",
     );
+  }
+}
+
+function hasRuntimeDependencies(dir: string): boolean {
+  try {
+    const raw = readFileSync(join(dir, "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { dependencies?: Record<string, string> };
+    return Object.keys(parsed.dependencies ?? {}).length > 0;
+  } catch {
+    return true;
   }
 }
 
@@ -485,7 +497,7 @@ async function installTsSources(source: string): Promise<void> {
   if (existingDestination) {
     throw new Error("Claude managed destination collision: src/node_modules");
   }
-  if (process.env.CC_SKIP_DEPS === "1") return;
+  if (process.env.CC_SKIP_DEPS === "1" || !hasRuntimeDependencies(dstTs)) return;
   const [stdout, stderr, code] = await withProgress("Installing runtime dependencies", () => {
     const install = Bun.spawn(
       ["bun", "install", "--production", "--frozen-lockfile", "--ignore-scripts"],

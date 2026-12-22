@@ -24,9 +24,9 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import { parseFrontmatter } from "../lib/frontmatter.ts";
 import { measurementEnv } from "../lib/process-tree.ts";
+import { z } from "../lib/schema.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const DEFAULT_MODEL = "claude-sonnet-5-5";

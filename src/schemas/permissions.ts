@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 // Permission rules are strings in the form `Tool(pattern)` — see
 // docs.claude.com/en/docs/claude-code/permissions. We don't parse them here;

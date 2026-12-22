@@ -32,20 +32,20 @@
       }
     },
     "scope": {
-      "minItems": 1,
       "type": "array",
       "items": {
         "type": "string",
         "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
-      }
+      },
+      "minItems": 1
     },
     "stack": {
-      "minItems": 1,
       "type": "array",
       "items": {
         "type": "string",
         "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
-      }
+      },
+      "minItems": 1
     },
     "verified": {
       "type": "string",

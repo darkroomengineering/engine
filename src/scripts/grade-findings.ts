@@ -6,7 +6,7 @@
 // label; the scores are reported. Other statuses (Performance's "measured")
 // pass through. Prints the graded findings as JSON lines; exit 1 on bad input.
 
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 const FindingSchema = z.object({ id: z.string().min(1), status: z.string().min(1) }).passthrough();
 export type Finding = z.infer<typeof FindingSchema>;
