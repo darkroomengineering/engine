@@ -144,7 +144,7 @@ const approved = { env: { CC_TYPESAFE_PROJECT: "1" }, enabledPlugins: { [PLUGIN]
  */
 function fakeHost(project: object, onCall: (name: string, arg: unknown) => void = () => {}) {
   const files: Record<string, object> = {
-    [HOME_FILE]: {},
+    [HOME_FILE]: { env: { TYPESAFE_API_KEY: "user-fixture-key" } },
     [PROJECT_FILE]: project,
   };
   const sources: Record<string, string> = { user: HOME_FILE, project: PROJECT_FILE };
@@ -152,7 +152,7 @@ function fakeHost(project: object, onCall: (name: string, arg: unknown) => void 
     HOME: "/fixtures/home",
     TYPESAFE_API_KEY: "shell-fixture-key",
   };
-  const requests: { url: string; body: string }[] = [];
+  const requests: { url: string; body: string; headers: object }[] = [];
   const lines: string[] = [];
   const conversation: { role: string; text: string; toolUses: never[] }[] = [];
   let note: { value?: unknown; version: number } = { version: 0 };
@@ -176,7 +176,9 @@ function fakeHost(project: object, onCall: (name: string, arg: unknown) => void 
       root: answer("session.root", () => ROOT),
       repo: answer("session.repo", () => null),
       info: answer("session.info", () => ({ dataRules: [] })),
-      messages: answer("session.messages", () => conversation),
+      messages: answer("session.messages", ({ last = 0 }: { last?: number }) =>
+        conversation.map((row, i) => ({ ...row, uuid: `row-${i}` })).slice(-last),
+      ),
       redact: answer("session.redact", (text: string) => text),
     },
     fs: {
@@ -199,14 +201,17 @@ function fakeHost(project: object, onCall: (name: string, arg: unknown) => void 
       }),
     },
     http: {
-      fetch: answer("http.fetch", (url: string, { body }: { body: string }) => {
-        requests.push({ url, body });
-        const { questions } = JSON.parse(body) as { questions: object };
-        const answers = Object.fromEntries(
-          Object.keys(questions).map((name) => [name, { noul: 0 }]),
-        );
-        return { status: 200, ok: true, text: JSON.stringify({ answers }) };
-      }),
+      fetch: answer(
+        "http.fetch",
+        (url: string, { body, headers }: { body: string; headers: object }) => {
+          requests.push({ url, body, headers });
+          const { questions } = JSON.parse(body) as { questions: object };
+          const answers = Object.fromEntries(
+            Object.keys(questions).map((name) => [name, { noul: 0 }]),
+          );
+          return { status: 200, ok: true, text: JSON.stringify({ answers }) };
+        },
+      ),
     },
     ui: {
       log: (text: string, options?: { to?: string }) => void (options?.to || lines.push(text)),
@@ -244,10 +249,16 @@ describe("the registered session.compact handler", () => {
   test("sends once with full approval, and says so", async () => {
     const host = fakeHost(approved);
     expect(await compactOnce(host)).toMatchObject({ messages: expect.any(Array) });
-    expect(host.requests.map((request) => request.url)).toEqual([
-      "https://api.typesafe.ai/v1/systemone",
+    expect(host.requests).toMatchObject([
+      {
+        url: "https://api.typesafe.ai/v1/systemone",
+        headers: { authorization: "Bearer user-fixture-key" },
+      },
     ]);
-    expect(host.lines).toEqual([expect.stringContaining("sent 1 request(s) to api.typesafe.ai")]);
+    expect(host.lines).toEqual([
+      expect.stringContaining("can send this conversation to api.typesafe.ai"),
+      expect.stringContaining("sent 1 request(s) to api.typesafe.ai"),
+    ]);
   });
 
   test("sends nothing without approval", async () => {
@@ -261,19 +272,33 @@ describe("the registered session.compact handler", () => {
 
   // The first check has passed by then, so only the one before the request is
   // left to notice.
-  for (const [name, isAt] of [
-    ["masking", (call: string) => call === "session.redact"],
-    ["the key lookup", (_call: string, arg: unknown) => arg === "TYPESAFE_API_KEY"],
-  ] as const) {
-    test(`sends nothing when approval ends during ${name}`, async () => {
+  for (const at of ["masking", "the key lookup"]) {
+    test(`sends nothing when approval ends during ${at}`, async () => {
+      let isMasking = false;
       const host = fakeHost(approved, (call, arg) => {
-        if (isAt(call, arg)) host.files[PROJECT_FILE] = deny;
+        if (call === "session.redact") isMasking = true;
+        // The first read of user settings after masking is the key lookup.
+        const isKey = isMasking && (arg as { source?: string } | undefined)?.source === "user";
+        if (at === "masking" ? isMasking : isKey) host.files[PROJECT_FILE] = deny;
       });
       expect(await compactOnce(host)).toBe("native");
       expect(host.files[PROJECT_FILE]).toBe(deny);
       expect(host.requests).toEqual([]);
     });
   }
+
+  test("sends nothing after a row joined from another folder", async () => {
+    const host = fakeHost(approved);
+    const call = await registered();
+    host.conversation.push({ role: "user", text: "fix it", toolUses: [] });
+    await call(host, "turn.start", { text: "fix it", turnId: "t" });
+    host.$.session.root = async () => "/fixtures/elsewhere";
+    await call(host, "session.append", { door: "command" });
+    host.$.session.root = async () => ROOT;
+    const compact = { trigger: "manual", messages: conversation(3) };
+    expect(await call(host, "session.compact", compact)).toBe("native");
+    expect(host.requests).toEqual([]);
+  });
 
   test("reads no option, and one that holds a key and a grant approves nothing", async () => {
     const options = {

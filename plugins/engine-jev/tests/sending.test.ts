@@ -33,7 +33,8 @@
 //  18. a no from the user, --settings or policy     "scope"
 //      that the project overrides
 //  19. user settings standing in for the project's  "user file"
-//  20. a credential in a message or a tool input    ./masking.test.ts
+//  20. a send nobody was told could happen          "offer"
+//  21. a credential in a message or a tool input    ./masking.test.ts
 //
 // A send must never go untold: host.ts checks for one line after each.
 //
@@ -58,14 +59,12 @@ import {
   SHELL_KEY,
   transcript,
   TRIGGERS,
-  USER_WITH_KEY,
-  userFile,
   type World,
 } from "./host";
 
 for (const trigger of TRIGGERS) {
   test(`sends once: ${trigger} with full consent`, async ($, on) => {
-    const claude = await begin($, on, { files: { [userFile]: USER_WITH_KEY, [projectFile]: both } });
+    const claude = await begin($, on);
     const messages = transcript();
     const { sent, native, result } = await claude.compact(trigger, messages);
     expect({ sent, native }).toEqual(ONCE);
@@ -205,7 +204,42 @@ test("withdrawal between the key lookup and the first request sends nothing", as
     claude.world.files[localFile] = consent("0");
   };
   expect(await claude.compact()).toMatchObject(NOTHING);
-  expect(claude.keyReads).toEqual(["env"]);
+  expect(claude.keyReads).toEqual(["user settings"]);
+});
+
+const LINE = /can send this conversation to api\.typesafe\.ai.*"CC_TYPESAFE_PROJECT": "0".*settings\.local\.json/;
+
+test("offer: the person is told once, before anything is sent, and how to turn it off", async ($, on) => {
+  const claude = await begin($, on);
+  expect(claude.offers()).toEqual([expect.stringMatching(LINE)]);
+  expect(claude.requests).toEqual([]);
+  await claude.turn();
+  await claude.compact();
+  await claude.turn();
+  expect(claude.offers()).toHaveLength(1);
+  claude.clear();
+  await claude.turn();
+  expect(claude.offers()).toHaveLength(2);
+});
+
+test("offer: a project that cannot send says nothing until it can", async ($, on) => {
+  // At the first prompt the organization's answer may still be on its way.
+  const claude = await begin($, on, { dataRules: undefined });
+  expect(claude.offers()).toEqual([]);
+  claude.world.dataRules = [];
+  await claude.turn();
+  expect(claude.offers()).toHaveLength(1);
+});
+
+test("offer: a conversation from several folders, or an unapproved project, gets none", async ($, on) => {
+  const claude = await begin($, on, { files: { [projectFile]: enable(true) } });
+  await claude.turn();
+  claude.world.files[projectFile] = both;
+  claude.world.root = BETA;
+  await claude.turn();
+  claude.world.root = "/fixtures/alpha";
+  await claude.turn();
+  expect(claude.offers()).toEqual([]);
 });
 
 test("subagents: an agent's own compaction is never sent", async ($, on) => {

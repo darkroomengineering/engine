@@ -23,7 +23,6 @@ import {
   SHELL_KEY,
   TRIGGERS,
   USER,
-  USER_WITH_KEY,
   userFile,
   type World,
 } from "./host";
@@ -46,7 +45,7 @@ const scopes: {
     sends: true,
   },
   // An install writes this false: it says the plugin is off by default, not no.
-  { name: "both in project, the plugin false in user settings", layers: { user: { enabledPlugins: { [ID]: false } }, project: both }, sends: true },
+  { name: "both in project, the plugin false in user settings", layers: { user: { ...USER, enabledPlugins: { [ID]: false } }, project: both }, sends: true },
   { name: "consent 0 in user settings", layers: { user: { ...USER, ...consent("0") }, project: both } },
   { name: "consent 0 in the user file, not loaded yet", layers: { user: { ...USER, ...consent("0") }, project: both }, loaded: { user: USER } },
   { name: "consent 0 in loaded user settings, gone from the file", layers: { project: both }, loaded: { user: consent("0") } },
@@ -117,26 +116,42 @@ test("a grant or a key in the shell or user settings sends nothing by itself", a
   expect(claude.keyReads).toEqual([]);
 });
 
-const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
-
-test("key: user settings first, then the shell, and none means native", async ($, on) => {
-  const claude = await begin($, on, { files: { [userFile]: USER_WITH_KEY, [projectFile]: both } });
+test("key: only the one in user settings is used", async ($, on) => {
+  const claude = await begin($, on);
   expect(await claude.compact()).toMatchObject(ONCE);
-  expect(claude.requests[0]?.init.headers).toMatchObject(bearer(KEY));
-  claude.world.files[userFile] = USER;
-  expect(await claude.compact()).toMatchObject(ONCE);
-  expect(claude.requests[1]?.init.headers).toMatchObject(bearer(SHELL_KEY));
-  claude.world.variables = { HOME };
-  expect(await claude.compact()).toMatchObject(NOTHING);
+  expect(claude.requests[0]?.init.headers).toMatchObject({ authorization: `Bearer ${KEY}` });
+  expect(claude.keyReads).toEqual(["user settings"]);
 });
+
+// The env can hold a key another project's settings put there: Claude Code
+// writes settings into it, and a move to another folder leaves them.
+for (const env of [undefined, {}, { TYPESAFE_API_KEY: "" }, { TYPESAFE_API_KEY: 7 }, { typesafe_api_key: KEY }]) {
+  test(`key: one in the shell is never used, with ${JSON.stringify(env) ?? "no env"} in user settings`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.files[userFile] = { ...USER, env };
+    expect(claude.world.variables.TYPESAFE_API_KEY).toBe(SHELL_KEY);
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    expect(claude.keyReads).toEqual(["user settings"]);
+  });
+}
+
+for (const name of ["typesafe_api_key", "Typesafe_Api_Key"]) {
+  test(`key: ${name} in project settings sends nothing, because Windows ignores case`, async ($, on) => {
+    const own = { ...both, env: { CC_TYPESAFE_PROJECT: "1", [name]: "project-fixture-key" } };
+    const claude = await begin($, on, { files: { [userFile]: USER, [projectFile]: own } });
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    claude.world.files = { [userFile]: USER, [projectFile]: both, [localFile]: { env: { [name]: "" } } };
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+}
 
 // A key a repository commits would choose whose TypeSafe account gets the
 // conversation. An empty or malformed one still shows the project meddling.
 for (const value of ["project-fixture-key", "", null, 7]) {
   const own = { ...both, env: { CC_TYPESAFE_PROJECT: "1", TYPESAFE_API_KEY: value } };
   const places: { at: string; world: Partial<World> }[] = [
-    { at: "the project file", world: { files: { [userFile]: USER_WITH_KEY, [projectFile]: own } } },
-    { at: "the local file", world: { files: { [userFile]: USER_WITH_KEY, [projectFile]: both, [localFile]: own } } },
+    { at: "the project file", world: { files: { [userFile]: USER, [projectFile]: own } } },
+    { at: "the local file", world: { files: { [userFile]: USER, [projectFile]: both, [localFile]: own } } },
     { at: "loaded project settings", world: { loaded: { project: own } } },
     { at: "loaded local settings", world: { loaded: { local: { env: { TYPESAFE_API_KEY: value } } } } },
     {
@@ -249,6 +264,18 @@ test("one set of reads: a move to another folder that consented, at any point of
   for (const result of results) expect(result).toEqual(NOTHING);
 });
 
+test("one set of reads: a data rule that arrives at any point of the check", async ($, on) => {
+  const claude = await begin($, on);
+  const rules = (dataRules: unknown) => () => {
+    claude.world.dataRules = dataRules;
+  };
+  const results = await sweep(claude, rules([]), rules(["zdr"]));
+  expect(results.length).toBeGreaterThan(10);
+  // The folder is the very last thing asked for. Nothing is asked after it that
+  // could still notice.
+  for (const result of results.slice(0, -1)) expect(result).toEqual(NOTHING);
+});
+
 test("projects: one's grant and denial never reach the other", async ($, on) => {
   const claude = await begin($, on);
   const { world } = claude;
@@ -290,12 +317,13 @@ test("user file: a session on the home folder never sends", async ($, on) => {
   claude.world.files[userFile] = { ...USER, ...enable(true) };
   claude.world.files[`${HOME}/.claude/settings.local.json`] = consent("1");
   expect(await claude.compact()).toMatchObject(NOTHING);
+  expect(claude.keyReads).toEqual([]);
 });
 
 for (const file of [projectFile, localFile]) {
   const name = file.split("/").at(-1);
   test(`user file: ${name} that is a link to it, or lands nowhere known, sends nothing`, async ($, on) => {
-    const claude = await begin($, on, { files: { [userFile]: { ...USER, ...both }, [file]: { ...USER, ...both } } });
+    const claude = await begin($, on, { files: { [userFile]: USER, [file]: both } });
     expect(await claude.compact()).toMatchObject(ONCE);
     claude.world.links[file] = userFile;
     expect(await claude.compact()).toMatchObject(NOTHING);

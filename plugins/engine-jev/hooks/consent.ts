@@ -53,11 +53,12 @@ function turnsLegacyOn(settings: unknown): boolean {
   return Object.entries(enabledPlugins).some(([id, on]) => isLegacy(id) && on !== false);
 }
 
-/** Whether settings hold a TypeSafe key, whatever its value, or cannot be read. */
+/** Whether settings hold a TypeSafe key, whatever its value, or cannot be read. The
+ *  case of its name does not matter: Windows ignores it in env names. */
 function holdsKey(settings: unknown): boolean {
   if (!isRecord(settings)) return true;
   const { env = {} } = settings;
-  return !isRecord(env) || "TYPESAFE_API_KEY" in env;
+  return !isRecord(env) || Object.keys(env).some((name) => name.toUpperCase() === "TYPESAFE_API_KEY");
 }
 
 /** The contents of the files that have any. */
@@ -110,8 +111,7 @@ const HOLDS: readonly { reason: string; applies: (seen: Snapshot) => boolean }[]
       [loaded.flag, loaded.policy].some((at) => ENABLED.says(at) === "refused"),
   },
   {
-    // It would choose whose TypeSafe account the conversation goes to, and Claude
-    // Code may have put it in the process env as well.
+    // The project means to choose whose TypeSafe account the conversation goes to.
     reason: "the project's settings hold a TypeSafe key",
     applies: (seen) => [seen.loaded.project, seen.loaded.local, ...contents(projectFiles(seen))].some(holdsKey),
   },

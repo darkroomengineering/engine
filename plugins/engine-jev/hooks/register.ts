@@ -12,13 +12,13 @@
 // on this folder alone (see ./folders.ts). The check runs before the key is looked
 // up and again before every request. In every other case, and on any failure, the
 // event passes on unchanged and Claude Code compacts natively. Every compaction
-// that sent something says so in the transcript. See docs/hooks-reference.md
-// "engine-jev".
+// that sent something says so in the transcript, and so does the first turn from
+// which one could. See docs/hooks-reference.md "engine-jev".
 //
 // The plugin reads no options: a key or a consent stored in one is ignored.
 import type { On, Register, SessionMessage } from "claude-code";
 import { maySend } from "./consent";
-import { type FolderEngine, noteFolder, onlyFolder } from "./folders";
+import { type FolderEngine, isFrom, noteFolder, noteRow } from "./folders";
 import { type MaskEngine, maskMessages } from "./masking";
 import {
   applyVerdicts,
@@ -40,7 +40,7 @@ export const REQUEST_TIMEOUT_MS = 10_000;
 // The repo's claude-code types predate two of $.http.fetch's options.
 type SendEngine = Omit<ConsentEngine, "state" | "session"> &
   MaskEngine & {
-    session: ConsentEngine["session"];
+    session: ConsentEngine["session"] & FolderEngine["session"];
     http: {
       fetch: (
         url: string,
@@ -58,22 +58,21 @@ type SendEngine = Omit<ConsentEngine, "state" | "session"> &
 
 /** Returns when a send is approved right now, and throws when it is not. */
 async function approve($: SendEngine): Promise<void> {
-  const only = await onlyFolder($);
-  if (only === undefined) throw new PruningFailure("this conversation is not known to be from one folder");
+  const root = await $.session.root();
+  if (!(await isFrom($, root))) throw new PruningFailure("this conversation is not known to be from this folder alone");
   // Last, so nothing else is awaited between the settings and the request.
   const consent = await maySend($);
   if (consent.kind !== "granted") throw new PruningFailure(consent.reason);
-  if (consent.root !== only) throw new PruningFailure("this conversation is from another folder");
+  if (consent.root !== root) throw new PruningFailure("the session moved to another folder");
 }
 
-/** The TypeSafe key, from the user's settings and then the process env: a session
- *  started before a key rotation still has the old one in its env. Never from
- *  merged settings, where a project's value replaces the user's. */
-async function typesafeKey($: Pick<SendEngine, "settings" | "env">): Promise<string> {
+/** The TypeSafe key, from the user's settings alone. Merged settings can hold a
+ *  project's key in its place, and so can the process env: Claude Code writes
+ *  settings into it, and those of a folder the session has left stay there. */
+async function typesafeKey($: Pick<SendEngine, "settings">): Promise<string> {
   const settings = await $.settings.read({ source: "user" });
-  const env = isRecord(settings) && isRecord(settings.env) ? settings.env : {};
-  const key = env.TYPESAFE_API_KEY || (await $.env.get("TYPESAFE_API_KEY"));
-  if (typeof key !== "string" || key.length === 0) throw new PruningFailure("no TypeSafe key is configured");
+  const key = isRecord(settings) && isRecord(settings.env) ? settings.env.TYPESAFE_API_KEY : undefined;
+  if (typeof key !== "string" || key.length === 0) throw new PruningFailure("user settings hold no TypeSafe key");
   return key;
 }
 
@@ -134,16 +133,49 @@ async function prune(
  *  claude-code types predate the field on these events. */
 const isSubagent = (event: object): boolean => "agentId" in event && event.agentId !== undefined;
 
+// The repo's claude-code types predate session.append.
+type OnAppend = (
+  name: "session.append",
+  hook: ($: FolderEngine, event: object, next: (event: object) => Promise<unknown>) => Promise<unknown>,
+) => unknown;
+
+/** Whether a send would be approved right now. */
+const canSend = ($: SendEngine): Promise<boolean> =>
+  approve($).then(
+    () => true,
+    () => false,
+  );
+
+const OFFER =
+  'engine-jev: this project can send this conversation to api.typesafe.ai when it compacts. To turn that off for yourself, set "CC_TYPESAFE_PROJECT": "0" under "env" in .claude/settings.local.json';
+
 export const register: Register = (on: On) => {
+  /** Whether the person has been told this conversation can be sent. A reload
+   *  tells them again. */
+  let isTold = false;
+
   // A turn is what puts a folder's content in the conversation, so the folder is
   // noted at both ends of each. A failure must not hold up the turn; noteFolder
   // remembers it, and nothing is sent until the conversation is cleared.
   on("turn.start", async ($, event, next) => {
-    if (!isSubagent(event)) await noteFolder($, event.text).catch(() => undefined);
+    if (isSubagent(event)) return next(event);
+    if (await noteFolder($, event.text).catch(() => false)) isTold = false;
+    // Asked again each turn until it can: consent or the organization's answer may
+    // arrive after the first.
+    if (!isTold && (await canSend($))) {
+      isTold = true;
+      $.ui.log(OFFER);
+    }
     return next(event);
   });
   on("turn.complete", async ($, event, next) => {
     if (!isSubagent(event)) await noteFolder($).catch(() => undefined);
+    return next(event);
+  });
+
+  // What joins between turns, such as a ! command, can come from another folder.
+  (on as unknown as OnAppend)("session.append", async ($, event, next) => {
+    if (!isSubagent(event)) await noteRow($);
     return next(event);
   });
 

@@ -2,7 +2,21 @@
 // when the plugin watched it from its first message, on one folder. ./host.ts is
 // the fake Claude Code beneath the plugin.
 import { expect, test } from "claude-code/testing";
-import { ALPHA, begin, BETA, betaFile, both, host, NOTHING, ONCE, projectFile, row, transcript, TRIGGERS } from "./host";
+import {
+  ALPHA,
+  begin,
+  BETA,
+  betaFile,
+  both,
+  host,
+  NOTHING,
+  ONCE,
+  projectFile,
+  row,
+  rowId,
+  transcript,
+  TRIGGERS,
+} from "./host";
 
 test("folders: a conversation nobody noted is never sent, and compacting does not note it", async ($, on) => {
   const claude = host($, on);
@@ -122,4 +136,98 @@ test("folders: another project's consent does not carry a conversation over", as
   const claude = await begin($, on, { files: { [projectFile]: both, [betaFile]: both } });
   claude.world.root = BETA;
   expect(await claude.compact()).toMatchObject(NOTHING);
+});
+
+// Between two turns a person can move away, run a ! command there and come back.
+for (const later of ["a prompt", "nothing"]) {
+  test(`folders: a ! command run in another folder between turns counts, with ${later} after it`, async ($, on) => {
+    const claude = await begin($, on);
+    expect(await claude.compact()).toMatchObject(ONCE);
+    claude.world.root = BETA;
+    await claude.append("<bash-stdout>PRIVATE from beta</bash-stdout>");
+    claude.world.root = ALPHA;
+    expect(claude.note()).toEqual({ kind: "several" });
+    if (later === "a prompt") await claude.turn();
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+}
+
+test("folders: what joins on the same folder, or from a subagent elsewhere, changes nothing", async ($, on) => {
+  const claude = await begin($, on);
+  await claude.append("<bash-stdout>PRIVATE from alpha</bash-stdout>");
+  claude.world.root = BETA;
+  await claude.append("PRIVATE from an agent", "agent-1");
+  claude.world.root = ALPHA;
+  expect(claude.note()).toMatchObject({ kind: "one", root: ALPHA });
+  expect(await claude.compact()).toMatchObject(ONCE);
+});
+
+test("folders: what joins before the first turn makes no note", async ($, on) => {
+  const claude = host($, on);
+  await claude.append("<bash-stdout>PRIVATE</bash-stdout>");
+  expect(claude.note()).toBeUndefined();
+  await claude.turn();
+  expect(claude.note()).toEqual({ kind: "several" });
+});
+
+for (const event of ["session.root", "state.get", "state.set", "state.set, told"]) {
+  test(`folders: a failed ${event} as something joins elsewhere never ends in a send back here`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.root = BETA;
+    claude.world.broken.add(event);
+    await claude.append("<bash-stdout>PRIVATE from beta</bash-stdout>");
+    claude.world.broken.clear();
+    claude.world.root = ALPHA;
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    await claude.turn();
+    expect(claude.note()).toEqual({ kind: "several" });
+    expect(await claude.compact()).toMatchObject(NOTHING);
+  });
+}
+
+// A project that does not enable the plugin unloads it, and coming back loads it
+// anew. So does a resume. It saw nothing of what joined in between; only the note
+// an earlier load left, and the conversation, can tell. Each case is a fresh load.
+const seen = [row("PRIVATE prompt"), row("PRIVATE answer")];
+const elsewhere = row("<bash-stdout>PRIVATE from beta</bash-stdout>");
+const noted = (last?: unknown) => ({ kind: "one", root: ALPHA, last });
+const last = rowId(seen[1] ?? elsewhere);
+const FIRST_EVENTS = {
+  "a compaction": async () => {},
+  "a row": (claude: ReturnType<typeof host>) => claude.append("<command-name>/cd</command-name>"),
+  "a turn": async (claude: ReturnType<typeof host>) => {
+    await claude.append("PRIVATE prompt");
+    claude.world.conversation.pop();
+    await claude.turn();
+  },
+};
+const loads: { name: string; conversation: typeof seen; note: unknown; broken?: string; sends?: true }[] = [
+  { name: "nothing joined since the note", conversation: seen, note: noted(last), sends: true },
+  { name: "something joined since the note", conversation: [...seen, elsewhere], note: noted(last) },
+  { name: "the noted row is gone", conversation: [elsewhere], note: noted(last) },
+  { name: "the note names no row", conversation: seen, note: noted() },
+  { name: "the note names a row of the wrong type", conversation: seen, note: noted(7) },
+  { name: "the rows cannot be read", conversation: seen, note: noted(last), broken: "session.messages" },
+];
+for (const { name, conversation, note, broken, sends } of loads) {
+  for (const [first, happens] of Object.entries(FIRST_EVENTS)) {
+    test(`folders: loaded again when ${name}, and ${first} comes first`, async ($, on) => {
+      const claude = host($, on, { conversation: [...conversation], note });
+      if (broken) claude.world.broken.add(broken);
+      await happens(claude);
+      expect(await claude.compact()).toMatchObject(sends ? ONCE : NOTHING);
+      claude.world.broken.clear();
+      await claude.turn();
+      expect(await claude.compact()).toMatchObject(sends ? ONCE : NOTHING);
+    });
+  }
+}
+
+test("folders: each turn's end moves the note on, so the next load can tell what it missed", async ($, on) => {
+  const claude = await begin($, on);
+  for (let i = 0; i < 2; i++) {
+    const newest = claude.world.conversation.at(-1);
+    expect(claude.note()).toEqual({ kind: "one", root: ALPHA, last: newest && rowId(newest) });
+    await claude.turn();
+  }
 });

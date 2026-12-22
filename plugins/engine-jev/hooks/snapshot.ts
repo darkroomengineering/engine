@@ -112,12 +112,15 @@ async function readAll($: ConsentEngine): Promise<Omit<Snapshot, "isSteady">> {
 
 /**
  * Reads everything the check needs. What it answers comes from the first pass; a
- * second one only shows whether anything changed meanwhile, and the folder is
- * asked for once more at the end. Throws when the host cannot answer.
+ * second one only shows whether anything changed meanwhile, and the data rules and
+ * the folder are asked for once more at the end. Throws when the host cannot
+ * answer.
  */
 export async function takeSnapshot($: ConsentEngine): Promise<Snapshot> {
   const seen = await readAll($);
   const again = await readAll($);
-  const isSteady = JSON.stringify(seen) === JSON.stringify(again) && (await $.session.root()) === seen.root;
+  const { dataRules } = await $.session.info!();
+  const root = await $.session.root();
+  const isSteady = JSON.stringify(seen) === JSON.stringify({ ...again, dataRules, root });
   return { ...seen, isSteady };
 }
