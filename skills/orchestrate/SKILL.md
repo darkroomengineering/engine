@@ -86,9 +86,9 @@ or reporting success:
 Failure mode this section exists to prevent: chaining on an unverified "done"
 and discovering three phases later that the build never ran.
 
-## When to Fan Out (Teams mode)
+## When to Fan Out
 
-Use full parallel team fan-out instead of sequential subagent delegation when:
+Send parallel subagents instead of delegating in sequence when:
 
 | Scenario | Fan out? | Why |
 |----------|----------|-----|
