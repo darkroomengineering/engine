@@ -1,5 +1,6 @@
 name: Turn off Windows background maintenance
 description: Stops the Windows services and scheduled tasks that slow the disk while tests run.
+# Nothing is switched back on. Use it only on GitHub-hosted runners, which are deleted after each job.
 runs:
   using: composite
   steps:
