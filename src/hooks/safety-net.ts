@@ -516,7 +516,7 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
   // admitting quotes here would false-positive on quoted strings that merely
   // contain rm (echo "rm -rf /"). Robust coverage needs the shared
   // shell-aware tokenizer (DT1 follow-up), not a wider regex.
-  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?rm[ \t]+([^;&|\n]+)/gi;
+  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?rm(?:\.exe)?[ \t]+([^;&|\n]+)/gi;
   let m: RegExpExecArray | null;
   // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
   while ((m = re.exec(cmd))) {
@@ -545,8 +545,8 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
 
 function checkAiAttribution(cmd: string): void {
   if (!isDarkroomLayerEnabled()) return;
-  const isCommit = /git[ \t]+commit/i.test(cmd);
-  const isPr = /gh[ \t]+pr[ \t]+create/i.test(cmd);
+  const isCommit = /git(?:\.exe)?[ \t]+commit/i.test(cmd);
+  const isPr = /gh(?:\.exe)?[ \t]+pr[ \t]+create/i.test(cmd);
   if (!isCommit && !isPr) return;
 
   const coAuthored = /Co-Authored-By.*Claude|Co-Authored-By.*Anthropic|noreply@anthropic/i;
@@ -1654,7 +1654,7 @@ function headFileBranch(dir: string): string | null {
 // DELETE on the repository root endpoint deletes the repo, which `gh repo
 // delete` guards in the permission layer.
 function checkGhApiRepoDelete(cmd: string): void {
-  const m = cmd.match(/(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?gh[ \t]+api[ \t]+(.*)$/is);
+  const m = cmd.match(/(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?gh(?:\.exe)?[ \t]+api[ \t]+(.*)$/is);
   if (!m?.[2]) return;
   const rest = m[2];
   if (!/(-X[ \t=]*|--method[ \t=]+)['"]?DELETE\b/i.test(rest)) return;
@@ -1670,7 +1670,7 @@ function checkGitDestructive(cmd: string, segment: string): void {
   // `cmd.match(/git\s+(.*)/)` (no /g, and `.` doesn't cross newlines without
   // /s) only ever inspected the first invocation, letting a second
   // `git checkout -- .` later in the same string ride along unchecked.
-  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?git[ \t]+/gi;
+  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?git(?:\.exe)?[ \t]+/gi;
   let m: RegExpExecArray | null;
   let seen = 0;
   // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
@@ -1686,12 +1686,13 @@ function checkGitDestructive(cmd: string, segment: string): void {
 // --- Rule: find / xargs ---------------------------------------------------
 
 function checkFindXargs(cmd: string): void {
-  if (/find[ \t]+[^\n]*-delete/i.test(cmd)) block("find -delete permanently removes files", cmd);
-  if (/find[ \t]+[^\n]*-exec(dir)?[ \t]+rm/i.test(cmd))
+  if (/find(?:\.exe)?[ \t]+[^\n]*-delete/i.test(cmd))
+    block("find -delete permanently removes files", cmd);
+  if (/find(?:\.exe)?[ \t]+[^\n]*-exec(dir)?[ \t]+rm/i.test(cmd))
     block("find -exec rm permanently removes files", cmd);
-  if (/xargs[ \t]+(.*[ \t])?rm[ \t]+.*-[a-zA-Z]*r/i.test(cmd))
+  if (/xargs(?:\.exe)?[ \t]+(.*[ \t])?rm(?:\.exe)?[ \t]+.*-[a-zA-Z]*r/i.test(cmd))
     block("xargs rm -r is a bulk destructive operation", cmd);
-  if (/xargs[ \t]+(.*[ \t])?(bash|sh)[ \t]+-c/i.test(cmd))
+  if (/xargs(?:\.exe)?[ \t]+(.*[ \t])?(bash|sh)(?:\.exe)?[ \t]+-c/i.test(cmd))
     block("xargs with shell -c enables arbitrary command execution", cmd, "xargs-shell");
 }
 
@@ -1709,19 +1710,18 @@ function checkFindXargs(cmd: string): void {
 // (`for p in $(lsof -ti :3000); do kill $p; done`) is not linked up.
 
 const KILL_PREFIX_RE =
-  /^(?:(?:then|do|else|elif)[ \t]+|(?:sudo|exec|nohup|command)[ \t]+(?:-[^ \t]+[ \t]+)*|env[ \t]+(?:-[^ \t]+[ \t]+|[^ \t]+=[^ \t]*[ \t]+)*|timeout[ \t]+(?:-[^ \t]+[ \t]+)*[^ \t]+[ \t]+)*/i;
+  /^(?:(?:then|do|else|elif)[ \t]+|(?:sudo|exec|nohup|command)(?:\.exe)?[ \t]+(?:-[^ \t]+[ \t]+)*|env(?:\.exe)?[ \t]+(?:-[^ \t]+[ \t]+|[^ \t]+=[^ \t]*[ \t]+)*|timeout(?:\.exe)?[ \t]+(?:-[^ \t]+[ \t]+)*[^ \t]+[ \t]+)*/i;
 const LISTEN_ONLY_RE = /-s[ \t]*TCP:LISTEN\b/i;
 
 function stageCommand(stage: string): { word: string; args: string } {
   const rest = stage.replace(KILL_PREFIX_RE, "");
   const m = rest.match(/^(?:[^ \t;&|]*\/)?([^ \t/]+)[ \t]*(.*)$/s);
-  return { word: (m?.[1] ?? "").toLowerCase(), args: m?.[2] ?? "" };
+  return { word: (m?.[1] ?? "").toLowerCase().replace(/\.exe$/, ""), args: m?.[2] ?? "" };
 }
 
-function isProcessSearch(typed: string): boolean {
-  const text = withoutExe(typed);
-  if (/(^|[ \t\n|(`])(pgrep|pidof|ps|fuser)([ \t\n]|$)/i.test(text)) return true;
-  return /(^|[ \t\n|(`])lsof([ \t\n]|$)/i.test(text) && !LISTEN_ONLY_RE.test(text);
+function isProcessSearch(text: string): boolean {
+  if (/(^|[ \t\n|(`])(pgrep|pidof|ps|fuser)(?:\.exe)?([ \t\n]|$)/i.test(text)) return true;
+  return /(^|[ \t\n|(`])lsof(?:\.exe)?([ \t\n]|$)/i.test(text) && !LISTEN_ONLY_RE.test(text);
 }
 
 function checkProcessKill(segment: string, subs: string[]): void {
@@ -1742,7 +1742,7 @@ function checkProcessKill(segment: string, subs: string[]): void {
     if (word === "fuser" && /(^|[ \t])-[a-zA-Z]*k/.test(` ${args}`)) {
       block("fuser -k kills every process on the port, including connected browsers", segment);
     }
-    if (word === "xargs" && /(^|[ \t])kill([ \t]|$)/i.test(args)) {
+    if (word === "xargs" && /(^|[ \t])kill(?:\.exe)?([ \t]|$)/i.test(args)) {
       if (isProcessSearch(stages.slice(0, i).join("|"))) {
         block(
           "kill fed by a process search can hit the browser; use lsof -sTCP:LISTEN or the PID you started",
@@ -5230,7 +5230,7 @@ function resolvePendingOwnerChecks(): void {
 const MAX_DEPTH = 3;
 
 function unwrapAndAnalyze(cmd: string, depth: number): void {
-  if (!/(bash|\/bash|sh|\/sh|zsh|\/zsh)[ \t]+-c[ \t]/i.test(cmd)) return;
+  if (!/(bash|\/bash|sh|\/sh|zsh|\/zsh)(?:\.exe)?[ \t]+-c[ \t]/i.test(cmd)) return;
   if (depth >= MAX_DEPTH) block("shell nesting too deep to analyze", cmd);
 
   let inner: string | null = null;
@@ -5260,7 +5260,7 @@ function extractDashCPayload(cmd: string): string | null {
 }
 
 function checkInterpreterOneliners(cmd: string, depth: number): void {
-  if (!/(python3?|node|ruby|perl)[ \t]+-[ec][ \t]/i.test(cmd)) return;
+  if (!/(python3?|node|ruby|perl)(?:\.exe)?[ \t]+-[ec][ \t]/i.test(cmd)) return;
   const dangerous =
     /(os\.system\(|subprocess\.|child_process|execSync\(|system\(|exec\(|popen\(|spawn\()/;
   if (!dangerous.test(cmd)) return;
@@ -5302,8 +5302,7 @@ function checkInterpreterOneliners(cmd: string, depth: number): void {
 //     text), so a commit message or comment body that merely mentions a flag
 //     or URL does not trigger them.
 
-function analyzeFullString(typed: string): void {
-  const cmd = withoutExe(typed);
+function analyzeFullString(cmd: string): void {
   // The shell scanner splits parentheses, including zsh path qualifiers.
   checkRmRf(cmd, true);
   checkAiAttribution(cmd);
@@ -5964,20 +5963,11 @@ function unwrapShellStage(
   }
 }
 
-// The programs the rules that read text look for, with the `.exe` Windows adds.
-const TEXT_RULE_EXE_RE =
-  /\b(rm|git|gh|find|xargs|bash|sh|zsh|python3?|node|ruby|perl|p?kill|killall|fuser|lsof|pgrep|pidof|ps|sudo|env|nohup|timeout)\.exe\b/gi;
-
-function withoutExe(text: string): string {
-  return text.replace(TEXT_RULE_EXE_RE, "$1");
-}
-
 function checkSegmentText(
-  typed: string,
+  text: string,
   seg: ShellSegment,
   dirs?: readonly (string | null)[],
 ): void {
-  const text = withoutExe(typed);
   checkRmRf(text, false, dirs);
   checkGitDestructive(text, seg.clean);
   checkGhApiRepoDelete(text);
