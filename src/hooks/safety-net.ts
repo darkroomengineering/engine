@@ -642,6 +642,193 @@ function checkPackageManager(c: Command, cmd: string): void {
   if (replacement) block(`Use ${replacement} instead of ${c.word} ${action}`, cmd);
 }
 
+// --- Rule: agent skill installs ---------------------------------------------
+//
+// A skill is text an agent follows, and it can tell the agent to run the scripts
+// it ships. The `skills` CLI installs one from any GitHub repo or website, so a
+// source outside this list asks first. The subcommands, source forms and flags
+// below are those of skills 1.10.1.
+
+// GitHub owners whose skills Darkroom's own repositories install or recommend.
+const TRUSTED_SKILL_OWNERS = new Set([
+  "benjitaylor",
+  "darkroomengineering",
+  "rauchg",
+  "typesafe-ai",
+  "vercel",
+]);
+const SKILL_INSTALL_CHECK = "skill-install-unknown-source";
+const SKILL_WARNING = "A skill can tell the agent to run its scripts.";
+const SKILLS_LAUNCHERS = new Set(["bun", "bunx", "npm", "npx", "pnpm", "pnpx", "yarn"]);
+// The package has two bins, `skills` and `add-skill`.
+const SKILLS_BIN = /^(?:skills|add-skill)(?:\.(?:cmd|exe|ps1))?$/;
+const SKILLS_PACKAGE =
+  /^(?:(?:npm:)?skills|(?:github:)?vercel-labs\/skills|add-skill)(?:[@#].*)?$/is;
+const SKILLS_SOURCE_COMMAND = /^(?:add|a|install|i|use)$/;
+const SKILLS_LOCK_COMMAND = /^(?:experimental_install|experimental_sync|sync|update|upgrade)$/;
+const SKILLS_QUIET_COMMAND = /^(?:find|search|f|s|init|list|ls|check|remove|rm|r)$/;
+const UNREAD_WORD = /[$`]/;
+const SKILLS_COMMANDS = [
+  SKILLS_SOURCE_COMMAND,
+  SKILLS_LOCK_COMMAND,
+  SKILLS_QUIET_COMMAND,
+  UNREAD_WORD,
+];
+// `bun add skills $OTHER` adds the package and does not run it.
+const PACKAGE_EDIT_COMMAND = /^(?:add|install|i|remove|rm|uninstall|update|up|why|info|view)$/;
+
+// The CLI's own arguments, from its subcommand on; null when `c` does not run it.
+// npm takes flags and a `--` between the package and the subcommand.
+function skillsCliArgs(c: Command, words: string[]): string[] | null {
+  const pastFlags = (at: number): number => {
+    while (words[at]?.startsWith("-")) at++;
+    return at;
+  };
+  if (SKILLS_BIN.test(c.word)) return words.slice(pastFlags(0));
+  if (!SKILLS_LAUNCHERS.has(c.word)) return null;
+  let previous = "";
+  for (let at = pastFlags(0); at < words.length; at = pastFlags(at + 1)) {
+    const word = words[at] as string;
+    if (SKILLS_PACKAGE.test(word) && !PACKAGE_EDIT_COMMAND.test(previous)) {
+      const start = pastFlags(at + 1);
+      if (SKILLS_COMMANDS.some((command) => command.test(words[start] ?? "")))
+        return words.slice(start);
+    }
+    previous = word;
+  }
+  return null;
+}
+
+// The sources among the arguments of `add`, `install` or `use`. A list flag takes
+// every word up to the next flag, unless its value is attached (`--skill=x`).
+function skillSources(sub: string, args: string[]): string[] {
+  const lists =
+    sub === "use" ? /^(?:--agent|-[a-z]*a)$/ : /^(?:--(?:agent|skill|subagent)|-[b-rt-z]*[as])$/;
+  const single = sub === "use" ? /^(?:--skill|-s)$/ : /^--(?:rename|metadata)$/;
+  const sources: string[] = [];
+  let options = true;
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] as string;
+    const valueNext = (): boolean => at + 1 < args.length && !args[at + 1]?.startsWith("-");
+    if (options && arg === "--") options = false;
+    else if (!options || !arg.startsWith("-")) sources.push(arg);
+    else if (lists.test(arg)) while (valueNext()) at++;
+    else if (single.test(arg) && valueNext()) at++;
+  }
+  return sources.filter(Boolean);
+}
+
+// `//host/share` and `\\host\share` are network paths on Windows, not local ones.
+const LOCAL_SKILL_RE = /^(?:\.{1,2}(?:[/\\]|$)|~?\/(?![/\\])|[a-z]:[/\\])/i;
+// Stricter than the CLI's own reading: no user info, escapes, backslashes or
+// ports, any of which can make a URL reach another repository or host.
+const GITHUB_SKILL_RE =
+  /^(?:github:)?((?:https:\/\/)?(?:www\.)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)?([A-Za-z0-9-]+)\/[\w.-]+(?:[/#?@][^\\%:\s]*)?$/;
+const BARE_DOMAIN_RE = /^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/;
+
+type SkillSource = "trusted" | "unknown" | "website" | "unread";
+
+function classifySkillSource(source: string, githubHost: string): SkillSource {
+  if (UNREAD_WORD.test(source)) return "unread";
+  if (LOCAL_SKILL_RE.test(source)) return "trusted";
+  const github = GITHUB_SKILL_RE.exec(source);
+  if (github && !source.split(/[/#?@]/).includes("..")) {
+    const onGithub = github[1] !== undefined || githubHost === "github.com";
+    const owner = (github[2] as string).toLowerCase();
+    return onGithub && TRUSTED_SKILL_OWNERS.has(owner) ? "trusted" : "unknown";
+  }
+  if (BARE_DOMAIN_RE.test(source)) return "website";
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(source) || !URL.canParse(source)) return "unknown";
+  const host = new URL(source).hostname.replace(/^www\./, "");
+  return host === "" || host === "github.com" ? "unknown" : "website";
+}
+
+const MAX_SHOWN_SOURCES = 5;
+const MAX_SHOWN_SOURCE_CHARS = 80;
+
+// Look-alike letters are escaped with the control characters: a Cyrillic owner
+// name would otherwise read like the one it copies.
+function showSkillSources(sources: string[]): string {
+  const shown = sources.slice(0, MAX_SHOWN_SOURCES).map((source) => {
+    const text = source.replaceAll(SUBSTITUTION, "$(...)");
+    const cut = text.length > MAX_SHOWN_SOURCE_CHARS;
+    return `${text
+      .slice(0, MAX_SHOWN_SOURCE_CHARS)
+      .replace(
+        /[^\x20-\x7e]/gu,
+        (ch) => `\\u{${ch.codePointAt(0)?.toString(16)}}`,
+      )}${cut ? "..." : ""}`;
+  });
+  const more = sources.length - shown.length;
+  return shown.join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+function checkSkillInstall(c: Command, ctx: ShellCtx): void {
+  const launched = SKILLS_LAUNCHERS.has(c.word);
+  if (!launched && !SKILLS_BIN.test(c.word)) return;
+  // `npx -c 'skills add x'` runs its value as a script.
+  c.args.forEach((arg, at) => {
+    const script =
+      arg === "-c" || arg === "--call" ? c.args[at + 1] : /^--call=(.*)$/s.exec(arg)?.[1];
+    if (!launched || !script?.includes("skill")) return;
+    for (const seg of boundedShellScan(script).segments)
+      for (const stage of splitPipes(seg.clean)) checkSkillInstall(parseCommand(stage), ctx);
+  });
+  // An unquoted variable may hold several words, and so may a `{a,b}` list.
+  const words = c.args.flatMap((arg) => {
+    const value = expandVars(arg, ctx);
+    const split = value === arg ? [arg] : splitWords(value, ctx);
+    return split.flatMap((word) => braceExpand(word) ?? [word]);
+  });
+  const [sub = "", ...args] = skillsCliArgs(c, words) ?? [];
+  const unread = UNREAD_WORD.test(sub);
+  if (!unread && !SKILLS_SOURCE_COMMAND.test(sub) && !SKILLS_LOCK_COMMAND.test(sub)) return;
+  const sources = unread ? [sub] : skillSources(sub, args);
+  if (
+    SKILLS_LOCK_COMMAND.test(sub) ||
+    (/^i(?:nstall)?$/.test(sub) && sources.length === 0 && !c.viaXargs)
+  ) {
+    // `sync` reads npm packages and `update` reads a global lock file beside the
+    // project's, so the sources are not looked up here.
+    if (!args.some((arg) => arg === "--help" || arg === "-h"))
+      ask(
+        `This installs or updates agent skills without naming where they come from. ${SKILL_WARNING} Approve it only if you know who made each one.`,
+        SKILL_INSTALL_CHECK,
+      );
+    return;
+  }
+  // The CLI reads `owner/repo` on this host.
+  const githubHost =
+    (c.env.GH_HOST ?? ctx.env.GH_HOST ?? process.env.GH_HOST)?.trim().toLowerCase() || "github.com";
+  const found: Record<SkillSource, string[]> = {
+    trusted: [],
+    unknown: [],
+    website: [],
+    unread: [],
+  };
+  for (const source of sources) {
+    const kind = classifySkillSource(source, githubHost);
+    const moved = kind === "unknown" && githubHost !== "github.com" && !source.includes(":");
+    found[kind].push(moved ? `${source} on ${githubHost}` : source);
+  }
+  if (c.viaXargs) found.unread.push("the words xargs adds");
+  const verb = sub === "use" ? "loads" : "installs";
+  const question = (named: string[], one: string, many: string): void => {
+    if (named.length === 0) return;
+    ask(
+      `This ${verb} an agent skill from ${showSkillSources(named)}, ${named.length > 1 ? many : one}. ${SKILL_WARNING} Install it only if you know who made it.`,
+      SKILL_INSTALL_CHECK,
+    );
+  };
+  question(found.unknown, "a source Engine doesn't know", "sources Engine doesn't know");
+  question(
+    found.website,
+    "a website and not a GitHub repo",
+    "which are websites and not GitHub repos",
+  );
+  question(found.unread, "a source Engine can't read", "sources Engine can't read");
+}
+
 function checkGitAdd(args: string[], cwd: string | null, cmd: string) {
   let options = true;
   const paths: string[] = [];
@@ -5705,6 +5892,7 @@ function analyzeSegment(
         );
       if (c.word === "git") checkGitWords(c, ctx, text, seg.clean);
       checkPackageManager(c, text);
+      checkSkillInstall(c, ctx);
       checkDownloadedScripts(c, stages.slice(0, i), seg, fed);
       checkSecretPrinters(c, stdoutRoute, text);
       for (const at of dirs) {
@@ -6396,7 +6584,7 @@ function groupTexts(group: string[], last: boolean): string[] | null {
 // markers appear. The markers let a reader (`cat`, `<`, `curl @file`, ...) reach
 // the secret-reader rule without listing every reader here.
 const FAST_PATH_VERBS_RE =
-  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|alias|hash|[gs]?aliases|functions|commands|op|env|printenv)\b/i;
+  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|skills?|alias|hash|[gs]?aliases|functions|commands|op|env|printenv)\b/i;
 // `export` and `set` alone, which list the environment.
 const ENV_DUMP_RE = /\b(?:export(?:[ \t]+-p)*|set)[ \t]*(?:$|[|;&)>\n])/;
 const SECRET_MARKER_RE =
