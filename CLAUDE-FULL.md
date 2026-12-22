@@ -67,7 +67,8 @@ nest teams and share files — assign distinct file ownership. See
 
 ### Implementer briefing contract
 
-An implementer receives only its prompt, and thin prompts must be refused.
+An implementer sees its prompt and the standing instruction files, never the
+conversation, and thin prompts must be refused.
 The full contract is in `agents/implementer.md`.
 
 ## Autonomy
