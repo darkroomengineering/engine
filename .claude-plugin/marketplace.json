@@ -70,7 +70,7 @@
     {
       "name": "engine-jev",
       "source": "./plugins/engine-jev",
-      "description": "Compacts a session by dropping the tool calls and results TypeSafe's Jev model says are no longer needed. Sends the conversation only while the project's own settings approve it, and compacts natively otherwise.",
+      "description": "Compacts a session by dropping the tool calls and results TypeSafe's Jev model says are no longer needed. Sends the conversation only while the project's own settings approve it and you have confirmed the folder with Touch ID, and compacts natively otherwise.",
       "author": {
         "name": "Darkroom Engineering",
         "url": "https://darkroom.engineering"
