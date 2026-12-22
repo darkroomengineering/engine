@@ -217,7 +217,7 @@ test("offer: the person is told once, before anything is sent, and how to turn i
   await claude.compact();
   await claude.turn();
   expect(claude.offers()).toHaveLength(1);
-  claude.clear();
+  await claude.clear();
   await claude.turn();
   expect(claude.offers()).toHaveLength(2);
 });
@@ -225,11 +225,11 @@ test("offer: the person is told once, before anything is sent, and how to turn i
 test("offer: a conversation resumed in the same process is told about too", async ($, on) => {
   // The first conversation could not be sent, so its person was told nothing.
   const claude = await begin($, on, { dataRules: ["zdr"] });
-  const left = claude.clear();
+  const left = await claude.clear();
   claude.world.dataRules = [];
   await claude.turn();
   expect(claude.offers()).toHaveLength(1);
-  claude.resume(left);
+  await claude.resume(left);
   await claude.turn();
   expect(claude.offers()).toHaveLength(2);
   await claude.turn();

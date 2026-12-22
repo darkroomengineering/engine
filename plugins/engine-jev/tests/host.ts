@@ -59,6 +59,9 @@ export const LONG = 600;
 
 const OFFER = /can send/;
 
+/** A conversation and its note, as the transcript keeps them. */
+type Left = { rows: SessionMessage[]; note: unknown };
+
 const ids = new WeakMap<SessionMessage, string>();
 let nextId = 0;
 /** The id Claude Code gives a row of the conversation. */
@@ -139,11 +142,19 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   let kept = start.note;
   const keptAt = new Map<SessionMessage, unknown>();
   /** Puts a conversation and its note in place, as the engine does: the plugin
-   *  stays loaded and hears nothing it registered for. */
+   *  stays loaded, and no row joins. */
   const putBack = (rows: SessionMessage[], note: unknown) => {
     world.conversation = [...rows];
     kept = note;
     state = { value: note, version: state.version + 1 };
+  };
+
+  /** Ends the conversation, puts another in place, and answers the one it left. */
+  const swap = async (reason: "clear" | "resume", rows: SessionMessage[], note: unknown): Promise<Left> => {
+    const left = { rows: world.conversation, note: kept };
+    await $.session.end({ reason, sessionId: "session", resume: { id: "session" } } as never);
+    putBack(rows, note);
+    return left;
   };
 
   const fails = (event: string) => {
@@ -269,6 +280,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   });
   on("turn.start", (_$, event) => ({ turnId: event.turnId }));
   on("turn.complete", (_$, event) => ({ text: event.answer }));
+  on("session.end", (_$, event) => ({ sessionId: event.sessionId }));
   on("session.compact", (_$, event) => {
     native.push({ ...event });
     return { skip: "native" };
@@ -307,16 +319,10 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     /** The plugin's note about folders, as the host keeps it. */
     note: () => state.value,
     /** /clear: a new conversation, in the same session. */
-    clear() {
-      const left = { rows: world.conversation, note: kept };
-      putBack([CLEAR_ROW], undefined);
-      return left;
-    },
-    /** /resume inside this process, of a conversation it left with /clear. `joined`
-     *  is what another process added to it since. */
-    resume(left: { rows: SessionMessage[]; note: unknown }, joined: SessionMessage[] = []) {
-      putBack([...left.rows, ...joined], left.note);
-    },
+    clear: () => swap("clear", [CLEAR_ROW], undefined),
+    /** /resume inside this process. `joined` is what another process added to the
+     *  conversation since this one left it. */
+    resume: (to: Left, joined: SessionMessage[] = []) => swap("resume", [...to.rows, ...joined], to.note),
     /** /rewind to just before the newest prompt. */
     rewind() {
       const at = world.conversation.findLastIndex((message) => keptAt.has(message));

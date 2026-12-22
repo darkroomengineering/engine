@@ -47,7 +47,7 @@ for (const [name, earlier] of Object.entries(EARLIER)) {
     expect(claude.note()).toEqual({ kind: "several" });
     await claude.turn();
     for (const trigger of TRIGGERS) expect(await claude.compact(trigger)).toMatchObject(NOTHING);
-    claude.clear();
+    await claude.clear();
     await claude.turn();
     expect(await claude.compact()).toMatchObject(ONCE);
   });
@@ -57,7 +57,7 @@ test("folders: a list of messages without the new prompt is not an empty convers
   const claude = host($, on);
   await $.turn.start({ text: "PRIVATE prompt", turnId: "t" });
   expect(claude.note()).toEqual({ kind: "several" });
-  claude.clear();
+  await claude.clear();
   claude.world.conversation = [row("PRIVATE from beta")];
   await $.turn.start({ text: "PRIVATE prompt", turnId: "t" });
   expect(claude.note()).toEqual({ kind: "several" });
@@ -86,7 +86,7 @@ test("folders: a conversation that was on another folder stays native until it i
   expect(await claude.compact()).toMatchObject(NOTHING);
   await claude.turn();
   expect(await claude.compact("auto")).toMatchObject(NOTHING);
-  claude.clear();
+  await claude.clear();
   // Cleared, and nothing said yet: there is still no note to send on.
   expect(await claude.compact()).toMatchObject(NOTHING);
   await claude.turn();
@@ -130,7 +130,7 @@ for (const event of ["session.root", "state.get", "state.set", "state.set, told"
     await claude.turn();
     expect(claude.note()).toEqual({ kind: "several" });
     expect(await claude.compact()).toMatchObject(NOTHING);
-    claude.clear();
+    await claude.clear();
     await claude.turn();
     expect(await claude.compact()).toMatchObject(ONCE);
   });
@@ -244,25 +244,25 @@ const swaps: { name: string; swap: (claude: Claude) => Promise<void> }[] = [
   {
     name: "a /clear, a turn and a resume",
     async swap(claude) {
-      const left = claude.clear();
+      const left = await claude.clear();
       await claude.turn();
       expect(await claude.compact()).toMatchObject(ONCE);
-      claude.resume(left);
+      await claude.resume(left);
     },
   },
   {
     name: "a /clear without a turn and a resume",
     async swap(claude) {
-      claude.resume(claude.clear());
+      await claude.resume(await claude.clear());
     },
   },
   {
     name: "two resumes, with a /clear and a turn only before the first",
     async swap(claude) {
-      const left = claude.clear();
+      const left = await claude.clear();
       await claude.turn();
-      claude.resume(left);
-      claude.resume(claude.clear());
+      await claude.resume(left);
+      await claude.resume(await claude.clear());
     },
   },
   {
@@ -317,22 +317,42 @@ for (const event of ["state.set", "state.set, told"]) {
     await claude.append(FROM_BETA);
     claude.world.broken.clear();
     claude.world.root = ALPHA;
-    const left = claude.clear();
+    const left = await claude.clear();
     await claude.turn();
     // That turn settles the failure for the new conversation alone.
     expect(await claude.compact()).toMatchObject(ONCE);
-    claude.resume(left);
+    await claude.resume(left);
     expect(await claude.compact()).toMatchObject(NOTHING);
   });
 }
 
 test("swap: a conversation another process added to, resumed after a turn in the next one, sends nothing", async ($, on) => {
   const claude = await begin($, on);
-  const left = claude.clear();
+  const left = await claude.clear();
   await claude.turn();
-  claude.resume(left, [row(FROM_BETA)]);
+  await claude.resume(left, [row(FROM_BETA)]);
   expect(await claude.compact()).toMatchObject(NOTHING);
 });
+
+// The other process ran without the plugin, so it left the note as it was.
+const next = [row("PRIVATE prompt"), row("PRIVATE answer")];
+const leaves = {
+  "a /clear": (claude: Claude) => claude.clear(),
+  "a /resume of another conversation": (claude: Claude) =>
+    claude.resume({ rows: next, note: noted(rowId(next[1] ?? elsewhere)) }),
+};
+for (const [name, leave] of Object.entries(leaves)) {
+  for (const joined of [[row(FROM_BETA)], []]) {
+    const [what, expected] = joined.length > 0 ? ["with rows from another process, sends nothing", NOTHING] : ["untouched, still sends", ONCE];
+    test(`swap: left with ${name} and no turn, then resumed ${what}`, async ($, on) => {
+      const claude = await begin($, on);
+      await claude.resume(await leave(claude), joined);
+      expect(await claude.compact()).toMatchObject(expected);
+      await claude.turn();
+      expect(await claude.compact()).toMatchObject(expected);
+    });
+  }
+}
 
 test("swap: two rows in a row on the same folder change nothing, and the second is known without a read", async ($, on) => {
   const claude = host($, on, { conversation: [...seen], note: noted(last) });
