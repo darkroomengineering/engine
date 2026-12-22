@@ -295,27 +295,42 @@ output takes the browser down. `kill <pid>` and listener-only lsof stay allowed.
 
 A skill is text an agent follows, and it can tell the agent to run the scripts it
 ships. The `skills` CLI installs one from any GitHub repository or website, and a
-place near the top of a search says nothing about who made it. The safety net asks
-before `skills add`, `install`, `use`, `update` or `sync`, whether the command
-starts with `bunx`, `npx`, another package manager or `skills` itself.
+place near the top of a search says nothing about who made it. The safety net looks for
+a word that names the CLI (`skills`, `skills@1.10.1`, `npm:skills`, a path that ends in
+`skills`) with `add`, `install`, `use`, `update` or `sync` after it. It doesn't matter
+which program starts the command, so `bunx cross-env CI=1 skills add ...` asks too. For
+a package runner, a JavaScript runtime or a shell it also looks inside quoted text
+(`bun exec 'skills add ...'`).
 
-A command that runs the CLI is silent only when all of it matches these forms.
-Everything else asks:
+An install is silent only when the whole command has this form. Everything else asks:
 
-- a read-only subcommand: `list`, `find`, `check`, `init`, `remove`, `--help` or `--version`
-- `add`, `install` or `use` with plain sources and only the flags `-g`, `-y`, `--global`,
-  `--yes`, `-s`, `-a`, `--skill` and `--agent`, each written on its own
-- no version, `@latest`, or version 1.9 or later
+```
+[VARIABLE=value] LAUNCH [-y | --yes | --bun] skills[@latest | @1.9.0 or later] SUBCOMMAND ARGS
+```
+
+- `VARIABLE` is `CI`, `NO_COLOR`, `FORCE_COLOR`, `DO_NOT_TRACK`, `DISABLE_TELEMETRY` or
+  `GIT_TERMINAL_PROMPT`. Any other variable set on the same line asks.
+- `LAUNCH` is `bunx`, `bun x`, `npx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec --`,
+  `npm x --`, or nothing.
+- `SUBCOMMAND` is `add`, `install` or `use`.
+- `ARGS` is plain sources and the flags `-g`, `-y`, `--global`, `--yes`, `-s`, `-a`,
+  `--skill` and `--agent`, each written on its own.
+
+Read-only subcommands (`list`, `find`, `check`, `init`, `remove`, `--help`) don't ask,
+unless the command pins a version older than 1.9.
 
 A plain source is a local path (`./x`, `../x`, `/x`, `~/x`), `owner/repo` or
 `https://github.com/owner/repo`, where the owner is `benjitaylor`, `darkroomengineering`,
 `rauchg`, `typesafe-ai` or `vercel`, in any letter case. A branch, commit or path after the
 repository asks, because GitHub serves commits from anyone's fork under the
-original repository's name. A restore or an update names no source, so it always asks. So does a
-command that sets `GH_HOST`, a `GIT_` variable or another variable that changes where the
-CLI fetches from.
+original repository's name. A restore or an update names no source, so it always asks.
 
-The question hides user names, passwords and query values in a URL. To turn it off, add
+The rule doesn't work out what a launcher's words mean, so some harmless commands ask as
+well: a folder, workspace or script named `skills` with `add`, `install` or `update` after
+it (`pnpm --filter skills add react`, `npm run skills update`).
+
+The question hides user names, passwords, query values and everything after `#` in a URL,
+and shows the start and the end of a long source. To turn it off, add
 `skill-install-unknown-source` to your [personal overrides](../SECURITY.md#personal-overrides).
 
 The question does not cover:
@@ -324,10 +339,13 @@ The question does not cover:
 - an unknown skill that is cloned first and then installed from its local path
 - a trusted owner whose account is taken over
 - a command a person types in their own terminal
-- another installer, or a script that runs the CLI
-- the CLI started with `deno run npm:skills`, `corepack pnpm dlx`, `mise x --`, `volta run`
-  or from a URL
-- a package name in a variable the hook can't read (`bunx $TOOL add ...`)
+- another installer, or a script or `package.json` entry that runs the CLI
+- a command that never spells the CLI's name: `bunx $TOOL add ...`,
+  `cat words | xargs bunx`, or the CLI's tarball by URL
+- a subcommand the hook can't read behind other launcher words
+  (`npx --prefix x skills $ACTION ...`)
+- a `skills` program or a registry setting already in the project folder, which `bunx`
+  and `npx` use, or a shell function named `bunx`
 - a `git config --global url...insteadOf` set by an earlier command
 - Codex, which runs the command after a hook asks
 
