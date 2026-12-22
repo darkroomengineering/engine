@@ -333,6 +333,10 @@ what does and doesn't cover it.
   already-loaded job. `tests/schedule.test.ts` locks this contract with an
   exhaustive table test over every flag/sentinel/TTY/job-presence
   combination.
+- **Setup accepts only a plist it could have written.** Before an install, it
+  rebuilds the file and compares every byte. The Bun path may name the Bun that
+  is running, `~/.bun/bin/bun`, or a Homebrew install, because the updater and
+  your shell can find different ones. Any other path or edit stops the install.
 - **Verify it's what you expect:**
   ```bash
   launchctl print gui/$(id -u)/com.darkroom.cc-settings-autoupdate

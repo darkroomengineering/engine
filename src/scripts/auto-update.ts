@@ -393,8 +393,8 @@ async function repairCheckout(): Promise<number> {
       throw new Error("Installed updater does not match the managed Claude install.");
     }
 
-    const old = canonicalPlistCandidates(homedir(), CLAUDE_DIR, alias);
-    const next = canonicalPlistCandidates(homedir(), CLAUDE_DIR, repo);
+    const old = canonicalPlistCandidates(homedir(), CLAUDE_DIR, alias, plist.bytes);
+    const next = canonicalPlistCandidates(homedir(), CLAUDE_DIR, repo, plist.bytes);
     const matches = (text: string) => plist.bytes.equals(Buffer.from(text));
     const replacement = next[old.findIndex(matches)];
     const verify = async () => {
@@ -574,6 +574,9 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
     // user-writable ~/.bun/bin comes LAST — a planted binary earlier in a
     // user-writable dir must never shadow the real bash/git/bun. bash is
     // invoked by absolute path for the same reason (no PATH lookup at all).
+    // CC_SETTINGS_BUN hands setup.sh the Bun running this job: a PATH lookup
+    // finds Homebrew's first, and setup saves its Bun's path in the hooks and
+    // the plist it writes.
     const editsBefore = await userEditBackups(claudeDir);
     const fd = openSync(logPath, "a");
     let setupExit: number;
@@ -590,6 +593,7 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
           HOME: shellPath(process.env.HOME ?? homedir()),
           USERPROFILE: shellPath(process.env.USERPROFILE ?? homedir()),
           PATH: `/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:${shellPath(homedir())}/.bun/bin`,
+          CC_SETTINGS_BUN: process.execPath,
           CC_SETTINGS_ENROLLED_REPO: shellPath(repoPath),
           CC_EXPECTED_REPO: shellPath(repoPath),
         },
