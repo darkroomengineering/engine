@@ -9,7 +9,7 @@ import {
   foldTurn,
   nextContract,
   parseOnTask,
-  projectOptedIn,
+  projectConsent,
   redirectLine,
   register,
   resolveFuseConfig,
@@ -553,13 +553,15 @@ describe("register", () => {
   });
 });
 
-describe("projectOptedIn", () => {
+describe("projectConsent", () => {
+  const optedIn = async ($: Parameters<typeof projectConsent>[0]) =>
+    (await projectConsent($)).kind === "granted";
   /** `loaded` is what the host still answers when the files have changed. */
   const hostFor = (layers: Layers, loaded = layers) => ({
     ...filesFor(() => layers),
     settings: { read: async (args?: { source?: string }) => layerFor(loaded, args?.source) },
   });
-  const optIn = (layers: Layers) => projectOptedIn(hostFor(layers));
+  const optIn = (layers: Layers) => optedIn(hostFor(layers));
 
   test.each([
     ["absent everywhere", {}, false],
@@ -632,10 +634,10 @@ describe("projectOptedIn", () => {
   test("a denial on disk beats the host's loaded grant; a grant on disk adds nothing", async () => {
     const denied = { env: { CC_TYPESAFE_PROJECT: "0" } };
     const granted = { env: { CC_TYPESAFE_PROJECT: "1" } };
-    expect(await projectOptedIn(hostFor({ local: denied }, { local: granted }))).toBe(false);
-    expect(await projectOptedIn(hostFor({ project: denied }, { project: granted }))).toBe(false);
-    expect(await projectOptedIn(hostFor({ local: denied, ...CONSENTED }, CONSENTED))).toBe(false);
-    expect(await projectOptedIn(hostFor({ local: granted, ...CONSENTED }, {}))).toBe(false);
+    expect(await optedIn(hostFor({ local: denied }, { local: granted }))).toBe(false);
+    expect(await optedIn(hostFor({ project: denied }, { project: granted }))).toBe(false);
+    expect(await optedIn(hostFor({ local: denied, ...CONSENTED }, CONSENTED))).toBe(false);
+    expect(await optedIn(hostFor({ local: granted, ...CONSENTED }, {}))).toBe(false);
   });
 
   test("a call that fails withholds", async () => {
@@ -643,7 +645,7 @@ describe("projectOptedIn", () => {
     const fails = async () => {
       throw new Error("unavailable");
     };
-    expect(await projectOptedIn(works)).toBe(true);
+    expect(await optedIn(works)).toBe(true);
     for (const $ of [
       { ...works, settings: { read: fails } },
       { ...works, session: { ...works.session, root: fails } },
@@ -651,7 +653,7 @@ describe("projectOptedIn", () => {
       // Not clearly "not found", so the file may be there.
       { ...works, fs: { ...works.fs, stat: fails } },
     ]) {
-      expect(await projectOptedIn($)).toBe(false);
+      expect(await optedIn($)).toBe(false);
     }
   });
 
@@ -667,7 +669,7 @@ describe("projectOptedIn", () => {
       },
       settings: { read: async () => ({}) },
     };
-    expect(await projectOptedIn($)).toBe(false);
+    expect(await optedIn($)).toBe(false);
     expect(envRead).toBe(false);
   });
 });

@@ -6,7 +6,7 @@
 // kit loads once per case and has no call that swaps modules in place.
 import type { On, SessionCompactTrigger, SettingsSource } from "claude-code";
 import { type Engine, expect, type Plugin, test } from "claude-code/testing";
-import { projectOptedIn } from "../hooks/trigger";
+import { projectConsent } from "../hooks/trigger";
 
 // Stands in for the env route of a sender: it sends when the process env holds
 // a TypeSafe key at the moment of a compaction, and decides nothing itself.
@@ -393,8 +393,8 @@ test("withdrawal mid-batch stops the compactions that read after it", async () =
     const held = new Promise<() => void>((resolve) => {
       park = resolve;
     });
-    const done = projectOptedIn(engine).then((approved) => {
-      if (approved) sent.push(`receive ${trigger}`);
+    const done = projectConsent(engine).then((consent) => {
+      if (consent.kind === "granted") sent.push(`receive ${trigger}`);
     });
     // A decision that ends without reading fails here instead of hanging.
     const release = await Promise.race([held, done.then(() => undefined)]);

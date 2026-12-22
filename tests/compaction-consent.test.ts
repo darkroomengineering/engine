@@ -11,7 +11,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { register, syncTypesafeKey } from "../plugins/compaction-trigger/hooks/trigger.ts";
+import {
+  projectConsent,
+  register,
+  syncTypesafeKey,
+} from "../plugins/compaction-trigger/hooks/trigger.ts";
 import {
   type CompactionConsent,
   describeCompactionConsent,
@@ -370,7 +374,7 @@ describe("session against a local fake transport", () => {
     expect(s.env.get("TYPESAFE_API_KEY")).toBe(DUMMY_KEY);
     await writeProject(m.projectA, {}); // project removes both entries
     const sent = await requestsDuring(async () => {
-      expect(await syncTypesafeKey(s.$)).toBe("withheld");
+      expect(await syncTypesafeKey(s.$, await projectConsent(s.$))).toBe("withheld");
       await s.$.session.compact();
     });
     expect(sent).toHaveLength(0);

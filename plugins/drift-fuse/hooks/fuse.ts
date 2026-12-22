@@ -211,6 +211,15 @@ type ConsentEngine = {
   fs: { stat: (path: string) => Promise<unknown>; read: (path: string) => Promise<string> };
 };
 
+/** What the consent check found. `root` is the folder it checked. "declined" is
+ *  the project's own answer; "blocked" is a check that could not be trusted. */
+export type Consent =
+  | { kind: "granted"; root: string }
+  | { kind: "declined"; reason: string }
+  | { kind: "blocked"; reason: string };
+
+const UNSET: Consent = { kind: "declined", reason: "this project has not set CC_TYPESAFE_PROJECT=1" };
+
 /** What one settings object decides about CC_TYPESAFE_PROJECT. Only the string
  *  "1" grants; a malformed object, `env` block or value refuses. */
 function consentIn(settings: unknown): "granted" | "refused" | "none" {
@@ -242,7 +251,7 @@ async function fileRefuses($: Pick<ConsentEngine, "fs">, path: string): Promise<
 }
 
 /**
- * True only when the project approved TypeSafe itself: CC_TYPESAFE_PROJECT is
+ * "granted" only when the project approved TypeSafe itself: CC_TYPESAFE_PROJECT is
  * exactly "1" in its .claude/settings.local.json or, when local has no value,
  * its .claude/settings.json. The local value decides, so a local "0" beats a
  * project "1". ~/.claude/settings.json and the process env (an inherited shell,
@@ -259,7 +268,7 @@ async function fileRefuses($: Pick<ConsentEngine, "fs">, path: string): Promise<
  * compaction-trigger and drift-fuse carry this block word for word, and it
  * mirrors Engine's projectConsented: plugins cannot import Engine code.
  */
-export async function projectOptedIn($: ConsentEngine): Promise<boolean> {
+export async function projectConsent($: ConsentEngine): Promise<Consent> {
   try {
     const root = await $.session.root();
     const repo = await $.session.repo();
@@ -272,20 +281,20 @@ export async function projectOptedIn($: ConsentEngine): Promise<boolean> {
     // unreadable project file cannot override an explicit local decision.
     for (const { source, files } of sources) {
       const loaded = consentIn(await $.settings.read({ source }));
-      if (loaded === "refused") return false;
-      for (const file of files) if (await fileRefuses($, file)) return false;
-      if (loaded === "granted") return true;
+      if (loaded === "refused") return UNSET;
+      for (const file of files) if (await fileRefuses($, file)) return UNSET;
+      if (loaded === "granted") return { kind: "granted", root };
     }
-    return false;
+    return UNSET;
   } catch {
-    return false;
+    return UNSET;
   }
 }
 
 /** The key from the process env, else from settings; undefined when unset and
  *  undefined when the project has not opted in, so nothing is scored or sent. */
 export async function typesafeKey($: ConsentEngine & Pick<Engine, "env">): Promise<string | undefined> {
-  if (!(await projectOptedIn($))) return undefined;
+  if ((await projectConsent($)).kind !== "granted") return undefined;
   const fromEnv = await $.env.get("TYPESAFE_API_KEY");
   if (fromEnv) return fromEnv;
   return settingsTypesafeKey(await $.settings.read());
@@ -294,7 +303,7 @@ export async function typesafeKey($: ConsentEngine & Pick<Engine, "env">): Promi
 /** One scoring call through the host; null on any failure or past the timeout. */
 export async function scoreTurn($: Engine, key: string, state: Record<string, string>): Promise<number | null> {
   // Consent may have changed while the host resolved the key.
-  if (!(await projectOptedIn($))) return null;
+  if ((await projectConsent($)).kind !== "granted") return null;
   const call = $.http
     .fetch(JEV_ENDPOINT, {
       method: "POST",

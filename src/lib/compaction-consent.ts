@@ -58,7 +58,7 @@ function pluginFlag(layer: unknown): boolean | undefined {
  * Pure: whether the project approved third-party compaction itself. The local
  * file is read first and a value there decides, so a local denial beats a
  * project approval. Only the string "1" approves; a malformed file, `env`
- * block or value withholds. projectOptedIn in compaction-trigger and drift-fuse
+ * block or value withholds. projectConsent in compaction-trigger and drift-fuse
  * mirrors this (plugins cannot import Engine code).
  */
 export function projectConsented(local: unknown, project: unknown): boolean {
