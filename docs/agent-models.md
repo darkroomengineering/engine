@@ -13,7 +13,7 @@
 > subagents at the 60%/65% bands. Installs with an unmodified `model` follow the default through
 > the three-way merge.
 
-Sonnet handles routine research and implementation. The main session, `maestro`, and `security-reviewer` run on `claude-opus-5-6`. The `planner` uses `claude-fable-5-2` at `xhigh`. Use `/model claude-fable-5-2` for hard planning or stuck work. `implementer` stays on `claude-sonnet-5-6` across session model changes and accepts a `model` override on the Agent call. `tester` and `deslopper` inherit the session model. All tiers get 1M context on Max plans. Independent advice and review follow the [shared routing policy](../AGENTS.md#independent-advice-and-review).
+Sonnet handles routine research and implementation. The main session, `maestro`, and `security-reviewer` run on `claude-opus-5-6`. The `planner` uses `claude-fable-5-2` at `high`. Use `/model claude-fable-5-2` for hard planning or stuck work. `implementer` stays on `claude-sonnet-5-6` across session model changes and accepts a `model` override on the Agent call. `tester` and `deslopper` inherit the session model. All tiers get 1M context on Max plans. Independent advice and review follow the [shared routing policy](../AGENTS.md#independent-advice-and-review).
 
 | Agent | Model | Rationale |
 |-------|-------|-----------|

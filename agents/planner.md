@@ -6,7 +6,7 @@ description: |
   Architecture planning and task breakdown for changes with material dependencies or design choices.
   RETURNS: a plan with completion checks and a Functional DAG when dependencies or parallel work need to be explicit.
 tools: [Read, Grep, Glob, mcp__tldr__arch, mcp__tldr__context, mcp__tldr__impact]
-effort: xhigh
+effort: high
 color: blue
 ---
 
