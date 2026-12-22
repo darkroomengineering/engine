@@ -3,7 +3,7 @@
 // never installed). On `git push`, run the `claude plugin eval` cases for the
 // skills changed since the upstream branch (src/scripts/eval-changed.ts) and
 // block the push when a changed skill has no case or a case fails. Pushes that
-// touch no skill pass through with no model calls.
+// touch no skill, or only delete branches or tags, pass through with no model calls.
 //
 // Exit 0 allows. Exit 2 blocks with the reason on stderr. Infrastructure
 // errors and a run that hits the time limit fail open. Claude Code hides the
@@ -105,17 +105,51 @@ function readCommand(fromStdin: unknown): string {
 // grep pattern or commit message must not spend eval money, and env prefixes
 // (`GIT_SSH_COMMAND=... git push`, `env git push`) must not skip the gate.
 export function isPush(cmd: string): boolean {
-  return gitTargets(cmd, "push", process.cwd()).length > 0;
+  return pushTargets(cmd, process.cwd()).length > 0;
+}
+
+// The flags that leave a delete a delete. Any other (`--tags`, `--no-delete`,
+// `--follow-tags`) can send commits, so it keeps the gate on.
+const DELETE_FLAG_RE =
+  /^(?:-[dfqv]|--(?:delete|force|quiet|verbose|no-verify|porcelain|push-option=.*))$/s;
+const PUSH_OPTION_FLAGS = new Set(["-o", "--push-option"]);
+
+// `git push origin --delete x` and `git push origin :x` send no commits, so there
+// is nothing to evaluate. A lone `:` pushes every matching branch, and `:$X` is
+// that when X is empty, so both keep the gate on.
+function onlyDeletes(args: string[]): boolean {
+  let deletes = false;
+  const operands: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (PUSH_OPTION_FLAGS.has(arg)) i++;
+    else if (!arg.startsWith("-")) operands.push(arg);
+    else if (!DELETE_FLAG_RE.test(arg)) return false;
+    else if (arg === "-d" || arg === "--delete") deletes = true;
+  }
+  const refs = operands.slice(1);
+  return refs.length > 0 && (deletes || refs.every((ref) => /^:[\w./-]+$/.test(ref)));
+}
+
+function pushTargets(cmd: string, cwd: string): Array<string | null> {
+  return gitTargets(cmd, "push", cwd, onlyDeletes);
 }
 
 if (import.meta.main) {
   const { command, cwd } = await readInput();
-  const targets = gitTargets(command, "push", cwd);
-  if (targets.length === 0) process.exit(0);
+  const pushes = gitTargets(command, "push", cwd);
+  if (pushes.length === 0) process.exit(0);
   // A push to another repository (Programa, a client repo) runs no evals.
-  const root = gatedCheckout(targets, process.env.CLAUDE_PROJECT_DIR ?? process.cwd());
-  if (root === null) process.exit(0);
-  const decision = decidePush(await runEvals(EVAL_COMMAND, root, EVAL_TIMEOUT_MS));
+  const projectDir = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
+  if (gatedCheckout(pushes, projectDir) === null) process.exit(0);
+  const root = gatedCheckout(pushTargets(command, cwd), projectDir);
+  const decision: PushDecision =
+    root === null
+      ? {
+          kind: "allow-with-notice",
+          notice: "[Harness] Skill evals skipped: this push only deletes branches or tags.",
+        }
+      : decidePush(await runEvals(EVAL_COMMAND, root, EVAL_TIMEOUT_MS));
   if (decision.kind === "block") {
     console.error(decision.reason);
     process.exit(2);
