@@ -28,8 +28,20 @@ export const consent = (value: unknown) => ({ env: { CC_TYPESAFE_PROJECT: value 
 export const enable = (value: unknown) => ({ enabledPlugins: { [ID]: value } });
 export const both = { ...consent("1"), ...enable(true) };
 export const keyed = { TYPESAFE_API_KEY: KEY };
-/** What setup leaves in ~/.claude/settings.json: a key, the legacy plugin off. */
-export const USER = { env: keyed, enabledPlugins: { [LEGACY]: false } };
+/** ~/.claude/settings.json with the legacy plugin off. The key is in the shell,
+ *  so looking it up shows in `keyReads`: reading user settings alone does not
+ *  tell a key lookup from a consent check. */
+export const USER = { enabledPlugins: { [LEGACY]: false } };
+/** What setup leaves there: the same, with a key. */
+export const USER_WITH_KEY = { ...USER, env: keyed };
+
+/** The row /clear leaves at the start of the new conversation. */
+const CLEAR_ROW: SessionMessage = {
+  role: "user",
+  text: "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>",
+  toolUses: [],
+};
+export const row = (text: string): SessionMessage => ({ role: "user", text, toolUses: [] });
 
 /** A conversation with `calls` old tool calls and nothing else worth dropping. */
 export function transcript(calls = 3): SessionMessage[] {
@@ -61,8 +73,14 @@ export interface World {
   root: string;
   repo?: string;
   configRoot?: string;
+  /** The organization's data rules; undefined leaves the field out: not known. */
+  dataRules: unknown;
+  /** The main conversation, as the host lists it. */
+  conversation: SessionMessage[];
   /** Files by path. */
   files: Record<string, File | undefined>;
+  /** Where a path lands when it is a link; null when the host does not say. */
+  links: Record<string, string | null>;
   /** What Claude Code has loaded for a source, when it is not what is on disk. */
   loaded: Partial<Record<SettingsSource, Settings>>;
   /** The process env. */
@@ -73,30 +91,40 @@ export interface World {
   broken: Set<string>;
   /** Runs when request `n` (from 1) arrives, and answers it. */
   reply: (n: number, body: string) => Reply | undefined | Promise<Reply | undefined>;
-  /** Runs when the key is looked up in the settings. */
+  /** Masks a text, or answers undefined when it cannot. */
+  mask: (text: string) => string | undefined;
+  /** Runs when the key is looked up in the shell. */
   onKeyRead?: () => void;
-  /** Runs once the plugin has noted the session's folder. */
-  onFolderNoted?: () => void;
+  /** Runs before each call the plugin makes to the host is answered. */
+  onCall?: () => void;
 }
 
 export function host($: Engine, on: On, start: Partial<World> = {}) {
   const world: World = {
     root: ALPHA,
+    dataRules: [],
+    conversation: [],
     files: { [userFile]: USER, [projectFile]: both },
+    links: {},
     loaded: {},
     variables: { HOME, TYPESAFE_API_KEY: SHELL_KEY },
     plugins: [{ name: "engine-jev", scope: "project", state: "enabled" }],
     broken: new Set(),
     reply: () => undefined,
+    mask: (text) => text.replace(/SECRET-\w+/g, "[REDACTED]"),
     ...start,
   };
   const requests: { url: string; init: Record<string, unknown>; body: string }[] = [];
   const keyReads: string[] = [];
-  const said: string[] = [];
-  const native: { trigger: string; messages: readonly SessionMessage[] }[] = [];
+  const said: { text: string; isTranscript: boolean }[] = [];
+  const masked: string[] = [];
+  const native: object[] = [];
   let state: { value?: unknown; version: number } = { version: 0 };
 
-  const fails = (event: string) => (world.broken.has(event) ? { deny: `${event} refused at ${ALPHA}` } : undefined);
+  const fails = (event: string) => {
+    world.onCall?.();
+    return world.broken.has(event) ? { deny: `${event} refused at ${ALPHA}` } : undefined;
+  };
   const load = (source: SettingsSource): Settings => {
     const paths: Partial<Record<SettingsSource, string>> = {
       user: userFile,
@@ -109,47 +137,68 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   };
 
   on("ui.log", (_$, event) => {
-    said.push(event.text);
+    said.push({ text: event.text, isTranscript: event.to !== "debug" });
     return { value: undefined };
   });
   on("env.get", async (_$, event) => {
-    if (event.name === "TYPESAFE_API_KEY") keyReads.push("env");
+    const failed = fails("env.get");
+    if (failed) return failed;
+    if (event.name === "TYPESAFE_API_KEY") {
+      keyReads.push("env");
+      world.onKeyRead?.();
+    }
     return { value: await world.variables[event.name] };
   });
-  // The merged read is where a user or shell value would reach the plugin, and
-  // where the key is looked up.
+  // The merged read is where a project's key would replace the user's.
   on("settings.read", (_$, event) => {
     const failed = fails(`settings.read ${event.source ?? "merged"}`);
     if (failed) return failed;
     if (event.source) return { value: load(event.source) };
-    keyReads.push("settings");
-    world.onKeyRead?.();
+    keyReads.push("merged settings");
     const merged = {};
     for (const source of ["user", "project", "local"] as const) Object.assign(merged, load(source).env);
     return { value: { env: merged } };
   });
   on("session.root", () => fails("session.root") ?? { value: world.root });
-  on("session.repo", () => ({
-    value: world.repo ? { root: world.repo, remote: null, internal: false, name: null } : null,
-  }));
-  // The repo's claude-code types predate session.info and $.state.
-  on("session.info" as "session.root", () => ({
-    value: (world.configRoot ? { configRoot: world.configRoot } : {}) as never,
-  }));
+  on("session.repo", () =>
+    fails("session.repo") ?? {
+      value: world.repo ? { root: world.repo, remote: null, internal: false, name: null } : null,
+    },
+  );
+  on("session.messages", () => fails("session.messages") ?? { value: [...world.conversation] });
+  // The repo's claude-code types predate session.info, session.redact and $.state.
+  on("session.info" as "session.root", () => {
+    const { configRoot, dataRules } = world;
+    const info = { ...(configRoot ? { configRoot } : {}), ...(dataRules === undefined ? {} : { dataRules }) };
+    return fails("session.info") ?? { value: info as never };
+  });
+  on("session.redact" as "session.root", (_$, event) => {
+    const { text } = event as unknown as { text: string };
+    const failed = fails("session.redact");
+    if (failed) return failed;
+    if (text.length > 100_000) return { deny: "takes a text of at most 100000 characters" };
+    masked.push(text);
+    const value = world.mask(text);
+    return value === undefined ? { deny: "could not be masked" } : { value: value as never };
+  });
   on("state.get" as "session.root", (_$, event) => {
     const { plugin } = event as unknown as { plugin: string };
-    if (plugin === "engine") return { value: { value: world.plugins, version: 1 } as never };
+    if (plugin === "engine") return fails("state.get engine") ?? { value: { value: world.plugins, version: 1 } as never };
     return fails("state.get") ?? { value: { ...state } as never };
   });
   on("state.set" as "session.root", (_$, event) => {
-    const { value } = event as unknown as { value: unknown };
+    const { value, ifVersion } = event as unknown as { value: unknown; ifVersion?: number };
     const failed = fails("state.set");
     if (failed) return failed;
+    if (ifVersion !== undefined && ifVersion !== state.version) {
+      return { value: { isSet: false, version: state.version } as never };
+    }
     state = { value, version: state.version + 1 };
-    world.onFolderNoted?.();
     return { value: { isSet: true, version: state.version } as never };
   });
   on("fs.stat", (_$, event) => {
+    const failed = fails("fs.stat");
+    if (failed) return failed;
     const file = world.files[event.path];
     const isFolder =
       event.path.endsWith("/.claude") &&
@@ -157,9 +206,14 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     if (file === undefined && !isFolder) return { deny: `stat ${event.path} failed: ENOENT` };
     if (file === "hidden") return { deny: `stat ${event.path} failed: EACCES` };
     const kind = typeof file === "string" ? (KINDS[file] ?? "file") : file === undefined ? "dir" : "file";
-    return { value: { kind, size: 1, mtimeMs: 0, isLink: file === "dead link" } };
+    // Asked to resolve, Claude Code adds where the path lands, unless it is nowhere.
+    const target = event.path in world.links ? world.links[event.path] : event.path;
+    const { resolve } = event as { resolve?: boolean };
+    const landing = resolve && file !== "dead link" && target ? { realPath: target } : {};
+    return { value: { kind, size: 1, mtimeMs: 0, isLink: file === "dead link" || event.path in world.links, ...landing } };
   });
   on("fs.read", (_$, event) => {
+    world.onCall?.();
     const file = world.files[event.path];
     if (file === undefined) return { deny: `read ${event.path} failed: ENOENT` };
     if (file === "unreadable") return { deny: `read ${event.path} failed: EACCES` };
@@ -176,7 +230,7 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   on("turn.start", (_$, event) => ({ turnId: event.turnId }));
   on("turn.complete", (_$, event) => ({ text: event.answer }));
   on("session.compact", (_$, event) => {
-    native.push({ trigger: event.trigger, messages: event.messages });
+    native.push({ ...event });
     return { skip: "native" };
   });
 
@@ -184,30 +238,55 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     world,
     requests,
     keyReads,
-    said,
+    /** Every text the plugin asked the host to mask. */
+    masked,
+    /** The lines a person sees in the transcript. */
+    told: () => said.filter((line) => line.isTranscript).map((line) => line.text),
+    /** The plugin's note about folders, as the host keeps it. */
+    note: () => state.value,
     /** /clear: a new conversation, in the same session. */
     clear() {
       state = { version: 0 };
+      world.conversation = [CLEAR_ROW];
     },
+    /** One turn. The prompt is in the conversation before turn.start runs. */
     async turn(during?: () => void) {
-      await $.turn.start({ text: "PRIVATE", turnId: "t" });
+      world.conversation.push(row("PRIVATE prompt"));
+      await $.turn.start({ text: "PRIVATE prompt", turnId: "t" });
       during?.();
+      world.conversation.push({ role: "assistant", text: "PRIVATE answer", toolUses: [] });
       await $.turn.complete({ answer: "", durationMs: 0, isAborted: false, turnId: "t", reason: "answer" });
     },
     /** One compaction: how many requests it made, and whether it ended native. */
-    async compact(trigger: (typeof TRIGGERS)[number] = "manual", messages = transcript()) {
+    async compact(trigger: (typeof TRIGGERS)[number] = "manual", messages = transcript(), agentId?: string) {
       const before = requests.length;
       const nativeBefore = native.length;
-      const result = await $.session.compact({ trigger, messages });
+      const toldBefore = this.told().length;
+      const event = { trigger, messages, ...(agentId ? { agentId } : {}) };
+      const result = await $.session.compact(event);
       // No line ever quotes the conversation, a folder, a key or a host error.
-      for (const line of said) expect(line).not.toMatch(/PRIVATE|fixture|recent \d|src\/|toolu_|refused at/);
+      for (const { text } of said) expect(text).not.toMatch(/PRIVATE|fixture|recent \d|src\/|toolu_|refused at/);
       const passed = native.slice(nativeBefore);
       // Native means the event went on exactly as it came, once.
-      if (passed.length > 0) expect(passed).toEqual([{ trigger, messages }]);
+      if (passed.length > 0) expect(passed).toEqual([event]);
       expect(result.skip).toBe(passed.length > 0 ? "native" : undefined);
-      return { sent: requests.length - before, native: passed.length > 0, result };
+      const sent = requests.length - before;
+      // A send always leaves one line for the person, naming where it went. No
+      // send leaves none.
+      const lines = this.told().slice(toldBefore);
+      expect(lines).toHaveLength(sent > 0 ? 1 : 0);
+      for (const line of lines) expect(line).toMatch(/api\.typesafe\.ai/);
+      return { sent, native: passed.length > 0, result };
     },
   };
+}
+
+/** A host whose first turn has ended: the conversation began empty, on the folder
+ *  `start` names, with the plugin loaded. */
+export async function begin($: Engine, on: On, start: Partial<World> = {}) {
+  const claude = host($, on, start);
+  await claude.turn();
+  return claude;
 }
 
 export const NOTHING = { sent: 0, native: true };

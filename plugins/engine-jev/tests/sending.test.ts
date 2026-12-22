@@ -22,9 +22,25 @@
 //  11. a retry after a failure                      "failures"
 //  12. text, paths or keys in the log               every case, in host.ts
 //
-// "scope", "a grant or a key", "projects" and "legacy" are in ./consent.test.ts.
+//  13. an organization's data rule, or not knowing  "data rules", "withdrawal"
+//  14. a subagent's transcript, perhaps from        "subagents"
+//      another folder
+//  15. a conversation with content from a folder    ./folders.test.ts
+//      the plugin never saw
+//  16. two halves of different settings read as     "one set of reads"
+//      one grant
+//  17. a key the project supplies                   "key"
+//  18. a no from the user, --settings or policy     "scope"
+//      that the project overrides
+//  19. user settings standing in for the project's  "user file"
+//  20. a credential in a message or a tool input    ./masking.test.ts
+//
+// A send must never go untold: host.ts checks for one line after each.
+//
+// The cases for 2 to 5, 7, 8, 13 and 16 to 19 are in ./consent.test.ts.
 import { expect, type Plugin, test } from "claude-code/testing";
 import {
+  begin,
   BETA,
   betaFile,
   both,
@@ -32,7 +48,6 @@ import {
   dropAll,
   enable,
   HOME,
-  host,
   KEY,
   LEGACY,
   localFile,
@@ -40,14 +55,17 @@ import {
   NOTHING,
   ONCE,
   projectFile,
+  SHELL_KEY,
   transcript,
   TRIGGERS,
+  USER_WITH_KEY,
+  userFile,
   type World,
 } from "./host";
 
 for (const trigger of TRIGGERS) {
   test(`sends once: ${trigger} with full consent`, async ($, on) => {
-    const claude = host($, on);
+    const claude = await begin($, on, { files: { [userFile]: USER_WITH_KEY, [projectFile]: both } });
     const messages = transcript();
     const { sent, native, result } = await claude.compact(trigger, messages);
     expect({ sent, native }).toEqual(ONCE);
@@ -62,14 +80,15 @@ for (const trigger of TRIGGERS) {
     expect(request?.body).toContain("PRIVATE fix the parser");
     expect(request?.body).not.toContain("xxxx");
     expect(result.messages?.map((m) => m.text)).toEqual(["PRIVATE fix the parser", ...messages.slice(-6).map((m) => m.text)]);
-    expect(claude.said.join()).toContain("kept 7 of 13 messages");
+    expect(claude.told()).toHaveLength(1);
+    expect(claude.told()[0]).toMatch(/1 request\(s\) to api\.typesafe\.ai.*kept 7 of 13 messages/);
   });
 }
 
 test("sends once per batch of a long conversation, one after another", async ($, on) => {
   let open = 0;
   let most = 0;
-  const claude = host($, on, {
+  const claude = await begin($, on, {
     reply: async () => {
       most = Math.max(most, ++open);
       await Promise.resolve();
@@ -84,7 +103,7 @@ test("sends once per batch of a long conversation, one after another", async ($,
 });
 
 test("repeated turns never request a compaction", async ($, on) => {
-  const claude = host($, on);
+  const claude = await begin($, on);
   for (let i = 0; i < 5; i++) await claude.turn();
   expect(claude.requests).toHaveLength(0);
   expect((await claude.compact()).sent).toBe(1);
@@ -137,6 +156,30 @@ const changes: { name: string; change: (world: World) => void }[] = [
     },
   },
   {
+    name: "a data rule arrives",
+    change: (world) => {
+      world.dataRules = ["zdr"];
+    },
+  },
+  {
+    name: "the data rules stop being known",
+    change: (world) => {
+      world.dataRules = undefined;
+    },
+  },
+  {
+    name: "managed settings refuse",
+    change: (world) => {
+      world.loaded.policy = consent("0");
+    },
+  },
+  {
+    name: "a key arrives in project settings",
+    change: (world) => {
+      world.files[localFile] = { env: { TYPESAFE_API_KEY: "" } };
+    },
+  },
+  {
     name: "the legacy plugin is turned on",
     change: (world) => {
       world.loaded.user = { enabledPlugins: { [LEGACY]: true } };
@@ -146,7 +189,7 @@ const changes: { name: string; change: (world: World) => void }[] = [
 
 for (const { name, change } of changes) {
   test(`withdrawal between batches: ${name}`, async ($, on) => {
-    const claude = host($, on);
+    const claude = await begin($, on);
     claude.world.reply = (n) => {
       if (n === 1) change(claude.world);
       return undefined;
@@ -157,12 +200,22 @@ for (const { name, change } of changes) {
 }
 
 test("withdrawal between the key lookup and the first request sends nothing", async ($, on) => {
-  const claude = host($, on);
+  const claude = await begin($, on);
   claude.world.onKeyRead = () => {
     claude.world.files[localFile] = consent("0");
   };
   expect(await claude.compact()).toMatchObject(NOTHING);
-  expect(claude.keyReads).toEqual(["settings"]);
+  expect(claude.keyReads).toEqual(["env"]);
+});
+
+test("subagents: an agent's own compaction is never sent", async ($, on) => {
+  const claude = await begin($, on);
+  for (const trigger of TRIGGERS) {
+    expect(await claude.compact(trigger, transcript(), "agent-1")).toMatchObject(NOTHING);
+  }
+  expect(claude.keyReads).toEqual([]);
+  expect(claude.masked).toEqual([]);
+  expect(await claude.compact()).toMatchObject(ONCE);
 });
 
 const answering = (value: unknown) => (_n: number, body: string) => ({
@@ -185,8 +238,9 @@ const failures: { name: string; reply: World["reply"] }[] = [
 
 for (const { name, reply } of failures) {
   test(`failures: ${name} compacts natively after one request`, async ($, on) => {
-    const claude = host($, on, { reply });
+    const claude = await begin($, on, { reply });
     expect(await claude.compact("auto", transcript(LONG))).toMatchObject({ sent: 1, native: true });
+    expect(claude.told()[0]).toMatch(/1 request\(s\) to api\.typesafe\.ai.*compacts natively/);
     // The session goes on: the next compaction works.
     claude.world.reply = () => undefined;
     expect(await claude.compact()).toMatchObject(ONCE);
@@ -194,17 +248,18 @@ for (const { name, reply } of failures) {
 }
 
 test("failures: a later batch failing leaves the conversation whole", async ($, on) => {
-  const claude = host($, on, { reply: (n) => (n === 2 ? "reject" : undefined) });
+  const claude = await begin($, on, { reply: (n) => (n === 2 ? "reject" : undefined) });
   expect(await claude.compact("auto", transcript(LONG))).toMatchObject({ sent: 2, native: true });
+  expect(claude.told()[0]).toContain("2 request(s)");
 });
 
 test("failures: Jev keeping everything compacts natively", async ($, on) => {
-  const claude = host($, on, { reply: answering({ noul: 1 }) });
+  const claude = await begin($, on, { reply: answering({ noul: 1 }) });
   expect(await claude.compact()).toMatchObject({ sent: 1, native: true });
 });
 
 test("nothing to drop sends nothing", async ($, on) => {
-  const claude = host($, on);
+  const claude = await begin($, on);
   expect(await claude.compact("manual", transcript(0))).toMatchObject(NOTHING);
   expect(claude.keyReads).toEqual([]);
 });
@@ -232,8 +287,8 @@ test("abandoned: no batch follows once Claude Code has gone on", { plugins: [imp
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const claude = host($, on, {
-    variables: { HOME, FIRST_REQUEST: first },
+  const claude = await begin($, on, {
+    variables: { HOME, TYPESAFE_API_KEY: SHELL_KEY, FIRST_REQUEST: first },
     reply: async (n) => {
       if (n === 1) {
         arrived("1");
@@ -248,4 +303,6 @@ test("abandoned: no batch follows once Claude Code has gone on", { plugins: [imp
   // The hook may linger after its dispatch ends: give a second request time.
   for (let i = 0; i < 20; i++) await claude.turn();
   expect(claude.requests).toHaveLength(1);
+  expect(claude.told()).toHaveLength(1);
+  expect(claude.told()[0]).toMatch(/1 request\(s\) to api\.typesafe\.ai/);
 });

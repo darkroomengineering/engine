@@ -10,7 +10,7 @@
 // plan and takes the answers, where upstream takes a client and sends every
 // batch at once.
 import type { SessionMessage, ToolResultSummary, ToolUseSummary } from "claude-code";
-import { isRecord } from "./consent";
+import { isRecord } from "./snapshot";
 
 export const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 export const JEV_MODEL = "jev-latest";

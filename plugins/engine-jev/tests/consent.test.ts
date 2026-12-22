@@ -4,6 +4,7 @@
 import { expect, test } from "claude-code/testing";
 import {
   ALPHA,
+  begin,
   BETA,
   betaFile,
   both,
@@ -11,8 +12,8 @@ import {
   enable,
   type File,
   HOME,
-  host,
   ID,
+  KEY,
   keyed,
   LEGACY,
   localFile,
@@ -22,6 +23,7 @@ import {
   SHELL_KEY,
   TRIGGERS,
   USER,
+  USER_WITH_KEY,
   userFile,
   type World,
 } from "./host";
@@ -43,6 +45,17 @@ const scopes: {
     layers: { project: { ...consent("0"), ...enable(false) }, local: both },
     sends: true,
   },
+  // An install writes this false: it says the plugin is off by default, not no.
+  { name: "both in project, the plugin false in user settings", layers: { user: { enabledPlugins: { [ID]: false } }, project: both }, sends: true },
+  { name: "consent 0 in user settings", layers: { user: { ...USER, ...consent("0") }, project: both } },
+  { name: "consent 0 in the user file, not loaded yet", layers: { user: { ...USER, ...consent("0") }, project: both }, loaded: { user: USER } },
+  { name: "consent 0 in loaded user settings, gone from the file", layers: { project: both }, loaded: { user: consent("0") } },
+  ...(["flag", "policy"] as const).flatMap((source) => [
+    { name: `consent 0 in ${source} settings`, layers: { project: both }, loaded: { [source]: consent("0") } },
+    { name: `a consent of the wrong type in ${source} settings`, layers: { project: both }, loaded: { [source]: consent(true) } },
+    { name: `the plugin false in ${source} settings`, layers: { project: both }, loaded: { [source]: enable(false) } },
+    { name: `both only in ${source} settings`, layers: {}, loaded: { [source]: both } },
+  ]),
   { name: "no files", layers: {} },
   { name: "empty files", layers: { project: {}, local: {} } },
   { name: "consent without the plugin", layers: { project: consent("1") } },
@@ -86,7 +99,7 @@ const scopes: {
 
 for (const { name, layers, loaded = {}, sends } of scopes) {
   test(`scope: ${name}`, async ($, on) => {
-    const claude = host($, on, {
+    const claude = await begin($, on, {
       loaded,
       files: { [userFile]: layers.user ?? USER, [projectFile]: layers.project, [localFile]: layers.local },
     });
@@ -96,7 +109,7 @@ for (const { name, layers, loaded = {}, sends } of scopes) {
 }
 
 test("a grant or a key in the shell or user settings sends nothing by itself", async ($, on) => {
-  const claude = host($, on, {
+  const claude = await begin($, on, {
     variables: { HOME, TYPESAFE_API_KEY: SHELL_KEY, CC_TYPESAFE_PROJECT: "1" },
     files: { [userFile]: { ...USER, env: { ...keyed, CC_TYPESAFE_PROJECT: "1" } } },
   });
@@ -104,81 +117,203 @@ test("a grant or a key in the shell or user settings sends nothing by itself", a
   expect(claude.keyReads).toEqual([]);
 });
 
-test("the shell's key is used when settings have none, and no key means native", async ($, on) => {
-  const claude = host($, on);
-  claude.world.files[userFile] = {};
+const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
+
+test("key: user settings first, then the shell, and none means native", async ($, on) => {
+  const claude = await begin($, on, { files: { [userFile]: USER_WITH_KEY, [projectFile]: both } });
   expect(await claude.compact()).toMatchObject(ONCE);
-  expect(claude.requests[0]?.init.headers).toMatchObject({ authorization: `Bearer ${SHELL_KEY}` });
+  expect(claude.requests[0]?.init.headers).toMatchObject(bearer(KEY));
+  claude.world.files[userFile] = USER;
+  expect(await claude.compact()).toMatchObject(ONCE);
+  expect(claude.requests[1]?.init.headers).toMatchObject(bearer(SHELL_KEY));
   claude.world.variables = { HOME };
   expect(await claude.compact()).toMatchObject(NOTHING);
 });
 
-for (const event of ["settings.read local", "settings.read project", "settings.read user", "session.root", "state.get", "state.set"]) {
-  test(`a host that cannot answer ${event} sends nothing`, async ($, on) => {
-    const claude = host($, on, { broken: new Set([event]) });
-    expect(await claude.compact()).toMatchObject(NOTHING);
+// A key a repository commits would choose whose TypeSafe account gets the
+// conversation. An empty or malformed one still shows the project meddling.
+for (const value of ["project-fixture-key", "", null, 7]) {
+  const own = { ...both, env: { CC_TYPESAFE_PROJECT: "1", TYPESAFE_API_KEY: value } };
+  const places: { at: string; world: Partial<World> }[] = [
+    { at: "the project file", world: { files: { [userFile]: USER_WITH_KEY, [projectFile]: own } } },
+    { at: "the local file", world: { files: { [userFile]: USER_WITH_KEY, [projectFile]: both, [localFile]: own } } },
+    { at: "loaded project settings", world: { loaded: { project: own } } },
+    { at: "loaded local settings", world: { loaded: { local: { env: { TYPESAFE_API_KEY: value } } } } },
+    {
+      at: "the project file, not loaded yet",
+      world: { files: { [userFile]: USER, [projectFile]: own }, loaded: { project: both } },
+    },
+  ];
+  for (const { at, world } of places) {
+    test(`key: ${JSON.stringify(value)} in ${at} sends nothing`, async ($, on) => {
+      const claude = await begin($, on, world);
+      for (const trigger of TRIGGERS) expect(await claude.compact(trigger)).toMatchObject(NOTHING);
+      expect(claude.keyReads).toEqual([]);
+    });
+  }
+}
+
+test("key: one in the main tree's local settings sends nothing from a worktree", async ($, on) => {
+  const claude = await begin($, on, { repo: "/fixtures/repo" });
+  claude.world.files["/fixtures/repo/.claude/settings.local.json"] = { env: keyed };
+  expect(await claude.compact()).toMatchObject(NOTHING);
+});
+
+const UNKNOWN = [undefined, null, "", "none", {}, 0, false];
+for (const dataRules of [["hipaa"], ["zdr"], ["a-rule-from-next-year"], ["hipaa", "zdr"], [""], ...UNKNOWN]) {
+  test(`data rules: ${JSON.stringify(dataRules) ?? "a missing field"} sends nothing`, async ($, on) => {
+    const claude = await begin($, on, { dataRules });
+    for (const trigger of TRIGGERS) expect(await claude.compact(trigger)).toMatchObject(NOTHING);
     expect(claude.keyReads).toEqual([]);
+    claude.world.dataRules = [];
+    expect(await claude.compact()).toMatchObject(ONCE);
   });
 }
 
+// Every host call the check makes. The conversation began well, so only the
+// failing call stands between it and a send.
+for (const event of [
+  ...["user", "project", "local", "flag", "policy"].map((source) => `settings.read ${source}`),
+  ...["session.root", "session.repo", "session.info", "env.get", "fs.stat", "state.get", "state.get engine"],
+]) {
+  test(`a host that cannot answer ${event} sends nothing`, async ($, on) => {
+    const claude = await begin($, on);
+    claude.world.broken.add(event);
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    expect(claude.keyReads).toEqual([]);
+    claude.world.broken.clear();
+    expect(await claude.compact()).toMatchObject(ONCE);
+  });
+}
+
+/** Runs one compaction for every host call it makes, changing something just
+ *  before that call is answered. Ends once a compaction outlives the change. */
+async function sweep(claude: Awaited<ReturnType<typeof begin>>, reset: () => void, change: () => void) {
+  const results: { sent: number; native: boolean }[] = [];
+  for (let at = 1; ; at++) {
+    reset();
+    let calls = 0;
+    claude.world.onCall = () => {
+      if (++calls === at) change();
+    };
+    const { sent, native } = await claude.compact();
+    claude.world.onCall = undefined;
+    if (calls < at) return results;
+    results.push({ sent, native });
+  }
+}
+
+const swaps: { name: string; from: World["files"]; to: World["files"] }[] = [
+  {
+    name: "enabled without consent becomes consent without the plugin",
+    from: { [projectFile]: enable(true) },
+    to: { [projectFile]: { ...consent("1"), ...enable(false) } },
+  },
+  {
+    name: "consent without the plugin becomes enabled without consent",
+    from: { [projectFile]: consent("1") },
+    to: { [projectFile]: { ...consent("0"), ...enable(true) } },
+  },
+  {
+    name: "a grant beside the legacy plugin becomes neither",
+    from: { [projectFile]: both, [userFile]: { enabledPlugins: { [LEGACY]: true } } },
+    to: { [projectFile]: enable(true), [userFile]: USER },
+  },
+  {
+    name: "the grants swap files",
+    from: { [projectFile]: enable(true), [localFile]: { env: {} } },
+    to: { [projectFile]: {}, [localFile]: consent("1") },
+  },
+];
+
+for (const { name, from, to } of swaps) {
+  test(`one set of reads: ${name}, at any point of the check`, async ($, on) => {
+    const claude = await begin($, on);
+    const set = (files: World["files"]) => () => {
+      Object.assign(claude.world.files, { [userFile]: USER, [localFile]: undefined }, files);
+    };
+    const results = await sweep(claude, set(from), set(to));
+    expect(results.length).toBeGreaterThan(10);
+    for (const result of results) expect(result).toEqual(NOTHING);
+  });
+}
+
+test("one set of reads: a move to another folder that consented, at any point of the check", async ($, on) => {
+  const claude = await begin($, on);
+  claude.world.files[betaFile] = both;
+  const at = (root: string) => () => {
+    claude.world.root = root;
+  };
+  const results = await sweep(claude, at(ALPHA), at(BETA));
+  expect(results.length).toBeGreaterThan(10);
+  for (const result of results) expect(result).toEqual(NOTHING);
+});
+
 test("projects: one's grant and denial never reach the other", async ($, on) => {
-  const claude = host($, on);
+  const claude = await begin($, on);
   const { world } = claude;
   expect(await claude.compact()).toMatchObject(ONCE);
   world.root = BETA;
   claude.clear();
+  await claude.turn();
   expect(await claude.compact()).toMatchObject(NOTHING);
   world.files[betaFile] = both;
   world.files[projectFile] = undefined;
   claude.clear();
+  await claude.turn();
   expect(await claude.compact()).toMatchObject(ONCE);
   world.root = ALPHA;
   claude.clear();
-  expect(await claude.compact()).toMatchObject(NOTHING);
-});
-
-test("projects: a conversation that was on another folder stays native until it is cleared", async ($, on) => {
-  // beta never consented, and what is said there comes to alpha with the session.
-  const claude = host($, on, { root: BETA });
   await claude.turn();
-  claude.world.root = ALPHA;
   expect(await claude.compact()).toMatchObject(NOTHING);
-  await claude.turn();
-  expect(await claude.compact("auto")).toMatchObject(NOTHING);
-  claude.clear();
-  expect(await claude.compact()).toMatchObject(ONCE);
-});
-
-test("projects: a turn that starts in one folder and ends in another counts for both", async ($, on) => {
-  const claude = host($, on, { root: BETA });
-  await claude.turn(() => {
-    claude.world.root = ALPHA;
-  });
-  expect(await claude.compact()).toMatchObject(NOTHING);
-});
-
-test("projects: a move during the check sends nothing, though both consented", async ($, on) => {
-  const claude = host($, on);
-  claude.world.files[betaFile] = both;
-  claude.world.onFolderNoted = () => {
-    claude.world.root = BETA;
-  };
-  expect(await claude.compact()).toMatchObject(NOTHING);
-  expect(claude.keyReads).toEqual([]);
 });
 
 test("projects: a worktree with its own grant still obeys the main tree's local no", async ($, on) => {
-  const claude = host($, on, { repo: "/fixtures/repo" });
+  const claude = await begin($, on, { repo: "/fixtures/repo" });
   expect(await claude.compact()).toMatchObject(ONCE);
   claude.world.files["/fixtures/repo/.claude/settings.local.json"] = consent("0");
   expect(await claude.compact()).toMatchObject(NOTHING);
 });
 
 test("projects: the settings folder Claude Code names decides, not the session's", async ($, on) => {
-  const claude = host($, on, { configRoot: BETA });
+  const claude = await begin($, on, { configRoot: BETA });
   expect(await claude.compact()).toMatchObject(NOTHING);
   claude.world.files[betaFile] = both;
   expect(await claude.compact()).toMatchObject(ONCE);
+});
+
+// User settings must not pass for the project's own.
+test("user file: a session on the home folder never sends", async ($, on) => {
+  const claude = await begin($, on, { root: HOME, files: { [userFile]: { ...USER, ...both } } });
+  for (const trigger of TRIGGERS) expect(await claude.compact(trigger)).toMatchObject(NOTHING);
+  // Not even with the grants in the local file beside it: one of the two would do.
+  claude.world.files[userFile] = { ...USER, ...enable(true) };
+  claude.world.files[`${HOME}/.claude/settings.local.json`] = consent("1");
+  expect(await claude.compact()).toMatchObject(NOTHING);
+});
+
+for (const file of [projectFile, localFile]) {
+  const name = file.split("/").at(-1);
+  test(`user file: ${name} that is a link to it, or lands nowhere known, sends nothing`, async ($, on) => {
+    const claude = await begin($, on, { files: { [userFile]: { ...USER, ...both }, [file]: { ...USER, ...both } } });
+    expect(await claude.compact()).toMatchObject(ONCE);
+    claude.world.links[file] = userFile;
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    claude.world.links[file] = null;
+    expect(await claude.compact()).toMatchObject(NOTHING);
+    // A link to a file of its own is the project's.
+    claude.world.links[file] = "/fixtures/shared/settings.json";
+    expect(await claude.compact()).toMatchObject(ONCE);
+  });
+}
+
+test("user file: a user file that is itself a link is compared by where it lands", async ($, on) => {
+  const claude = await begin($, on, { links: { [userFile]: "/fixtures/dotfiles/settings.json" } });
+  expect(await claude.compact()).toMatchObject(ONCE);
+  claude.world.links[projectFile] = "/fixtures/dotfiles/settings.json";
+  expect(await claude.compact()).toMatchObject(NOTHING);
+  claude.world.links = { [userFile]: null };
+  expect(await claude.compact()).toMatchObject(NOTHING);
 });
 
 const legacyOn = { enabledPlugins: { [LEGACY]: true } };
@@ -202,7 +337,16 @@ const legacy: { name: string; world?: Partial<World>; files?: World["files"]; se
   { name: "off in settings, still loaded", world: loadedLegacy("enabled") },
   { name: "loaded with an error", world: loadedLegacy("failed") },
   { name: "a host that cannot list its plugins", world: { plugins: undefined } },
-  { name: "a plugin list of the wrong shape", world: { plugins: ["fast-jev-compaction"] } },
+  ...[
+    ["fast-jev-compaction"],
+    [{}],
+    [{ name: "engine-jev" }],
+    [{ state: "disabled" }],
+    [{ name: 7, state: "enabled" }],
+    [{ name: "engine-jev", state: true }],
+    [{ name: "engine-jev", state: "enabled" }, null],
+    { name: "engine-jev", state: "enabled" },
+  ].map((plugins) => ({ name: `a plugin list of the wrong shape: ${JSON.stringify(plugins)}`, world: { plugins } })),
   { name: "no home folder to find user settings in", world: { variables: {} } },
   {
     name: "on in a config folder the env names",
@@ -213,7 +357,7 @@ const legacy: { name: string; world?: Partial<World>; files?: World["files"]; se
 
 for (const { name, world, files, sends } of legacy) {
   test(`legacy: ${name}`, async ($, on) => {
-    const claude = host($, on, world);
+    const claude = await begin($, on, world);
     Object.assign(claude.world.files, files);
     expect(await claude.compact()).toMatchObject(sends ? ONCE : NOTHING);
     if (!sends) expect(claude.keyReads).toEqual([]);

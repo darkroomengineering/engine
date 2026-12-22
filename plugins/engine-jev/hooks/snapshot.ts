@@ -1,0 +1,123 @@
+// Everything the consent check judges, read in one pass: the settings Claude
+// Code has loaded, the settings files on disk, the plugins the session has loaded
+// and the organization's data rules. Nothing here decides anything; ./consent.ts
+// does, on one snapshot.
+
+export const SOURCES = ["user", "project", "local", "flag", "policy"] as const;
+export type Source = (typeof SOURCES)[number];
+
+/** The host calls a snapshot makes. One that is missing fails the snapshot. */
+export type ConsentEngine = {
+  settings: { read: (args: { source: Source }) => Promise<unknown> };
+  session: {
+    root: () => Promise<string>;
+    repo: () => Promise<{ root: string } | null>;
+    info?: () => Promise<{ configRoot?: string; dataRules?: unknown }>;
+  };
+  fs: {
+    stat: (path: string, options?: { resolve: boolean }) => Promise<{ kind: string; realPath?: string }>;
+    read: (path: string) => Promise<string>;
+  };
+  env: { get: (name: string) => Promise<string | undefined> };
+  state?: { get: (ref: { plugin: "engine"; key: "plugins" }) => Promise<{ value?: unknown }> };
+};
+
+/** A settings file on disk. "unusable" is one that is there but cannot be read
+ *  as a JSON object. `realPath` is where the path lands once links are followed. */
+export type SettingsFile =
+  | { kind: "missing" }
+  | { kind: "unusable" }
+  | { kind: "settings"; settings: Record<string, unknown>; realPath?: string };
+
+export type Snapshot = {
+  /** The session's folder. */
+  root: string;
+  /** Whether nothing changed while it was read. A set read partly before a change
+   *  and partly after it describes settings nobody chose. */
+  isSteady: boolean;
+  /** `undefined` when the host does not know which apply. */
+  dataRules: unknown;
+  /** What Claude Code has loaded. A missing or unloadable file answers `{}`. */
+  loaded: Record<Source, unknown>;
+  /** ~/.claude/settings.json, or the one CLAUDE_CONFIG_DIR names. */
+  userFile: SettingsFile;
+  /** The project's own files. */
+  files: Record<"local" | "project", SettingsFile[]>;
+  /** The session's loaded plugins. */
+  plugins: unknown;
+};
+
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * What is at `path`, or undefined when nothing is. Only an error that ends in
+ * ` failed: ENOENT`, which Claude Code gives for a missing path and never for a
+ * refusal, means nothing is there. A dead link has the kind `other`.
+ */
+async function lookAt($: Pick<ConsentEngine, "fs">, path: string): Promise<{ kind: string; realPath?: string } | undefined> {
+  try {
+    return await $.fs.stat(path, { resolve: true });
+  } catch (error) {
+    const isMissing = / failed: ENOENT$/.test(error instanceof Error ? error.message : String(error));
+    return isMissing ? undefined : { kind: "unknown" };
+  }
+}
+
+/** The settings file `name` in the config folder `dir`. The kinds are checked
+ *  before the read, because reading a named pipe would never return. */
+async function readFile($: Pick<ConsentEngine, "fs">, dir: string, name: string): Promise<SettingsFile> {
+  const folder = await lookAt($, dir);
+  if (folder === undefined) return { kind: "missing" };
+  if (folder.kind !== "dir") return { kind: "unusable" };
+  const file = await lookAt($, `${dir}/${name}`);
+  if (file === undefined) return { kind: "missing" };
+  if (file.kind !== "file") return { kind: "unusable" };
+  try {
+    const settings: unknown = JSON.parse(await $.fs.read(`${dir}/${name}`));
+    return isRecord(settings) ? { kind: "settings", settings, realPath: file.realPath } : { kind: "unusable" };
+  } catch {
+    return { kind: "unusable" };
+  }
+}
+
+/** The user's settings file: unusable when the env does not say where it is. */
+async function readUserFile($: Pick<ConsentEngine, "env" | "fs">): Promise<SettingsFile> {
+  const configured = await $.env.get("CLAUDE_CONFIG_DIR");
+  if (configured) return readFile($, configured, "settings.json");
+  const home = (await $.env.get("HOME")) || (await $.env.get("USERPROFILE"));
+  return home ? readFile($, `${home}/.claude`, "settings.json") : { kind: "unusable" };
+}
+
+/** One pass over everything, each source and file read once. */
+async function readAll($: ConsentEngine): Promise<Omit<Snapshot, "isSteady">> {
+  const root = await $.session.root();
+  const repo = await $.session.repo();
+  const { configRoot, dataRules } = await $.session.info!();
+  const loaded: Partial<Snapshot["loaded"]> = {};
+  for (const source of SOURCES) loaded[source] = await $.settings.read({ source });
+  const { user, project, local, flag, policy } = loaded;
+  // Claude Code reads the project's settings from `configRoot` when it names
+  // another folder. settings.local.json can also be at the session's root and at
+  // the top of the repository (the main working tree's, for a worktree).
+  const folder = configRoot ?? root;
+  const files: Snapshot["files"] = { local: [], project: [await readFile($, `${folder}/.claude`, "settings.json")] };
+  for (const at of new Set([folder, root, repo?.root ?? root])) {
+    files.local.push(await readFile($, `${at}/.claude`, "settings.local.json"));
+  }
+  const userFile = await readUserFile($);
+  const { value: plugins } = await $.state!.get({ plugin: "engine", key: "plugins" });
+  return { root, dataRules, loaded: { user, project, local, flag, policy }, userFile, files, plugins };
+}
+
+/**
+ * Reads everything the check needs. What it answers comes from the first pass; a
+ * second one only shows whether anything changed meanwhile, and the folder is
+ * asked for once more at the end. Throws when the host cannot answer.
+ */
+export async function takeSnapshot($: ConsentEngine): Promise<Snapshot> {
+  const seen = await readAll($);
+  const again = await readAll($);
+  const isSteady = JSON.stringify(seen) === JSON.stringify(again) && (await $.session.root()) === seen.root;
+  return { ...seen, isSteady };
+}

@@ -5,16 +5,20 @@
 // compaction-trigger owns that.
 //
 // PRIVACY: a compaction sends the conversation's messages, tool names and tool
-// inputs to api.typesafe.ai, with each tool result replaced by its length. That
-// happens only while the project's own settings files turn on both this plugin
-// and CC_TYPESAFE_PROJECT (see ./consent.ts). The check runs before the key is
-// looked up and again before every request. In every other case, and on any
-// failure, the event passes on unchanged and Claude Code compacts natively.
-// See docs/hooks-reference.md "engine-jev".
+// inputs to api.typesafe.ai, with each tool result replaced by its length.
+// That happens only while the project's
+// own settings files turn on both this plugin and CC_TYPESAFE_PROJECT and nothing
+// else forbids it (see ./consent.ts), for the main conversation, when it has been
+// on this folder alone (see ./folders.ts). The check runs before the key is looked
+// up and again before every request. In every other case, and on any failure, the
+// event passes on unchanged and Claude Code compacts natively. Every compaction
+// that sent something says so in the transcript. See docs/hooks-reference.md
+// "engine-jev".
 //
 // The plugin reads no options: a key or a consent stored in one is ignored.
 import type { On, Register, SessionMessage } from "claude-code";
-import { type ConsentEngine, isRecord, maySend } from "./consent";
+import { maySend } from "./consent";
+import { type FolderEngine, noteFolder, onlyFolder } from "./folders";
 import {
   applyVerdicts,
   JEV_ENDPOINT,
@@ -26,81 +30,52 @@ import {
   requestBody,
   type Verdicts,
 } from "./pruning";
-import type { Folders } from "./state";
+import { type ConsentEngine, isRecord } from "./snapshot";
 
 /** How long one request may take before the host cancels it. */
 export const REQUEST_TIMEOUT_MS = 10_000;
 
-type FolderRef = { plugin: "engine-jev"; key: "folders" };
-type PluginsRef = { plugin: "engine"; key: "plugins" };
-
-// The repo's claude-code types predate $.state and two of $.http.fetch's options.
-type SendEngine = Omit<ConsentEngine, "state"> & {
-  http: {
-    fetch: (
-      url: string,
-      init: {
-        method: string;
-        headers: Record<string, string>;
-        body: string;
-        timeoutMs: number;
-        redirect: "manual";
-      },
-    ) => Promise<{ status: number; ok: boolean; text: string }>;
-  };
-  state?: {
-    get: {
-      (ref: FolderRef): Promise<{ value?: unknown; version?: number }>;
-      (ref: PluginsRef): Promise<{ value?: unknown }>;
+// The repo's claude-code types predate two of $.http.fetch's options.
+type SendEngine = Omit<ConsentEngine, "state" | "session"> & {
+    session: ConsentEngine["session"];
+    http: {
+      fetch: (
+        url: string,
+        init: {
+          method: string;
+          headers: Record<string, string>;
+          body: string;
+          timeoutMs: number;
+          redirect: "manual";
+        },
+      ) => Promise<{ status: number; ok: boolean; text: string }>;
     };
-    set: (
-      ref: FolderRef,
-      value: Folders,
-      options: { ifVersion?: number; lasts: "transcript" },
-    ) => Promise<{ isSet?: boolean }>;
+    state?: { get: NonNullable<FolderEngine["state"]>["get"] & NonNullable<ConsentEngine["state"]>["get"] };
   };
-};
 
-/**
- * Notes the folder the session is on and answers it, or undefined when this
- * conversation has been on another one too. Consent belongs to a project, and a
- * conversation that moved here still holds what was said and read elsewhere.
- * The note lasts with the transcript: a reload or a resume keeps it, and /clear
- * starts over. It can only stop a send, never allow one.
- */
-async function onlyFolder($: SendEngine): Promise<string | undefined> {
-  const root = await $.session.root();
-  const { value, version } = await $.state!.get({ plugin: "engine-jev", key: "folders" });
-  if (isRecord(value) && value.kind === "one" && value.root === root) return root;
-  // A note of any other shape counts as another folder.
-  const next: Folders = value === undefined ? { kind: "one", root } : { kind: "several" };
-  const { isSet } = await $.state!.set({ plugin: "engine-jev", key: "folders" }, next, {
-    ifVersion: version,
-    lasts: "transcript",
-  });
-  return isSet && next.kind === "one" ? root : undefined;
-}
-
-/** The folder a send is approved for right now; throws when there is none. */
-async function approvedFolder($: SendEngine): Promise<string> {
-  const root = await onlyFolder($);
-  if (root === undefined) throw new PruningFailure("this conversation has been on more than one folder");
+/** Returns when a send is approved right now, and throws when it is not. */
+async function approve($: SendEngine): Promise<void> {
+  const only = await onlyFolder($);
+  if (only === undefined) throw new PruningFailure("this conversation is not known to be from one folder");
   // Last, so nothing else is awaited between the settings and the request.
   const consent = await maySend($);
   if (consent.kind !== "granted") throw new PruningFailure(consent.reason);
-  if (consent.root !== root) throw new PruningFailure("the session moved to another folder");
-  return root;
+  if (consent.root !== only) throw new PruningFailure("this conversation is from another folder");
 }
 
-/** The TypeSafe key, from the settings and then the process env: a session
- *  started before a key rotation still has the old one in its env. */
+/** The TypeSafe key, from the user's settings and then the process env: a session
+ *  started before a key rotation still has the old one in its env. Never from
+ *  merged settings, where a project's value replaces the user's. */
 async function typesafeKey($: Pick<SendEngine, "settings" | "env">): Promise<string> {
-  const settings = await $.settings.read();
+  const settings = await $.settings.read({ source: "user" });
   const env = isRecord(settings) && isRecord(settings.env) ? settings.env : {};
   const key = env.TYPESAFE_API_KEY || (await $.env.get("TYPESAFE_API_KEY"));
   if (typeof key !== "string" || key.length === 0) throw new PruningFailure("no TypeSafe key is configured");
   return key;
 }
+
+/** How many requests a compaction has made, kept when it fails. */
+type Tally = { requests: number };
 
 /**
  * The conversation without what Jev lets go. Throws when it must not or cannot
@@ -111,17 +86,20 @@ async function prune(
   $: SendEngine,
   messages: readonly SessionMessage[],
   signal: AbortSignal,
-): Promise<{ messages: SessionMessage[]; requests: number; removed: number }> {
-  const root = await approvedFolder($);
+  tally: Tally,
+): Promise<{ messages: SessionMessage[]; removed: number }> {
+  await approve($);
   const plan = planRequests(messages);
   if (!plan) throw new PruningFailure("there is no old tool call to drop");
+  const { state, batches } = plan;
   const key = await typesafeKey($);
   const verdicts: Verdicts = new Map();
-  for (const batch of plan.batches) {
-    const body = requestBody(plan.state, batch);
-    if ((await approvedFolder($)) !== root) throw new PruningFailure("the session moved to another folder");
+  for (const batch of batches) {
+    const body = requestBody(state, batch);
+    await approve($);
     // Claude Code has gone on without this hook: nothing would use the answer.
-    if (signal.aborted) throw new PruningFailure("the compaction was abandoned");
+    if (signal.aborted) throw new PruningFailure("Claude Code stopped waiting for it");
+    tally.requests++;
     // The only network call in this plugin. Nothing may be awaited between the
     // check above and here. A redirect would carry the conversation elsewhere.
     const reply = await $.http.fetch(JEV_ENDPOINT, {
@@ -134,40 +112,49 @@ async function prune(
     if (!reply.ok) throw new PruningFailure(`Jev answered with status ${reply.status}`);
     for (const [id, verdict] of readVerdicts(reply.text, batch)) verdicts.set(id, verdict);
   }
+  // The verdicts apply to the conversation itself.
   const pruned = applyVerdicts(messages, verdicts);
   const removed = reduction(messages, pruned);
   if (removed < MIN_REDUCTION) throw new PruningFailure("too little would be dropped");
-  return { messages: pruned, requests: plan.batches.length, removed };
+  return { messages: pruned, removed };
 }
+
+/** Whether an event belongs to a subagent. Its transcript is its own, perhaps from
+ *  another folder, and the session's consent says nothing about it. The repo's
+ *  claude-code types predate the field on these events. */
+const isSubagent = (event: object): boolean => "agentId" in event && event.agentId !== undefined;
 
 export const register: Register = (on: On) => {
   // A turn is what puts a folder's content in the conversation, so the folder is
-  // noted at both ends of each. A failure here must not hold up the turn; the
-  // compaction notes the folder again and sends nothing when it cannot.
+  // noted at both ends of each. A failure must not hold up the turn; noteFolder
+  // remembers it, and nothing is sent until the conversation is cleared.
   on("turn.start", async ($, event, next) => {
-    await onlyFolder($).catch(() => undefined);
+    if (!isSubagent(event)) await noteFolder($, event.text).catch(() => undefined);
     return next(event);
   });
   on("turn.complete", async ($, event, next) => {
-    await onlyFolder($).catch(() => undefined);
+    if (!isSubagent(event)) await noteFolder($).catch(() => undefined);
     return next(event);
   });
 
   on("session.compact", async ($, event, next) => {
-    let pruned: Awaited<ReturnType<typeof prune>>;
+    if (isSubagent(event)) return next(event);
+    const tally: Tally = { requests: 0 };
+    const sent = () => `engine-jev: sent ${tally.requests} request(s) to api.typesafe.ai`;
     try {
-      pruned = await prune($, event.messages, next.signal);
+      const { messages, removed } = await prune($, event.messages, next.signal, tally);
+      $.ui.log(
+        `${sent()}; kept ${messages.length} of ${event.messages.length} messages without a summary, ${Math.round(removed * 100)}% smaller`,
+      );
+      return { messages };
     } catch (error) {
       // Only a PruningFailure's own phrase is logged: a host error can quote a
       // path or a request.
       const why = error instanceof PruningFailure ? error.message : "the check or the request failed or timed out";
-      $.ui.log(`engine-jev: native compaction; ${why}`, { to: "debug" });
+      // What left the machine is told in the transcript, however it ended.
+      if (tally.requests > 0) $.ui.log(`${sent()}, but Claude Code compacts natively: ${why}`);
+      else $.ui.log(`engine-jev: native compaction; ${why}`, { to: "debug" });
       return next(event);
     }
-    const { messages, requests, removed } = pruned;
-    $.ui.log(
-      `engine-jev: kept ${messages.length} of ${event.messages.length} messages without a summary, ${Math.round(removed * 100)}% smaller, ${requests} request(s) to Jev`,
-    );
-    return { messages };
   });
 };
