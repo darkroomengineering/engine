@@ -7,9 +7,10 @@
 // PRIVACY: a compaction sends the conversation's messages, tool names and tool
 // inputs to api.typesafe.ai, with each tool result replaced by its length and the
 // credentials Claude Code recognizes masked. That happens only while the project's
-// own settings files turn on both this plugin and CC_TYPESAFE_PROJECT and nothing
-// else forbids it (see ./consent.ts), for the main conversation, when it has been
-// on this folder alone (see ./folders.ts). The check runs before the key is looked
+// own settings files turn on both this plugin and CC_TYPESAFE_PROJECT, nothing else
+// forbids it (see ./consent.ts), and the person has confirmed this folder with Touch
+// ID on this Mac by typing /engine-jev on (see ./command.ts), for the main
+// conversation, when it has been on this folder alone (see ./folders.ts). The check runs before the key is looked
 // up and again before every request. In every other case, and on any failure, the
 // event passes on unchanged and Claude Code compacts natively. Every compaction
 // that sent something says so in the transcript, and so does the first turn from
@@ -17,12 +18,13 @@
 //
 // The plugin reads no options: a key or a consent stored in one is ignored.
 import type { On, Register, SessionMessage } from "claude-code";
-import { maySend } from "./consent";
+import { type CommandEngine, runCommand } from "./command";
+import { JEV_ENDPOINT } from "./confirmation";
+import { type Consent, maySend } from "./consent";
 import { type FolderEngine, isFrom, leaveConversation, noteFolder, noteRow } from "./folders";
 import { type MaskEngine, maskMessages } from "./masking";
 import {
   applyVerdicts,
-  JEV_ENDPOINT,
   MIN_REDUCTION,
   type Plan,
   planRequests,
@@ -33,6 +35,7 @@ import {
   type Verdicts,
 } from "./pruning";
 import { type ConsentEngine, isRecord } from "./snapshot";
+import { OSASCRIPT } from "./touchid";
 
 /** How long one request may take before the host cancels it. */
 export const REQUEST_TIMEOUT_MS = 10_000;
@@ -56,16 +59,22 @@ type SendEngine = Omit<ConsentEngine, "state" | "session"> &
     state?: { get: NonNullable<FolderEngine["state"]>["get"] & NonNullable<ConsentEngine["state"]>["get"] };
   };
 
+/** Whether this conversation may be sent right now. */
+async function judge($: SendEngine): Promise<Consent> {
+  const root = await $.session.root();
+  if (!(await isFrom($, root))) return { kind: "blocked", reason: "this conversation is not known to be from this folder alone; in a new one, send a message first" };
+  // Last, so nothing else is awaited between the settings and the request.
+  const consent = await maySend($);
+  const isMoved = "root" in consent && consent.root !== root;
+  return isMoved ? { kind: "blocked", reason: "the session moved to another folder" } : consent;
+}
+
 /** Returns when a send is approved right now, and throws when it is not. A person who
  *  removes or replaces their key means the one in use to stop, so a send with `key`
  *  needs user settings to hold it still. */
 async function approve($: SendEngine, key?: string): Promise<void> {
-  const root = await $.session.root();
-  if (!(await isFrom($, root))) throw new PruningFailure("this conversation is not known to be from this folder alone");
-  // Last, so nothing else is awaited between the settings and the request.
-  const consent = await maySend($);
+  const consent = await judge($);
   if (consent.kind !== "granted") throw new PruningFailure(consent.reason);
-  if (consent.root !== root) throw new PruningFailure("the session moved to another folder");
   if (key !== undefined && consent.userKey !== key) throw new PruningFailure("the key in user settings was removed or changed");
 }
 
@@ -142,32 +151,63 @@ type OnNewer = (
   hook: ($: FolderEngine, event: object, next: (event: object) => Promise<unknown>) => Promise<unknown>,
 ) => unknown;
 
-/** Whether a send would be approved right now. */
-const canSend = ($: SendEngine): Promise<boolean> =>
-  approve($).then(
-    () => true,
-    () => false,
-  );
-
 const OFFER =
   'engine-jev: this project can send this conversation to api.typesafe.ai when it compacts. To turn that off for yourself, set "CC_TYPESAFE_PROJECT": "0" under "env" in .claude/settings.local.json';
 
+// Claude Code puts the plugin's name before it.
+const INVITE =
+  "This project asks to send this conversation to api.typesafe.ai when it compacts. It stays here unless you type /engine-jev on and confirm this folder with Touch ID";
+
+/** What the person has to know about where this conversation can go, if anything. */
+async function news($: SendEngine): Promise<string | undefined> {
+  const consent = await judge($);
+  if (consent.kind === "granted") return OFFER;
+  if (consent.kind !== "unconfirmed" || consent.userKey === undefined) return undefined;
+  await $.fs.stat(OSASCRIPT);
+  return INVITE;
+}
+
 export const register: Register = (on: On) => {
-  /** The conversation whose person has been told it can be sent, as noteFolder
-   *  counts them. A reload tells them again. */
-  let toldIn = 0;
+  /** The conversation this load is on, as noteFolder counts them, and what its person
+   *  was told last. A reload tells them again. */
+  let newest = 0;
+  let told: { conversation: number; line?: string } = { conversation: 0 };
+
+  // A name the project's own command has taken is refused; that must not hold up the
+  // session. The repo's claude-code types predate isTerminalOnly.
+  on("session.start", async ($, event, next) => {
+    const spec = {
+      name: "engine-jev",
+      description: "Let this folder's conversations go to api.typesafe.ai when they compact, after Touch ID, or stop that.",
+      argumentHint: "on|off",
+      isTerminalOnly: true,
+    };
+    await $.command.register(spec).catch(() => $.ui.log("engine-jev: /engine-jev could not be registered", { to: "debug" }));
+    return next(event);
+  });
+  on("command.run", { command: "engine-jev" }, async ($, event) => {
+    const { text, isAllowed } = await runCommand($ as CommandEngine, event, () => judge($));
+    if (isAllowed) told = { conversation: newest, line: OFFER };
+    return { text };
+  });
 
   // A turn is what puts a folder's content in the conversation, so the folder is
   // noted at both ends of each. A failure must not hold up the turn; noteFolder
   // remembers it, and nothing is sent until the conversation is cleared.
   on("turn.start", async ($, event, next) => {
     if (isSubagent(event)) return next(event);
-    const conversation = await noteFolder($, event.text).catch(() => toldIn);
-    // Asked again each turn until it can: consent or the organization's answer may
-    // arrive after the first.
-    if (conversation !== toldIn && (await canSend($))) {
-      toldIn = conversation;
-      $.ui.log(OFFER);
+    const conversation = await noteFolder($, event.text).catch(() => undefined);
+    if (conversation === undefined) return next(event);
+    newest = conversation;
+    if (told.conversation !== conversation) told = { conversation };
+    // Looked at again each turn until it can: consent, a touch or the organization's
+    // answer may arrive after the first.
+    if (told.line !== OFFER) {
+      const line = await news($).catch(() => undefined);
+      if (line && line !== told.line) {
+        told = { conversation, line };
+        $.ui.log(line);
+      }
     }
     return next(event);
   });

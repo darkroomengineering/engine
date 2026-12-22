@@ -14,8 +14,9 @@
 // it without consent.
 //
 // engine-jev is Engine's own sender. It checks the project's approval itself and
-// stays off beside fast-jev-compaction, so it needs no warning, only saying that
-// it can send.
+// stays off beside fast-jev-compaction, and sends from a folder only after a person's
+// Touch ID there, so it needs no warning, only saying that it can send. Whether a
+// folder was confirmed is in the plugin's own store, and is not reported here.
 
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -356,7 +357,7 @@ export function describeCompactionConsent(consent: CompactionConsent): {
       };
     case "engine-jev":
       return {
-        line: `engine-jev is on for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): it can send conversations to api.typesafe.ai when they compact`,
+        line: `engine-jev is on for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): it sends conversations to api.typesafe.ai when they compact, only after Touch ID on this Mac`,
         warn: false,
       };
     case "unknown":

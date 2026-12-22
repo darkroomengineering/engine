@@ -22,6 +22,7 @@ import {
 } from "../plugins/engine-jev/hooks/pruning.ts";
 import { register } from "../plugins/engine-jev/hooks/register.ts";
 import { takeSnapshot } from "../plugins/engine-jev/hooks/snapshot.ts";
+import { confirmedFolder } from "./support/engine-jev.ts";
 
 const ROOT = "/fixtures/project";
 const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
@@ -88,6 +89,7 @@ function engine(c: Case, extra: { configRoot?: string; repo?: string; moves?: bo
     },
     env: { get: async () => undefined, set: async () => {} },
     state: { get: async () => ({ value: [] }) },
+    ...confirmedFolder(ROOT),
   };
 }
 
@@ -166,6 +168,7 @@ function fakeHost(project: object, onCall: (name: string, arg: unknown) => void 
     throw new Error(`stat ${path} failed: ENOENT`);
   };
   const $ = {
+    ...confirmedFolder(ROOT),
     settings: {
       read: answer(
         "settings.read",
@@ -183,7 +186,7 @@ function fakeHost(project: object, onCall: (name: string, arg: unknown) => void 
     },
     fs: {
       stat: answer("fs.stat", (path: string) => {
-        if (path.endsWith("/.claude")) return { kind: "dir", realPath: path };
+        if (path === ROOT || path.endsWith("/.claude")) return { kind: "dir", realPath: path };
         return files[path] ? { kind: "file", realPath: path } : missing(path);
       }),
       read: answer("fs.read", (path: string) => JSON.stringify(files[path])),

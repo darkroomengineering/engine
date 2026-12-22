@@ -12,7 +12,6 @@
 import type { SessionMessage, ToolResultSummary, ToolUseSummary } from "claude-code";
 import { isRecord } from "./snapshot";
 
-export const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 export const JEV_MODEL = "jev-latest";
 
 /** Lowest probability that keeps a call or a result. */

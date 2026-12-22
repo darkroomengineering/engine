@@ -31,6 +31,20 @@ export const keyed = { TYPESAFE_API_KEY: KEY };
 /** What setup leaves in ~/.claude/settings.json: a key, the legacy plugin off. */
 export const USER = { enabledPlugins: { [LEGACY]: false }, env: keyed };
 
+/** This Mac's hardware id, and the hash of it a record holds. */
+export const MACHINE = "00000000-1111-4222-8333-444444444444";
+const MACHINE_HASH = "6bda766231cc1a705b966314dba71fdc54fe8bdf733b151a364ed87884feff74";
+/** Each folder's file id and creation time, as /usr/bin/stat prints them. */
+const FOLDERS = { [ALPHA]: "11 101", [BETA]: "22 202", [HOME]: "33 303" };
+
+/** What a touch leaves in the plugin's store for a folder. */
+export function touched(path: string, stat = "11 101") {
+  const [fileId, createdAt] = stat.split(" ");
+  const destination = "https://api.typesafe.ai/v1/systemone";
+  return { version: 1, path, fileId, createdAt, machine: MACHINE_HASH, destination };
+}
+export const recordKey = (path: string) => `confirmed:${path}`;
+
 /** The row /clear leaves at the start of the new conversation. */
 const CLEAR_ROW: SessionMessage = {
   role: "user",
@@ -57,7 +71,7 @@ export function transcript(calls = 3): SessionMessage[] {
 /** Enough calls that their questions do not fit one request. */
 export const LONG = 600;
 
-const OFFER = /can send/;
+const OFFER = /can send|asks to send/;
 
 /** A conversation and its note, as the transcript keeps them. */
 type Left = { rows: SessionMessage[]; note: unknown };
@@ -70,6 +84,10 @@ export function rowId(message: SessionMessage): string {
   ids.set(message, id);
   return id;
 }
+
+type Ran = { exitCode: number; stdout: string };
+/** What the sensor's script prints when a finger was accepted for `nonce`. */
+export const accepted = (nonce: string): Ran => ({ exitCode: 0, stdout: `{"nonce":"${nonce}","ok":true}\n` });
 
 type Reply = { status?: number; text?: string } | "reject";
 /** Jev letting everything go. */
@@ -99,6 +117,14 @@ export interface World {
   variables: Record<string, string | undefined | Promise<string>>;
   /** The session's loaded plugins; undefined when the host cannot say. */
   plugins: unknown;
+  /** The plugin's own store. */
+  store: Record<string, unknown>;
+  /** The folders there are, each with its file id and creation time. */
+  folders: Record<string, string | undefined>;
+  /** Its hardware id; undefined on a machine that has no such program. */
+  machine?: string;
+  /** The Touch ID dialog, given its text and nonce. No test meets one unawares. */
+  touch: (text: string, nonce: string) => Ran | "reject" | Promise<Ran | "reject">;
   /** Calls that fail, by event name. "state.set, told" answers that nothing was
    *  saved, as for a stale version, where "state.set" rejects. */
   broken: Set<string>;
@@ -126,17 +152,27 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     loaded: {},
     variables: { HOME, TYPESAFE_API_KEY: SHELL_KEY },
     plugins: [{ name: "engine-jev", scope: "project", state: "enabled" }],
+    store: { [recordKey(ALPHA)]: touched(ALPHA), [recordKey(BETA)]: touched(BETA, "22 202") },
+    folders: { ...FOLDERS },
+    machine: MACHINE,
+    touch: () => {
+      throw new Error("no test expected a Touch ID dialog here");
+    },
     broken: new Set(),
     isEndCut: false,
     reply: () => undefined,
     mask: (text) => text.replace(/SECRET-\w+/g, "[REDACTED]"),
     ...start,
   };
+  // Tests share what they start from, and the plugin writes to its store.
+  world.store = { ...world.store };
   const requests: { url: string; init: Record<string, unknown>; body: string }[] = [];
   const keyReads: string[] = [];
   // A check reads every source twice. A third read of user settings in one
   // compaction is the key lookup.
   let userReads = 0;
+  const dialogs: { argv: readonly string[]; init: object }[] = [];
+  const commands: object[] = [];
   const said: { text: string; isTranscript: boolean }[] = [];
   const masked: string[] = [];
   const native: object[] = [];
@@ -264,8 +300,11 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   on("fs.stat", (_$, event) => {
     const failed = fails("fs.stat");
     if (failed) return failed;
-    const file = world.files[event.path];
+    if (event.path === "/usr/bin/osascript" && world.machine === undefined) return { deny: `stat ${event.path} failed: ENOENT` };
+    const file = event.path === "/usr/bin/osascript" ? "a program" : world.files[event.path];
+    const landsAt = world.links[event.path] ?? event.path;
     const isFolder =
+      world.folders[landsAt] !== undefined ||
       event.path.endsWith("/.claude") &&
       Object.entries(world.files).some(([path, at]) => at !== undefined && path.startsWith(`${event.path}/`));
     if (file === undefined && !isFolder) return { deny: `stat ${event.path} failed: ENOENT` };
@@ -284,6 +323,47 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
     if (file === "unreadable") return { deny: `read ${event.path} failed: EACCES` };
     return { value: typeof file === "string" ? file : JSON.stringify(file) };
   });
+  on("store.get", (_$, event) => fails("store.get") ?? { value: world.store[event.key] });
+  on("store.set", (_$, event) => {
+    const failed = fails("store.set");
+    if (failed) return failed;
+    world.store[event.key] = event.value;
+    return { value: undefined };
+  });
+  on("store.delete", (_$, event) => {
+    const failed = fails("store.delete");
+    if (failed) return failed;
+    delete world.store[event.key];
+    return { value: undefined };
+  });
+  on("command.register", (_$, event) => {
+    commands.push({ ...event });
+    return fails("command.register") ?? { value: { command: event.name } as never };
+  });
+  // Only these three programs, by their full path, with nothing from the env.
+  on("process.run", async (_$, { argv, init }) => {
+    const [env, clear, program = "", ...args] = argv;
+    expect([env, clear]).toEqual(["/usr/bin/env", "-i"]);
+    expect(init?.cwd).toBe("/");
+    expect(init?.env).toBeUndefined();
+    expect(init?.timeoutMs).toBeGreaterThan(0);
+    const failed = fails(`process.run ${program}`);
+    if (failed) return failed;
+    const print = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: "" } });
+    if (program === "/usr/bin/stat") {
+      expect(args.slice(0, -1)).toEqual(["-f", "%i %B"]);
+      const folder = world.folders[args.at(-1) ?? ""];
+      return folder === undefined ? print("", 1) : print(`${folder}\n`);
+    }
+    if (program === "/usr/sbin/ioreg") {
+      return world.machine === undefined ? { deny: "no such program" } : print(`{\n  "IOPlatformUUID" = "${world.machine}"\n}\n`);
+    }
+    expect(program).toBe("/usr/bin/osascript");
+    dialogs.push({ argv, init: { ...init } });
+    const ran = await world.touch(argv.at(-2) ?? "", argv.at(-1) ?? "");
+    return ran === "reject" ? { deny: "timed out" } : print(ran.stdout, ran.exitCode);
+  });
+  on("session.start", (_$, { cwd }) => ({ cwd }));
   on("http.fetch", async (_$, event) => {
     const body = String(event.init?.body);
     requests.push({ url: event.url, init: { ...event.init }, body });
@@ -321,6 +401,18 @@ export function host($: Engine, on: On, start: Partial<World> = {}) {
   return {
     world,
     requests,
+    /** The Touch ID dialogs raised so far. */
+    dialogs,
+    /** The commands the plugin registered. */
+    commands,
+    /** `/engine-jev <args>`, by default as the person's Enter. Answers its text. */
+    async type(args: string, origin: object = { kind: "composer" }) {
+      const { run } = $.command as unknown as { run: (event: object) => Promise<{ text?: string }> };
+      const { text = "" } = await run({ command: "engine-jev", args, origin, presentation: { columns: 80 } });
+      for (const { text: line } of said) expect(line).not.toMatch(/PRIVATE|fixture|refused at/);
+      expect(text).not.toMatch(/PRIVATE|fixture|refused at/);
+      return text;
+    },
     keyReads,
     /** Every text the plugin asked the host to mask. */
     masked,

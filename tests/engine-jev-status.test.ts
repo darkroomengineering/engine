@@ -18,6 +18,7 @@ import {
 import { runGit } from "../src/lib/git.ts";
 import { installPaths } from "../src/lib/platform.ts";
 import { gatherStatus } from "../src/lib/status.ts";
+import { confirmedFolder } from "./support/engine-jev.ts";
 import { GIT_ISOLATION_ENV } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
 import { cleanup, sandbox } from "./support/tmp.ts";
@@ -101,6 +102,9 @@ describe("resolveCompactionConsent with engine-jev", () => {
     expect(line).toContain("api.typesafe.ai");
     expect(line).toContain(".claude/settings.local.json");
     expect(line).not.toContain("native");
+    // Status cannot see whether someone did, and does not say so.
+    expect(line).toContain("only after Touch ID on this Mac");
+    expect(line).not.toContain("confirmed");
     expect(warn).toBe(false);
   });
 });
@@ -122,7 +126,8 @@ const STATES: Record<string, unknown> = {
   "legacy from elsewhere": { enabledPlugins: { "fast-jev-compaction@other": ["1.0.0"] } },
 };
 
-/** Whether the plugin would send, on a Claude Code that has loaded these files. */
+/** Whether the plugin would send, on a Claude Code that has loaded these files, from a
+ *  folder confirmed with Touch ID. */
 async function pluginSends(files: { user: unknown; project: unknown; local: unknown }) {
   const paths: Record<string, unknown> = {
     "/home/.claude/settings.json": files.user,
@@ -141,7 +146,7 @@ async function pluginSends(files: { user: unknown; project: unknown; local: unkn
     },
     fs: {
       stat: async (path) => {
-        if (path.endsWith("/.claude")) return { kind: "dir", realPath: path };
+        if (path === "/work" || path.endsWith("/.claude")) return { kind: "dir", realPath: path };
         if (paths[path] === undefined) throw new Error(`stat ${path} failed: ENOENT`);
         return { kind: "file", realPath: path };
       },
@@ -149,6 +154,7 @@ async function pluginSends(files: { user: unknown; project: unknown; local: unkn
     },
     env: { get: async (name) => (name === "HOME" ? "/home" : undefined) },
     state: { get: async () => ({ value: [] }) },
+    ...confirmedFolder("/work"),
   });
   return kind === "granted";
 }
