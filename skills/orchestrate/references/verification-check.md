@@ -7,7 +7,7 @@ Behavioral guideline for verifying work before claiming completion. Ensures no a
 | Level | Check | Command (use the repo's configured tool) | When Required |
 |-------|-------|---------|---------------|
 | 1 | **Compile / Typecheck** | e.g., `typecheck` script, `tsc --noEmit`, `cargo check`, `go vet ./...` | Always (statically typed projects) |
-| 2 | **Lint** | e.g., `lint` script, `biome check`, `eslint`, `ruff check`, `cargo clippy` | Always (when configured) |
+| 2 | **Lint** | e.g., `lint` script, `bun lint`, `eslint`, `ruff check`, `cargo clippy` | Always (when configured) |
 | 3 | **Test** | e.g., repo test command scoped to affected tests (`vitest`, `bun test`, `pytest`, `cargo test`) | When tests exist for modified code |
 | 4 | **UI Screenshot** | `tester` agent (`mcp__chrome-devtools__take_screenshot`) | After visual component changes |
 | 5 | **Integration / E2E** | e.g., repo `test:e2e` / integration test command | Before PR, after major features |
