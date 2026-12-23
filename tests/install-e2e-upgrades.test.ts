@@ -4,8 +4,8 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import {
-  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
   claudeManagedAllowedPaths,
+  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
 } from "../src/lib/claude-managed-files.ts";
 import { CREDIT_LINE } from "../src/lib/install-display.ts";
 import { LIGHT_SKILLS } from "../src/lib/light-profile.ts";

@@ -138,8 +138,7 @@ describe("codemap MCP server (JSON-RPC over stdio)", () => {
       expect(callReply?.jsonrpc).toBe("2.0");
       expect(callReply?.id).toBe(3);
       const callResult = callReply?.result as
-        | { content?: Array<{ type: string; text: string }> }
-        | undefined;
+        { content?: Array<{ type: string; text: string }> } | undefined;
       expect(callResult?.content?.[0]?.type).toBe("text");
       const payload = JSON.parse(callResult?.content?.[0]?.text ?? "{}") as {
         symbols?: Array<{ name: string }>;

@@ -4,8 +4,8 @@ import { delimiter, dirname, join } from "node:path";
 import { replayLedger } from "../src/lib/run-ledger.ts";
 import { envWithoutPath, prependTestPath } from "./support/portable-process.ts";
 import {
-  CLI,
   calls,
+  CLI,
   type Fixture,
   MARKER,
   reused,

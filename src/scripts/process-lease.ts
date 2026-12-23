@@ -67,10 +67,7 @@ type Control =
   | { action: "release"; owner: string };
 
 type Lifecycle =
-  | { kind: "held" }
-  | { kind: "grace"; until: number }
-  | { kind: "eligible" }
-  | { kind: "stopping" };
+  { kind: "held" } | { kind: "grace"; until: number } | { kind: "eligible" } | { kind: "stopping" };
 
 type Launch =
   | { kind: "starting"; id: string }
@@ -79,9 +76,7 @@ type Launch =
   | { kind: "abandoned"; id: string };
 
 type LaunchEvent =
-  | { kind: "prepared"; status: Status }
-  | { kind: "committed" }
-  | { kind: "abandoned" };
+  { kind: "prepared"; status: Status } | { kind: "committed" } | { kind: "abandoned" };
 
 function transitionLaunch(state: Launch, event: LaunchEvent): Launch {
   if (event.kind === "prepared" && state.kind === "starting" && event.status.id === state.id) {
@@ -97,9 +92,7 @@ function transitionLaunch(state: Launch, event: LaunchEvent): Launch {
 }
 
 type StartupReply =
-  | { kind: "prepared"; status: Status }
-  | { kind: "committed" }
-  | { kind: "error"; error: string };
+  { kind: "prepared"; status: Status } | { kind: "committed" } | { kind: "error"; error: string };
 
 type Group = "command" | "descendants" | "unverified";
 

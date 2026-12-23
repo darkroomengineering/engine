@@ -5,7 +5,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { githubSlugFrom, linearLines, linearMapAwareness } from "../src/lib/team-knowledge.ts";
-import { GIT_ISOLATION_ENV, git, makeRepo } from "./support/git.ts";
+import { git, GIT_ISOLATION_ENV, makeRepo } from "./support/git.ts";
 import { gitBashPath, prependTestPath } from "./support/portable-process.ts";
 import { spawnCapture } from "./support/proc.ts";
 import { sandbox } from "./support/tmp.ts";

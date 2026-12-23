@@ -6,13 +6,7 @@
 // dead-code are intentionally out of scope (see mcp-server.ts unsupported list).
 
 export type SymbolKind =
-  | "function"
-  | "class"
-  | "method"
-  | "interface"
-  | "type"
-  | "enum"
-  | "variable";
+  "function" | "class" | "method" | "interface" | "type" | "enum" | "variable";
 
 export interface SymbolInfo {
   /** Bare name, or `Class.method` for methods. */

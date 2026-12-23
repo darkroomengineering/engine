@@ -308,9 +308,10 @@ async function checkSrcManifest(modules: TrustedModules): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const bootstrap = await verifyRuntimeIntegrityBootstrap().catch(
-    (): BootstrapResult => ({ status: "unavailable", diagnostic: "integrity check" }),
-  );
+  const bootstrap = await verifyRuntimeIntegrityBootstrap().catch((): BootstrapResult => ({
+    status: "unavailable",
+    diagnostic: "integrity check",
+  }));
   if (
     bootstrap.status === "unavailable" ||
     bootstrap.changed.length > 0 ||

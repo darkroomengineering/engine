@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f7f8f5" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)" />
-    <title>Engine: Darkroom's setup for Claude Code, Codex, and Antigravity</title>
+    <title>Engine · Darkroom’s setup for Claude Code, Codex and Antigravity</title>
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -18,15 +18,15 @@
     <meta property="og:locale" content="en_US" />
     <meta
       name="description"
-      content="Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings."
+      content="Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine."
     />
     <meta
       property="og:description"
-      content="The Darkroom engineering team's standards, workflows and safety checks for Claude Code, Codex, and Antigravity."
+      content="Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine."
     />
     <meta
       name="twitter:description"
-      content="The Darkroom engineering team's standards, workflows and safety checks for Claude Code, Codex, and Antigravity."
+      content="Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine."
     />
     <meta property="og:url" content="https://engine.darkroom.engineering/" />
     <meta property="og:image" content="https://engine.darkroom.engineering/icon-512.png" />
@@ -43,7 +43,7 @@
         "@type": "SoftwareApplication",
         "name": "Engine",
         "url": "https://engine.darkroom.engineering/",
-        "description": "Engine gives Claude Code, Codex, and Antigravity the Darkroom engineering team's standards, task workflows, safety checks and proof gates. Install it with npx darkroom-settings.",
+        "description": "Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS, Linux, Windows",
         "softwareRequirements": "Claude Code, Codex CLI, or Antigravity",
@@ -52,11 +52,11 @@
         "license": "https://opensource.org/licenses/MIT",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "featureList": [
-          "Coding standards and guardrails every tool reads",
-          "Skills for fixes, builds, reviews, audits and more",
-          "9 role agents",
-          "22 hooks that block destructive commands and inject context",
-          "Rollback and uninstall that leave your own configuration alone"
+          "Darkroom’s coding standards and safety checks",
+          "Skills for fixes, builds, reviews, audits and handoffs",
+          "Specialist agents for planning, coding, testing and review",
+          "Hooks that supply context and block destructive commands",
+          "Backups for each tool so you can roll back or uninstall Engine"
         ],
         "publisher": {
           "@type": "Organization",
@@ -89,12 +89,12 @@
           <p
             class="ff-sans fs-max-calc-20-dp-0-75rem lh-1_35 ls-n0_01em fw-400 desktop-fs-max-calc-24-dp-0-75rem max-inline-size-measure c-dim"
           >
-            Use Darkroom’s coding standards, workflows and safety checks in
-            Claude Code, Codex and Antigravity. Engine keeps your personal settings intact.
+            Engine sets up Claude Code, Codex and Antigravity with the coding standards
+            and checks we use at Darkroom. Your personal settings stay intact.
           </p>
           <div class="installation d-grid rg-dp20">
-            <p>Install and sign in to the tools you use first. Engine configures them.
-              You supply the subscriptions.</p>
+            <p>Install the tools you use and sign in before running Engine.
+              You’ll need your own subscriptions.</p>
             <div class="d-grid rg-dp8">
               <h2 class="ff-sans fs-max-calc-15-dp-0-75rem lh-1_4 ls-0em fw-400 c-dim">
                 macOS, Linux or Windows · Node 18+
@@ -146,7 +146,7 @@
               </div>
             </div>
             <p class="c-dim">Add <code>--dry-run</code> to the npx command to preview changes.
-              To update, run the installer again. Restart each tool after installation.</p>
+              Restart each tool after setup. Run the installer again to update Engine.</p>
             <nav aria-label="Installation" class="d-flex flex-wrap-wrap cg-dp24">
               <a href="https://github.com/darkroomengineering/engine/blob/main/docs/install.md">PowerShell, options and rollback</a>
               <a href="/support">Get help</a>
@@ -163,21 +163,22 @@
             <h2
               class="ff-sans fs-max-calc-28-dp-0-75rem lh-1_1 ls-n0_025em fw-700 desktop-fs-max-calc-36-dp-0-75rem desktop-gc-span-5"
             >
-              The same request, done the team's way
+              What to ask your agent
             </h2>
             <ul class="d-grid rg-dp8 pis-dp20 c-dim desktop-gc-span-7">
               <li>
-                <span class="c-ink">"Fix this bug"</span> reproduces first, names the cause before
-                the fix, keeps the change inside the bug's scope, and runs the real tests
-                afterwards.
+                <span class="c-ink">“Fix this bug.”</span> Your agent reproduces the bug and
+                explains the cause before editing. It changes only what the fix requires,
+                then runs the tests.
               </li>
               <li>
-                <span class="c-ink">"Review my changes"</span> stays read-only, checks the diff
-                against the team checklist, and reports by severity.
+                <span class="c-ink">“Review my changes.”</span> See the most serious issues first.
+                Your agent checks the diff against Darkroom’s checklist without editing any files.
               </li>
               <li>
-                <span class="c-ink">"Ship it"</span> runs the repository's own type check, build,
-                tests and lint, opens the PR in the house style, and watches CI.
+                <span class="c-ink">“Ship it.”</span> Your agent runs the project’s type check,
+                build, tests and linter. It opens a pull request in Darkroom’s format and
+                watches CI until the checks finish.
               </li>
             </ul>
           </section>
@@ -187,27 +188,28 @@
             <h2
               class="ff-sans fs-max-calc-28-dp-0-75rem lh-1_1 ls-n0_025em fw-700 desktop-fs-max-calc-36-dp-0-75rem desktop-gc-span-5"
             >
-              What it installs
+              What Engine installs
             </h2>
             <ul class="d-grid rg-dp8 pis-dp20 c-dim desktop-gc-span-7">
               <li>
-                Coding standards and guardrails every tool reads, twelve topic rules, and nine stack
-                profiles, including
+                Each tool reads Darkroom’s coding standards. File-specific rules cover topics
+                like security and accessibility. Stack profiles add guidance for
+                <a href="https://github.com/darkroomengineering/engine/blob/main/profiles/android.md">Android</a>,
                 <a href="https://github.com/darkroomengineering/engine/blob/main/profiles/swift.md">Swift</a>
-                and
-                <a href="https://github.com/darkroomengineering/engine/blob/main/profiles/android.md">Android</a>.
+                and other platforms.
               </li>
               <li>
-                Skills turn plain-language requests into workflows for fixes, builds,
-                reviews, audits and handoffs.
+                Describe a fix, build, review, audit or handoff in plain language.
+                Engine picks the skill for the job.
               </li>
               <li>
-                9 role agents, so big work is split between a planner, explorer, implementer,
-                tester, reviewer and others.
+                On larger tasks, specialist agents can explore the code, plan a change,
+                implement it, run tests and review the diff.
               </li>
               <li>
-                22 hooks on 16 lifecycle events. They block destructive commands such as
-                <code>rm -rf</code>, and a permission rule denies a force push to main.
+                Hooks block destructive commands like <code>rm -rf</code>. A permission rule
+                blocks force pushes to <code>main</code>. Claude Code gets the full set of hooks.
+                In Codex, review the supported hooks once with <code>/hooks</code>.
               </li>
             </ul>
           </section>
@@ -217,20 +219,19 @@
             <h2
               class="ff-sans fs-max-calc-28-dp-0-75rem lh-1_1 ls-n0_025em fw-700 desktop-fs-max-calc-36-dp-0-75rem desktop-gc-span-5"
             >
-              What it leaves alone
+              Your personal settings
             </h2>
             <ul class="d-grid rg-dp8 pis-dp20 c-dim desktop-gc-span-7">
               <li>
-                Your login and subscription, your permission mode, your personal memory, and any
-                setting the installer does not own.
+                Your login, subscription, permission mode, personal memory and any settings
+                you manage yourself.
               </li>
               <li>
-                Your own global instructions in <code>~/.claude/personal.md</code>, which setup
-                never replaces.
+                Your global instructions in <code>~/.claude/personal.md</code>.
               </li>
               <li>
-                The installer records what it owns and keeps a backup per product, so it can
-                preview, roll back or uninstall.
+                Engine tracks what it installs and keeps a backup for each tool. You can
+                preview changes, roll them back or uninstall Engine.
               </li>
             </ul>
           </section>

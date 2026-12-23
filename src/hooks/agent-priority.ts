@@ -107,7 +107,7 @@ export function raiseClaudePriority(
     const row = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
     if (row) parents.set(Number(row[1]), { ppid: Number(row[2]), executable: row[3] ?? "" });
   }
-  for (let pid = parentPid; pid > 1; ) {
+  for (let pid = parentPid; pid > 1;) {
     const parent = parents.get(pid);
     if (!parent) return;
     const name = basename(parent.executable);

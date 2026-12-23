@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { RunLedgerDamagedError } from "../src/lib/run-ledger-replay.ts";
 import {
   appendRun,
   createRunId,
@@ -22,7 +23,6 @@ import {
   runEntryPath,
   summarizeRuns,
 } from "../src/lib/run-ledger.ts";
-import { RunLedgerDamagedError } from "../src/lib/run-ledger-replay.ts";
 import {
   RunLedgerEntrySchema,
   RunLedgerEventSchema,

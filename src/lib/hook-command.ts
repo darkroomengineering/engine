@@ -20,6 +20,7 @@ export const SAFETY_NET_ALLOW_IDS = new Set([
   "rm-repo-target",
   "xargs-shell",
   "gh-pr-create-unknown-owner",
+  "skill-install-unknown-source",
 ]);
 
 /** Known ids only, deduplicated and sorted: the list setup bakes into the hook command. */
@@ -239,7 +240,7 @@ export function joinContinuations(text: string): string {
   let out = "";
   let from = 0;
   let quote = "";
-  for (let i = 0; i < n; ) {
+  for (let i = 0; i < n;) {
     const c = text[i] as string;
     if (quote === "'") {
       if (c === "'") quote = "";
@@ -396,9 +397,11 @@ export function scanShell(cmd: string, options: ScanOptions = {}): ShellScan {
   const scope = heredoc.scopeParents.length;
   const extra = shifted.segments
     .filter((s) => !known.has(s.clean))
-    .map(
-      ({ feed: _feed, pipedIn: _pipedIn, ...s }): ShellSegment => ({ ...s, scope, joiner: "\n" }),
-    );
+    .map(({ feed: _feed, pipedIn: _pipedIn, ...s }): ShellSegment => ({
+      ...s,
+      scope,
+      joiner: "\n",
+    }));
   return {
     unterminated: heredoc.unterminated,
     ambiguousForm: heredoc.ambiguousForm || shifted.ambiguousForm,
@@ -1242,8 +1245,10 @@ export interface ParsedShellCommand {
   xargsBatch: { by: "words" | "lines"; size: number } | null;
   /** Directories a wrapper moves into first (`env -C DIR`, `sudo -D DIR`), in order. */
   chdirs: string[];
-  /** `env -S` split one word of the text into several of the command's, so a
-   *  rule that reads the text does not see the command. */
+  /** The text does not spell the command the way it is read here, so a rule that
+   *  reads the text does not see it: `env -S` split one word into several, an
+   *  `.exe` sits in a folder whose name has a space or a `\`, or a Windows
+   *  delete is read as `rm -rf`. */
   resplit: boolean;
   /** The first word the shell looks up as an alias, past keywords and
    *  assignments and before any wrapper is removed (`sudo ls`): the words from
@@ -1411,6 +1416,177 @@ function commandFlag(
   return m[1] ? { command: m[1], width: 1 } : { command: next, width: 2 };
 }
 
+// `cmd` switches up to the one that runs text, alone or joined (`/d /s /c`,
+// `/d/s/c`). The text may touch it (`/cver`). Git Bash needs `//c`.
+const CMD_RUN_RE = /^(?:\/{1,2}(?:[adqsu]|[eftv]:\w+))*\/{1,2}[ckr](.*)$/is;
+
+// `cmd` text as `sh` spells it: `\` separates folders, `^` escapes, and `'`,
+// `#` and a backtick are plain characters.
+function cmdAsShell(script: string): string {
+  return script
+    .replaceAll("\\", "/")
+    .replace(/"[^"]*"|\^([\s\S]?)|['#`]/g, (found, escaped?: string) => {
+      if (found.startsWith('"')) return found;
+      if (found.startsWith("^")) return escaped ? `\\${escaped}` : "";
+      return `\\${found}`;
+    });
+}
+
+// `/v:on` has cmd read `!NAME!` as it reads `%NAME%`.
+const CMD_DELAYED_RE = /\/v(?!:off)/i;
+
+function cmdScript(args: string[]): string | undefined {
+  for (const [at, arg] of args.entries()) {
+    const joined = CMD_RUN_RE.exec(arg)?.[1];
+    if (joined === undefined) continue;
+    const switches = [...args.slice(0, at), arg.slice(0, arg.length - joined.length)].join(" ");
+    const typed = [...(joined ? [joined] : []), ...args.slice(at + 1)];
+    const [first = "", ...rest] = CMD_DELAYED_RE.test(switches)
+      ? typed.map((word) => word.replaceAll("!", "%"))
+      : typed;
+    // The words after the first reach cmd in quotes when they hold a space, and
+    // bare, with `^` and `&` still live, when they don't.
+    const quoted = rest.map((word) => {
+      if (!/[\s"]/.test(word)) return cmdAsShell(word);
+      const path = word.replaceAll("\\", "/");
+      return /["`]/.test(path) ? `'${path.replaceAll("'", "'\\''")}'` : `"${path}"`;
+    });
+    return [cmdAsShell(first), ...quoted].join(" ");
+  }
+  return undefined;
+}
+
+// PowerShell flags that take a value, by the shortest spelling it accepts.
+const POWERSHELL_VALUE_FLAG_RE = /^(?:config|cus|ea|encodeda|ep|ex|if|inp|o|ps|se|v|w)/;
+
+// PowerShell text as `sh` spells it: `\` separates folders and a backtick escapes.
+// `rm -r` is `Remove-Item -Recurse` there, which needs no `-f` to delete a folder.
+function powershellAsShell(script: string): string {
+  return script
+    .replaceAll("\\", "/")
+    .replaceAll("`", "\\")
+    .replace(/[^;|&\n]+/g, (command) => {
+      const recurse = [...command.matchAll(/\s[-\u2013\u2014\u2015]r(?![\w-])/gi)].at(-1)?.index;
+      if (recurse === undefined) return command;
+      const before = command.slice(0, recurse).replace(/(^|[\s{(])rm(?=\s|$)/gi, "$1Remove-Item");
+      return before + command.slice(recurse);
+    });
+}
+
+function powershellScript(name: string, args: string[]): string | undefined {
+  for (let at = 0; at < args.length; at++) {
+    // PowerShell takes any unambiguous start of a flag's name, in any case, after
+    // any dash, the typographic ones included.
+    const flag = /^[-\u2013\u2014\u2015/]{1,2}([a-z]+)$/i
+      .exec(args[at] as string)?.[1]
+      ?.toLowerCase();
+    if (flag === undefined) {
+      // Text without a flag is a command for powershell. For pwsh it is a script
+      // file, and the words after it belong to that script.
+      return name === "powershell" ? powershellAsShell(args.slice(at).join(" ")) : undefined;
+    } else if ("file".startsWith(flag)) {
+      return undefined;
+    } else if ("commandwithargs".startsWith(flag) || flag === "cwa") {
+      return powershellAsShell(args.slice(at + 1).join(" "));
+    } else if ("encodedcommand".startsWith(flag) || flag === "ec") {
+      const value = args[at + 1] ?? "";
+      // Text that is not base64 holds a variable, which stays unread.
+      return /^[\w+/=]+$/.test(value)
+        ? powershellAsShell(Buffer.from(value, "base64").toString("utf16le"))
+        : value;
+    } else if (POWERSHELL_VALUE_FLAG_RE.test(flag)) at++;
+  }
+  return undefined;
+}
+
+// `bun exec` runs one word. Which flags take a value is not listed here, so every
+// word that is not a flag is read as a script of its own.
+function bunExecScript(args: string[]): string | undefined {
+  const at = args.findIndex((arg) => !arg.startsWith("-"));
+  if (args[at] !== "exec") return undefined;
+  return args
+    .slice(at + 1)
+    .filter((arg) => !arg.startsWith("-"))
+    .join("\n");
+}
+
+/** For a program that is not a shell but runs text as a command: the `sh` words
+ *  that run the same text, and the folder it runs in. */
+function asShellCall(words: string[]): { words: string[]; dir?: string } | undefined {
+  const [program = "", ...args] = words;
+  const name = programName(program.replaceAll("\\", "/")).toLowerCase();
+  let script: string | undefined;
+  if (name === "bun") script = bunExecScript(args);
+  else if (name === "cmd") script = cmdScript(args);
+  else if (name === "powershell" || name === "pwsh") script = powershellScript(name, args);
+  if (script === undefined) return undefined;
+  const dirFlag = name === "bun" ? /^--cwd(?:=|$)/ : /^--?(?:wd|wo[a-z]*)$/i;
+  const at = name === "cmd" ? -1 : args.findIndex((arg) => dirFlag.test(arg));
+  const dir =
+    at === -1 ? undefined : (/^--cwd=(.*)$/s.exec(args[at] as string)?.[1] ?? args[at + 1]);
+  // `pwsh -Command -` reads the text from stdin, as a bare `sh` does.
+  return { words: script === "-" ? ["sh"] : ["sh", "-c", "--", script], ...(dir ? { dir } : {}) };
+}
+
+// `rd /s`, `del /s`, with the switches apart or joined (`/s/q`). Git Bash needs `//s`.
+const CMD_DELETE_RE = /^(rd|rmdir|del|erase)(\/.*)?$/is;
+const CMD_SWITCHES_RE = /^(?:\/{1,2}(?:a(?::?[-rhsailov]+)?|[b-z]))+$/i;
+
+function cmdDeleteTargets(words: string[]): string[] | undefined {
+  const [, name, joined] = CMD_DELETE_RE.exec(words[0] ?? "") ?? [];
+  if (name === undefined) return undefined;
+  const args = [...(joined ? [joined] : []), ...words.slice(1)];
+  const switches = args.filter((arg) => CMD_SWITCHES_RE.test(arg));
+  if (!switches.some((arg) => /\/s(?:\/|$)/i.test(arg))) return undefined;
+  // `%NAME%` and a loop's `%i` hold a value only cmd knows, as `$NAME` does in sh.
+  return args
+    .filter((arg) => !CMD_SWITCHES_RE.test(arg))
+    .map((arg) => arg.replace(/%([^%]*)%?/g, "$$$1"));
+}
+
+const POWERSHELL_DELETES = new Set(["remove-item", "ri", "rm", "rd", "rmdir", "del", "erase"]);
+// Remove-Item's flags, by the shortest spelling PowerShell accepts: those with a
+// value that is not a path, and those whose value is one.
+const DELETE_VALUE_FLAG_RE = /^(?:cr|e|fi|i|o|pi|pro|pv|s|wa|wv)/;
+const DELETE_PATH_FLAG_RE = /^(?:l|pa|ps)/;
+
+function powershellDeleteTargets(words: string[]): string[] | undefined {
+  const name = programName(words[0] ?? "").toLowerCase();
+  if (!POWERSHELL_DELETES.has(name)) return undefined;
+  const targets: string[] = [];
+  const addTargets = (list: string): void => {
+    for (const target of list.split(",")) targets.push(target);
+  };
+  let recurse = false;
+  for (let at = 1; at < words.length; at++) {
+    const word = words[at] as string;
+    const [, spelled, value] = /^[-\u2013\u2014\u2015]([a-z]+)(?::(.*))?$/is.exec(word) ?? [];
+    const flag = spelled?.toLowerCase();
+    if (flag === undefined) addTargets(word);
+    else if ("recurse".startsWith(flag)) {
+      // `rm -r` in sh is the Unix command, which has rules of its own.
+      if (name !== "rm" || flag !== "r") recurse = !/false/i.test(value ?? "");
+    } else if (DELETE_PATH_FLAG_RE.test(flag)) addTargets(value ?? "");
+    else if (DELETE_VALUE_FLAG_RE.test(flag) && value === undefined) {
+      at++;
+      while (words[at]?.endsWith(",")) at++;
+    }
+  }
+  return recurse ? targets.filter(Boolean) : undefined;
+}
+
+/** For a Windows command that deletes a folder with all it holds: the `rm -rf`
+ *  words that do the same. sh drops the `\` of a bare `C:\Users`, so a drive
+ *  gets its slash back. */
+function asRmCall(words: string[]): string[] | undefined {
+  const targets = cmdDeleteTargets(words) ?? powershellDeleteTargets(words);
+  return targets && ["rm", "-rf", "--", ...targets.map(slashedPath)];
+}
+
+function slashedPath(path: string): string {
+  return path.replaceAll("\\", "/").replace(/^([a-z]\w*):(?!\/)/i, "$1:/");
+}
+
 // Wrappers with one operand before the command: timeout's duration, the file
 // script logs to and the file flock locks.
 const OPERAND_WRAPPERS = new Set(["timeout", "gtimeout", "script", "flock"]);
@@ -1454,6 +1630,14 @@ function commandBasename(word: string): string {
     else if (ch === "/" && depth === 0) cut = i + 1;
   }
   return word.slice(cut);
+}
+
+/** A program's name without its folder and without `.exe`. Only a name that ends
+ *  in `.exe` is read as a Windows path, with `\` between its folders. */
+export function programName(word: string): string {
+  if (!/\.exe$/i.test(word)) return commandBasename(word);
+  const folder = Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\"));
+  return word.slice(folder + 1, -".exe".length) || commandBasename(word);
 }
 
 export function parseShellCommand(
@@ -1526,6 +1710,17 @@ export function parseShellCommand(
   const chdirs: string[] = [];
   let lead: ParsedShellCommand["lead"] | null = null;
   let i = 0;
+  // Puts the `sh` call that runs the same text in place of the words from `i` on.
+  const runThroughShell = (call: string[]): void => {
+    const unread = call.map(() => undefined);
+    const bare = call.map(() => false);
+    words.splice(i, words.length - i, ...call);
+    if (spans) rawArgs.splice(i, rawArgs.length - i, ...unread);
+    if (expansions) quoted.splice(i, quoted.length - i, ...bare);
+    expanded.splice(i, expanded.length - i, ...bare);
+    if (offsets) wordOffsets.splice(i, wordOffsets.length - i, ...call.map(() => []));
+    if (expansions) wordQuotes.splice(i, wordQuotes.length - i, ...unread);
+  };
   while (i < words.length) {
     const t = words[i] as string;
     if (KEYWORDS.has(t)) {
@@ -1539,15 +1734,23 @@ export function parseShellCommand(
       continue;
     }
     lead ??= { words: words.slice(i), env: { ...env }, quoted: quoted[i] ?? false };
-    const wrapper = basename(t).toLowerCase();
-    if (wrapper === "op" || wrapper === "op.exe") {
+    const wrapper = programName(t).toLowerCase();
+    if (wrapper === "op") {
       const start = opRunCommandStart(words, i);
       if (start === -1) break;
       i = start;
       continue;
     }
     const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
-    if (!valueFlags) break;
+    if (!valueFlags) {
+      const call = asShellCall(words.slice(i));
+      const rm = call ? undefined : asRmCall(words.slice(i));
+      if (call?.dir) chdirs.push(call.dir);
+      if (call) runThroughShell(call.words);
+      if (rm) runThroughShell(rm);
+      if (rm || (/\.exe$/i.test(t) && /[\s\\]/.test(t))) resplit = true;
+      break;
+    }
     if (wrapper === "xargs") viaXargs = true;
     i++;
     // timeout's duration, script's log file and flock's lock file follow the
@@ -1624,14 +1827,7 @@ export function parseShellCommand(
     }
     if (wrapper === "watch" && !direct && i < words.length) script = words.slice(i).join(" ");
     // The command string runs as a script of its own, the way `sh -c` runs one.
-    if (script !== undefined) {
-      words.splice(i, words.length - i, "sh", "-c", script);
-      if (spans) rawArgs.splice(i, rawArgs.length - i, undefined, undefined, undefined);
-      if (expansions) quoted.splice(i, quoted.length - i, false, false, false);
-      expanded.splice(i, expanded.length - i, false, false, false);
-      if (offsets) wordOffsets.splice(i, wordOffsets.length - i, [], [], []);
-      if (expansions) wordQuotes.splice(i, wordQuotes.length - i, undefined, undefined, undefined);
-    }
+    if (script !== undefined) runThroughShell(["sh", "-c", script]);
   }
   if (offsets) offsets.args = wordOffsets.slice(i + 1, words.length);
   if (offsets?.rawArgs) offsets.rawArgs = rawArgs.slice(i + 1);
@@ -1641,7 +1837,7 @@ export function parseShellCommand(
   }
   return {
     env,
-    word: i < words.length ? commandBasename(words[i] as string) : "",
+    word: i < words.length ? programName(words[i] as string) : "",
     args: words.slice(i + 1),
     expandedArgs: expanded.slice(i + 1, words.length),
     reads,

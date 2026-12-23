@@ -15,8 +15,8 @@ import { extractFrontmatterBlock, KEBAB_CASE_RE } from "./frontmatter.ts";
 import {
   formatLintFindings,
   hasLintErrors,
-  type LintSeverity,
   lintFrontmatterCore,
+  type LintSeverity,
 } from "./lint-frontmatter.ts";
 import { ACTIVE_SKILLS } from "./managed-skills.ts";
 

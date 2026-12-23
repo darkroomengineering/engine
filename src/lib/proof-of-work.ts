@@ -68,7 +68,7 @@ export function detectReactDoctor(deps: Record<string, string>): boolean {
 
 /** deslop is an OPTIONAL advisory probe — a framework-agnostic cross-file
  *  dead-code / unused-export scanner (millionco `deslop-cli`) that catches what
- *  Biome's per-file linting can't. Same opt-in rule as react-doctor: runs only
+ *  per-file linting can't. Same opt-in rule as react-doctor: runs only
  *  when the project depends on `deslop-cli`, so local `npx` resolves the pinned
  *  binary with no network fetch. Pass the merged deps + devDeps map. */
 export function detectDeslop(deps: Record<string, string>): boolean {

@@ -353,9 +353,9 @@ async function main(): Promise<void> {
   }
 
   await writeFile(output, render(claudeRecords, codexRecords));
-  const format = Bun.spawnSync(["bun", "x", "biome", "format", "--write", output], { cwd: ROOT });
+  const format = Bun.spawnSync(["bun", "fmt", "--no-script", output], { cwd: ROOT });
   if (format.exitCode !== 0) {
-    throw new Error(`biome format failed on ${OUTPUT}: ${format.stderr.toString()}`);
+    throw new Error(`bun fmt failed on ${OUTPUT}: ${format.stderr.toString()}`);
   }
   if (base) await assertExtendsBase(base, { claude: claudeRecords, codex: codexRecords });
 }

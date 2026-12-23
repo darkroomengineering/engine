@@ -4,7 +4,7 @@
 
 ## Tech Stack
 
-These defaults apply to Darkroom web clients. A project's config and lockfile win; departures in new work say why in the PR. Tooling and non-web repositories, Engine included, inherit only Bun, Biome, and TypeScript unless their profiles say otherwise. Framework details live in `profiles/`.
+These defaults apply to Darkroom web clients. A project's config and lockfile win; departures in new work say why in the PR. Tooling and non-web repositories, Engine included, inherit only Bun and TypeScript unless their profiles say otherwise. Framework details live in `profiles/`.
 
 In a repository whose `AGENTS.md` names Nulla, follow Nulla's `README.md` instead of this section, External Libraries, and the Laziness Ladder's preference for less code: code volume is not a cost there. Every other section still applies.
 
@@ -14,7 +14,7 @@ In a repository whose `AGENTS.md` names Nulla, follow Nulla's `README.md` instea
 - **Next.js 16+:** App Router only.
 - **React 19+:** Server Components by default; Client Components only when needed.
 - **Tailwind CSS v4:** use CSS Modules for complex components.
-- **Biome:** linting and formatting, not ESLint/Prettier.
+- **Bun:** `bun lint` and `bun fmt`, not Biome/ESLint/Prettier. A repo with a `biome.json` keeps Biome.
 - **React Compiler:** on.
 
 ### Animation & Graphics
@@ -77,7 +77,7 @@ Git history, PRs, and descriptions contain no AI fingerprints:
 
 ## Darkroom Review Additions
 
-In addition to Core P0/P1 review findings, treat touched code that breaks the Performance, Accessibility, or React standards above (waterfalls, barrel imports, missing `alt`/labels, `<div onClick>`, sub-44x44px targets, manual memoization) as P1, and skip formatting or anything Biome catches.
+In addition to Core P0/P1 review findings, treat touched code that breaks the Performance, Accessibility, or React standards above (waterfalls, barrel imports, missing `alt`/labels, `<div onClick>`, sub-44x44px targets, manual memoization) as P1, and skip formatting or anything the linter catches.
 
 ## Knowledge Routing
 

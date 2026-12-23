@@ -74,7 +74,7 @@ runner fails, stop and fix that failure. Do not run a narrower suite to turn a r
 
 ### Step 4: Lint
 
-Run the project's configured linter/formatter check (for example the `lint` script, `biome check .`, `eslint`, `ruff check`, `cargo clippy`, or `golangci-lint`). Record **N/A** if no linter is configured. If errors: fix or justify.
+Run the project's configured linter/formatter check (for example the `lint` script, `bun lint`, `eslint`, `ruff check`, `cargo clippy`, or `golangci-lint`). Record **N/A** if no linter is configured. If errors: fix or justify.
 
 ### Step 5: Web Quality Gate (web UI projects only — N/A otherwise)
 Quick sanity check before review:

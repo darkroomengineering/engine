@@ -14,8 +14,8 @@
 
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { runGit } from "../lib/git.ts";
 import { gitCommands, gitCommitArgs, hasGitCommit } from "../lib/git-commands.ts";
+import { runGit } from "../lib/git.ts";
 import { parseShellCommand, scanShell, splitPipes } from "../lib/hook-command.ts";
 
 export { gitCommands, gitCommitArgs, hasGitCommit };

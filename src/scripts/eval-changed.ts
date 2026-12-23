@@ -40,10 +40,10 @@ import { measurementEnv } from "../lib/process-tree.ts";
 import { judgeFor } from "./eval-ablate.ts";
 import {
   checkTriggers,
-  descriptionChanged,
-  positiveNumber,
   DEFAULT_MAX_COST as TRIGGER_MAX_COST,
   DEFAULT_RUNS as TRIGGER_RUNS,
+  descriptionChanged,
+  positiveNumber,
   triggerSetPath,
 } from "./eval-triggers.ts";
 

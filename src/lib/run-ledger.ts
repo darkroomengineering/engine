@@ -54,9 +54,9 @@ import {
   parseLedgerText,
   patchDigest,
   patchSha256,
+  replayRecords,
   type ReplayState,
   RunEventConflictError,
-  replayRecords,
   runEventId,
 } from "./run-ledger-replay.ts";
 import { costOf, priceFor, total } from "./token-usage.ts";
@@ -289,8 +289,10 @@ export function proofReceiptsFromGateResults(
   }));
 }
 
-export interface RecordRunInput
-  extends Omit<RunLedgerEntryInput, "runId" | "createdAt" | "updatedAt"> {
+export interface RecordRunInput extends Omit<
+  RunLedgerEntryInput,
+  "runId" | "createdAt" | "updatedAt"
+> {
   runId?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -375,8 +377,10 @@ function parseEventIdentity(identity: RunEventIdentity): RunEventIdentity {
   return parsed;
 }
 
-export interface RecordRunInput
-  extends Omit<RunLedgerEntryInput, "runId" | "createdAt" | "updatedAt"> {
+export interface RecordRunInput extends Omit<
+  RunLedgerEntryInput,
+  "runId" | "createdAt" | "updatedAt"
+> {
   runId?: string;
   createdAt?: string;
   updatedAt?: string;

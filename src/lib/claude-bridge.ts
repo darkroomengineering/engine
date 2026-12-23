@@ -36,8 +36,7 @@ export const CLAUDE_BRIDGE_ALLOWED_TOOLS = [
 type ClaudePreflightFailure = "not-installed" | "inside-claude" | "network-disabled";
 
 export type ClaudeBridgeVerdict =
-  | { state: "available"; detail?: never }
-  | { state: ClaudePreflightFailure; detail: string };
+  { state: "available"; detail?: never } | { state: ClaudePreflightFailure; detail: string };
 
 /** Preflight without spending a model call. The two refusals are structural:
  *  running from inside a Claude session would make Claude -> Codex -> Claude a

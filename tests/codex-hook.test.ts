@@ -311,4 +311,43 @@ describe("Codex hook adapter", () => {
       await rm(pluginRoot, { recursive: true, force: true });
     }
   });
+
+  // Codex reads a block's reason from stderr with exit 2, and fails a hook that answers "ask".
+  describe("Safety Net verdicts in Codex", () => {
+    const check = async (command: string): Promise<AdapterResult> => {
+      const data = await mkdtemp(join(tmpdir(), "cc-codex-hook-verdict-"));
+      try {
+        return await runAdapter(
+          REPO,
+          "src/hooks/safety-net.ts",
+          JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: data }),
+          { PLUGIN_DATA: data },
+        );
+      } finally {
+        await rm(data, { recursive: true, force: true });
+      }
+    };
+
+    test("a question blocks the command, with its reason and the way to go ahead", async () => {
+      const result = await check("git checkout -- note.txt");
+      expect(result.exitCode).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain(
+        "[Safety Net] git checkout -- discards uncommitted changes to the named files",
+      );
+      expect(result.stderr).toContain("they can run it in their own terminal");
+    });
+
+    test("a block gives its reason and offers no way around it", async () => {
+      const result = await check("git checkout -- .");
+      expect(result.exitCode).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("[Safety Net] git checkout -- discards uncommitted changes");
+      expect(result.stderr).not.toContain("their own terminal");
+    });
+
+    test("an allowed command passes without output", async () => {
+      expect(await check("git status --short")).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    });
+  });
 });

@@ -1,9 +1,9 @@
 import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { CODEX_RUNTIME_MANIFEST_RECORDS } from "./generated/current-manifests.ts";
 import {
-  AUDIT_PERFORMANCE_RESOURCES,
   applyManifestDelta,
   assertSequentialRecords,
+  AUDIT_PERFORMANCE_RESOURCES,
   FROZEN_RUNTIME_TYPESCRIPT_SOURCES,
 } from "./install-source-inventory.ts";
 

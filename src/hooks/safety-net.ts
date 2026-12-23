@@ -54,19 +54,20 @@ import {
   opensExpansion,
   opRunCommandStart,
   type ParsedShellCommand,
-  PROCESS_SUBSTITUTION_RE,
   parseShellCommand,
+  PROCESS_SUBSTITUTION_RE,
+  programName,
   readHeredocWord,
+  safetyNetAllow,
+  scanShell,
   type SegmentRange,
+  shellCommandString,
   SHELLS,
   type ShellScan,
   type ShellSegment,
-  SUBSTITUTION,
-  safetyNetAllow,
-  scanShell,
-  shellCommandString,
   shellWords,
   splitPipes,
+  SUBSTITUTION,
 } from "../lib/hook-command.ts";
 import { type HookIO, processIO } from "../lib/hook-runtime.ts";
 import { claudePath, isoNow } from "../lib/platform.ts";
@@ -207,7 +208,7 @@ function extractRmTargets(args: string, literal = false): string[] {
 
 // Six literal forms of "the user's home dir" that rm -rf must reject. Used
 // both for the explicit BLOCK list (equality) and the ALLOW list (startsWith).
-// biome-ignore lint/suspicious/noTemplateCurlyInString: bash var string
+// eslint-disable-next-line no-template-curly-in-string -- bash var string
 const HOME_PATH_PREFIXES = ["$HOME", "${HOME}"] as const;
 
 function isExactHomePath(target: string): boolean {
@@ -363,6 +364,11 @@ function analyzeRmTarget(
     block("rm -rf targeting home directory", cmd);
   }
 
+  // A Windows drive, or a PowerShell one such as `HKLM:/`, is outside every folder
+  // the rules below allow. Windows itself reads `C:/` as an absolute path.
+  if (/^[a-z]\w*:\//i.test(target) && !isAbsolute(target))
+    block(`rm -rf with unrecognized target path: ${target}`, cmd);
+
   // Shell expansion cannot be resolved safely without executing the command.
   if (/[$`\\]/.test(target) || target.startsWith("~")) {
     block(`rm -rf with unresolved target path: ${target}`, cmd, repoRmCheckId(target));
@@ -510,9 +516,9 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
   // admitting quotes here would false-positive on quoted strings that merely
   // contain rm (echo "rm -rf /"). Robust coverage needs the shared
   // shell-aware tokenizer (DT1 follow-up), not a wider regex.
-  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?rm[ \t]+([^;&|\n]+)/gi;
+  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?rm(?:\.exe)?[ \t]+([^;&|\n]+)/gi;
   let m: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
+  // eslint-disable-next-line extra/no-assign-in-expressions -- regex exec loop idiom
   while ((m = re.exec(cmd))) {
     const rmPortion = (m[2] ?? "").trim();
     if (qualifiersOnly) {
@@ -539,8 +545,8 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
 
 function checkAiAttribution(cmd: string): void {
   if (!isDarkroomLayerEnabled()) return;
-  const isCommit = /git[ \t]+commit/i.test(cmd);
-  const isPr = /gh[ \t]+pr[ \t]+create/i.test(cmd);
+  const isCommit = /git(?:\.exe)?[ \t]+commit/i.test(cmd);
+  const isPr = /gh(?:\.exe)?[ \t]+pr[ \t]+create/i.test(cmd);
   if (!isCommit && !isPr) return;
 
   const coAuthored = /Co-Authored-By.*Claude|Co-Authored-By.*Anthropic|noreply@anthropic/i;
@@ -640,6 +646,355 @@ function checkPackageManager(c: Command, cmd: string): void {
           ? "bun install (or bun add <package> to add dependencies)"
           : null;
   if (replacement) block(`Use ${replacement} instead of ${c.word} ${action}`, cmd);
+}
+
+// --- Rule: agent skill installs ---------------------------------------------
+//
+// A skill is text an agent follows, and it can tell the agent to run the scripts
+// it ships. The `skills` CLI installs one from any GitHub repo or website. The
+// rule looks for a word that names the CLI with an installing subcommand after
+// it, whatever program starts the command, and asks unless the whole command is
+// one of the plain forms below. It never works out which word a launcher runs or
+// which flag takes a value: a wrong guess there is a silent install, and a wrong
+// question costs one click.
+// The plain forms are read as skills 1.9 and later read them: older versions
+// take other flags and install on `check`.
+//
+// Not seen: a command that never spells the CLI's name (`bunx $TOOL add ...`,
+// `xargs bunx`, a URL to another copy), a `package.json` script that runs it, a
+// `git config --global url...insteadOf` set earlier, and a skill copied or
+// cloned by hand.
+
+// GitHub owners whose skills Darkroom's own repositories install or recommend.
+const TRUSTED_SKILL_OWNERS = new Set([
+  "benjitaylor",
+  "darkroomengineering",
+  "rauchg",
+  "typesafe-ai",
+  "vercel",
+]);
+const SKILL_INSTALL_CHECK = "skill-install-unknown-source";
+const SKILL_WARNING = "A skill can tell the agent to run its scripts.";
+
+const WINDOWS_ENDING = /\.(?:cmd|exe|ps1)$/i;
+// The package has two bins, `skills` and `add-skill`.
+const SKILLS_NAME = /^(?:skills|add-skill)(?:[@#].*)?$/is;
+const SKILLS_PACKAGE =
+  /(?:^|@)npm:(?:skills|add-skill)(?:[@/#]|$)|(?:^|[/:])vercel-labs\/skills(?:[@#./]|$)|(?:^|[/\\])node_modules[/\\]skills[/\\]/i;
+const SKILLS_VERSION = /^skills(?:@(?:latest|1\.(?:9|\d{2,})\.\d+|(?:[2-9]|\d{2,})\.\d+\.\d+))?$/;
+
+const SKILLS_SOURCE_COMMAND = /^(?:add|a|install|i|use)$/;
+const SKILLS_LOCK_COMMAND = /^(?:experimental_install|experimental_sync|sync|update|upgrade)$/;
+const SKILLS_QUIET_COMMAND =
+  /^(?:|check|f|find|help|init|list|ls|r|remove|rm|s|search|-h|--help|-v|--version)$/;
+const SKILLS_FLAG = /^(?:-[gy]|--(?:global|yes))$/;
+const SKILLS_VALUE_FLAG = /^(?:-[as]|--(?:agent|skill))$/;
+const UNREAD_WORD = /[$`]/;
+
+// The words in front of the CLI's name in a plain form, joined by spaces.
+const PLAIN_LAUNCH =
+  /^(?:(?:bunx|bun x|npx|pnpx|pnpm dlx|yarn dlx|npm (?:exec|x) --)(?: (?:-y|--yes|--bun))*)?$/;
+// The same with `--flag=value` words, which cannot hide another program.
+const DIRECT_LAUNCH =
+  /^(?:(?:bunx|bun x|npx|pnpx|pnpm dlx|yarn dlx|npm (?:exec|x)(?: --)?)(?: (?:-y|--yes|--bun|--[\w-]+=\S*))*)?$/;
+const LAUNCH_WORD = /^(?:bunx?|npx|pnpx|pnpm|yarn|npm|x|dlx|exec|--|-y|--yes|--bun)$/;
+const PLAIN_VARIABLE =
+  /^(?:CI|NO_COLOR|FORCE_COLOR|DO_NOT_TRACK|DISABLE_TELEMETRY|GIT_TERMINAL_PROMPT)$/;
+// Programs that may run the text of one of their words.
+const SCRIPT_RUNNER = /^(?:bunx?|cmd|deno|node|npm|npx|pnpm|pnpx|powershell|pwsh|tsx|yarn)$/;
+
+interface SkillsCall {
+  words: string[];
+  /** Index of the word that names the CLI. */
+  name: number;
+  /** Index of the subcommand; `name` for `add-skill SOURCE`, which has none. */
+  command: number;
+}
+
+function launcherName(word: string): string {
+  return (word.split(/[/\\]/).at(-1) ?? "").replace(WINDOWS_ENDING, "");
+}
+
+function namesSkills(word: string): boolean {
+  // `@scope/skills` is another package.
+  return !/^[-@]/.test(word) && (SKILLS_NAME.test(launcherName(word)) || SKILLS_PACKAGE.test(word));
+}
+
+function installsSkills(word: string | undefined): boolean {
+  return word !== undefined && (SKILLS_SOURCE_COMMAND.test(word) || SKILLS_LOCK_COMMAND.test(word));
+}
+
+function findSkillsCall(words: string[]): SkillsCall | null {
+  const names = words.flatMap((word, at) => (namesSkills(word) ? [at] : []));
+  const name = names.find((at) => installsSkills(words[at + 1])) ?? names[0];
+  if (name === undefined) return null;
+  const pinned = /@\d/.test(words[name] as string) && !SKILLS_VERSION.test(words[name] as string);
+  const command = words.findIndex(
+    (word, at) => at > name && (installsSkills(word) || (pinned && word === "check")),
+  );
+  if (command !== -1) return { words, name, command };
+  const alone = names.find((at) => /^add-skill/i.test(launcherName(words[at] as string)));
+  if (alone === undefined) return null;
+  const operand = words.slice(alone + 1).find((word) => !word.startsWith("-"));
+  return operand === undefined || SKILLS_QUIET_COMMAND.test(operand)
+    ? null
+    : { words, name: alone, command: alone };
+}
+
+// `bun exec 'skills add x'`, `node -e "spawn('npx', ['skills', 'add', 'x'])"`:
+// the pair is inside one word, after a program that may run that word.
+function findScriptedSkillsCall(words: string[]): SkillsCall | null {
+  const runner = words.findIndex((word) => {
+    const name = launcherName(word).toLowerCase();
+    return SCRIPT_RUNNER.test(name) || SHELLS.has(name);
+  });
+  if (runner === -1) return null;
+  const split = (text: string): string[] => text.split(/[\s'"`,;()[\]]+/).filter(Boolean);
+  for (let at = runner + 1; at < words.length; at++) {
+    const inside = split(words[at] as string);
+    if (inside.length < 2 || !findSkillsCall(inside)) continue;
+    // The question leaves out the script's other commands (`cd /tmp && ...`),
+    // and lists the sources of every install in it.
+    const [first, ...others] = (words[at] as string).split(/[;&|]+/).flatMap((part) => {
+      const call = findSkillsCall(split(part));
+      return call ? [call] : [];
+    });
+    const script = first
+      ? [...first.words, ...others.flatMap((call) => call.words.slice(call.command + 1))]
+      : inside;
+    return findSkillsCall([...words.slice(0, at), ...script, ...words.slice(at + 1)]);
+  }
+  return null;
+}
+
+// The CLI started directly with a subcommand that is not a known quiet one.
+function findUnreadSkillsCall(words: string[], viaXargs: boolean): SkillsCall | null {
+  const name = words.findIndex(namesSkills);
+  const launch = words.slice(0, name).join(" ");
+  if (name === -1 || !DIRECT_LAUNCH.test(launch)) return null;
+  const call = { words, name, command: name + 1 };
+  const [sub = "", source = ""] = words.slice(name + 1);
+  if (viaXargs && (sub === "" || !SKILLS_QUIET_COMMAND.test(sub))) return call;
+  if (SKILLS_QUIET_COMMAND.test(sub))
+    return SKILLS_VERSION.test(words[name] as string) && !launch.includes("=") ? null : call;
+  // Array elements and the words after an unset variable are read as commands
+  // too (`DIRS=(agents skills rules)`), so a bare `skills` needs a source.
+  return name > 0 || UNREAD_WORD.test(sub) || (/^\w+$/.test(sub) && GITHUB_OWNER.test(source))
+    ? call
+    : null;
+}
+
+function isPlainLaunch({ words, name, command }: SkillsCall): boolean {
+  return (
+    command === name + 1 &&
+    SKILLS_VERSION.test(words[name] as string) &&
+    PLAIN_LAUNCH.test(words.slice(0, name).join(" "))
+  );
+}
+
+function isQuietSkillsCall(call: SkillsCall): boolean {
+  const [sub = "", ...rest] = call.words.slice(call.name + 1);
+  return (
+    isPlainLaunch(call) &&
+    (SKILLS_QUIET_COMMAND.test(sub) ||
+      (installsSkills(sub) && rest.length === 1 && /^(?:-h|--help)$/.test(rest[0] as string)))
+  );
+}
+
+const GITHUB_OWNER = /^(?:https:\/\/github\.com\/)?([A-Za-z0-9-]+)\//;
+const PLAIN_GITHUB_SOURCE = /^(?:https:\/\/github\.com\/)?[A-Za-z0-9-]+\/(?!\.+\/?$)[\w.-]+\/?$/;
+// `//host/share` is a network path on Windows, and so is one with backslashes.
+// A quoted `~/` reaches the CLI as text, which finds a repository host inside it.
+const PLAIN_LOCAL_SOURCE =
+  /^(?:\.{1,2}|(?:\/(?!\/)|\.{1,2}\/|~\/(?!.*(?:[:@]|git(?:hub|lab)\.com)))[^\\$`]*)$/is;
+const BARE_DOMAIN = /^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/;
+
+type SkillSource = "trusted" | "beyond" | "unknown" | "website" | "unread";
+
+// Only "trusted" is silent. The rest choose what the question says.
+function classifySkillSource(source: string): SkillSource {
+  if (UNREAD_WORD.test(source)) return "unread";
+  if (PLAIN_LOCAL_SOURCE.test(source)) return "trusted";
+  const owner = GITHUB_OWNER.exec(source)?.[1]?.toLowerCase();
+  if (owner !== undefined && TRUSTED_SKILL_OWNERS.has(owner))
+    return PLAIN_GITHUB_SOURCE.test(source) ? "trusted" : "beyond";
+  if (BARE_DOMAIN.test(source)) return "website";
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(source) || !URL.canParse(source)) return "unknown";
+  const host = new URL(source).hostname.replace(/^www\./, "");
+  return host === "" || host === "github.com" ? "unknown" : "website";
+}
+
+const MAX_SHOWN_SOURCES = 5;
+const MAX_SHOWN_SOURCE_CHARS = 80;
+// The place a source comes from, which a cut keeps: a name has up to 253 characters.
+const SOURCE_HOST =
+  /^(?:(?:npm|github|gitlab):)*(?:[a-z][a-z0-9+.-]*:[/\\]+[^/\\?#]{1,280}|[^/\\?#:]{1,280}(?=:))/i;
+
+// A branch, tag or commit is what the person decides on. A long run of letters
+// and digits that is no commit may be a token.
+const PLAIN_REF = /^(?:[0-9a-f]{7,64}|(?!.*\w{24})[\w.@-]+(?:\/[\w.@-]+)*)$/;
+
+// A URL can hold a password or a token, and the question ends up in transcripts.
+// The host stays readable: an `@` later in the source must not make a trusted
+// name look like the place it comes from. Every step reads the text once.
+function hideCredentials(source: string): string {
+  // `github:` in front of an address says nothing about where it leads.
+  const prefix = /^(?:(?:npm|github|gitlab):(?![/\\]))*/i.exec(source)?.[0] ?? "";
+  let rest = source.slice(prefix.length);
+  const scheme = /^(?:https?|ssh|git):[/\\]*|^[a-z][a-z0-9+.-]*:[/\\]+/i.exec(rest)?.[0] ?? "";
+  rest = rest.slice(scheme.length);
+  if (scheme) {
+    const end = rest.search(/[/\\?#]/);
+    const user = rest.slice(0, end === -1 ? undefined : end).lastIndexOf("@");
+    if (user !== -1) rest = `***${rest.slice(user)}`;
+  } else {
+    // A path has to follow the host: `skills@1.10.1` is a version.
+    rest = rest.replace(/^[^/\\?#:]+@(?=[\w-]+(?:\.[\w-]+)+[/\\])/, "***@");
+  }
+  const hostStart = rest.startsWith("***@") ? 4 : 0;
+  const colon = rest.indexOf(":", hostStart);
+  const slash = rest.slice(hostStart).search(/[/\\?#]/);
+  const inHost = colon !== -1 && (!scheme || slash === -1 || colon < slash + hostStart);
+  if (inHost && rest.includes("@", colon))
+    return redactSecrets(`${prefix}${scheme}${rest.slice(0, colon)}:***`);
+  const [path = "", ...fragments] = rest.split("#");
+  const fragment = fragments.join("#");
+  const isRef =
+    PLAIN_REF.test(fragment) && (!/^https?:/i.test(scheme) || /^git(?:hub|lab)\.com\//i.test(path));
+  return redactSecrets(
+    (
+      prefix +
+      scheme +
+      path.replace(/\?.+$/s, "?***").replace(/([;&]).+$/s, "$1***") +
+      (fragment && `#${isRef ? fragment : "***"}`)
+    ).replace(/((?:^|\s)--?[\w-]+)[\s=].*$/s, "$1 ***"),
+  );
+}
+
+// Look-alike letters are escaped with the control characters: a Cyrillic owner
+// name would otherwise read like the one it copies. So is a quote, which would
+// end the source early and let its text pose as the question's.
+function showSkillSources(sources: string[]): string {
+  const shown = sources.slice(0, MAX_SHOWN_SOURCES).map((source) => {
+    const text = hideCredentials(source).replaceAll(SUBSTITUTION, "$(...)");
+    const half = MAX_SHOWN_SOURCE_CHARS / 2;
+    const short =
+      text.length > MAX_SHOWN_SOURCE_CHARS
+        ? `${text.slice(0, Math.max(half, SOURCE_HOST.exec(text)?.[0].length ?? 0))}...${text.slice(-half)}`
+        : text;
+    return `"${short.replace(/[^\x20-\x7e]|"/gu, (ch) => `\\u{${ch.codePointAt(0)?.toString(16)}}`)}"`;
+  });
+  const more = sources.length - shown.length;
+  return shown.join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+function askAboutSkills(what: string, approve: string): void {
+  ask(`${what} ${SKILL_WARNING} ${approve}`, SKILL_INSTALL_CHECK);
+}
+
+// The words before the subcommand that keep a command from being a plain form,
+// without values: a flag's value may be a token.
+function oddLaunchWords({ words, name, command }: SkillsCall): string[] {
+  return words.slice(0, Math.max(name + 1, command)).flatMap((word, at, before) => {
+    const previous = before[at - 1] ?? "";
+    if (LAUNCH_WORD.test(word) || SKILLS_VERSION.test(word)) return [];
+    const isValue = /^--[^=]+$/.test(previous) && previous !== "--package";
+    return isValue && !word.startsWith("-") && !namesSkills(word)
+      ? []
+      : [word.replace(/=.*$/s, "")];
+  });
+}
+
+function checkSkillInstall(c: Command, ctx: ShellCtx): void {
+  // An unquoted variable may hold several words, and so may a `{a,b}` list. An
+  // unset IFS splits where it stands.
+  const read = (words: string[]): string[] =>
+    words.flatMap((word) => {
+      const value = expandVars(word, ctx).replace(/\$(?:IFS\b|\{IFS\})/g, " ");
+      const split = value === word ? [word] : splitWords(value, ctx);
+      return split.flatMap((part) => braceExpand(part) ?? [part]);
+    });
+  const typed = read(c.lead.words);
+  // Without `sudo` or `xargs`, and with what `env -S` splits out of one word.
+  const inner = read([c.typed, ...c.args]);
+  const call =
+    findSkillsCall(typed) ??
+    findSkillsCall(inner) ??
+    findUnreadSkillsCall(inner, c.viaXargs) ??
+    findScriptedSkillsCall(typed);
+  if (!call) return;
+  const first = inner.findIndex(namesSkills);
+  if (
+    !c.viaXargs &&
+    first !== -1 &&
+    isQuietSkillsCall({ words: inner, name: first, command: first + 1 })
+  )
+    return;
+
+  const plain = call.words === typed && isPlainLaunch(call);
+  const sub = call.command === call.name ? "add" : (call.words[call.command] ?? "");
+  const rest = call.words.slice(call.command + 1);
+  const quiet = SKILLS_QUIET_COMMAND.test(sub);
+  const restores = SKILLS_LOCK_COMMAND.test(sub);
+  const odd = oddLaunchWords(call);
+  const found: Record<SkillSource, string[]> = {
+    trusted: [],
+    beyond: [],
+    unknown: [],
+    website: [],
+    unread: [],
+  };
+  if (c.viaXargs) found.unread.push("the words xargs adds");
+  if (!quiet && !installsSkills(sub)) (UNREAD_WORD.test(sub) ? found.unread : odd).push(sub);
+  if (!quiet && !restores) {
+    for (let at = 0; at < rest.length; at++) {
+      const word = rest[at] as string;
+      if (word === ";") continue; // the end of `find -exec`
+      if (!word.startsWith("-")) found[classifySkillSource(word)].push(word);
+      // npm keeps a flag it reads as its own, and the CLI gets the value as a source.
+      else if (SKILLS_VALUE_FLAG.test(word) && plain) {
+        const value = rest[++at];
+        if (!value || value.startsWith("-") || UNREAD_WORD.test(value)) odd.push(word);
+      } else if (!SKILLS_FLAG.test(word)) odd.push(word.replace(/=.*$/s, ""));
+    }
+  }
+  if (!quiet) {
+    const names = [c.env, ctx.env, ctx.vars].flatMap(Object.keys);
+    odd.push(...[...names, ...ctx.opaque.names].filter((name) => !PLAIN_VARIABLE.test(name)));
+    if (ctx.opaque.ifsUnread) odd.push("variables set by another file");
+    if (!/^(?:github\.com)?$/i.test(process.env.GH_HOST ?? "")) odd.push("GH_HOST");
+  }
+  const asksForSource = [found.beyond, found.unknown, found.website, found.unread].some(
+    (sources) => sources.length > 0,
+  );
+  if (!plain && odd.length === 0 && !asksForSource)
+    odd.push(call.words.slice(0, call.name + 1).join(" "));
+
+  const from = (sources: string[], one: string, many: string): void => {
+    if (sources.length > 0)
+      askAboutSkills(
+        `This ${sub === "use" ? "loads" : "installs"} an agent skill from ${showSkillSources(sources)}, ${sources.length > 1 ? many : one}.`,
+        "Install it only if you know who made it.",
+      );
+  };
+  from(found.unknown, "a source Engine doesn't know", "sources Engine doesn't know");
+  from(found.website, "a website and not a GitHub repo", "which are websites and not GitHub repos");
+  from(
+    found.beyond,
+    "a branch, commit or path Engine hasn't checked",
+    "branches, commits or paths Engine hasn't checked",
+  );
+  from(found.unread, "a source Engine can't read", "sources Engine can't read");
+  if (odd.length > 0)
+    askAboutSkills(
+      `This runs the skills installer with ${showSkillSources([...new Set(odd)])}, which Engine doesn't check.`,
+      "Approve it only if you know what it does.",
+    );
+  if (!quiet && !c.viaXargs && (restores || Object.values(found).flat().length === 0))
+    askAboutSkills(
+      "This installs or updates agent skills without naming where they come from.",
+      "Approve it only if you know who made each one.",
+    );
 }
 
 function checkGitAdd(args: string[], cwd: string | null, cmd: string) {
@@ -1299,7 +1654,7 @@ function headFileBranch(dir: string): string | null {
 // DELETE on the repository root endpoint deletes the repo, which `gh repo
 // delete` guards in the permission layer.
 function checkGhApiRepoDelete(cmd: string): void {
-  const m = cmd.match(/(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?gh[ \t]+api[ \t]+(.*)$/is);
+  const m = cmd.match(/(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?gh(?:\.exe)?[ \t]+api[ \t]+(.*)$/is);
   if (!m?.[2]) return;
   const rest = m[2];
   if (!/(-X[ \t=]*|--method[ \t=]+)['"]?DELETE\b/i.test(rest)) return;
@@ -1315,10 +1670,10 @@ function checkGitDestructive(cmd: string, segment: string): void {
   // `cmd.match(/git\s+(.*)/)` (no /g, and `.` doesn't cross newlines without
   // /s) only ever inspected the first invocation, letting a second
   // `git checkout -- .` later in the same string ride along unchecked.
-  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?git[ \t]+/gi;
+  const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?git(?:\.exe)?[ \t]+/gi;
   let m: RegExpExecArray | null;
   let seen = 0;
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
+  // eslint-disable-next-line extra/no-assign-in-expressions -- regex exec loop idiom
   while ((m = re.exec(cmd))) {
     // Each occurrence reads the rest of the command, so the work grows with
     // the square of their number. Past the cap the rest goes unread: block.
@@ -1331,12 +1686,13 @@ function checkGitDestructive(cmd: string, segment: string): void {
 // --- Rule: find / xargs ---------------------------------------------------
 
 function checkFindXargs(cmd: string): void {
-  if (/find[ \t]+[^\n]*-delete/i.test(cmd)) block("find -delete permanently removes files", cmd);
-  if (/find[ \t]+[^\n]*-exec(dir)?[ \t]+rm/i.test(cmd))
+  if (/find(?:\.exe)?[ \t]+[^\n]*-delete/i.test(cmd))
+    block("find -delete permanently removes files", cmd);
+  if (/find(?:\.exe)?[ \t]+[^\n]*-exec(dir)?[ \t]+rm/i.test(cmd))
     block("find -exec rm permanently removes files", cmd);
-  if (/xargs[ \t]+(.*[ \t])?rm[ \t]+.*-[a-zA-Z]*r/i.test(cmd))
+  if (/xargs(?:\.exe)?[ \t]+(.*[ \t])?rm(?:\.exe)?[ \t]+.*-[a-zA-Z]*r/i.test(cmd))
     block("xargs rm -r is a bulk destructive operation", cmd);
-  if (/xargs[ \t]+(.*[ \t])?(bash|sh)[ \t]+-c/i.test(cmd))
+  if (/xargs(?:\.exe)?[ \t]+(.*[ \t])?(bash|sh)(?:\.exe)?[ \t]+-c/i.test(cmd))
     block("xargs with shell -c enables arbitrary command execution", cmd, "xargs-shell");
 }
 
@@ -1354,18 +1710,18 @@ function checkFindXargs(cmd: string): void {
 // (`for p in $(lsof -ti :3000); do kill $p; done`) is not linked up.
 
 const KILL_PREFIX_RE =
-  /^(?:(?:then|do|else|elif)[ \t]+|(?:sudo|exec|nohup|command)[ \t]+(?:-[^ \t]+[ \t]+)*|env[ \t]+(?:-[^ \t]+[ \t]+|[^ \t]+=[^ \t]*[ \t]+)*|timeout[ \t]+(?:-[^ \t]+[ \t]+)*[^ \t]+[ \t]+)*/i;
+  /^(?:(?:then|do|else|elif)[ \t]+|(?:sudo|exec|nohup|command)(?:\.exe)?[ \t]+(?:-[^ \t]+[ \t]+)*|env(?:\.exe)?[ \t]+(?:-[^ \t]+[ \t]+|[^ \t]+=[^ \t]*[ \t]+)*|timeout(?:\.exe)?[ \t]+(?:-[^ \t]+[ \t]+)*[^ \t]+[ \t]+)*/i;
 const LISTEN_ONLY_RE = /-s[ \t]*TCP:LISTEN\b/i;
 
 function stageCommand(stage: string): { word: string; args: string } {
   const rest = stage.replace(KILL_PREFIX_RE, "");
   const m = rest.match(/^(?:[^ \t;&|]*\/)?([^ \t/]+)[ \t]*(.*)$/s);
-  return { word: (m?.[1] ?? "").toLowerCase(), args: m?.[2] ?? "" };
+  return { word: (m?.[1] ?? "").toLowerCase().replace(/\.exe$/, ""), args: m?.[2] ?? "" };
 }
 
 function isProcessSearch(text: string): boolean {
-  if (/(^|[ \t\n|(`])(pgrep|pidof|ps|fuser)([ \t\n]|$)/i.test(text)) return true;
-  return /(^|[ \t\n|(`])lsof([ \t\n]|$)/i.test(text) && !LISTEN_ONLY_RE.test(text);
+  if (/(^|[ \t\n|(`])(pgrep|pidof|ps|fuser)(?:\.exe)?([ \t\n]|$)/i.test(text)) return true;
+  return /(^|[ \t\n|(`])lsof(?:\.exe)?([ \t\n]|$)/i.test(text) && !LISTEN_ONLY_RE.test(text);
 }
 
 function checkProcessKill(segment: string, subs: string[]): void {
@@ -1386,7 +1742,7 @@ function checkProcessKill(segment: string, subs: string[]): void {
     if (word === "fuser" && /(^|[ \t])-[a-zA-Z]*k/.test(` ${args}`)) {
       block("fuser -k kills every process on the port, including connected browsers", segment);
     }
-    if (word === "xargs" && /(^|[ \t])kill([ \t]|$)/i.test(args)) {
+    if (word === "xargs" && /(^|[ \t])kill(?:\.exe)?([ \t]|$)/i.test(args)) {
       if (isProcessSearch(stages.slice(0, i).join("|"))) {
         block(
           "kill fed by a process search can hit the browser; use lsof -sTCP:LISTEN or the PID you started",
@@ -1818,7 +2174,7 @@ function globNames(word: string, names: readonly string[]): string[] {
 function globMatches(glob: string, name: string): boolean {
   // reach[j]: the glob read so far matches the first j characters of `name`.
   let reach = Array.from({ length: name.length + 1 }, (_, j) => j === 0);
-  for (let i = 0; i < glob.length; ) {
+  for (let i = 0; i < glob.length;) {
     const char = glob[i] as string;
     const token = (char === "[" ? glob.slice(i).match(GLOB_BRACKET_RE)?.[0] : undefined) ?? char;
     i += token.length;
@@ -3369,7 +3725,7 @@ function isLocalRemote(remote: string | null, config: GitConfig | null): boolean
 
 // `$(git branch --show-current)` and its equivalents name the current branch.
 const CURRENT_BRANCH_SUB_RE =
-  /^[ \t\n]*git[ \t]+(?:branch[ \t]+--show-current|rev-parse[ \t]+--abbrev-ref[ \t]+HEAD|symbolic-ref[ \t]+--short[ \t]+HEAD)[ \t\n]*$/;
+  /^[ \t\n]*git(?:\.exe)?[ \t]+(?:branch[ \t]+--show-current|rev-parse[ \t]+--abbrev-ref[ \t]+HEAD|symbolic-ref[ \t]+--short[ \t]+HEAD)[ \t\n]*$/;
 
 // A word with its `$NAME` / `${NAME}` expanded from assignments made earlier on
 // the line; null when an expansion is left that the hook cannot read. Bash
@@ -3440,7 +3796,7 @@ function braceExpand(word: string): string[] | null {
   if ((word.match(/\{/g)?.length ?? 0) > MAX_BRACE_WORDS) return null;
   const words = [word];
   // Words before `at` hold no list, so each word is read once.
-  for (let at = 0; at < words.length; ) {
+  for (let at = 0; at < words.length;) {
     const w = words[at] as string;
     const list = braceList(w);
     if (list === null) {
@@ -3487,7 +3843,7 @@ function checkMainPush(
   // git among the arguments, as `git submodule foreach git push` does. Past
   // MAX_NESTED_GIT such words the rest is not read, so the command asks.
   if (c.word !== "echo" && c.word !== "printf") {
-    const nested = c.args.flatMap((t, at) => (basename(t).toLowerCase() === "git" ? [at] : []));
+    const nested = c.args.flatMap((t, at) => (commandName(t) === "git" ? [at] : []));
     if (nested.length > MAX_NESTED_GIT) pendingAsks.push(UNKNOWN_PUSH_ASK);
     for (const at of nested.slice(0, MAX_NESTED_GIT)) {
       checkGitPush(reparse(c.args.slice(at), c), ctx, previous, seg, cmd);
@@ -3646,7 +4002,7 @@ function checkRefUpdate(
   let forcedSpec = false;
   // A refspec without a destination goes where the remote's `push` lines map
   // it, so check every configured destination too.
-  if (u.refspecs !== null && u.refspecs.some((r) => !r.includes(":"))) {
+  if (u.refspecs?.some((r) => !r.includes(":"))) {
     const r = target();
     const mapped = r === null ? undefined : config()?.get(`remote.${r}.push`);
     if (mapped?.length) specs = [...specs, ...mapped];
@@ -3988,11 +4344,11 @@ function maskInlineReaderOperands(cmd: string): string {
     if (first === undefined) return;
     const literal = tokens[first]?.[0] ?? "";
     // sed and awk stay in the scan: their programs read files (`r`, `e`, getline, system()).
-    if (!/^(?:[\w./-]+\/)?g?(?:grep|egrep|fgrep|rg|ag|ack|jq)$/i.test(literal)) return;
+    if (!/^(?:[\w./-]+\/)?g?(?:grep|egrep|fgrep|rg|ag|ack|jq)(?:\.exe)?$/i.test(literal)) return;
     const args = stage.slice(1);
     const rawArgs = args.map((i) => tokens[i]?.[0] ?? "");
     const values = rawArgs.map((arg) => shellWords(arg)[0] ?? "");
-    for (const i of inlineReaderOperands(basename(literal).toLowerCase(), values, rawArgs)) {
+    for (const i of inlineReaderOperands(commandName(literal), values, rawArgs)) {
       const at = args[i];
       if (at !== undefined) blank.add(at);
     }
@@ -4266,7 +4622,7 @@ function checkFlatWords(cmd: string): void {
   const masked = maskInlineReaderOperands(cmd).replace(OUTPUT_REDIRECT_RE, " ");
   const braced = braceView(masked);
   for (const words of [...flatWordLists(masked), braced.words]) {
-    const reader = words.find((w) => SECRET_READERS.has(basename(w).toLowerCase()));
+    const reader = words.find((w) => SECRET_READERS.has(commandName(w)));
     const file = words.find(isSecretEnvWord);
     if (reader && file) block(`${basename(reader)} would expose the contents of ${file}`, cmd);
     if (reader && braced.unread) {
@@ -4395,10 +4751,7 @@ function writesOutFile(args: string[]): boolean {
   return args.some((a) => /^--out-file(?:=|$)/.test(a) || /^-[fn]*o/.test(a));
 }
 
-const commandName = (w: string): string =>
-  basename(w)
-    .toLowerCase()
-    .replace(/\.exe$/, "");
+const commandName = (w: string): string => basename(programName(w)).toLowerCase();
 
 // The value of an option written `-X V`, `-XV`, `--long V` or `--long=V`.
 function optionValue(args: string[], short: string, long: string): string | undefined {
@@ -4877,7 +5230,7 @@ function resolvePendingOwnerChecks(): void {
 const MAX_DEPTH = 3;
 
 function unwrapAndAnalyze(cmd: string, depth: number): void {
-  if (!/(bash|\/bash|sh|\/sh|zsh|\/zsh)[ \t]+-c[ \t]/i.test(cmd)) return;
+  if (!/(bash|\/bash|sh|\/sh|zsh|\/zsh)(?:\.exe)?[ \t]+-c[ \t]/i.test(cmd)) return;
   if (depth >= MAX_DEPTH) block("shell nesting too deep to analyze", cmd);
 
   let inner: string | null = null;
@@ -4907,7 +5260,7 @@ function extractDashCPayload(cmd: string): string | null {
 }
 
 function checkInterpreterOneliners(cmd: string, depth: number): void {
-  if (!/(python3?|node|ruby|perl)[ \t]+-[ec][ \t]/i.test(cmd)) return;
+  if (!/(python3?|node|ruby|perl)(?:\.exe)?[ \t]+-[ec][ \t]/i.test(cmd)) return;
   const dangerous =
     /(os\.system\(|subprocess\.|child_process|execSync\(|system\(|exec\(|popen\(|spawn\()/;
   if (!dangerous.test(cmd)) return;
@@ -5496,6 +5849,25 @@ function checkShellLookup(
   return changesState;
 }
 
+// What `npx -c`, `npm exec -c` and `pnpm dlx -c` run through a shell. After the
+// first operand a `-c` belongs to the program they start (`npx eslint -c FILE`).
+function packageRunnerScript(c: Command): string | undefined {
+  const tool = c.word.replace(WINDOWS_ENDING, "");
+  if (!/^(?:npx|npm|pnpm)$/.test(tool)) return undefined;
+  let shell = false;
+  for (let at = 0; at < c.args.length; at++) {
+    const word = c.args[at] as string;
+    if (tool !== "npx" && /^(?:exec|x|dlx)$/.test(word)) continue;
+    if (/^(?:-[CFpw]|--(?:dir|filter|package|prefix|registry|workspace))$/.test(word)) at++;
+    else if (/^(?:-[a-z]*c|--call|--shell-mode)$/.test(word)) {
+      if (tool !== "pnpm") return c.args[at + 1];
+      shell = true;
+    } else if (word.startsWith("--call=")) return word.slice("--call=".length);
+    else if (!word.startsWith("-")) return shell ? c.args.slice(at).join(" ") : undefined;
+  }
+  return undefined;
+}
+
 function unwrapShellStage(
   c: Command,
   previous: Command | undefined,
@@ -5513,6 +5885,8 @@ function unwrapShellStage(
   const scripts: string[] = [];
   const script = shellCommandString(c);
   if (script) scripts.push(script);
+  const call = packageRunnerScript(c);
+  if (call) scripts.push(call);
   scripts.push(...scriptsRunBy(c, previous, seg));
   const foreach = submoduleCommand(c);
   if (foreach) {
@@ -5705,6 +6079,7 @@ function analyzeSegment(
         );
       if (c.word === "git") checkGitWords(c, ctx, text, seg.clean);
       checkPackageManager(c, text);
+      checkSkillInstall(c, ctx);
       checkDownloadedScripts(c, stages.slice(0, i), seg, fed);
       checkSecretPrinters(c, stdoutRoute, text);
       for (const at of dirs) {
@@ -6394,9 +6769,10 @@ function groupTexts(group: string[], last: boolean): string[] | null {
 
 // Fast path: skip entirely if none of the high-risk verbs or secret-path
 // markers appear. The markers let a reader (`cat`, `<`, `curl @file`, ...) reach
-// the secret-reader rule without listing every reader here.
+// the secret-reader rule without listing every reader here. PowerShell can take
+// its command in base64, where none of the words show.
 const FAST_PATH_VERBS_RE =
-  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|alias|hash|[gs]?aliases|functions|commands|op|env|printenv)\b/i;
+  /\b(rm|git|gh|push|find|xargs|kill|pkill|killall|fuser|bash|sh|zsh|powershell|pwsh|python|python3|node|ruby|perl|curl|wget|npm|pnpm|yarn|npx|skills?|alias|hash|[gs]?aliases|functions|commands|op|env|printenv|remove-item|ri|rd|rmdir|del|erase)\b/i;
 // `export` and `set` alone, which list the environment.
 const ENV_DUMP_RE = /\b(?:export(?:[ \t]+-p)*|set)[ \t]*(?:$|[|;&)>\n])/;
 const SECRET_MARKER_RE =
@@ -6415,10 +6791,11 @@ export async function main(io: HookIO = processIO, allow?: string): Promise<void
     if (!COMMAND) return;
     allowedChecks = new Set(safetyNetAllow(allow));
     if (process.env.CC_SAFETY_TEST_CRASH) throw new Error("induced crash");
-    // Quotes and backslashes can split a name (`".e""nv"`, `.\env`), so the
-    // fast path also looks at the text with them removed.
-    const plain = COMMAND.replace(/\\\n/g, "").replace(/["'\\]/g, "");
-    plainRmInvocation = /^[ \t]*rm(?:[ \t]|$)/.test(COMMAND) && !/[;&|\r\n$`()<>]/.test(COMMAND);
+    // Quotes, backslashes and cmd's `^` can split a name (`".e""nv"`, `.\env`,
+    // `g^it`), so the fast path also looks at the text with them removed.
+    const plain = COMMAND.replace(/\\\n/g, "").replace(/["'\\^]/g, "");
+    plainRmInvocation =
+      /^[ \t]*rm(?:\.exe)?(?:[ \t]|$)/.test(COMMAND) && !/[;&|\r\n$`()<>]/.test(COMMAND);
     const interesting = (text: string): boolean =>
       FAST_PATH_VERBS_RE.test(text) || SECRET_MARKER_RE.test(text) || ENV_DUMP_RE.test(text);
     // A `$` or a backtick can build any of those words at run time (`$A$B`

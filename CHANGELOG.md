@@ -1,8 +1,39 @@
 # Changelog
 
-All notable changes to Engine are documented here.
+All notable changes to Engine are documented here. Each entry says what people using Engine will notice.
 
 > **Versioning** — Engine uses a single version number matching the installer (`src/setup.ts` `VERSION` constant, written to `~/.claude/.cc-settings-version` sentinel). Historical entries below 10.0 predate this unification; the jump from v8.x to v10.x in April 2026 realigned the product version with the installer version that was already ahead.
+
+## [Unreleased]
+
+**Changed:**
+- **Linting and formatting with Bun (OSS-465).** Agents lint and format Darkroom web projects with Bun instead of Biome. After an edit, Engine formats the file with Bun if the project already formats with Bun, using the project's own settings. This needs Bun 1.5 or later. Projects set up for Biome keep using it, and Engine leaves files alone in projects that use neither.
+
+## [17.11.0] — 2026-12-22
+
+Claude asks before it edits an installed plugin, and the safety net stops dangerous commands written the Windows way.
+
+**Added:**
+- **Changelogs people can use.** Agents write changelog entries and release notes about what users will notice, and leave out internal details.
+- **Installed plugins (OSS-470).** Claude asks before it edits a file under `~/.claude/plugins`, because that code runs in your next session. It covers Claude's file tools, not shell commands that write there. To turn it off, add `Edit(~/.claude/plugins/**)` to `permissions.dropAsk` in your personal overrides (`config/30-permissions.json`).
+
+**Fixed:**
+- **Dangerous commands on Windows (OSS-468).** The safety net stops `git.exe push --force`, `rm.exe -rf ~`, `Remove-Item -Recurse ~` and `rd /s C:\Users`, as it does their Unix spellings. Clearing `node_modules` or `dist` inside a project still works. It also stops a recursive delete of a folder on a Windows drive outside the current one, or of a path in a variable such as `%TARGET%`; run those yourself in your own terminal. Commands sent through Claude Code's PowerShell tool aren't checked.
+- **Dangerous commands inside other commands (OSS-464).** The safety net also stops them inside `bun exec`, `cmd /c`, `powershell -Command` and `pwsh -c`, and in PowerShell's encoded commands.
+- **Compaction status (OSS-466).** `setup --status` and the session banner notice `fast-jev-compaction` whichever marketplace it came from, and in worktrees and subfolders. They could say conversations were compacted natively while it was on. The warning names the copy that is on and the file to edit, and says "unknown" when a settings file can't be read.
+
+## [17.10.0] — 2026-12-22
+
+Engine asks before an agent installs a third-party skill, because a skill can tell the agent to run its scripts. Codex shows why Engine stopped a command.
+
+**Added:**
+- **Skill installs (OSS-461).** The safety net asks before the `skills` CLI adds, updates or loads a skill, unless it comes from a local path or a GitHub owner Darkroom already uses. It asks whichever program starts the CLI. A branch, commit or path after the repository asks too, and so do extra launcher flags, other variables and a CLI version older than 1.9. A folder or workspace named `skills` before `add` or `install` also asks (`pnpm --filter skills add react`). The question names the source and says when it is a website. It works with and without the Darkroom layer. Codex can't show a question from a hook, so it blocks the command instead (`src/hooks/safety-net.ts`).
+- The safety net also reads what `npx -c` (also `-yc`) and `pnpm dlx -c` run, so its other checks apply inside them.
+- To turn the question off, add `skill-install-unknown-source` to your personal overrides (`SECURITY.md`).
+- **Engine's own Jev plugin (OSS-466).** `engine-jev` is in the marketplace so it can be tested. Setup doesn't install it, and it sends nothing unless someone enables it and the project's own files allow it. Don't enable it yet: a confirmation by each person is still missing (`plugins/engine-jev/`).
+
+**Fixed:**
+- **Stopped commands in Codex (OSS-463).** Codex shows the reason when the safety net stops a command. It was already stopping them, but only said that a hook had failed. For a question, it tells the agent to leave the command to you, to run in your own terminal if you want it (`src/scripts/codex-hook.ts`).
 
 ## [17.9.4] — 2026-12-22
 

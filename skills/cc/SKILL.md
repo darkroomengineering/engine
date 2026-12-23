@@ -218,12 +218,13 @@ CHANGELOG.md
 
 CHANGELOG entry structure (mirror the latest sync entries):
 
-1. One-line summary.
-2. **Adopted:** bullet per feature. State the upstream version, the file(s)
-   touched, and a one-sentence "why this matters".
-3. **Deletions / Native-now-redundant:** bullet per removed thing. State
-   what replaced it and the upstream version.
-4. **Files changed:** flat list, one per line.
+1. One-line summary of what users will notice.
+2. **Adopted:** bullet per feature: what users can do or will see, then the
+   upstream version.
+3. **Removed:** bullet per removed thing users could notice, with what to use
+   instead.
+
+Files touched and internal changes go in the PR.
 
 ### Phase 7 — Validate
 

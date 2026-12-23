@@ -291,6 +291,115 @@ It also blocks process kills chosen by search rather than by PID: `pkill`,
 `lsof -ti :<port>` lists the browser that has the page open, so killing its
 output takes the browser down. `kill <pid>` and listener-only lsof stay allowed.
 
+#### Commands given as text to another program
+
+Some programs take a command as text and run it. The safety net checks that text with
+the same rules as a command typed on its own:
+
+| Program | What is checked |
+|---|---|
+| `bash`, `sh`, `zsh` and other shells | The text after `-c` |
+| `npx`, `npm exec`, `pnpm` | The text after `-c` or `--call` |
+| `bun exec` | Every word after `exec` that isn't a flag |
+| `cmd` | Everything after `/c`, `/k` or `/r`, including `//c`, the Git Bash spelling |
+| `powershell`, `pwsh` | Everything after `-Command`, or text sent to `-Command -`. For `powershell`, also text with no flag |
+| `powershell`, `pwsh` with `-EncodedCommand` | The decoded text |
+
+For `bun`, `cmd` and PowerShell, `.exe` names, any letter case and flags in front of the
+text make no difference.
+
+These aren't checked:
+
+- Text the hook can't see, such as `sh -c "$SCRIPT"` or `pwsh -EncodedCommand "$TEXT"`,
+  when nothing on the same line sets the variable.
+- PowerShell and `cmd` commands other than the recursive deletes below, such as
+  `Get-Content` or `type` on a secret file, `Get-ChildItem -Recurse | Remove-Item`,
+  `Format-Volume` or `taskkill`.
+- A script file (`pwsh -File build.ps1`, `cmd /c build.bat`).
+- Commands sent through Claude Code's PowerShell tool. The hook runs for the Bash tool.
+
+#### Windows names and deletes
+
+A program name that ends in `.exe` gets the same rules as the name without it, in any
+letter case and with or without its folder: `git.exe`, `"C:/Program Files/Git/bin/sh.exe"`.
+`git.cmd` and other endings aren't read this way. Installing a trusted skill through
+`bunx.exe` or `npx.exe` asks first, which `bunx` and `npx` don't.
+
+These follow the path rules of `rm -rf`, typed on their own or inside `cmd` and PowerShell:
+
+| Command | When |
+|---|---|
+| `Remove-Item`, `ri`, `rm`, `rd`, `rmdir`, `del`, `erase` | With `-Recurse` or a shorter spelling such as `-r`. Outside PowerShell text, `rm -r` is the Unix command |
+| `rd`, `rmdir`, `del`, `erase` | With `/s` |
+
+A path on a Windows drive outside the current folder, a PowerShell drive such as `HKCU:`, a
+`%VARIABLE%` (or `!VARIABLE!` after `cmd /v:on`) and paths that come from a pipe are blocked.
+The rules follow `cd`, not `Set-Location` or `Push-Location`.
+
+#### Agent skill installs
+
+A skill is text an agent follows, and it can tell the agent to run the scripts it
+ships. The `skills` CLI installs one from any GitHub repository or website, and a
+place near the top of a search says nothing about who made it. The safety net looks for
+a word that names the CLI (`skills`, `skills@1.10.1`, `npm:skills`, a path that ends in
+`skills`) with an installing subcommand as any later word: `add`, `a`, `install`, `i`, `use`,
+`update`, `upgrade`, `sync`, `experimental_install` or `experimental_sync`. It doesn't matter
+which program starts the command, so `bunx cross-env CI=1 skills add ...` asks too. For
+a package runner, a JavaScript runtime or a shell (`cmd` and PowerShell included) it also
+looks inside quoted text (`bun exec 'skills add ...'`).
+
+An install is silent only when the whole command has this form. Everything else asks:
+
+```
+[VARIABLE=value] LAUNCH [-y | --yes | --bun] skills[@latest | @1.9.0 or later] SUBCOMMAND ARGS
+```
+
+- `VARIABLE` is `CI`, `NO_COLOR`, `FORCE_COLOR`, `DO_NOT_TRACK`, `DISABLE_TELEMETRY` or
+  `GIT_TERMINAL_PROMPT`. Any other variable set on the same line asks.
+- `LAUNCH` is `bunx`, `bun x`, `npx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec --`,
+  `npm x --`, or nothing.
+- `SUBCOMMAND` is `add`, `a`, `install`, `i` or `use`.
+- `ARGS` is plain sources and the flags `-g`, `-y`, `--global`, `--yes`, `-s`, `-a`,
+  `--skill` and `--agent`, each written on its own.
+
+Read-only subcommands (`list`, `find`, `check`, `init`, `remove`, `--help`) don't ask,
+unless the command pins a version older than 1.9.
+
+A plain source is a local path (`./x`, `../x`, `/x`, `~/x`), `owner/repo` or
+`https://github.com/owner/repo`, where the owner is `benjitaylor`, `darkroomengineering`,
+`rauchg`, `typesafe-ai` or `vercel`, in any letter case. A branch, commit or path after the
+repository asks, because GitHub serves commits from anyone's fork under the
+original repository's name. A restore or an update names no source, so it always asks.
+
+The rule doesn't work out what a launcher's words mean, so some harmless commands ask as
+well: a folder, workspace or script named `skills` with one of those subcommands after it
+(`pnpm --filter skills add react`, `npm run skills update`).
+
+The question hides user names, passwords and query values in a URL, and the text after `#`
+unless it can be a branch, tag or commit. It always shows the host, and the start and the end
+of a long source. To turn it off, add
+`skill-install-unknown-source` to your [personal overrides](../SECURITY.md#personal-overrides).
+
+The question does not cover:
+
+- a skill copied by hand, or a `git clone` into a skills folder
+- an unknown skill that is cloned first and then installed from its local path
+- a trusted owner whose account is taken over, or a GitHub redirect for a repository a
+  trusted owner has moved to someone else
+- a command a person types in their own terminal
+- another installer, or a script or `package.json` entry that runs the CLI
+- a command that never spells the CLI's name: `bunx $TOOL add ...`,
+  `cat words | xargs bunx`, or the CLI's tarball by URL
+- a quoted command that another program runs: `su -c '...'`, `ssh host '...'`, `tmux`,
+  `parallel`, `nodemon --exec '...'`, or PowerShell's `-EncodedCommand`
+- a variable already set in the session (`PATH`, a registry or a `GIT_` variable), except
+  `GH_HOST`
+- a subcommand the hook can't read behind other launcher words
+  (`npx --prefix x skills $ACTION ...`)
+- a `skills` program or a registry setting already in the project folder, which `bunx`
+  and `npx` use, or a shell function named `bunx`
+- a `git config --global url...insteadOf` set by an earlier command
+
 Hook audits resolve source integrity from the installation being audited, including
 when only a custom settings path is supplied. MCP installation validates existing
 server definitions without stripping unknown user fields before writing them back.
