@@ -744,6 +744,63 @@ describe("pre-push eval gate", () => {
       expect(isPush(c)).toBe(false);
     }
   });
+  test("skips a push that only deletes branches or tags", async () => {
+    const { isPush } = await import("../.claude/hooks/pre-push-evals.ts");
+    for (const c of [
+      `${G} ${P} origin --delete old`,
+      `${G} ${P} --delete origin old older`,
+      `${G} ${P} -d origin "$BRANCH"`,
+      `${G} -C /x ${P} -o ci.skip origin --delete old 2>&1 | tail -3`,
+      `${G} ${P} origin :old :refs/tags/v1`,
+      `${G} ${P} --no-verify -q origin --delete old`,
+      `${G} fetch && ${G} ${P} origin :old; ${G} ${P} origin --delete older`,
+    ]) {
+      expect(isPush(c)).toBe(false);
+    }
+  });
+  test("says in one line that a delete-only push ran no evals, for this repo alone", () => {
+    const repo = join(import.meta.dir, "..");
+    const other = mkdtempSync(join(tmpdir(), "cc-push-other-"));
+    const hook = (cwd: string) => {
+      const command = `${G} ${P} origin --delete old`;
+      const proc = Bun.spawnSync([process.execPath, ".claude/hooks/pre-push-evals.ts"], {
+        cwd: repo,
+        env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
+        stdin: Buffer.from(JSON.stringify({ cwd, tool_input: { command } })),
+      });
+      return { exit: proc.exitCode, output: proc.stdout.toString() };
+    };
+    try {
+      Bun.spawnSync(["git", "init", "-q", other]);
+      const here = hook(repo);
+      expect(here.exit).toBe(0);
+      expect(JSON.parse(here.output).systemMessage).toBe(
+        "[Harness] Skill evals skipped: this push only deletes branches or tags.",
+      );
+      expect(hook(other)).toEqual({ exit: 0, output: "" });
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+  test("runs when a push beside or after a delete sends commits", async () => {
+    const { isPush } = await import("../.claude/hooks/pre-push-evals.ts");
+    for (const c of [
+      `${G} ${P} origin --delete old && ${G} ${P} origin HEAD`,
+      `${G} ${P} origin HEAD; ${G} ${P} origin :old`,
+      `${G} ${P} origin :old HEAD`,
+      `${G} ${P} origin HEAD:old`,
+      `${G} ${P} --tags origin :old`,
+      `${G} ${P} --follow-tags origin :old`,
+      `${G} ${P} --delete --no-delete origin HEAD`,
+      `${G} ${P} origin :`,
+      `${G} ${P} origin ":$BRANCH"`,
+      `${G} ${P} :old`,
+      `${G} ${P} -o --delete origin HEAD`,
+      `bash -c '${G} ${P} origin --delete old'`,
+    ]) {
+      expect(isPush(c)).toBe(true);
+    }
+  });
 });
 
 describe("pre-push eval run", () => {
