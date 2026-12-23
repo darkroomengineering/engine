@@ -6,6 +6,9 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+**Changed:**
+- **Linting and formatting with Bun (OSS-465).** Agents lint and format Darkroom web projects with Bun instead of Biome. After an edit, Engine formats the file with Bun if the project already formats with Bun, using the project's own settings. This needs Bun 1.5 or later. Projects set up for Biome keep using it, and Engine leaves files alone in projects that use neither.
+
 ## [17.11.0] — 2026-12-22
 
 Claude asks before it edits an installed plugin, and the safety net stops dangerous commands written the Windows way.
