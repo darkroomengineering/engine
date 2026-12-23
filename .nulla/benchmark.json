@@ -7,45 +7,45 @@
       "revision": "original-snapshot"
     },
     "local": {
-      "revision": "561d9e71",
+      "revision": "2abfba63",
       "uncommittedChanges": false
     }
   },
   "profiles": {
     "local-mac": {
-      "measuredAt": "2026-12-22T23:30:32.149Z",
+      "measuredAt": "2026-12-23T00:07:29.707Z",
       "warmedUp": true,
       "device": {
         "model": "darwin-arm64 Apple M1 Max"
       },
       "rawLog": {
-        "path": ".nulla/evidence/bench-raw-2026-12-22T23-30-32-148Z.jsonl",
-        "sha256": "9a3776a34cf4a0fcf47a798983c84ce78e1b0f084f41b5c6d8284cf94378d637"
+        "path": ".nulla/evidence/bench-raw-2026-12-23T00-07-29-706Z.jsonl",
+        "sha256": "c4dc028a849dcb65e26625f0e6d0930536b76db0300e7e1dc2f5c3a0fbe5f6bf"
       },
       "journeys": {
         "hook-dispatch-pretooluse": {
           "cold": {
             "original": {
               "coldStart": {
-                "median": 70.525,
-                "min": 47.175,
-                "max": 496.311,
+                "median": 187.834,
+                "min": 96.318,
+                "max": 297.01,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  53.216,
-                  211.933
+                  103.429,
+                  199.665
                 ]
               },
               "p95Latency": {
-                "median": 70.525,
-                "min": 50.944,
-                "max": 496.311,
+                "median": 187.834,
+                "min": 110.911,
+                "max": 297.01,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  53.216,
-                  273.107
+                  122.4,
+                  199.665
                 ]
               },
               "binarySize": {
@@ -59,29 +59,29 @@
             },
             "local": {
               "coldStart": {
-                "median": 5.489,
-                "min": 4.131,
-                "max": 1265.198,
+                "median": 11.298,
+                "min": 4.875,
+                "max": 20.581,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  4.547,
-                  25.901
+                  9.509,
+                  15.093
                 ]
               },
               "p95Latency": {
-                "median": 13.509,
-                "min": 4.792,
-                "max": 4734.18,
+                "median": 22.101,
+                "min": 4.991,
+                "max": 49.471,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  6.08,
-                  48.789
+                  9.509,
+                  47.165
                 ]
               },
               "binarySize": {
-                "value": 536288,
+                "value": 552832,
                 "unit": "bytes"
               },
               "workloadCheck": {
@@ -93,25 +93,25 @@
           "warm": {
             "original": {
               "coldStart": {
-                "median": 62.253,
-                "min": 50.28,
-                "max": 298.109,
+                "median": 117.576,
+                "min": 85.523,
+                "max": 241.118,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  51.328,
-                  67.214
+                  98.318,
+                  163.161
                 ]
               },
               "p95Latency": {
-                "median": 107.868,
-                "min": 69.465,
-                "max": 298.109,
+                "median": 130.068,
+                "min": 98.815,
+                "max": 430.961,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  72.149,
-                  151.992
+                  119.16,
+                  255.348
                 ]
               },
               "binarySize": {
@@ -125,29 +125,29 @@
             },
             "local": {
               "coldStart": {
-                "median": 6.636,
-                "min": 4.826,
-                "max": 8.296,
+                "median": 6.709,
+                "min": 3.224,
+                "max": 38.17,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  5.255,
-                  7.916
+                  3.547,
+                  19.308
                 ]
               },
               "p95Latency": {
-                "median": 8.727,
-                "min": 6.697,
-                "max": 1136.911,
+                "median": 25.809,
+                "min": 17.197,
+                "max": 111.121,
                 "runs": 7,
                 "unit": "ms",
                 "ci95": [
-                  7.524,
-                  12.46
+                  19.308,
+                  99.031
                 ]
               },
               "binarySize": {
-                "value": 536288,
+                "value": 552832,
                 "unit": "bytes"
               },
               "workloadCheck": {
