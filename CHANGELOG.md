@@ -8,12 +8,14 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [17.12.0] — 2026-12-23
 
-Agents lint and format Darkroom web projects with Bun, and Engine's own Jev plugin sends a conversation only from folders you confirmed with your fingerprint.
+Simple commands start faster, agents lint and format Darkroom web projects with Bun, and Engine's own Jev plugin sends a conversation only from folders you confirmed with your fingerprint.
 
 **Added:**
 - **Touch ID for Engine's own Jev plugin (OSS-467).** With `engine-jev` 0.2.0, a conversation goes to Typesafe for compaction only from folders you confirmed yourself. Type `/engine-jev on` in the folder and touch the sensor, once per folder; `/engine-jev off` takes it back. A project's settings can't turn it on for you. Macs without Touch ID, Linux and Windows always use Claude Code's own compaction. Setup doesn't install the plugin or update it. If you have 0.1.0, which has no Touch ID check, update it yourself before you use it.
 
 **Changed:**
+- **Faster checks on simple commands (OSS-477).** Setup installs a small native program that checks commands such as `git status` and `ls`, and most edits, before they run. On an Apple silicon Mac, the check on `git status` takes about 3 ms instead of 37. Every other command goes through the same safety checks as before, at the same speed, and so do all commands and edits if you have the Darkroom team-knowledge notes. Setup builds the program if you have Cargo and downloads it from the release if you don't. Without it, Engine works as before.
+- **Setup shows its progress (OSS-477).** You see a progress bar while it copies and downloads files, and it installs no npm packages.
 - **Linting and formatting with Bun (OSS-465).** Agents lint and format Darkroom web projects with Bun instead of Biome. After an edit, Engine formats the file with Bun if the project already formats with Bun, using the project's own settings. This needs Bun 1.5 or later. Projects set up for Biome keep using it, and Engine leaves files alone in projects that use neither.
 
 ## [17.11.0] — 2026-12-22
