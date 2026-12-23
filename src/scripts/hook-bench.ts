@@ -300,8 +300,8 @@ async function runOnce(
     stdout: "pipe",
     stderr: "pipe",
   });
-  proc.stdin.write(stdin);
-  proc.stdin.end();
+  void proc.stdin.write(stdin);
+  void proc.stdin.end();
   const [out, , exit] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),

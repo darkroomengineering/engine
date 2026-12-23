@@ -3,15 +3,15 @@ import {
   Destination,
   Harness,
   Policy,
-  type Pool,
   policyBlock,
+  type Pool,
   projectCandidates,
   Reading,
-  type Stage,
   seatOf,
+  type Stage,
 } from "./audit-routing.ts";
 import { type DataClass, DataClasses, scopePermits, Workload } from "./processing-scope.ts";
-import { type ProjectDenial, REASONS, type ReasonCode } from "./route-reasons.ts";
+import { type ProjectDenial, type ReasonCode, REASONS } from "./route-reasons.ts";
 import { z } from "./schema.ts";
 
 // Offline decision preview. Nothing here reads the clock, the network or a

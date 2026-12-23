@@ -10,8 +10,8 @@ For a new **Nulla** project (zero-framework web stack), follow [Nulla's kickoff]
 
 | Starter | Stack | When to use |
 |---|---|---|
-| **satus** | Next.js 16 + App Router + RSC + React 19 + React Compiler, TypeScript strict, Tailwind v4, Biome, Lenis, Hamo, Image/Link wrappers, CSS Modules with `s` alias, `@/` alias | Content-driven sites, SEO-critical, Vercel-friendly, projects that benefit from Server Components / Server Actions |
-| **novus** | React Router 7 + SSR via Vite + React 19 + React Compiler, TypeScript strict, Tailwind v4, Biome, t3-env + Valibot, CSS Modules with `s` alias, `~/` alias; optional WebGL (R3F), Anime.js, Theatre.js, Sanity CMS | SPA-leaning apps, projects that prefer the loader/action data model, projects without need for RSC, projects deploying to non-Vercel infra |
+| **satus** | Next.js 16 + App Router + RSC + React 19 + React Compiler, TypeScript strict, Tailwind v4, `bun lint` and `bun fmt`, Lenis, Hamo, Image/Link wrappers, CSS Modules with `s` alias, `@/` alias | Content-driven sites, SEO-critical, Vercel-friendly, projects that benefit from Server Components / Server Actions |
+| **novus** | React Router 7 + SSR via Vite + React 19 + React Compiler, TypeScript strict, Tailwind v4, oxlint and oxfmt, t3-env + Valibot, CSS Modules with `s` alias, `~/` alias; optional WebGL (R3F), Anime.js, Theatre.js, Sanity CMS | SPA-leaning apps, projects that prefer the loader/action data model, projects without need for RSC, projects deploying to non-Vercel infra |
 
 ## Step 1 — Pick the starter
 

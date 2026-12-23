@@ -122,9 +122,9 @@ import {
   underInstallLock,
 } from "./lib/install-lifecycle.ts";
 import {
+  includesTarget,
   type InstallArgs,
   type InstallTarget,
-  includesTarget,
   isCombinedTarget,
   isInstallTarget,
   type ResolvedInstallTarget,
@@ -156,15 +156,15 @@ import {
   readDestructiveSentinel,
   readSentinel,
   readSentinelInfo,
-  SentinelSchema,
   sentinelOwnership,
+  SentinelSchema,
 } from "./lib/version-delta.ts";
 
 import type { PersonalOverrides } from "./schemas/personal-overrides.ts";
 
 export type { InstallTarget } from "./lib/install-types.ts";
 
-const VERSION = "17.10.0";
+const VERSION = "17.11.0";
 const STRICT_VERSION = /^\d+\.\d+\.\d+$/;
 
 export function parseArgs(argv: string[]): InstallArgs {

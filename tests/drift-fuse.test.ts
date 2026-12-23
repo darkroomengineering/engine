@@ -17,7 +17,7 @@ import {
   scoringState,
 } from "../plugins/drift-fuse/hooks/fuse.ts";
 
-// biome-ignore lint/suspicious/noExplicitAny: test doubles for the engine surface
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- test doubles for the engine surface
 type Any = any;
 
 const CONFIG = {
@@ -137,6 +137,12 @@ describe("redirectLine", () => {
 
 type Handler = ($: Any, event: Any, next: (e: Any) => Any) => Any;
 
+function hook(handlers: Map<string, Handler>, event: string): Handler {
+  const handler = handlers.get(event);
+  if (!handler) throw new Error(`no handler registered for ${event}`);
+  return handler;
+}
+
 function fakeOn(): { on: Any; handlers: Map<string, Handler> } {
   const handlers = new Map<string, Handler>();
   return { on: (event: string, h: Handler) => handlers.set(event, h), handlers };
@@ -241,14 +247,14 @@ async function runTurn(
   tools: Any[],
   answer = "done",
 ) {
-  const submitted = await h.get("prompt.submit")!(
+  const submitted = await hook(h, "prompt.submit")(
     $,
     { text: "loop tick", origin, wait: false },
     passthrough,
   );
-  await h.get("turn.start")!($, { text: "loop tick", turnId: "t" }, passthrough);
-  for (const t of tools) await h.get("tool.call")!($, t, passthrough);
-  await h.get("turn.complete")!(
+  await hook(h, "turn.start")($, { text: "loop tick", turnId: "t" }, passthrough);
+  for (const t of tools) await hook(h, "tool.call")($, t, passthrough);
+  await hook(h, "turn.complete")(
     $,
     { answer, durationMs: 1, isAborted: false, turnId: "t" },
     passthrough,
@@ -258,9 +264,9 @@ async function runTurn(
 
 /** The person's task prompt and its (unscored) turn, as the engine delivers them. */
 async function startTask(h: Map<string, Handler>, $: Any) {
-  await h.get("prompt.submit")!($, TASK, passthrough);
-  await h.get("turn.start")!($, { text: TASK.text, turnId: "t0" }, passthrough);
-  await h.get("turn.complete")!(
+  await hook(h, "prompt.submit")($, TASK, passthrough);
+  await hook(h, "turn.start")($, { text: TASK.text, turnId: "t0" }, passthrough);
+  await hook(h, "turn.complete")(
     $,
     { answer: "ok", durationMs: 1, isAborted: false, turnId: "t0" },
     passthrough,
@@ -280,9 +286,9 @@ describe("register", () => {
     const { on, handlers } = fakeOn();
     register(on, {});
     const { $, logs, bodies } = fakeEngine(0.1, "k");
-    await handlers.get("prompt.submit")!($, TASK, passthrough);
-    await handlers.get("turn.start")!($, { text: TASK.text, turnId: "t0" }, passthrough);
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "prompt.submit")($, TASK, passthrough);
+    await hook(handlers, "turn.start")($, { text: TASK.text, turnId: "t0" }, passthrough);
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "on it", durationMs: 1, isAborted: false, turnId: "t0" },
       passthrough,
@@ -293,11 +299,11 @@ describe("register", () => {
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     expect(bodies).toHaveLength(2);
-    expect(JSON.parse(bodies[0]!).state.task).toBe(TASK.text);
-    expect(JSON.parse(bodies[0]!).state.actions).toBe("Edit /repo/src/billing.ts");
+    expect(JSON.parse(bodies[0] ?? "").state.task).toBe(TASK.text);
+    expect(JSON.parse(bodies[0] ?? "").state.actions).toBe("Edit /repo/src/billing.ts");
     expect(logs.some((l) => l.text.startsWith("drift-fuse: tripped after 2"))).toBe(true);
 
-    const third = await handlers.get("prompt.submit")!(
+    const third = await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
@@ -306,7 +312,7 @@ describe("register", () => {
     expect(third.context[0]).toContain("drift-fuse: the last 2 turns drifted");
     expect(third.context[0]).toContain("Last turn: Edit /repo/src/billing.ts.");
     // One redirect per trip.
-    const fourth = await handlers.get("prompt.submit")!(
+    const fourth = await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
@@ -321,7 +327,7 @@ describe("register", () => {
     await startTask(handlers, $);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
-    const dropped = await handlers.get("prompt.submit")!(
+    const dropped = await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
@@ -339,9 +345,9 @@ describe("register", () => {
       origin: { kind: "composer" },
       wait: false,
     };
-    const passed = await handlers.get("prompt.submit")!($, typed, passthrough);
+    const passed = await hook(handlers, "prompt.submit")($, typed, passthrough);
     expect(passed).toBe(typed);
-    const next = await handlers.get("prompt.submit")!(
+    const next = await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
@@ -356,7 +362,7 @@ describe("register", () => {
     await startTask(handlers, $);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
-    const dropped = await handlers.get("prompt.submit")!(
+    const dropped = await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
@@ -376,7 +382,7 @@ describe("register", () => {
     register(on, {});
     const { $, logs } = fakeEngine(0.05, "k");
     await startTask(handlers, $);
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       async () => ({ drop: "blocked by another plugin" }),
@@ -424,7 +430,7 @@ describe("register", () => {
     const { $, bodies } = fakeEngine(0.1, "k");
     await startTask(handlers, $);
     await runTurn(handlers, $, SCHEDULED, [{ ...EDIT, agentId: "sub" }]);
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "x", durationMs: 1, isAborted: false, turnId: "s", agentId: "sub" },
       passthrough,
@@ -736,7 +742,7 @@ describe("a session that moves", () => {
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     $.session.root = async () => "/elsewhere";
     const prompt = { text: "tick", origin: SCHEDULED, wait: false };
-    expect(await handlers.get("prompt.submit")!($, prompt, passthrough)).toBe(prompt);
+    expect(await hook(handlers, "prompt.submit")($, prompt, passthrough)).toBe(prompt);
   });
 
   test("a prompt queued in one project is not scored in another that opted in", async () => {
@@ -782,8 +788,8 @@ describe("a session that moves", () => {
     $.session.root = async () => {
       throw new Error("unavailable");
     };
-    expect(await handlers.get("prompt.submit")!($, TASK, passthrough)).toBe(TASK);
-    await handlers.get("turn.start")!($, { text: TASK.text, turnId: "t0" }, passthrough);
+    expect(await hook(handlers, "prompt.submit")($, TASK, passthrough)).toBe(TASK);
+    await hook(handlers, "turn.start")($, { text: TASK.text, turnId: "t0" }, passthrough);
     // Readable again by the time the turn ends; the task's folder stays unknown.
     $.session.root = root;
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
@@ -797,15 +803,15 @@ describe("queued prompts", () => {
     register(on, { tripAfter: 1 });
     const { $, logs, bodies } = fakeEngine(0.1, "k");
     await startTask(handlers, $);
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
     );
-    await handlers.get("turn.start")!($, { text: "tick", turnId: "t1" }, passthrough);
-    await handlers.get("tool.call")!($, EDIT, passthrough);
+    await hook(handlers, "turn.start")($, { text: "tick", turnId: "t1" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
     // Typed while t1 runs: the contract moves on before t1 is scored.
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       {
         text: "now rewrite billing.ts from scratch",
@@ -815,13 +821,13 @@ describe("queued prompts", () => {
       },
       passthrough,
     );
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "done", durationMs: 1, isAborted: false, turnId: "t1" },
       passthrough,
     );
     expect(bodies).toHaveLength(1);
-    expect(JSON.parse(bodies[0]!).state.task).toBe(TASK.text);
+    expect(JSON.parse(bodies[0] ?? "").state.task).toBe(TASK.text);
     expect(logs.some((l) => l.text.includes("tripped"))).toBe(false);
   });
 
@@ -829,10 +835,10 @@ describe("queued prompts", () => {
     const { on, handlers } = fakeOn();
     register(on, { scope: "all" });
     const { $, bodies } = fakeEngine(0.9, "k");
-    await handlers.get("prompt.submit")!($, TASK, passthrough);
-    await handlers.get("turn.start")!($, { text: TASK.text, turnId: "t0" }, passthrough);
-    await handlers.get("tool.call")!($, EDIT, passthrough);
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "prompt.submit")($, TASK, passthrough);
+    await hook(handlers, "turn.start")($, { text: TASK.text, turnId: "t0" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "done", durationMs: 1, isAborted: false, turnId: "t0" },
       passthrough,
@@ -852,32 +858,32 @@ describe("queued prompts", () => {
     await startTask(handlers, $);
     await runTurn(handlers, $, SCHEDULED, [EDIT]);
     // A notification queued while turn 2 runs; the fuse is not tripped yet.
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "n", origin: { kind: "task-notification" }, wait: false },
       passthrough,
     );
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "t", origin: SCHEDULED, wait: false },
       passthrough,
     );
-    await handlers.get("turn.start")!($, { text: "t", turnId: "t2" }, passthrough);
-    await handlers.get("tool.call")!($, EDIT, passthrough);
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "turn.start")($, { text: "t", turnId: "t2" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "x", durationMs: 1, isAborted: false, turnId: "t2" },
       passthrough,
     );
     onTask = 0.9;
-    await handlers.get("turn.start")!($, { text: "n", turnId: "t3" }, passthrough);
-    await handlers.get("tool.call")!($, { tool: "Bash", command: "ls" }, passthrough);
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "turn.start")($, { text: "n", turnId: "t3" }, passthrough);
+    await hook(handlers, "tool.call")($, { tool: "Bash", command: "ls" }, passthrough);
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "y", durationMs: 1, isAborted: false, turnId: "t3" },
       passthrough,
     );
-    const redirected = await handlers.get("prompt.submit")!(
+    const redirected = await hook(handlers, "prompt.submit")(
       $,
       { text: "tick", origin: SCHEDULED, wait: false },
       passthrough,
@@ -892,31 +898,31 @@ describe("queued prompts", () => {
     register(on, {});
     const { $, bodies } = fakeEngine(0.1, "k");
     await startTask(handlers, $);
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "a", origin: SCHEDULED, wait: false },
       passthrough,
     );
-    await handlers.get("turn.start")!($, { text: "a", turnId: "ta" }, passthrough);
+    await hook(handlers, "turn.start")($, { text: "a", turnId: "ta" }, passthrough);
     // The person queues B; a peer message is delivered into A (turnId set).
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "b", origin: { kind: "composer" }, wait: false, turnId: "ta" },
       passthrough,
     );
-    await handlers.get("prompt.submit")!(
+    await hook(handlers, "prompt.submit")(
       $,
       { text: "p", origin: { kind: "task-notification" }, wait: false, turnId: "ta" },
       passthrough,
     );
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "x", durationMs: 1, isAborted: false, turnId: "ta" },
       passthrough,
     );
-    await handlers.get("turn.start")!($, { text: "b", turnId: "tb" }, passthrough);
-    await handlers.get("tool.call")!($, EDIT, passthrough);
-    await handlers.get("turn.complete")!(
+    await hook(handlers, "turn.start")($, { text: "b", turnId: "tb" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    await hook(handlers, "turn.complete")(
       $,
       { answer: "y", durationMs: 1, isAborted: false, turnId: "tb" },
       passthrough,

@@ -915,8 +915,7 @@ export function installStateFromSentinel(sentinel: ParsedSentinel | null): Insta
 }
 
 export type InstallEvent =
-  | { type: "replace"; footprint: OwnedFootprint }
-  | { type: "settings-only"; profile: Profile };
+  { type: "replace"; footprint: OwnedFootprint } | { type: "settings-only"; profile: Profile };
 
 export async function transitionInstall(
   state: InstallState,

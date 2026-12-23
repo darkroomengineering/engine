@@ -224,7 +224,7 @@ async function planCliSettings(
   }
   const createdContainer = Boolean(
     previousPermissions?.createdContainer ||
-      (hasPermWork && !Object.hasOwn(document, "permissions")),
+    (hasPermWork && !Object.hasOwn(document, "permissions")),
   );
   const createdDeny = Boolean(
     previousPermissions?.createdDeny || (hasPermWork && !Object.hasOwn(nested, "deny")),

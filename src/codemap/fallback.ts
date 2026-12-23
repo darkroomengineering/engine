@@ -902,8 +902,8 @@ export async function runFallbackCodemap<T>(verb: string, args: string[]): Promi
         const hit = u.isImportSpec
           ? Boolean(
               decl &&
-                u.name === decl.sym.name &&
-                f.imports.some((imp) => proj.resolveSpec(f.rel, imp.specifier) === decl.file.rel),
+              u.name === decl.sym.name &&
+              f.imports.some((imp) => proj.resolveSpec(f.rel, imp.specifier) === decl.file.rel),
             )
           : matchesTarget(pats, u.name, u.receiver, u.receiverClass);
         if (hit) {

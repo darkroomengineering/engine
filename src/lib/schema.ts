@@ -540,12 +540,7 @@ class ZodUnknown extends ZodType<unknown> {
 }
 
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 function isJsonValue(v: unknown): v is JsonValue {
   if (v === null) return true;
@@ -1060,6 +1055,7 @@ export const z = {
   toJSONSchema,
 };
 
+// eslint-disable-next-line extra/no-redeclare -- TypeScript value+type namespace merge for z.infer<T>
 export namespace z {
   export type infer<T extends ZodType<unknown, unknown>> = T["_output"];
   export type input<T extends ZodType<unknown, unknown>> = T["_input"];

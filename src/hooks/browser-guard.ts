@@ -132,9 +132,7 @@ function hasNonGetMethod(source: string): boolean {
 }
 
 export type Decision =
-  | { kind: "allow" }
-  | { kind: "ask"; reason: string }
-  | { kind: "block"; reason: string };
+  { kind: "allow" } | { kind: "ask"; reason: string } | { kind: "block"; reason: string };
 
 const ALLOW: Decision = { kind: "allow" };
 const ask = (reason: string): Decision => ({ kind: "ask", reason: `[Browser] ${reason}` });

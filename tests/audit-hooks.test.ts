@@ -18,10 +18,10 @@ import {
   auditSettingsFile,
   classifyHookCommand,
   formatAuditReport,
-  HOOKS_SCHEMA_VALIDATION_FAILED,
   hasStale,
   hasSuspicious,
   hasUnknown,
+  HOOKS_SCHEMA_VALIDATION_FAILED,
   KNOWN_VENDOR_HOOK_PATTERNS,
   loadSrcIntegrity,
   type SrcIntegrity,
@@ -116,10 +116,10 @@ describe("classifyHookCommand — shipped pattern vs install manifest", () => {
     });
   });
 
-  // biome-ignore lint/suspicious/noTemplateCurlyInString: literal ${HOME} expansion is exactly the Bash form under test
+  // eslint-disable-next-line no-template-curly-in-string -- literal ${HOME} expansion is exactly the Bash form under test
   test("braced ${HOME} form with trailing arg is trusted under a matching manifest", () => {
     const r = classifyHookCommand(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal ${HOME} expansion is exactly the Bash form under test
+      // eslint-disable-next-line no-template-curly-in-string -- literal ${HOME} expansion is exactly the Bash form under test
       'bun "${HOME}/.claude/src/scripts/handoff.ts" create',
       integrityOf({ "scripts/handoff.ts": true }),
     );

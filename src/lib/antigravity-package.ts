@@ -16,8 +16,8 @@ import {
   MANAGED_AGENT_SOURCE_FILES,
   stringArray,
 } from "./codex-install-state.ts";
-import { copyRuntimeManifest } from "./codex-runtime.ts";
 import { runtimeSourceFiles } from "./codex-runtime-manifests.ts";
+import { copyRuntimeManifest } from "./codex-runtime.ts";
 import { isDarkroomAgent, isDarkroomManagedPath, isDarkroomMcpServer } from "./darkroom-layer.ts";
 import { FRONTMATTER_RE, parseFrontmatter } from "./frontmatter.ts";
 import { readJsonOrNull } from "./json-io.ts";

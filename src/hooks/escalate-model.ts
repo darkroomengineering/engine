@@ -22,16 +22,16 @@
 // any error → silent success, never block the prompt.
 
 import {
+  buildFiredEvent,
+  type EscalateVariant,
+  recordAdvisoryFire,
+} from "../lib/escalate-telemetry.ts";
+import {
   buildEscalateMessage,
   isFableSession,
   reserveEscalation,
   type TopSignature,
 } from "../lib/escalate.ts";
-import {
-  buildFiredEvent,
-  type EscalateVariant,
-  recordAdvisoryFire,
-} from "../lib/escalate-telemetry.ts";
 import { intEnv } from "../lib/hook-config.ts";
 import { type HookIO, processIO, readState, runHook } from "../lib/hook-runtime.ts";
 import { isoNow } from "../lib/platform.ts";

@@ -24,8 +24,8 @@ import { extractFrontmatterBlock } from "./frontmatter.ts";
 import {
   formatLintFindings,
   hasLintErrors,
-  type LintSeverity,
   lintFrontmatterCore,
+  type LintSeverity,
 } from "./lint-frontmatter.ts";
 import { isPlainObject } from "./merge-keyed.ts";
 

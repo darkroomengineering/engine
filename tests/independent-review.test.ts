@@ -28,7 +28,7 @@ beforeAll(async () => {
   bin = await mkdtemp(join(tmpdir(), "cc-review-providers-"));
   const source = join(bin, "model.js");
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const executable = join(bin, "agy" + suffix);
+  const executable = join(bin, `agy${suffix}`);
   await writeFile(
     source,
     `import { appendFileSync, copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";

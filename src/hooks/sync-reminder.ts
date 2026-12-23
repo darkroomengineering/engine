@@ -6,8 +6,8 @@
 
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { runGit } from "../lib/git.ts";
 import { gitCommands } from "../lib/git-commands.ts";
+import { runGit } from "../lib/git.ts";
 import { type HookIO, processIO, runHook } from "../lib/hook-runtime.ts";
 import { matchingPaths, missedTargets, readSyncTargets } from "../lib/sync-targets.ts";
 

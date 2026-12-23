@@ -9,7 +9,7 @@ import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { runProcessFull } from "./git.ts";
-import { claudePath, durableBunPath, HOMEBREW_CELLAR_BUN, hasCommand, os } from "./platform.ts";
+import { claudePath, durableBunPath, hasCommand, HOMEBREW_CELLAR_BUN, os } from "./platform.ts";
 import { readSentinel } from "./version-delta.ts";
 
 export const AUTO_UPDATE_LABEL = "com.darkroom.cc-settings-autoupdate";

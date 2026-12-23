@@ -10,13 +10,13 @@ import {
 import { antigravityPaths, validateAntigravityStatePaths } from "./antigravity-state.ts";
 import {
   assertClaudeLifecycleOwnershipUnchanged,
-  type ClaudeLifecycleOwnershipSnapshot,
-  type ClaudeSharedExplicitDrift,
-  type ClaudeSharedExplicitSnapshot,
   captureClaudeLifecycleOwnership,
   captureClaudeSharedExplicitDrift,
   captureClaudeSharedExplicitDriftAfterFailure,
   captureClaudeSharedExplicitState,
+  type ClaudeLifecycleOwnershipSnapshot,
+  type ClaudeSharedExplicitDrift,
+  type ClaudeSharedExplicitSnapshot,
   hashInstalledProfileFiles,
   removeClaudeFilesWithHashes,
   removeOwnedClaudeFiles,
@@ -50,9 +50,9 @@ import { writeSrcManifest } from "./hooks-fingerprint.ts";
 import {
   ClaudePrewriteOwnershipChangedError,
   listClaudeSharedBackupIds,
-  type PreparedClaudeRollback,
   prepareClaudeCompensation,
   prepareClaudeRollback,
+  type PreparedClaudeRollback,
 } from "./install-cmds.ts";
 import {
   createBackup,
@@ -63,8 +63,8 @@ import {
 } from "./install-fs.ts";
 import { acquireInstallLock, InstallLockError } from "./install-lock.ts";
 import {
-  type InstallArgs,
   includesTarget,
+  type InstallArgs,
   isCombinedTarget,
   type ResolvedInstallTarget,
 } from "./install-types.ts";
@@ -80,8 +80,8 @@ import { CLAUDE_DIR, createInstallBackupId as createSharedBackupId, os } from ".
 import { isInteractive, promptYn } from "./prompts.ts";
 import { installRsrc } from "./rsrc.ts";
 import {
-  type AutoUpdateStateSnapshot,
   autoUpdateJobLoaded,
+  type AutoUpdateStateSnapshot,
   decideAutoUpdate,
   registerAutoUpdate,
   restoreAutoUpdateState,

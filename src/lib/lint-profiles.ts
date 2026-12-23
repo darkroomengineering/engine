@@ -18,8 +18,8 @@ import { extractFrontmatterBlock } from "./frontmatter.ts";
 import {
   formatLintFindings,
   hasLintErrors,
-  type LintSeverity,
   lintFrontmatterCore,
+  type LintSeverity,
 } from "./lint-frontmatter.ts";
 
 export type ProfileSeverity = LintSeverity;

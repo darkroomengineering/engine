@@ -27,7 +27,7 @@ These hold in every language. A language's own rule file gives the local form.
 - **Use AST codemods for repo-wide mechanical changes** (`ast-grep`, `ts-morph`, or the language's syntax-tree tool) instead of find-and-replace.
 - **Push invariants into deterministic checks.** Prefer refinement types, import-boundary/lint rules, and runtime assertions over prose comments.
 - **Name a repeated literal once:** spacing, radius, duration, threshold.
-- **The project's linter passes with no new violations before done:** Biome, SwiftLint, `cargo clippy`, or what the project configures. Fix a violation; never add it to a baseline or disable the rule.
+- **The project's linter passes with no new violations before done:** `bun lint`, SwiftLint, `cargo clippy`, or what the project configures. Fix a violation; never add it to a baseline or disable the rule.
 - **A test CI does not run protects nothing.** Wire it in or report it.
 
 Review treats a second implementation of a domain rule, a client re-deriving a server value, and a file pushed past the size ceiling as fix-before-merge.

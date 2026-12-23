@@ -692,9 +692,8 @@ describe.skipIf(process.platform === "win32")("codexCliAvailable — shim detect
   test("PATH entry named 'codex' that exits non-zero is treated as unavailable", async () => {
     // Simulates the cmux CLI shim case: a binary named `codex` is on PATH,
     // but invocation fails. Bun.which passes; the version probe must not.
-    const { codexCliAvailable, resetCodexCliAvailabilityMemoForTests } = await import(
-      "../src/lib/codex-install.ts"
-    );
+    const { codexCliAvailable, resetCodexCliAvailabilityMemoForTests } =
+      await import("../src/lib/codex-install.ts");
     const shimDir = await mkdtemp(join(tmpdir(), "cc-codex-shim-"));
     try {
       const shim = join(shimDir, "codex");
@@ -722,9 +721,8 @@ describe.skipIf(process.platform === "win32")("codexCliAvailable — shim detect
     // Real cmux shim behavior observed on macOS: `codex --version` prints
     // "Error: codex not found in PATH" to STDOUT and exits 0. Exit code alone
     // said "installed", the version-shape check now catches it.
-    const { codexCliAvailable, resetCodexCliAvailabilityMemoForTests } = await import(
-      "../src/lib/codex-install.ts"
-    );
+    const { codexCliAvailable, resetCodexCliAvailabilityMemoForTests } =
+      await import("../src/lib/codex-install.ts");
     const shimDir = await mkdtemp(join(tmpdir(), "cc-codex-shim-exit0-"));
     try {
       const shim = join(shimDir, "codex");
@@ -764,9 +762,8 @@ describe.skipIf(process.platform === "win32")("codexCliAvailable — shim detect
   });
 
   test("no codex on PATH → unavailable (fast path, no spawn)", async () => {
-    const { codexCliAvailable, resetCodexCliAvailabilityMemoForTests } = await import(
-      "../src/lib/codex-install.ts"
-    );
+    const { codexCliAvailable, resetCodexCliAvailabilityMemoForTests } =
+      await import("../src/lib/codex-install.ts");
     const emptyDir = await mkdtemp(join(tmpdir(), "cc-codex-empty-"));
     try {
       const originalPath = process.env.PATH;

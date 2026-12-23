@@ -15,11 +15,11 @@ import { stripVTControlCharacters } from "node:util";
 import {
   type LiveSession,
   type PendingQuestion,
+  pendingQuestion,
   PR_LIST_FIELDS,
   PR_LIST_LIMIT,
   type PrState,
   type PrSummary,
-  pendingQuestion,
   prunePrCache,
   readLiveSessions,
   readTranscriptTail,

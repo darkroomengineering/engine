@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { copyRuntimeManifest } from "../src/lib/codex-runtime.ts";
 import { CURRENT_RUNTIME_MANIFEST_VERSION } from "../src/lib/codex-runtime-manifests.ts";
+import { copyRuntimeManifest } from "../src/lib/codex-runtime.ts";
 import { REPO } from "./support/codex-install.ts";
 import { runInstall } from "./support/install-e2e.ts";
 

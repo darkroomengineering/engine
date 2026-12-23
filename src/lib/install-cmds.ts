@@ -8,8 +8,8 @@ import {
   assertCurrentClaudeOwnershipMatches,
   assertManagedAbsentArchiveEmpty,
   assertSafeStagedPath,
-  type CurrentClaudeOwnershipSnapshot,
   captureCurrentClaudeOwnership,
+  type CurrentClaudeOwnershipSnapshot,
   isUnsafeTarEntry,
   managedRestoreAllowset,
   normalizeArchiveEntry,
@@ -20,8 +20,8 @@ import {
 } from "./claude-rollback-validation.ts";
 import { error, heading, info, success, terminalText } from "./colors.ts";
 import {
-  type ClaudeBackupSnapshot,
   claudeBackupScheduleSidecar,
+  type ClaudeBackupSnapshot,
   claudeBackupStateSidecar,
 } from "./install-fs.ts";
 import { BACKUP_ONLY_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";

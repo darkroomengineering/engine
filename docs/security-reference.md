@@ -312,9 +312,29 @@ These aren't checked:
 
 - Text the hook can't see, such as `sh -c "$SCRIPT"` or `pwsh -EncodedCommand "$TEXT"`,
   when nothing on the same line sets the variable.
-- Commands that exist only in PowerShell or `cmd`, such as `Remove-Item -Recurse` or
-  `rd /s`. The rules know the Unix commands, `git` and `gh`.
+- PowerShell and `cmd` commands other than the recursive deletes below, such as
+  `Get-Content` or `type` on a secret file, `Get-ChildItem -Recurse | Remove-Item`,
+  `Format-Volume` or `taskkill`.
 - A script file (`pwsh -File build.ps1`, `cmd /c build.bat`).
+- Commands sent through Claude Code's PowerShell tool. The hook runs for the Bash tool.
+
+#### Windows names and deletes
+
+A program name that ends in `.exe` gets the same rules as the name without it, in any
+letter case and with or without its folder: `git.exe`, `"C:/Program Files/Git/bin/sh.exe"`.
+`git.cmd` and other endings aren't read this way. Installing a trusted skill through
+`bunx.exe` or `npx.exe` asks first, which `bunx` and `npx` don't.
+
+These follow the path rules of `rm -rf`, typed on their own or inside `cmd` and PowerShell:
+
+| Command | When |
+|---|---|
+| `Remove-Item`, `ri`, `rm`, `rd`, `rmdir`, `del`, `erase` | With `-Recurse` or a shorter spelling such as `-r`. Outside PowerShell text, `rm -r` is the Unix command |
+| `rd`, `rmdir`, `del`, `erase` | With `/s` |
+
+A path on a Windows drive outside the current folder, a PowerShell drive such as `HKCU:`, a
+`%VARIABLE%` (or `!VARIABLE!` after `cmd /v:on`) and paths that come from a pipe are blocked.
+The rules follow `cd`, not `Set-Location` or `Push-Location`.
 
 #### Agent skill installs
 

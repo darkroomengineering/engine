@@ -17,11 +17,7 @@ export type ProviderAccountEvidence =
   | { status: "unverifiable"; provider: Family; limitation: string };
 
 export type AuditAccountErrorCode =
-  | "not-installed"
-  | "unauthenticated"
-  | "unverifiable"
-  | "account-changed"
-  | "stale-evidence";
+  "not-installed" | "unauthenticated" | "unverifiable" | "account-changed" | "stale-evidence";
 
 export const ACCOUNT_EVIDENCE_FRESHNESS_MS = 10_000;
 export const ACCOUNT_EVIDENCE_MAX_FUTURE_SKEW_MS = 5_000;
@@ -362,7 +358,7 @@ async function probeCodex(
   const decoder = new TextDecoder();
 
   async function writeMessage(payload: Record<string, unknown>): Promise<void> {
-    proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    void proc.stdin.write(`${JSON.stringify(payload)}\n`);
     await proc.stdin.flush();
   }
 
@@ -442,7 +438,7 @@ async function probeCodex(
     return unverifiableEvidence("codex");
   } finally {
     try {
-      proc.stdin.end();
+      void proc.stdin.end();
     } catch {
       // Stdin may already be closed.
     }

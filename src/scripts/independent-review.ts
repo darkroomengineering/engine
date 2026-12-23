@@ -8,8 +8,8 @@ import {
   buildReviewPrompt,
   codexPreflight,
   parseReviewArgs,
-  type ReviewScope,
   resolveCodexModel,
+  type ReviewScope,
   runCodexExec,
   sanitizeOutput,
 } from "../lib/codex.ts";
@@ -36,11 +36,11 @@ import {
   type Family,
   formatReport,
   policyDigest,
-  REUSE_TTL_MS,
-  type ReviewResult,
   repositoryState,
+  REUSE_TTL_MS,
   reuseApproved,
   reviewOnce,
+  type ReviewResult,
 } from "../lib/review-reuse.ts";
 
 interface AuditPin {

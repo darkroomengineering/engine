@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
-  BLUEPRINT_SCHEMA_VERSION,
   type Blueprint,
+  BLUEPRINT_SCHEMA_VERSION,
   BlueprintCollectionSchema,
   type BlueprintRunState,
   BlueprintRunStateSchema,
@@ -12,8 +12,8 @@ import {
   type BlueprintStage,
   type CheckRunResult,
   GitRevisionSchema,
-  type RunLifecycle,
   resolveStageDependencies,
+  type RunLifecycle,
   type StageEvidenceManifest,
   type StageState,
   type TransitionRecord,
@@ -1494,7 +1494,7 @@ export async function runStageChecks(
         await proc.exited;
         throw error;
       }
-      proc.stdin.write(`${nonce}\n`);
+      void proc.stdin.write(`${nonce}\n`);
       await proc.stdin.end();
       const out = collectText(proc.stdout);
       const err = collectText(proc.stderr);

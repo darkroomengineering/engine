@@ -33,7 +33,7 @@ import {
   readDigest,
   toProjectRelative,
 } from "../src/lib/session-ledger.ts";
-import { GIT_ISOLATION_ENV, git, makeRepo as makeGitRepo } from "./support/git.ts";
+import { git, GIT_ISOLATION_ENV, makeRepo as makeGitRepo } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
 
 const HANDOFF = resolve(import.meta.dir, "..", "src", "scripts", "handoff.ts");

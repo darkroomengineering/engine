@@ -5,7 +5,7 @@
 // resolution, artifact-store retention filtering, and pure in-memory replay
 // from the core blueprint state machine in `src/lib/blueprints.ts`.
 
-import { existsSync, constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants, existsSync, type Stats } from "node:fs";
 import { lstat, open, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {

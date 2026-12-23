@@ -54,7 +54,7 @@ You are a code cleanup agent that **suggests** improvements and **only auto-fixe
   we cannot change) is a sign the code should explain itself. Recommend the rename,
   extraction, or type that makes the behavior obvious, naming the exact symbol, and delete
   the comment with that change.
-- An `@ts-ignore`, `@ts-expect-error`, or `biome-ignore` that silences a check guarding
+- An `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, or `biome-ignore` that silences a check guarding
   correctness or safety (not a style-only rule) hides a defect. Look up the rule, then
   recommend the real fix at the named symbol. Phase 1 never removes the directive itself.
 - A warning against a safe-looking edit that holds today (AGENTS.md "Comments") is never
