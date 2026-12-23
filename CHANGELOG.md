@@ -6,6 +6,9 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+**Added:**
+- **Touch ID for Engine's own Jev plugin (OSS-467).** With `engine-jev` 0.2.0, a conversation goes to Typesafe for compaction only from folders you confirmed yourself. Type `/engine-jev on` in the folder and touch the sensor, once per folder; `/engine-jev off` takes it back. A project's settings can't turn it on for you. Macs without Touch ID, Linux and Windows always use Claude Code's own compaction. Setup doesn't install the plugin or update it. If you have 0.1.0, which has no Touch ID check, update it yourself before you use it.
+
 **Changed:**
 - **Linting and formatting with Bun (OSS-465).** Agents lint and format Darkroom web projects with Bun instead of Biome. After an edit, Engine formats the file with Bun if the project already formats with Bun, using the project's own settings. This needs Bun 1.5 or later. Projects set up for Biome keep using it, and Engine leaves files alone in projects that use neither.
 

@@ -35,6 +35,7 @@
 //  19. user settings standing in for the project's  "user file"
 //  20. a send nobody was told could happen          "offer"
 //  21. a credential in a message or a tool input    ./masking.test.ts
+//  22. a folder nobody confirmed with Touch ID      ./confirmation.test.ts
 //
 // A send must never go untold: host.ts checks for one line after each.
 //
@@ -387,8 +388,9 @@ test("abandoned: no batch follows once Claude Code has gone on", { plugins: [imp
   const result = await $.session.compact({ trigger: "auto", messages: transcript(LONG) });
   expect(result.skip).toBe("answered above");
   release();
-  // The hook may linger after its dispatch ends: give a second request time.
-  for (let i = 0; i < 20; i++) await claude.turn();
+  // The hook lingers after its dispatch ends, and says how it went once it is done.
+  // Its check hashes the Mac's id, which takes real time: a turn here takes none.
+  for (let i = 0; i < 200 && claude.told().length === 0; i++) await crypto.subtle.digest("SHA-256", new Uint8Array(1));
   expect(claude.requests).toHaveLength(1);
   expect(claude.told()).toHaveLength(1);
   expect(claude.told()[0]).toMatch(/1 request\(s\) to api\.typesafe\.ai/);

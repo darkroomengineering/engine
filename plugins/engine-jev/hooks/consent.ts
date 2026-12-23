@@ -7,17 +7,20 @@
 // it, so the logic is repeated here, with the setting it looks for as a
 // parameter. tests/engine-jev.test.ts runs all three over the same cases and
 // fails when one answers differently.
+import { isConfirmed } from "./confirmation";
 import { type ConsentEngine, isRecord, type SettingsFile, type Snapshot, takeSnapshot } from "./snapshot";
 
 /** The id this plugin is enabled under. Another marketplace's copy is not it. */
 const PLUGIN_ID = "engine-jev@cc-settings";
 
 /** What the check found. `root` is the folder it checked, and `userKey` the TypeSafe
- *  key it saw, if any. "declined" is the project's own answer; "blocked" is anything
- *  else that stops a send. A reason is a fixed phrase that names no path, key or
+ *  key it saw, if any. "unconfirmed" is a folder where only the person's Touch ID is
+ *  missing. "declined" is the project's own answer; "blocked" is anything else that
+ *  stops a send. A reason is a fixed phrase that names no path, key or
  *  settings value. */
 export type Consent =
   | { kind: "granted"; root: string; userKey?: string }
+  | { kind: "unconfirmed"; root: string; userKey?: string; reason: string }
   | { kind: "declined"; reason: string }
   | { kind: "blocked"; reason: string };
 
@@ -171,8 +174,9 @@ export function projectSays(seen: Snapshot, wanted: Setting): Consent {
 /**
  * Whether the conversation may be sent from the folder the session is on. The
  * project's own files must turn on both this plugin and CC_TYPESAFE_PROJECT, each
- * decided on its own, and nothing in HOLDS may apply. User settings, the process
- * env and plugin options are never asked for a grant.
+ * decided on its own, nothing in HOLDS may apply, and the person must have confirmed
+ * this very folder with Touch ID on this Mac. User settings, the process env and
+ * plugin options are never asked for a grant.
  */
 export async function maySend($: ConsentEngine): Promise<Consent> {
   const seen = await takeSnapshot($).catch(() => undefined);
@@ -181,5 +185,8 @@ export async function maySend($: ConsentEngine): Promise<Consent> {
   if (hold) return { kind: "blocked", reason: hold.reason };
   const enabled = projectSays(seen, ENABLED);
   const consent = enabled.kind === "granted" ? projectSays(seen, CONSENT) : enabled;
-  return consent.kind === "granted" ? { ...consent, userKey: userKey(seen) } : consent;
+  if (consent.kind !== "granted") return consent;
+  const found = { root: consent.root, userKey: userKey(seen) };
+  if (isConfirmed(seen.confirmation)) return { kind: "granted", ...found };
+  return { kind: "unconfirmed", ...found, reason: "nobody has confirmed this folder with Touch ID on this Mac" };
 }

@@ -1,7 +1,9 @@
 // Everything the consent check judges, read in one pass: the settings Claude
-// Code has loaded, the settings files on disk, the plugins the session has loaded
-// and the organization's data rules. Nothing here decides anything; ./consent.ts
+// Code has loaded, the settings files on disk, the plugins the session has loaded,
+// the organization's data rules and the folder's confirmation. Nothing here decides anything; ./consent.ts
 // does, on one snapshot.
+
+import { type Confirmation, type ConfirmationEngine, readConfirmation } from "./confirmation";
 
 export const SOURCES = ["user", "project", "local", "flag", "policy"] as const;
 export type Source = (typeof SOURCES)[number];
@@ -19,6 +21,8 @@ export type ConsentEngine = {
     read: (path: string) => Promise<string>;
   };
   env: { get: (name: string) => Promise<string | undefined> };
+  store: ConfirmationEngine["store"];
+  process: ConfirmationEngine["process"];
   state?: { get: (ref: { plugin: "engine"; key: "plugins" }) => Promise<{ value?: unknown }> };
 };
 
@@ -45,6 +49,8 @@ export type Snapshot = {
   files: Record<"local" | "project", SettingsFile[]>;
   /** The session's loaded plugins. */
   plugins: unknown;
+  /** The record of a touch for `root`, and the folder there now. */
+  confirmation: Confirmation;
 };
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -107,7 +113,8 @@ async function readAll($: ConsentEngine): Promise<Omit<Snapshot, "isSteady">> {
   }
   const userFile = await readUserFile($);
   const { value: plugins } = await $.state!.get({ plugin: "engine", key: "plugins" });
-  return { root, dataRules, loaded: { user, project, local, flag, policy }, userFile, files, plugins };
+  const confirmation = await readConfirmation($, root);
+  return { root, dataRules, loaded: { user, project, local, flag, policy }, userFile, files, plugins, confirmation };
 }
 
 /**
