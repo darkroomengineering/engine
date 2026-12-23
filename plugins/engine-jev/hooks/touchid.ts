@@ -24,8 +24,8 @@ export async function runClean($: ProcessEngine, argv: readonly string[], timeou
 }
 
 /** The longest folder name allowed, spelt out as `shown` does. A longer one is refused,
- *  never cut short. It is chosen so that the dialog can show it whole, which is still
- *  to be confirmed on a real dialog. */
+ *  never cut short. macOS shows one of this length whole; try a real dialog before
+ *  raising it. */
 export const MAX_SHOWN = 120;
 
 /**
