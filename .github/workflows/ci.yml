@@ -86,6 +86,9 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
+      # The engine-core tests skip themselves when the program is not built. The
+      # Linux and Windows jobs leave it out and cover the paths without it.
+      - run: cargo build --release --locked
       - run: bun run test
 
   windows:
