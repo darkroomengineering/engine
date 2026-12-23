@@ -55,10 +55,7 @@ async function expectSameAnswer(tool: string, input: Record<string, string>): Pr
     spawnCapture([process.execPath, "--no-env-file", ...DISPATCH_ARGS], options),
     spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], options),
   ]);
-  expect({ exit: native.exit, stdout: native.stdout }).toEqual({
-    exit: bun.exit,
-    stdout: bun.stdout,
-  });
+  expect(native).toEqual(bun);
 }
 
 const COMMANDS = [
@@ -121,6 +118,12 @@ describe.skipIf(!existsSync(NATIVE))("native dispatch gives the Bun dispatcher's
     ["a skipped Go test", "user_test.go", "{}", "{ t.Skip() }"],
   ])("Edit: %s", async (_name, file, old_string, new_string) => {
     await expectSameAnswer("Edit", { file_path: join(repo, file), old_string, new_string });
+  });
+
+  test.skipIf(process.platform === "win32")("Edit: a named pipe", async () => {
+    const pipe = join(repo, "src", "pipe.ts");
+    await spawnCapture(["mkfifo", pipe]);
+    await expectSameAnswer("Edit", { file_path: pipe, old_string: "a", new_string: "b" });
   });
 
   test("Write: a test file rewritten with a skip", async () => {

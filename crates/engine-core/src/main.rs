@@ -261,9 +261,12 @@ fn is_fast_safe_edit_path(path: &str) -> bool {
         || parts.any(|dir| matches!(dir, "__tests__" | "tests" | "test" | "e2e")))
 }
 
-/// Whether `pre-edit-validate.ts` would stay silent: the file exists, and the old
-/// text is empty or occurs exactly once.
+/// Whether `pre-edit-validate.ts` would stay silent: the path is a regular file, and
+/// the old text is empty or occurs exactly once. Reading a pipe would hang.
 fn edit_applies_once(path: &Path, old_string: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
     match fs::read_to_string(path) {
         Ok(content) => old_string.is_empty() || content.matches(old_string).count() == 1,
         Err(_) => false,
@@ -352,11 +355,16 @@ fn cmd_dispatch(args: &[String]) {
         block_reason = freeze_guard::evaluate_hook_stdin(&raw, &cwd);
         if block_reason.is_none() && script.is_some() {
             let file_path = input_str("file_path").unwrap_or("");
-            let edit_needs_check = tool_name == "Edit"
-                && !file_path.is_empty()
-                && !edit_applies_once(&cwd.join(file_path), input_str("old_string").unwrap_or(""));
+            let edit_needs_check = || {
+                tool_name == "Edit"
+                    && !file_path.is_empty()
+                    && !edit_applies_once(
+                        &cwd.join(file_path),
+                        input_str("old_string").unwrap_or(""),
+                    )
+            };
             needs_bun_fallback =
-                edit_needs_check || !is_fast_safe_edit_path(file_path) || has_knowledge_index();
+                !is_fast_safe_edit_path(file_path) || has_knowledge_index() || edit_needs_check();
         }
     } else if script.is_some() {
         needs_bun_fallback = true;
