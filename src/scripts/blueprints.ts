@@ -45,8 +45,8 @@ import {
   loadRunState,
   saveRunState,
   selectBlueprint,
-  type TransitionResult,
   transitionBlueprintRun,
+  type TransitionResult,
 } from "../lib/blueprints.ts";
 import {
   bindWriterScopeAttempt,

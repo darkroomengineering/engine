@@ -8,9 +8,9 @@
 
 import type * as TS from "typescript";
 import {
-  getContext as buildContext,
   type CodemapContext,
   enclosingName,
+  getContext as buildContext,
   inProjectSourceFiles,
   lineOf,
   relPath,

@@ -633,8 +633,7 @@ type ActivePluginCommand =
   | { kind: "running"; child: PluginChild }
   | { kind: "draining"; child: PluginChild; cause: "exit" | "deadline" };
 type ClaudeCommandResult =
-  | ({ kind: "exited"; exitCode: number } & CommandOutput)
-  | ({ kind: "timed-out" } & CommandOutput);
+  ({ kind: "exited"; exitCode: number } & CommandOutput) | ({ kind: "timed-out" } & CommandOutput);
 type PluginCommand = ActivePluginCommand | ClaudeCommandResult;
 type ProcessEvent =
   | { type: "exit" }

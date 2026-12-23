@@ -13,8 +13,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   entryTimeoutS,
-  HANDLERS,
   type Handler,
+  HANDLERS,
   respond,
   runHandlers,
 } from "../src/hooks/dispatch.ts";

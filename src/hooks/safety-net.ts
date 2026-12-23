@@ -54,20 +54,20 @@ import {
   opensExpansion,
   opRunCommandStart,
   type ParsedShellCommand,
-  PROCESS_SUBSTITUTION_RE,
   parseShellCommand,
+  PROCESS_SUBSTITUTION_RE,
   programName,
   readHeredocWord,
+  safetyNetAllow,
+  scanShell,
   type SegmentRange,
+  shellCommandString,
   SHELLS,
   type ShellScan,
   type ShellSegment,
-  SUBSTITUTION,
-  safetyNetAllow,
-  scanShell,
-  shellCommandString,
   shellWords,
   splitPipes,
+  SUBSTITUTION,
 } from "../lib/hook-command.ts";
 import { type HookIO, processIO } from "../lib/hook-runtime.ts";
 import { claudePath, isoNow } from "../lib/platform.ts";
@@ -208,7 +208,7 @@ function extractRmTargets(args: string, literal = false): string[] {
 
 // Six literal forms of "the user's home dir" that rm -rf must reject. Used
 // both for the explicit BLOCK list (equality) and the ALLOW list (startsWith).
-// biome-ignore lint/suspicious/noTemplateCurlyInString: bash var string
+// eslint-disable-next-line no-template-curly-in-string -- bash var string
 const HOME_PATH_PREFIXES = ["$HOME", "${HOME}"] as const;
 
 function isExactHomePath(target: string): boolean {
@@ -518,7 +518,7 @@ function checkRmRf(cmd: string, qualifiersOnly = false, dirs?: readonly (string 
   // shell-aware tokenizer (DT1 follow-up), not a wider regex.
   const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?rm(?:\.exe)?[ \t]+([^;&|\n]+)/gi;
   let m: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
+  // eslint-disable-next-line extra/no-assign-in-expressions -- regex exec loop idiom
   while ((m = re.exec(cmd))) {
     const rmPortion = (m[2] ?? "").trim();
     if (qualifiersOnly) {
@@ -1673,7 +1673,7 @@ function checkGitDestructive(cmd: string, segment: string): void {
   const re = /(^|[ \t\n;&|])(?:[^ \t\n;&|]*\/)?git(?:\.exe)?[ \t]+/gi;
   let m: RegExpExecArray | null;
   let seen = 0;
-  // biome-ignore lint/suspicious/noAssignInExpressions: regex exec loop idiom
+  // eslint-disable-next-line extra/no-assign-in-expressions -- regex exec loop idiom
   while ((m = re.exec(cmd))) {
     // Each occurrence reads the rest of the command, so the work grows with
     // the square of their number. Past the cap the rest goes unread: block.
@@ -2174,7 +2174,7 @@ function globNames(word: string, names: readonly string[]): string[] {
 function globMatches(glob: string, name: string): boolean {
   // reach[j]: the glob read so far matches the first j characters of `name`.
   let reach = Array.from({ length: name.length + 1 }, (_, j) => j === 0);
-  for (let i = 0; i < glob.length; ) {
+  for (let i = 0; i < glob.length;) {
     const char = glob[i] as string;
     const token = (char === "[" ? glob.slice(i).match(GLOB_BRACKET_RE)?.[0] : undefined) ?? char;
     i += token.length;
@@ -3796,7 +3796,7 @@ function braceExpand(word: string): string[] | null {
   if ((word.match(/\{/g)?.length ?? 0) > MAX_BRACE_WORDS) return null;
   const words = [word];
   // Words before `at` hold no list, so each word is read once.
-  for (let at = 0; at < words.length; ) {
+  for (let at = 0; at < words.length;) {
     const w = words[at] as string;
     const list = braceList(w);
     if (list === null) {
@@ -4002,7 +4002,7 @@ function checkRefUpdate(
   let forcedSpec = false;
   // A refspec without a destination goes where the remote's `push` lines map
   // it, so check every configured destination too.
-  if (u.refspecs !== null && u.refspecs.some((r) => !r.includes(":"))) {
+  if (u.refspecs?.some((r) => !r.includes(":"))) {
     const r = target();
     const mapped = r === null ? undefined : config()?.get(`remote.${r}.push`);
     if (mapped?.length) specs = [...specs, ...mapped];

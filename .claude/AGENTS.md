@@ -25,7 +25,7 @@ so the standards load every turn.
 ## About This Repo
 
 **TypeScript on Bun.** Runtime: `bun >=1.2.21`.
-Deps: `zod` and `typescript` (the native-ts codemap engine loads the compiler at runtime; YAML parsing uses `Bun.YAML`, prompts use `node:readline`). Dev: `@biomejs/biome`, `@types/bun`.
+Deps: `zod` and `typescript` (the native-ts codemap engine loads the compiler at runtime; YAML parsing uses `Bun.YAML`, prompts use `node:readline`). Dev: `@types/bun`. Lint and format come with Bun 1.5 (`bun run lint`, `bun run format`); both are configured in `bunfig.toml`, and `tools/lint/extra.ts` holds the rules Bun does not have built in.
 
 **Skill library ratchets.** The managed library contains exactly 26 skills.
 `SKILL_COUNT_BASELINE` in `src/lib/lint-skills.ts` fails when the count moves

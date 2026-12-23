@@ -17,8 +17,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
   claudeManagedAllowedPaths,
+  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
 } from "../src/lib/claude-managed-files.ts";
 import { sha256 } from "../src/lib/platform.ts";
 import {

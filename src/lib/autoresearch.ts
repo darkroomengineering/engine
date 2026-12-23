@@ -591,13 +591,7 @@ export function itemRates(train: SampleResult[], itemCount: number): number[] {
 // DECIDE
 
 export type RoundStatus =
-  | "kept"
-  | "simplified"
-  | "vetoed"
-  | "inconclusive"
-  | "reverted"
-  | "overfit"
-  | "crash";
+  "kept" | "simplified" | "vetoed" | "inconclusive" | "reverted" | "overfit" | "crash";
 
 export interface DecideInput {
   measurement: Measurement;

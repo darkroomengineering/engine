@@ -6,27 +6,69 @@
 // are best-effort.
 
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { resolveEngine } from "../lib/code-intel-engine.ts";
 import { type HookIO, processIO } from "../lib/hook-runtime.ts";
 import { hasCommand } from "../lib/platform.ts";
 
-const BIOMABLE = new Set([".ts", ".tsx", ".js", ".jsx", ".json", ".css"]);
+const FORMATTABLE = new Set([".ts", ".tsx", ".js", ".jsx", ".json", ".css"]);
 const JSTS = new Set([".ts", ".tsx", ".js", ".jsx"]);
+const BIOME_CONFIGS = ["biome.json", "biome.jsonc"];
 const COMPONENT = new Set([".tsx", ".jsx"]);
 
-// Biome with no config formats with its defaults (tabs, double quotes), which
-// rewrites every file in a repo that formats with something else (oxfmt,
-// Prettier). Only format when the file's repo opts into Biome.
-export function usesBiome(filePath: string): boolean {
-  return configDir(filePath, ["biome.json", "biome.jsonc"]) !== null;
+// A formatter with no config uses its own defaults, which rewrites every file
+// in a repo that formats with something else (oxfmt, Prettier). Only format
+// when the file's repo names the formatter: a Biome config, a `[fmt]` table in
+// bunfig.toml, or a package script that calls `bun fmt`. The nearest directory
+// decides, and a Biome config wins over the other two in the same directory.
+export function formatCommand(filePath: string): { cmd: string[]; cwd: string } | null {
+  const file = resolve(filePath);
+  const biomeDir = configDir(file, BIOME_CONFIGS);
+  const cwd = nearestDir(file, (dir) => dir === biomeDir || usesBunFmt(dir));
+  if (cwd === null) return null;
+  // Relative, because ignore patterns do not match an absolute path that
+  // reaches the directory through a symlink.
+  const path = relative(cwd, file);
+  // The Bun running this hook, because usesBunFmt checks its version and the
+  // `bun` on PATH may be an older one.
+  const cmd =
+    cwd === biomeDir
+      ? ["biome", "check", "--write", path]
+      : [process.execPath, "fmt", "--no-script", path];
+  return { cmd, cwd };
+}
+
+function usesBunFmt(dir: string): boolean {
+  // An older Bun has no formatter: `bun fmt` runs the package script named fmt.
+  if (!Bun.semver.satisfies(Bun.version, ">=1.5.0")) return false;
+  try {
+    const bunfig = join(dir, "bunfig.toml");
+    if (existsSync(bunfig) && /^\s*\[fmt[.\]]/m.test(readFileSync(bunfig, "utf8"))) return true;
+    const manifest = join(dir, "package.json");
+    if (!existsSync(manifest)) return false;
+    const { scripts } = JSON.parse(readFileSync(manifest, "utf8")) as { scripts?: unknown };
+    return Object.values(scripts ?? {}).some((script) => callsBunFmt(String(script)));
+  } catch {
+    // Unreadable config: it names no formatter.
+    return false;
+  }
+}
+
+/** True when `bun fmt` is one of the commands the script runs, not text in an argument. */
+function callsBunFmt(script: string): boolean {
+  const unquoted = script.replace(/"[^"]*"|'[^']*'/g, "_");
+  return /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*bun\s+fmt(?=$|[\s;&|)])/.test(unquoted);
 }
 
 /** Nearest directory at or above the file that holds one of `names`, searched up to the repo root. */
 export function configDir(filePath: string, names: string[]): string | null {
+  return nearestDir(filePath, (dir) => names.some((name) => existsSync(join(dir, name))));
+}
+
+function nearestDir(filePath: string, matches: (dir: string) => boolean): string | null {
   let dir = dirname(resolve(filePath));
   while (true) {
-    if (names.some((name) => existsSync(join(dir, name)))) return dir;
+    if (matches(dir)) return dir;
     if (existsSync(join(dir, ".git"))) return null;
     const parent = dirname(dir);
     if (parent === dir) return null;
@@ -110,15 +152,12 @@ export async function main(io: HookIO = processIO): Promise<void> {
 
   const ext = extname(filePath).toLowerCase();
 
-  // 1. Auto-format with biome.
-  if (BIOMABLE.has(ext) && usesBiome(filePath)) {
-    if (hasCommand("biome")) {
-      const proc = Bun.spawn(["biome", "check", "--write", filePath], {
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      await proc.exited;
-    }
+  // 1. Auto-format with the repo's own formatter. Both read their config and
+  //    ignore list from the directory they start in.
+  const format = FORMATTABLE.has(ext) ? formatCommand(filePath) : null;
+  if (format?.cmd[0] && hasCommand(format.cmd[0])) {
+    const proc = Bun.spawn(format.cmd, { cwd: format.cwd, stdout: "ignore", stderr: "ignore" });
+    await proc.exited;
   }
 
   // 2. console.log warning for JS/TS files.

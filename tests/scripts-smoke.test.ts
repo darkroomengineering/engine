@@ -555,39 +555,172 @@ describe("post-edit.ts", () => {
     expect(r.exit).toBe(0);
   });
 
-  test("leaves a file alone in a repo with no biome config, formats it in one with a config", async () => {
-    const { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const { hasCommand } = await import("../src/lib/platform.ts");
-    if (!hasCommand("biome")) return;
-    const sandbox = mkdtempSync(join(tmpdir(), "cc-postedit-biome-test-"));
+  test("formats with the tool the nearest config or package script names", async () => {
+    const { formatCommand } = await import("../src/scripts/post-edit.ts");
+    const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = await import("node:fs");
+    const { dirname, join, relative } = await import("node:path");
+    const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "cc-postedit-format-test-")));
+    const script = (format: string) => JSON.stringify({ scripts: { format } });
+    const bunScript = script("bun fmt --no-script");
+    const cases: Array<{ files: Record<string, string>; tool: string | null; cwd?: string }> = [
+      { files: {}, tool: null },
+      { files: { "bunfig.toml": '[test]\nroot = "tests"\n' }, tool: null },
+      { files: { "package.json": script("oxfmt --write .") }, tool: null },
+      { files: { "package.json": script('echo "bun fmt"') }, tool: null },
+      { files: { "package.json": script("echo 'run && bun fmt'") }, tool: null },
+      { files: { "package.json": script("echo bun fmt") }, tool: null },
+      { files: { "package.json": script("bun fmt-check") }, tool: null },
+      { files: { "package.json": script("bun fmt:check") }, tool: null },
+      { files: { "package.json": script("bun fmt") }, tool: "bun", cwd: "." },
+      { files: { "package.json": script("bun lint && CI=1 bun fmt;") }, tool: "bun", cwd: "." },
+      { files: { "package.json": "{ not json" }, tool: null },
+      { files: { "oxfmt.config.ts": "export default {};\n" }, tool: null },
+      { files: { "biome.json": "{}" }, tool: "biome", cwd: "." },
+      { files: { "biome.jsonc": "{}" }, tool: "biome", cwd: "." },
+      { files: { "bunfig.toml": "[fmt]\nsemi = false\n" }, tool: "bun", cwd: "." },
+      { files: { "bunfig.toml": "[fmt.sortImports]\n" }, tool: "bun", cwd: "." },
+      { files: { "package.json": bunScript }, tool: "bun", cwd: "." },
+      { files: { "biome.json": "{}", "package.json": bunScript }, tool: "biome", cwd: "." },
+      { files: { "biome.json": "{}", "pkg/bunfig.toml": "[fmt]\n" }, tool: "bun", cwd: "pkg" },
+      { files: { "bunfig.toml": "[fmt]\n", "pkg/biome.json": "{}" }, tool: "biome", cwd: "pkg" },
+      { files: { "package.json": bunScript, "pkg/package.json": "{}" }, tool: "bun", cwd: "." },
+    ];
     try {
-      const source = "const a = 'x'\nexport { a }\n";
-      for (const repo of ["plain", "biome"]) {
+      cases.forEach(({ files, tool, cwd }, i) => {
+        const repo = join(sandbox, String(i));
+        mkdirSync(join(repo, ".git"), { recursive: true });
+        for (const [name, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(repo, name)), { recursive: true });
+          writeFileSync(join(repo, name), text);
+        }
+        const file = join(repo, "pkg", "src", "a.ts");
+        const command =
+          tool === "biome"
+            ? ["biome", "check", "--write"]
+            : [process.execPath, "fmt", "--no-script"];
+        expect({ files, format: formatCommand(file) }).toEqual({
+          files,
+          format:
+            tool === null
+              ? null
+              : {
+                  cmd: [...command, relative(join(repo, cwd ?? ""), file)],
+                  cwd: join(repo, cwd ?? ""),
+                },
+        });
+      });
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("formats a repo that uses bun fmt with that repo's config and ignore list, from any directory", async () => {
+    const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-postedit-bun-test-"));
+    try {
+      const source = 'const a = "x";\nexport { a };\n';
+      const edit = async (repo: string, name: string): Promise<string> => {
+        const file = join(sandbox, repo, "src", name);
+        writeFileSync(file, source);
+        const r = await run("post-edit.ts", {
+          stdin: toolInput({ file_path: file }),
+          cwd: sandbox,
+        });
+        expect(r.exit).toBe(0);
+        return readFileSync(file, "utf8");
+      };
+      for (const repo of ["plain", "bun"]) {
         mkdirSync(join(sandbox, repo, ".git"), { recursive: true });
         mkdirSync(join(sandbox, repo, "src"));
-        writeFileSync(join(sandbox, repo, "src", "a.ts"), source);
       }
-      writeFileSync(join(sandbox, "biome", "biome.json"), "{}\n");
-
-      const plain = join(sandbox, "plain", "src", "a.ts");
-      await run("post-edit.ts", {
-        stdin: toolInput({ file_path: plain }),
-        cwd: join(sandbox, "plain"),
-      });
-      expect(readFileSync(plain, "utf8")).toBe(source);
-
-      const opted = join(sandbox, "biome", "src", "a.ts");
-      await run("post-edit.ts", {
-        stdin: toolInput({ file_path: opted }),
-        cwd: join(sandbox, "biome"),
-      });
-      expect(readFileSync(opted, "utf8")).toContain('"x"');
+      writeFileSync(
+        join(sandbox, "bun", "bunfig.toml"),
+        '[fmt]\nsemi = false\nsingleQuote = true\nignorePatterns = ["/src/skip.ts"]\n',
+      );
+      expect(await edit("plain", "a.ts")).toBe(source);
+      expect(await edit("bun", "a.ts")).toBe("const a = 'x'\nexport { a }\n");
+      expect(await edit("bun", "skip.ts")).toBe(source);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  // An older Bun runs the package script named fmt for `bun fmt`. The stub
+  // stands in for one that comes first on PATH.
+  test.skipIf(process.platform === "win32")(
+    "formats with the Bun that runs the hook, not the one on PATH",
+    async () => {
+      const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } =
+        await import("node:fs");
+      const { join } = await import("node:path");
+      const sandbox = mkdtempSync(join(tmpdir(), "cc-postedit-old-bun-test-"));
+      try {
+        const calls = join(sandbox, "calls");
+        mkdirSync(join(sandbox, "bin"));
+        const stub = join(sandbox, "bin", "bun");
+        writeFileSync(stub, `#!/bin/sh\necho "$*" >> "${calls}"\n`);
+        chmodSync(stub, 0o755);
+        mkdirSync(join(sandbox, "repo", ".git"), { recursive: true });
+        writeFileSync(join(sandbox, "repo", "bunfig.toml"), "[fmt]\nsemi = false\n");
+        const file = join(sandbox, "repo", "a.ts");
+        writeFileSync(file, "export const a = 1;\n");
+        const proc = Bun.spawn([process.execPath, resolve(SRC, "post-edit.ts")], {
+          env: { ...process.env, PATH: `${join(sandbox, "bin")}:${process.env.PATH ?? ""}` },
+          stdin: new Blob([toolInput({ file_path: file })]),
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        expect(await proc.exited).toBe(0);
+        expect(readFileSync(file, "utf8")).toBe("export const a = 1\n");
+        expect(existsSync(calls)).toBe(false);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  // A stub stands in for Biome, which this repo does not install.
+  test.skipIf(process.platform === "win32")(
+    "runs Biome from the config's directory in a repo that has a biome.json",
+    async () => {
+      const {
+        chmodSync,
+        mkdirSync,
+        mkdtempSync,
+        readFileSync,
+        realpathSync,
+        rmSync,
+        writeFileSync,
+      } = await import("node:fs");
+      const { join } = await import("node:path");
+      const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "cc-postedit-biome-test-")));
+      try {
+        const repo = join(sandbox, "repo");
+        const log = join(sandbox, "calls");
+        mkdirSync(join(sandbox, "bin"));
+        const stub = join(sandbox, "bin", "biome");
+        writeFileSync(stub, `#!/bin/sh\necho "cwd=$PWD args=$*" >> "${log}"\n`);
+        chmodSync(stub, 0o755);
+        mkdirSync(join(repo, ".git"), { recursive: true });
+        mkdirSync(join(repo, "src"));
+        writeFileSync(join(repo, "biome.json"), "{}\n");
+        const file = join(repo, "src", "a.ts");
+        writeFileSync(file, "export const a = 1;\n");
+        const r = await run("post-edit.ts", {
+          env: { PATH: `${join(sandbox, "bin")}:${process.env.PATH ?? ""}` },
+          stdin: toolInput({ file_path: file }),
+          cwd: sandbox,
+        });
+        expect(r.exit).toBe(0);
+        expect(readFileSync(log, "utf8")).toBe(`cwd=${repo} args=check --write src/a.ts\n`);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 
   // A stub stands in for SwiftLint so the wiring is checked where SwiftLint is
   // not installed: it prints its working directory and arguments as one line.
@@ -951,7 +1084,7 @@ describe("claude-audit.ts — analyzeGateLog / renderGateSection (pure)", () => 
     const output = renderGateSection({
       total: 1,
       byReason: [{ reason: "sudo usage", count: 1 }],
-      // biome-ignore lint/suspicious/noExplicitAny: intentionally malformed test input
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- intentionally malformed test input
       recent: [{ timestamp: "t1", reason: "sudo usage", command: "sudo rm -rf /" } as any],
     });
     expect(output).toContain("sudo usage");

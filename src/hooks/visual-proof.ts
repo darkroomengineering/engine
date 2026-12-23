@@ -6,9 +6,9 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
 import {
   parseShellCommand,
-  SUBSTITUTION,
   scanShell,
   shellCommandString,
+  SUBSTITUTION,
 } from "../lib/hook-command.ts";
 import { type HookIO, processIO, runHook } from "../lib/hook-runtime.ts";
 

@@ -336,7 +336,7 @@ describe("TS safety-net — line continuations stay bounded in time", () => {
   );
 });
 
-// biome-ignore lint/suspicious/noTemplateCurlyInString: a shell expansion
+// eslint-disable-next-line no-template-curly-in-string -- a shell expansion
 describe("TS safety-net — operators inside ${...} stay bounded in time", () => {
   // Each `;`, `&` or `|` inside a `${` checks that a `}` can still close it
   // against one index found up front. Searching the rest of the line at each

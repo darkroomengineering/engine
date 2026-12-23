@@ -2,16 +2,16 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import {
   askOnePasswordUpfront,
-  type OnePasswordSetup,
   onePasswordPreflight,
+  type OnePasswordSetup,
 } from "../src/lib/cli-preflight.ts";
 import {
   installCommands,
   listsDarkroomAccount,
-  type OnePasswordProbe,
   onePasswordAppPaths,
   onePasswordLines,
   onePasswordPlatform,
+  type OnePasswordProbe,
 } from "../src/lib/onepassword.ts";
 import { PromptInterrupted } from "../src/lib/prompts.ts";
 

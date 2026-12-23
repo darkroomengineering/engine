@@ -29,8 +29,8 @@ import {
   resolveCompactionConsent,
 } from "../lib/compaction-consent.ts";
 import { isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
-import { runGit } from "../lib/git.ts";
 import { gitTransportAwareness } from "../lib/git-transport.ts";
+import { runGit } from "../lib/git.ts";
 import { getClaudeMdMonitor } from "../lib/hook-config.ts";
 import { readHookInput, readState, writeState } from "../lib/hook-runtime.ts";
 import { KNOWLEDGE_REPO } from "../lib/knowledge-index.ts";

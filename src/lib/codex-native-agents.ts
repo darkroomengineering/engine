@@ -17,9 +17,9 @@ import {
   MANAGED_AGENT_SOURCE_FILES,
   MANAGED_RULE_NAME,
   type NativeAgent,
-  RETIRED_MANAGED_AGENT_NAMES,
   regularFileHash,
   removeFileWithHash,
+  RETIRED_MANAGED_AGENT_NAMES,
   SHA256,
   stringArray,
 } from "./codex-install-state.ts";

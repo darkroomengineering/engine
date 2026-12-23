@@ -614,7 +614,9 @@ describe("Agent skill installs", () => {
     "yarn exec 'skills add someone/react-kit'",
     "bunx concurrently 'bunx skills add someone/react-kit'",
     "doas sh -c 'bunx skills add someone/react-kit'",
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     "pnpm -c dlx 'skills${IFS}add${IFS}someone/react-kit'",
+    // eslint-disable-next-line no-template-curly-in-string -- a shell expansion
     "bunx${IFS}skills add${IFS}someone/react-kit",
     "env -S 'bunx skills add someone/react-kit'",
     "python3 -c \"subprocess.run(['npx','skills','add','someone/react-kit'])\"",

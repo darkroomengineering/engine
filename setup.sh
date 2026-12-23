@@ -301,8 +301,8 @@ export PATH="$PATH:$HOME/.local/bin"
 # Install/refresh deps under the source repo. The lockfile is authoritative and
 # lifecycle scripts stay disabled because this bootstrap crosses a supply-chain
 # boundary before the TypeScript installer can perform its own checks.
-# The managed clone only runs the installer, so it skips dev tooling (Biome,
-# type packages); a developer checkout keeps them.
+# The managed clone only runs the installer, so it skips dev tooling (type
+# packages); a developer checkout keeps it.
 PRODUCTION_FLAG=""
 if [[ "${CC_SETTINGS_BOOTSTRAPPED:-}" == "1" ]]; then PRODUCTION_FLAG="--production"; fi
 echo "Installing installer dependencies..."

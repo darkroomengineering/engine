@@ -21,17 +21,17 @@ import {
   expectPathsExact,
   expectSuccess,
   INSTALL_TIMEOUT_MS,
-  type InstallResult,
   installBrowseeHelper,
+  type InstallResult,
   managedAgentNames,
   neighboringMajor,
   packagedVersion,
   REPO,
   rewriteSentinelVersion,
   runCodex,
-  START,
   sharedBackupIds,
   snapshotPaths,
+  START,
 } from "./support/codex-install.ts";
 import { gitBashPath, prependTestPath } from "./support/portable-process.ts";
 

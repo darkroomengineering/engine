@@ -17,7 +17,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pointLatest } from "../src/lib/artifact-store.ts";
-import { GIT_ISOLATION_ENV, git, makeRepo as makeGitRepo } from "./support/git.ts";
+import { git, GIT_ISOLATION_ENV, makeRepo as makeGitRepo } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
 
 const SCRIPT = resolve(import.meta.dir, "..", "src", "scripts", "handoff.ts");

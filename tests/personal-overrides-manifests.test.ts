@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
-  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
   claudeManagedManifestPaths,
+  CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION,
 } from "../src/lib/claude-managed-file-manifests.ts";
 import {
   CURRENT_RUNTIME_MANIFEST_VERSION,

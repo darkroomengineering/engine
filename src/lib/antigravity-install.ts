@@ -14,11 +14,11 @@ import {
   antigravityPaths,
   BACKUP_ID,
   PLUGIN_PATH,
+  readAntigravityRelease,
   Release,
   RUNTIME_PATH,
-  readAntigravityRelease,
-  Snapshot,
   safeAntigravityPath,
+  Snapshot,
   unitDigest,
 } from "./antigravity-state.ts";
 import { lstatOrNull } from "./codex-install-state.ts";
