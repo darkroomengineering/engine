@@ -127,7 +127,10 @@ interface Batch {
   slowest: number;
 }
 
-async function batch(cmd: string): Promise<Batch> {
+// One timed call on a command: the whole hook, or the part a test names.
+type Run = (cmd: string) => Promise<{ decision: Decision; ms: number }>;
+
+async function batch(cmd: string, run: Run): Promise<Batch> {
   const cpuStarted = process.cpuUsage();
   const started = performance.now();
   let decision: Decision = "allow";
@@ -135,7 +138,7 @@ async function batch(cmd: string): Promise<Batch> {
   let calls = 0;
   let cpuMs = 0;
   do {
-    const result = await decide(cmd);
+    const result = await run(cmd);
     calls++;
     decision = result.decision;
     slowest = Math.max(slowest, result.ms);
@@ -145,7 +148,11 @@ async function batch(cmd: string): Promise<Batch> {
   return { decision, cpuMs: cpuMs / calls, ms: performance.now() - started, slowest };
 }
 
-async function scaling(build: (n: number) => string, sizes: Sizes): Promise<Scaling> {
+async function scaling(
+  build: (n: number) => string,
+  sizes: Sizes,
+  call: Run = decide,
+): Promise<Scaling> {
   const [smallCmd, largeCmd] = [build(sizes[0]), build(sizes[1])];
   await decide("grep KEY README.md");
   let small = Number.POSITIVE_INFINITY;
@@ -154,8 +161,8 @@ async function scaling(build: (n: number) => string, sizes: Sizes): Promise<Scal
   let spent = 0;
   let decisions: Scaling["decisions"] = ["allow", "allow"];
   for (let run = 0; run < MAX_RUNS && (run < MIN_RUNS || spent < SAMPLE_BUDGET_MS); run++) {
-    const first = await batch(smallCmd);
-    const second = await batch(largeCmd);
+    const first = await batch(smallCmd, call);
+    const second = await batch(largeCmd, call);
     small = Math.min(small, first.cpuMs);
     large = Math.min(large, second.cpuMs);
     spent += first.ms + second.ms;
@@ -288,21 +295,14 @@ describe("TS safety-net — Windows deletes stay bounded in time", () => {
     "many paths in one PowerShell delete",
     async () => {
       const sizes: Sizes = [16000, 64000];
-      const cpuMs = (n: number): number => {
-        const command = `Remove-Item -Recurse ${"a ".repeat(n)}`;
-        let fastest = Number.POSITIVE_INFINITY;
-        for (let run = 0; run < MIN_RUNS; run++) {
-          const started = process.cpuUsage();
-          expect(parseShellCommand(command).args).toHaveLength(n + 2);
-          const cpu = process.cpuUsage(started);
-          fastest = Math.min(fastest, (cpu.user + cpu.system) / 1000);
-        }
-        return fastest;
+      const build = (n: number) => `Remove-Item -Recurse ${"a ".repeat(n)}`;
+      for (const n of sizes) expect(parseShellCommand(build(n)).args).toHaveLength(n + 2);
+      const parse: Run = async (cmd) => {
+        const started = performance.now();
+        parseShellCommand(cmd);
+        return { decision: "allow", ms: performance.now() - started };
       };
-      const small = cpuMs(sizes[0]);
-      const large = cpuMs(sizes[1]);
-      const ratio = large / Math.max(small, FLOOR_MS);
-      expectNearLinear({ decisions: ["allow", "allow"], small, large, slowest: 0, ratio }, sizes);
+      expectNearLinear(await scaling(build, sizes, parse), sizes);
     },
     TEST_TIMEOUT_MS,
   );
