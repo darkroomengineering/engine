@@ -69,11 +69,12 @@ import {
   restrictKeyedSettings,
 } from "./lib/claude-install-settings.ts";
 import { CURRENT_CLAUDE_MANAGED_FILES_MANIFEST_VERSION } from "./lib/claude-managed-files.ts";
-import { askOnePasswordUpfront } from "./lib/cli-preflight.ts";
+import { askOnePasswordUpfrontWithProbe, probeClaudeVersionWarning } from "./lib/cli-preflight.ts";
 import { resolveEngine } from "./lib/code-intel-engine.ts";
 import {
   codexCliAvailable,
   codexInstallPaths,
+  type CodexStatus,
   dryRunCodex,
   gatherCodexStatus,
   installCodex,
@@ -258,46 +259,43 @@ interface PriorDarkroomByTarget {
 async function readPriorDarkroomStates(
   target: ResolvedInstallTarget,
 ): Promise<PriorDarkroomByTarget> {
+  const [claudeSentinel, rawCodex, rawAg] = await Promise.all([
+    includesTarget(target, "claude") ? readSentinel(CLAUDE_DIR) : Promise.resolve(null),
+    includesTarget(target, "codex")
+      ? readJsonOrNull(codexInstallPaths().sentinelPath).catch(() => null)
+      : Promise.resolve(null),
+    includesTarget(target, "antigravity")
+      ? readJsonOrNull(antigravityPaths().sentinel).catch(() => null)
+      : Promise.resolve(null),
+  ]);
   const states: PriorDarkroomByTarget = {};
-  if (includesTarget(target, "claude")) {
-    const claudeSentinel = await readSentinel(CLAUDE_DIR);
-    if (claudeSentinel.version !== undefined) {
+  if (claudeSentinel && claudeSentinel.version !== undefined) {
+    const isPreSplit =
+      claudeSentinel.darkroom === undefined &&
+      (claudeSentinel.profile ?? "full") === "full" &&
+      (claudeSentinel.managed_files_manifest_version === undefined ||
+        claudeSentinel.managed_files_manifest_version <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION);
+    states.claude = { darkroom: claudeSentinel.darkroom, isPreSplit };
+  }
+  if (rawCodex && typeof rawCodex === "object" && !Array.isArray(rawCodex)) {
+    const rec = rawCodex as Record<string, unknown>;
+    if (typeof rec.version === "string") {
+      const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
+      const manifestVersion =
+        typeof rec.runtime_manifest_version === "number" ? rec.runtime_manifest_version : undefined;
+      const profile = rec.profile === "light" ? "light" : "full";
       const isPreSplit =
-        claudeSentinel.darkroom === undefined &&
-        (claudeSentinel.profile ?? "full") === "full" &&
-        (claudeSentinel.managed_files_manifest_version === undefined ||
-          claudeSentinel.managed_files_manifest_version <= CLAUDE_PRE_SPLIT_MAX_MANIFEST_VERSION);
-      states.claude = { darkroom: claudeSentinel.darkroom, isPreSplit };
+        darkroom === undefined &&
+        profile === "full" &&
+        (manifestVersion === undefined || manifestVersion <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
+      states.codex = { darkroom, isPreSplit };
     }
   }
-  if (includesTarget(target, "codex")) {
-    const rawCodex = await readJsonOrNull(codexInstallPaths().sentinelPath).catch(() => null);
-    if (rawCodex && typeof rawCodex === "object" && !Array.isArray(rawCodex)) {
-      const rec = rawCodex as Record<string, unknown>;
-      if (typeof rec.version === "string") {
-        const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
-        const manifestVersion =
-          typeof rec.runtime_manifest_version === "number"
-            ? rec.runtime_manifest_version
-            : undefined;
-        const profile = rec.profile === "light" ? "light" : "full";
-        const isPreSplit =
-          darkroom === undefined &&
-          profile === "full" &&
-          (manifestVersion === undefined ||
-            manifestVersion <= CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION);
-        states.codex = { darkroom, isPreSplit };
-      }
-    }
-  }
-  if (includesTarget(target, "antigravity")) {
-    const rawAg = await readJsonOrNull(antigravityPaths().sentinel).catch(() => null);
-    if (rawAg && typeof rawAg === "object" && !Array.isArray(rawAg)) {
-      const rec = rawAg as Record<string, unknown>;
-      if (typeof rec.version === "string") {
-        const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
-        states.antigravity = { darkroom, isPreSplit: darkroom === undefined };
-      }
+  if (rawAg && typeof rawAg === "object" && !Array.isArray(rawAg)) {
+    const rec = rawAg as Record<string, unknown>;
+    if (typeof rec.version === "string") {
+      const darkroom = typeof rec.darkroom === "boolean" ? rec.darkroom : undefined;
+      states.antigravity = { darkroom, isPreSplit: darkroom === undefined };
     }
   }
   return states;
@@ -391,30 +389,34 @@ async function normalInstallVersionGuard(target: ResolvedInstallTarget): Promise
     return false;
   }
 
+  const [claudeInstalled, codexVersion, agRelease] = await Promise.all([
+    includesTarget(target, "claude") ? readClaudeInstalledVersionForGuard() : Promise.resolve(null),
+    includesTarget(target, "codex") ? readCodexInstalledVersion() : Promise.resolve(null),
+    includesTarget(target, "antigravity") ? readAntigravityRelease() : Promise.resolve(null),
+  ]);
   const installedVersions: Array<{
     product: string;
     version: string | null;
     usesHistoricalOwnership: boolean;
   }> = [];
   if (includesTarget(target, "claude")) {
-    const installed = await readClaudeInstalledVersionForGuard();
     installedVersions.push({
       product: "Claude Code",
-      version: installed?.version ?? null,
-      usesHistoricalOwnership: installed?.usesHistoricalOwnership ?? false,
+      version: claudeInstalled?.version ?? null,
+      usesHistoricalOwnership: claudeInstalled?.usesHistoricalOwnership ?? false,
     });
   }
   if (includesTarget(target, "codex")) {
     installedVersions.push({
       product: "Codex",
-      version: await readCodexInstalledVersion(),
+      version: codexVersion,
       usesHistoricalOwnership: false,
     });
   }
   if (includesTarget(target, "antigravity")) {
     installedVersions.push({
       product: "Antigravity",
-      version: (await readAntigravityRelease())?.version ?? null,
+      version: agRelease?.version ?? null,
       usesHistoricalOwnership: false,
     });
   }
@@ -438,8 +440,7 @@ async function normalInstallVersionGuard(target: ResolvedInstallTarget): Promise
   return true;
 }
 
-async function printCodexStatus(sourceDir: string): Promise<void> {
-  const data = await gatherCodexStatus({ sourceDir });
+function renderCodexStatus(data: CodexStatus): void {
   heading("Codex:");
   console.log(`  version: ${data.installedVersion ?? "not installed"}`);
   console.log(`  packaged version: ${data.packagedVersion ?? "unknown"}`);
@@ -454,12 +455,21 @@ async function printCodexStatus(sourceDir: string): Promise<void> {
   console.log(`  managed source: ${data.sourcePresent ? "present" : "missing"}`);
 }
 
-async function printAntigravityStatus(): Promise<void> {
-  const release = await readAntigravityRelease();
+async function printCodexStatus(sourceDir: string): Promise<void> {
+  renderCodexStatus(await gatherCodexStatus({ sourceDir }));
+}
+
+function renderAntigravityStatus(
+  release: Awaited<ReturnType<typeof readAntigravityRelease>>,
+): void {
   heading("Antigravity:");
   console.log(`  version: ${release?.version ?? "not installed"}`);
   if (release)
     console.log(`  mode: ${release.files[PLUGIN_PATH] ? "plugin" : "global configuration"}`);
+}
+
+async function printAntigravityStatus(): Promise<void> {
+  renderAntigravityStatus(await readAntigravityRelease());
 }
 
 async function main(): Promise<number> {
@@ -804,11 +814,16 @@ async function main(): Promise<number> {
   const skillsDir = join(CLAUDE_DIR, "skills");
   const typesafeKey = await askTypesafeKeyUpfront(args.profile, args.typesafeKey, args.fresh);
   const autoUpdateAnswer = await askAutoUpdateUpfront(args, args.fresh ? null : priorAutoUpdate);
+  const onePasswordUpfront =
+    !args.migrateOnly && args.darkroom
+      ? await askOnePasswordUpfrontWithProbe(args.profile)
+      : undefined;
   const optionalTools = args.migrateOnly
     ? {}
     : {
         rsrc: await askRsrcUpfront(args.profile, args.fresh),
-        onePassword: args.darkroom ? await askOnePasswordUpfront(args.profile) : undefined,
+        onePassword: onePasswordUpfront?.answer,
+        onePasswordProbe: onePasswordUpfront?.probe,
       };
   const retiredAtStart = args.migrateOnly ? [] : await scanRetiredSkills(skillsDir).catch(() => []);
   const removeRetired =
@@ -819,9 +834,15 @@ async function main(): Promise<number> {
       false,
     ));
 
+  const bothCodexAndAntigravity =
+    includesTarget(target, "codex") && includesTarget(target, "antigravity");
   const phases = [
-    ...(includesTarget(target, "codex") ? ["Codex"] : []),
-    ...(includesTarget(target, "antigravity") ? ["Antigravity"] : []),
+    ...(bothCodexAndAntigravity
+      ? ["Codex + Antigravity"]
+      : [
+          ...(includesTarget(target, "codex") ? ["Codex"] : []),
+          ...(includesTarget(target, "antigravity") ? ["Antigravity"] : []),
+        ]),
     ...(args.migrateOnly ? ["Backup"] : ["Dependencies", "Backup", "Configuration files"]),
     "Settings and MCP servers",
     ...(args.profile === "light" ? [] : ["Plugins"]),
@@ -842,6 +863,12 @@ async function main(): Promise<number> {
   let backupId: string | undefined;
   const installCode = await underInstallLock(target, async () => {
     if (!(await normalInstallVersionGuard(target))) return 1;
+    // Start the advisory Claude CLI version check early so its startup overlaps
+    // with backup, Codex, and Antigravity installation.
+    const claudeVersionWarningPromise =
+      args.profile === "full" && !args.migrateOnly ? probeClaudeVersionWarning() : undefined;
+    claudeVersionWarningPromise?.catch(() => {});
+
     const txn = createCombinedTxn("install");
     backupId = isCombinedTarget(target) ? createSharedBackupId() : undefined;
     return txn.run([
@@ -863,29 +890,61 @@ async function main(): Promise<number> {
       },
       async () => {
         const claudeSharedBaseline = await captureClaudeSharedExplicitState();
-        if (includesTarget(target, "codex")) {
-          phase("Codex");
-          txn.dispatch({
-            type: "codex",
-            compensation: await withProgress("Installing Codex runtime and agents", () =>
-              installCodex({
-                sourceDir: args.sourceDir,
-                version: VERSION,
-                profile: args.profile,
-                backupId,
-                darkroom: codexDarkroom,
-              }),
-            ),
-          });
-        }
-        if (includesTarget(target, "antigravity")) {
-          phase("Antigravity");
-          txn.dispatch({
-            type: "antigravity",
-            compensation: await withProgress("Installing Antigravity plugin and rules", () =>
-              installAntigravity(args.sourceDir, VERSION, backupId, antigravityDarkroom),
-            ),
-          });
+        if (bothCodexAndAntigravity) {
+          phase("Codex + Antigravity");
+          const [codexResult, antigravityResult] = await withProgress(
+            "Installing Codex and Antigravity in parallel",
+            () =>
+              Promise.allSettled([
+                installCodex({
+                  sourceDir: args.sourceDir,
+                  version: VERSION,
+                  profile: args.profile,
+                  backupId,
+                  darkroom: codexDarkroom,
+                }),
+                installAntigravity(args.sourceDir, VERSION, backupId, antigravityDarkroom),
+              ]),
+          );
+          if (codexResult.status === "fulfilled") {
+            txn.dispatch({ type: "codex", compensation: codexResult.value });
+          }
+          if (antigravityResult.status === "fulfilled") {
+            txn.dispatch({ type: "antigravity", compensation: antigravityResult.value });
+          }
+          if (codexResult.status === "rejected" && antigravityResult.status === "rejected") {
+            throw new AggregateError(
+              [codexResult.reason, antigravityResult.reason],
+              "Both Codex and Antigravity installs failed",
+            );
+          }
+          if (codexResult.status === "rejected") throw codexResult.reason;
+          if (antigravityResult.status === "rejected") throw antigravityResult.reason;
+        } else {
+          if (includesTarget(target, "codex")) {
+            phase("Codex");
+            txn.dispatch({
+              type: "codex",
+              compensation: await withProgress("Installing Codex runtime and agents", () =>
+                installCodex({
+                  sourceDir: args.sourceDir,
+                  version: VERSION,
+                  profile: args.profile,
+                  backupId,
+                  darkroom: codexDarkroom,
+                }),
+              ),
+            });
+          }
+          if (includesTarget(target, "antigravity")) {
+            phase("Antigravity");
+            txn.dispatch({
+              type: "antigravity",
+              compensation: await withProgress("Installing Antigravity plugin and rules", () =>
+                installAntigravity(args.sourceDir, VERSION, backupId, antigravityDarkroom),
+              ),
+            });
+          }
         }
         txn.dispatch({
           type: "drift",
@@ -927,6 +986,7 @@ async function main(): Promise<number> {
             true,
             backupId,
             optionalTools,
+            { claudeVersionWarning: claudeVersionWarningPromise },
           );
           installEvent = {
             type: "replace",
@@ -1083,26 +1143,38 @@ async function main(): Promise<number> {
   if (installCode !== 0) return installCode;
   startPhases(0);
 
+  const changelogPath = join(args.sourceDir, "CHANGELOG.md");
+  const postInstall = Promise.all([
+    includesTarget(target, "codex")
+      ? gatherCodexStatus({ sourceDir: args.sourceDir })
+      : Promise.resolve(null),
+    includesTarget(target, "antigravity") ? readAntigravityRelease() : Promise.resolve(null),
+    buildVersionDelta(prevInstalledVersion, VERSION, changelogPath).catch(() => null),
+    reportMissingPrereqs(skillsDir).catch(() => []),
+  ]).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+
   if (!args.migrateOnly) {
     await showSummary(args.profile, args.sourceDir, mcpOverridden, args.darkroom);
   }
   if (includesTarget(target, "claude")) await reportCopilotSync();
-  if (includesTarget(target, "codex")) {
+  const postInstallResult = await postInstall;
+  if (!postInstallResult.ok) throw postInstallResult.error;
+  const [codexStatus, antigravityRelease, delta, prereqReports] = postInstallResult.value;
+  if (codexStatus) {
     console.log("");
-    await printCodexStatus(args.sourceDir);
+    renderCodexStatus(codexStatus);
   }
   if (includesTarget(target, "antigravity")) {
     console.log("");
-    await printAntigravityStatus();
+    renderAntigravityStatus(antigravityRelease);
   }
 
   // Version delta: surface what just landed (prev → current + per-version
   // titles from CHANGELOG.md). Uses prevInstalledVersion captured BEFORE
   // writeVersionSentinel ran — the sentinel now holds the new version.
-  const changelogPath = join(args.sourceDir, "CHANGELOG.md");
-  const delta = await buildVersionDelta(prevInstalledVersion, VERSION, changelogPath).catch(
-    () => null,
-  );
   if (delta) {
     console.log("");
     console.log(delta);
@@ -1111,7 +1183,6 @@ async function main(): Promise<number> {
   // Skill prereq check: warn if any installed skill declares `requires:` for
   // a CLI / MCP that's missing from the user's environment. Non-fatal — the
   // skill simply fails at runtime if the user invokes it without the prereq.
-  const prereqReports = await reportMissingPrereqs(skillsDir).catch(() => []);
   const prereqWarnings = formatPrereqWarnings(prereqReports);
   if (prereqWarnings) {
     console.log("");

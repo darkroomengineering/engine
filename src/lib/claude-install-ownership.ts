@@ -20,7 +20,9 @@ import { ClaudePrewriteOwnershipChangedError } from "./install-cmds.ts";
 import { CLAUDE_RUNTIME_MARKER } from "./install-fs.ts";
 import type { Profile } from "./light-profile.ts";
 import { CLAUDE_JSON_PATH, type McpServers } from "./mcp.ts";
-import { CLAUDE_DIR, sha256 } from "./platform.ts";
+import { CLAUDE_DIR, mapConcurrent, sha256 } from "./platform.ts";
+
+const IO_CONCURRENCY = 32;
 import { plistPath } from "./schedule.ts";
 import { BASELINE_FILENAME, type SettingsBaseline } from "./settings-baseline.ts";
 import {
@@ -202,8 +204,8 @@ export async function captureClaudeLifecycleOwnership(
   targetPaths: readonly string[],
   nodeModulesTarget: string | null,
 ): Promise<ClaudeLifecycleOwnershipSnapshot> {
-  const relativeFiles: Record<string, ClaudeLifecycleFileState> = {};
-  for (const relativePath of new Set([...Object.keys(managedFiles), ...targetPaths])) {
+  const uniquePaths = [...new Set([...Object.keys(managedFiles), ...targetPaths])];
+  const states = await mapConcurrent(uniquePaths, IO_CONCURRENCY, async (relativePath) => {
     const state = await captureClaudeLifecycleFileState(claudeManagedPath(relativePath));
     const expectedHash = managedFiles[relativePath]?.toLowerCase();
     if (expectedHash && (!state.present || state.hash !== expectedHash)) {
@@ -212,8 +214,9 @@ export async function captureClaudeLifecycleOwnership(
           "Restore the owned bytes or reinstall before continuing.",
       );
     }
-    relativeFiles[relativePath] = state;
-  }
+    return [relativePath, state] as const;
+  });
+  const relativeFiles: Record<string, ClaudeLifecycleFileState> = Object.fromEntries(states);
   const sentinel = await captureClaudeLifecycleFileState(join(CLAUDE_DIR, ".cc-settings-version"));
   const installedNodeModules = claudeManagedPath(join("src", "node_modules"));
   const nodeModulesMetadata = await lstat(installedNodeModules).catch((cause) => {
@@ -242,12 +245,16 @@ export async function assertClaudeLifecycleOwnershipUnchanged(
   snapshot: ClaudeLifecycleOwnershipSnapshot,
 ): Promise<void> {
   try {
-    for (const [relativePath, expected] of Object.entries(snapshot.relativeFiles)) {
-      const current = await captureClaudeLifecycleFileState(claudeManagedPath(relativePath));
-      if (JSON.stringify(current) !== JSON.stringify(expected)) {
-        throw new Error(`Claude managed file changed after preparation: ${relativePath}`);
-      }
-    }
+    await mapConcurrent(
+      Object.entries(snapshot.relativeFiles),
+      IO_CONCURRENCY,
+      async ([relativePath, expected]) => {
+        const current = await captureClaudeLifecycleFileState(claudeManagedPath(relativePath));
+        if (current.present !== expected.present || current.hash !== expected.hash) {
+          throw new Error(`Claude managed file changed after preparation: ${relativePath}`);
+        }
+      },
+    );
     const installedNodeModules = claudeManagedPath(join("src", "node_modules"));
     const metadata = await lstat(installedNodeModules).catch((cause) => {
       if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -266,7 +273,10 @@ export async function assertClaudeLifecycleOwnershipUnchanged(
   const currentSentinel = await captureClaudeLifecycleFileState(
     join(CLAUDE_DIR, ".cc-settings-version"),
   );
-  if (JSON.stringify(currentSentinel) !== JSON.stringify(snapshot.sentinel)) {
+  if (
+    currentSentinel.present !== snapshot.sentinel.present ||
+    currentSentinel.hash !== snapshot.sentinel.hash
+  ) {
     throw new Error("Claude ownership sentinel changed after lifecycle preparation");
   }
 }
@@ -677,24 +687,23 @@ export async function prepareClaudeInstallOwnership(
     ".cc-settings-src-manifest",
     ...(profile === "full" ? [".cc-settings-baseline.json"] : []),
   ]);
-  for (const relativePath of options.validateTargetCollisions === false ? [] : targetPaths) {
-    const metadata = await lstat(claudeManagedPath(relativePath)).catch((cause) => {
+  const targetPathList = options.validateTargetCollisions === false ? [] : [...targetPaths];
+  await mapConcurrent(targetPathList, IO_CONCURRENCY, async (relativePath) => {
+    const destination = claudeManagedPath(relativePath);
+    const metadata = await lstat(destination).catch((cause) => {
       if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw cause;
     });
-    if (!metadata) continue;
+    if (!metadata) return;
     const expectedHash = files[relativePath];
-    const actualHash = metadata.isFile()
-      ? await regularFileHash(claudeManagedPath(relativePath))
-      : null;
+    const actualHash = metadata.isFile() ? await regularFileHash(destination) : null;
     if (!expectedHash || actualHash !== expectedHash) {
       throw new Error(
         `Claude managed destination collision: ${relativePath}. ` +
           "Preserve or rename the file, or reinstall the owning historical version before upgrading.",
       );
     }
-  }
-  const targetPathList = options.validateTargetCollisions === false ? [] : [...targetPaths];
+  });
   return {
     files,
     nodeModulesTarget,
@@ -708,15 +717,23 @@ export async function hashInstalledProfileFiles(
   profile: Profile,
   darkroom = true,
 ): Promise<Record<string, string>> {
+  const mappings = await profileFileMappings(sourceDir, profile, darkroom);
+  const entries = await mapConcurrent(
+    mappings,
+    IO_CONCURRENCY,
+    async ([source, relativeDestination]) => {
+      const sourceMeta = await lstat(source).catch((cause) => {
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw cause;
+      });
+      if (!sourceMeta?.isFile()) return null;
+      const installedHash = await regularFileHash(claudeManagedPath(relativeDestination));
+      return installedHash !== null ? ([relativeDestination, installedHash] as const) : null;
+    },
+  );
   const managed: Record<string, string> = {};
-  for (const [source, relativeDestination] of await profileFileMappings(
-    sourceDir,
-    profile,
-    darkroom,
-  )) {
-    if ((await regularFileHash(source)) === null) continue;
-    const installedHash = await regularFileHash(claudeManagedPath(relativeDestination));
-    if (installedHash !== null) managed[relativeDestination] = installedHash;
+  for (const entry of entries) {
+    if (entry) managed[entry[0]] = entry[1];
   }
   return managed;
 }
@@ -838,13 +855,17 @@ export async function removeClaudeFilesWithHashes(
     Object.entries(managedFiles).map(([relativePath, hash]) => [relativePath, hash.toLowerCase()]),
   );
 
-  const removedPaths: string[] = [];
-  for (const [relativePath, expectedHash] of candidates) {
-    const destination = claudeManagedPath(relativePath);
-    if ((await regularFileHash(destination)) !== expectedHash) continue;
-    await rm(destination, { force: true });
-    removedPaths.push(destination);
-  }
+  const removed = await mapConcurrent(
+    [...candidates.entries()],
+    IO_CONCURRENCY,
+    async ([relativePath, expectedHash]) => {
+      const destination = claudeManagedPath(relativePath);
+      if ((await regularFileHash(destination)) !== expectedHash) return null;
+      await rm(destination, { force: true });
+      return destination;
+    },
+  );
+  const removedPaths = removed.filter((path): path is string => path !== null);
 
   const installedNodeModules = claudeManagedPath(join("src", "node_modules"));
   try {

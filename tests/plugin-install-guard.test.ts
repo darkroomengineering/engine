@@ -931,4 +931,100 @@ await installPlugins("full", false, { resolvedKey: null });
       "Could not verify the fast-jev-compaction marketplace checkout",
     );
   });
+
+  test("skips the second marketplace list probe when no marketplace add ran", async () => {
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const marketplaces = JSON.stringify([
+  { name: "cc-settings", repo: "darkroomengineering/engine", installLocation: "/fake/cc-settings" },
+  { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
+]);
+const commands = [];
+Bun.spawn = ([bin, ...args]) => {
+  if (bin === "git") {
+    const out = args.includes("--is-inside-work-tree")
+      ? "true\\n"
+      : args.includes("get-url")
+        ? "https://github.com/darkroomengineering/engine.git\\n"
+        : ${JSON.stringify(`${UPSTREAM_PINNED_SHA}\n`)};
+    return { exitCode: 0, exited: Promise.resolve(0), kill() {}, stdout: new Blob([out]).stream(), stderr: new Blob().stream() };
+  }
+  commands.push(args.join(" "));
+  const out = args[1] === "marketplace" && args[2] === "list" ? marketplaces : "[]";
+  return { exitCode: 0, exited: Promise.resolve(0), kill() {}, stdout: new Blob([out]).stream(), stderr: new Blob().stream() };
+};
+await installPlugins("full", false, { resolvedKey: null });
+console.log("COMMANDS " + JSON.stringify(commands));
+`;
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-skip-relist-"));
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+        },
+      });
+      expect(result.exit).toBe(0);
+      const line =
+        result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
+      const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
+      const marketplaceListCalls = commands.filter((c) => c === "plugin marketplace list --json");
+      expect(marketplaceListCalls).toHaveLength(1);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("clears PROGRAMA_SURFACE_ID for claude plugin commands", async () => {
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const marketplaces = JSON.stringify([
+  { name: "cc-settings", repo: "darkroomengineering/engine", installLocation: "/fake/cc-settings" },
+  { name: "fast-jev-compaction", repo: "tamaratran/fast-jev-compaction", installLocation: "/fake/fast-jev" },
+]);
+const seenSurface = [];
+Bun.spawn = ([bin, ...args], opts) => {
+  if (bin === "git") {
+    const out = args.includes("--is-inside-work-tree")
+      ? "true\\n"
+      : args.includes("get-url")
+        ? "https://github.com/darkroomengineering/engine.git\\n"
+        : ${JSON.stringify(`${UPSTREAM_PINNED_SHA}\n`)};
+    return { exitCode: 0, exited: Promise.resolve(0), kill() {}, stdout: new Blob([out]).stream(), stderr: new Blob().stream() };
+  }
+  seenSurface.push((opts?.env ?? process.env).PROGRAMA_SURFACE_ID ?? "unset");
+  const out = args[1] === "marketplace" && args[2] === "list" ? marketplaces : "[]";
+  return { exitCode: 0, exited: Promise.resolve(0), kill() {}, stdout: new Blob([out]).stream(), stderr: new Blob().stream() };
+};
+await installPlugins("full", false, { resolvedKey: null });
+console.log("DATA " + JSON.stringify({ seenSurface }));
+`;
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-surface-"));
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          PROGRAMA_SURFACE_ID: "surface-456",
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+        },
+      });
+      expect(result.exit).toBe(0);
+      const line = result.stdout.split("\n").find((l) => l.startsWith("DATA ")) ?? "DATA {}";
+      const data = JSON.parse(line.slice("DATA ".length)) as {
+        seenSurface: string[];
+      };
+      expect(data.seenSurface.length).toBeGreaterThan(0);
+      expect(data.seenSurface.every((v) => v === "unset")).toBe(true);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

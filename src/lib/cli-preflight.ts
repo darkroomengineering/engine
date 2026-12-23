@@ -16,6 +16,12 @@ import {
 } from "./onepassword.ts";
 import { detectSystemPM, type SystemPM } from "./packages.ts";
 import { type OS, os, whichCommand } from "./platform.ts";
+import {
+  collectText,
+  KILL_DRAIN_GRACE_MS,
+  killProcessTree,
+  settlesWithin,
+} from "./process-tree.ts";
 import { isInteractive, promptYn } from "./prompts.ts";
 import { compareVersion } from "./version-delta.ts";
 
@@ -170,6 +176,44 @@ export function claudeVersionWarning(output: string): string | null {
   return `Claude Code ${version} can't run Engine's default models, which need ${MIN_CLAUDE_CODE_VERSION} or later. Run \`claude update\`, then restart Claude Code.`;
 }
 
+function claudeVersionEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // `--version` is not an interactive session; clearing this lets wrappers like
+  // Programa pass through directly instead of probing sockets (~1.5s saved).
+  delete env.PROGRAMA_SURFACE_ID;
+  return env;
+}
+
+/** Async version check that can overlap with earlier install phases. Never throws
+ *  and cancels its stdout reader if a descendant keeps the pipe open past the deadline. */
+export async function probeClaudeVersionWarning(): Promise<string | null> {
+  const claude = whichCommand("claude");
+  if (claude === null) return null;
+  try {
+    const proc = Bun.spawn([claude, "--version"], {
+      env: claudeVersionEnv(),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const stdout = collectText(proc.stdout);
+    const finished = Promise.all([proc.exited, stdout.done]);
+    try {
+      if (await settlesWithin(finished, 3000)) {
+        const [exitCode] = await finished;
+        return exitCode === 0 ? claudeVersionWarning(stdout.text()) : null;
+      }
+      killProcessTree(proc);
+      await settlesWithin(finished, KILL_DRAIN_GRACE_MS);
+      return null;
+    } finally {
+      stdout.cancel();
+    }
+  } catch {
+    return null;
+  }
+}
+
 /** Never blocks the install: a missing, hung or failing `claude` is skipped. */
 export function warnOnOldClaudeCode(): void {
   const claude = whichCommand("claude");
@@ -177,6 +221,7 @@ export function warnOnOldClaudeCode(): void {
   try {
     const probe = Bun.spawnSync({
       cmd: [claude, "--version"],
+      env: claudeVersionEnv(),
       stdout: "pipe",
       stderr: "ignore",
       timeout: 3000,
@@ -224,24 +269,42 @@ function onePasswordApplies(profile: Profile): boolean {
   return profile === "full" && process.env.CC_SKIP_DEPS !== "1";
 }
 
+export interface OnePasswordUpfrontResult {
+  answer: boolean | undefined;
+  probe?: OnePasswordProbe | null;
+}
+
+/** Same as `askOnePasswordUpfront`, also returning the probe so `onePasswordPreflight`
+ *  can reuse it instead of spawning `op account list` a second time. */
+export async function askOnePasswordUpfrontWithProbe(
+  profile: Profile,
+  setup: OnePasswordSetup = onePasswordSetup,
+): Promise<OnePasswordUpfrontResult> {
+  if (!onePasswordApplies(profile) || !setup.interactive()) return { answer: undefined };
+  let probe: OnePasswordProbe | null;
+  let missing: ReturnType<typeof missingPieces>;
+  try {
+    probe = await setup.probe();
+    missing = probe && missingPieces(probe);
+    if (!probe || !missing || !setup.installer(probe.platform)) {
+      return { answer: undefined, probe };
+    }
+  } catch {
+    return { answer: undefined };
+  }
+  const answer = await setup.ask(
+    `Install ${missing.what} so agents can load secrets without seeing them (${missing.install})?`,
+  );
+  return { answer, probe };
+}
+
 /** Asks whether to install the missing 1Password pieces. Undefined when no
  *  question applies: nothing missing, no TTY, or no brew/winget. */
 export async function askOnePasswordUpfront(
   profile: Profile,
   setup: OnePasswordSetup = onePasswordSetup,
 ): Promise<boolean | undefined> {
-  if (!onePasswordApplies(profile) || !setup.interactive()) return undefined;
-  let missing: ReturnType<typeof missingPieces>;
-  try {
-    const probe = await setup.probe();
-    missing = probe && missingPieces(probe);
-    if (!probe || !missing || !setup.installer(probe.platform)) return undefined;
-  } catch {
-    return undefined;
-  }
-  return setup.ask(
-    `Install ${missing.what} so agents can load secrets without seeing them (${missing.install})?`,
-  );
+  return (await askOnePasswordUpfrontWithProbe(profile, setup)).answer;
 }
 
 /** Dependencies-phase half: installs on a yes, otherwise warns with the
@@ -250,10 +313,11 @@ export async function onePasswordPreflight(
   profile: Profile,
   answer: boolean | undefined,
   setup: OnePasswordSetup = onePasswordSetup,
+  cachedProbe?: OnePasswordProbe | null,
 ): Promise<void> {
   if (!onePasswordApplies(profile)) return;
   try {
-    const probe = await setup.probe();
+    const probe = cachedProbe !== undefined ? cachedProbe : await setup.probe();
     if (!probe) return;
     const missing = missingPieces(probe);
     if (missing && answer === true) {

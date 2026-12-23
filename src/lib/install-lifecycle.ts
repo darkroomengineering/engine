@@ -32,7 +32,7 @@ import {
   checkCliTools,
   onePasswordPreflight,
   printPreflightReport,
-  warnOnOldClaudeCode,
+  probeClaudeVersionWarning,
 } from "./cli-preflight.ts";
 import type { EngineDescriptor } from "./code-intel-engine.ts";
 import {
@@ -76,6 +76,7 @@ import {
   pruneSettingsMcpServers,
   removeManagedMcpServers,
 } from "./mcp.ts";
+import type { OnePasswordProbe } from "./onepassword.ts";
 import { CLAUDE_DIR, createInstallBackupId as createSharedBackupId, os } from "./platform.ts";
 import { isInteractive, promptYn } from "./prompts.ts";
 import { installRsrc } from "./rsrc.ts";
@@ -730,6 +731,11 @@ export async function runSelectedUninstall(
 export interface OptionalToolAnswers {
   rsrc?: boolean;
   onePassword?: boolean;
+  onePasswordProbe?: OnePasswordProbe | null;
+}
+
+export interface FullInstallPrefetch {
+  claudeVersionWarning?: Promise<string | null>;
 }
 
 /**
@@ -749,6 +755,7 @@ export async function runFullInstall(
   backup: boolean = true,
   backupId?: string,
   optionalTools: OptionalToolAnswers = {},
+  prefetch: FullInstallPrefetch = {},
 ): Promise<Record<string, string>> {
   // Preflight BEFORE any destructive step. A bad --source (partial checkout,
   // wrong path) must abort here — while the existing install is still intact —
@@ -761,14 +768,24 @@ export async function runFullInstall(
   await composeSettings(args.sourceDir);
 
   phase("Dependencies");
+  const versionWarningPromise =
+    args.profile === "full"
+      ? (prefetch.claudeVersionWarning ?? probeClaudeVersionWarning())
+      : Promise.resolve(null);
   await installDependencies(args.profile, engine);
   await installPinnedTools(args.profile);
   await installRsrc(args.profile, optionalTools.rsrc, args.fresh);
   printPreflightReport(checkCliTools());
   // Light installs set no model, so any Claude Code version works there.
-  if (args.profile === "full") warnOnOldClaudeCode();
+  const claudeVersionWarn = await versionWarningPromise;
+  if (claudeVersionWarn) warn(claudeVersionWarn);
   if (args.darkroom) {
-    await onePasswordPreflight(args.profile, optionalTools.onePassword);
+    await onePasswordPreflight(
+      args.profile,
+      optionalTools.onePassword,
+      undefined,
+      optionalTools.onePasswordProbe,
+    );
   }
 
   await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
@@ -805,8 +822,13 @@ export async function runFullInstall(
     .map(({ destination }) => destination)
     .filter((destination) => destination.startsWith("src/"))
     .map((destination) => destination.slice("src/".length));
-  await writeSrcManifest(join(CLAUDE_DIR, "src"), CLAUDE_DIR, managedRuntimeFiles);
-  return await hashInstalledProfileFiles(args.sourceDir, args.profile, args.darkroom);
+  const [manifestResult, hashesResult] = await Promise.allSettled([
+    writeSrcManifest(join(CLAUDE_DIR, "src"), CLAUDE_DIR, managedRuntimeFiles),
+    hashInstalledProfileFiles(args.sourceDir, args.profile, args.darkroom),
+  ]);
+  if (manifestResult.status === "rejected") throw manifestResult.reason;
+  if (hashesResult.status === "rejected") throw hashesResult.reason;
+  return hashesResult.value;
 }
 
 function installLockPaths(target: ResolvedInstallTarget): string[] {
@@ -826,9 +848,11 @@ export async function underInstallLock(
   target: ResolvedInstallTarget,
   fn: () => Promise<number>,
 ): Promise<number> {
-  if (includesTarget(target, "claude")) await validateClaudeInstallBoundaries();
-  if (includesTarget(target, "codex")) await validateCodexInstallBoundaries();
-  if (includesTarget(target, "antigravity")) await validateAntigravityStatePaths();
+  await Promise.all([
+    ...(includesTarget(target, "claude") ? [validateClaudeInstallBoundaries()] : []),
+    ...(includesTarget(target, "codex") ? [validateCodexInstallBoundaries()] : []),
+    ...(includesTarget(target, "antigravity") ? [validateAntigravityStatePaths()] : []),
+  ]);
   const releases: Array<() => Promise<void>> = [];
   const releaseAll = async (): Promise<unknown[]> => {
     const failures: unknown[] = [];

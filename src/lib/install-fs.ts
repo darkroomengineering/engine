@@ -28,7 +28,9 @@ import { error, withProgress, withProgressBar } from "./colors.ts";
 import { renderClaudeMd } from "./darkroom-layer.ts";
 import type { Profile } from "./light-profile.ts";
 import { MANAGED_TOP_LEVEL_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";
-import { CLAUDE_DIR, getTimestamp, sha256 } from "./platform.ts";
+import { CLAUDE_DIR, getTimestamp, mapConcurrent, sha256 } from "./platform.ts";
+
+const IO_CONCURRENCY = 32;
 import { serializeAutoUpdateState, snapshotAutoUpdateState } from "./schedule.ts";
 import { readDestructiveSentinel } from "./version-delta.ts";
 
@@ -51,22 +53,31 @@ export const CLAUDE_RUNTIME_MARKER = "// cc-settings managed runtime\n";
  * composeSettings (config/ fragment validity) is validated separately by the
  * orchestrator, also pre-clean.
  */
-function assertSelectedSourceFile(sourceDir: string, relativePath: string): void {
+function assertSelectedSourceFile(
+  sourceDir: string,
+  relativePath: string,
+  verifiedDirs?: Set<string>,
+): void {
   const root = resolve(sourceDir);
-  const rootMetadata = lstatSync(root);
-  if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) {
-    throw new Error("source root is not a real directory");
+  if (!verifiedDirs?.has(root)) {
+    const rootMetadata = lstatSync(root);
+    if (rootMetadata.isSymbolicLink() || !rootMetadata.isDirectory()) {
+      throw new Error("source root is not a real directory");
+    }
+    verifiedDirs?.add(root);
   }
   const segments = relativePath.split("/");
   let current = root;
   for (let index = 0; index < segments.length; index++) {
     current = join(current, segments[index] as string);
-    const metadata = lstatSync(current);
     const leaf = index === segments.length - 1;
+    if (!leaf && verifiedDirs?.has(current)) continue;
+    const metadata = lstatSync(current);
     if (metadata.isSymbolicLink()) throw new Error("symbolic link");
     if (leaf ? !metadata.isFile() : !metadata.isDirectory()) {
       throw new Error(leaf ? "not a regular file" : "ancestor is not a directory");
     }
+    if (!leaf) verifiedDirs?.add(current);
   }
 }
 
@@ -79,9 +90,10 @@ export function preflightInstallSource(sourceDir: string, profile: Profile, dark
     "config/40-hooks.json",
   ];
   const problems: string[] = [];
+  const verifiedDirs = new Set<string>();
   for (const relativePath of new Set(required)) {
     try {
-      assertSelectedSourceFile(sourceDir, relativePath);
+      assertSelectedSourceFile(sourceDir, relativePath, verifiedDirs);
     } catch (cause) {
       const detail = cause instanceof Error && cause.message ? `: ${cause.message}` : "";
       problems.push(`${relativePath}${detail}`);
@@ -221,17 +233,21 @@ async function createBackup(
           ([path, hash]) => [path, hash.toLowerCase()],
         ),
       );
-  for (const [relativePath, expectedHash] of Object.entries(backupManagedFiles)) {
-    const path = join(CLAUDE_DIR, relativePath);
-    const metadata = await lstat(path).catch(() => null);
-    if (
-      !metadata?.isFile() ||
-      metadata.isSymbolicLink() ||
-      sha256(await readFile(path)) !== expectedHash
-    ) {
-      throw new Error(`Cannot back up changed Claude managed file: ${relativePath}`);
-    }
-  }
+  await mapConcurrent(
+    Object.entries(backupManagedFiles),
+    IO_CONCURRENCY,
+    async ([relativePath, expectedHash]) => {
+      const path = join(CLAUDE_DIR, relativePath);
+      const metadata = await lstat(path).catch(() => null);
+      if (
+        !metadata?.isFile() ||
+        metadata.isSymbolicLink() ||
+        sha256(await readFile(path)) !== expectedHash
+      ) {
+        throw new Error(`Cannot back up changed Claude managed file: ${relativePath}`);
+      }
+    },
+  );
   const managedPaths = Object.keys(backupManagedFiles).map((path) => `.claude/${path}`);
   let nodeModulesTarget: string | null = null;
   const installedNodeModules = join(CLAUDE_DIR, "src", "node_modules");
@@ -389,6 +405,14 @@ async function createBackup(
     throw cause;
   }
 
+  await pruneOldClaudeBackups(backupDir, preserveBackupName);
+  return snapshot;
+}
+
+async function pruneOldClaudeBackups(
+  backupDir: string,
+  preserveBackupName: string | null,
+): Promise<void> {
   // Keep last 5.
   const kept = (await readdir(backupDir)).filter((e) => /^backup-.*\.tar\.gz$/.test(e)).sort();
   // Archives written before they were made owner-only still carry the key at 644.
@@ -403,7 +427,6 @@ async function createBackup(
       ]),
     );
   }
-  return snapshot;
 }
 
 async function createDirectories(): Promise<void> {
@@ -432,16 +455,6 @@ async function createDirectories(): Promise<void> {
   await Promise.all(dirs.map((d) => mkdir(join(CLAUDE_DIR, d), { recursive: true })));
 }
 
-async function copySelectedSourceFile(
-  sourceRoot: string,
-  sourceRelativePath: string,
-  destination: string,
-): Promise<void> {
-  assertSelectedSourceFile(sourceRoot, sourceRelativePath);
-  await mkdir(dirname(destination), { recursive: true });
-  await cp(join(sourceRoot, sourceRelativePath), destination, { recursive: false, force: true });
-}
-
 /**
  * Execute the copy/prune footprint for an install. cleanOldConfig must
  * already have run so MANAGED_SKILLS dirs are wiped before copy.
@@ -459,23 +472,30 @@ async function installConfigFiles(
   const files = currentClaudeManagedSourceFiles(profile, darkroom).filter(
     ({ destination }) => !destination.startsWith("src/"),
   );
+  const createdDirs = new Map<string, Promise<void>>();
+  const ensureDir = (dir: string): Promise<void> => {
+    let pending = createdDirs.get(dir);
+    if (!pending) {
+      pending = mkdir(dir, { recursive: true }).then(() => {});
+      createdDirs.set(dir, pending);
+    }
+    return pending;
+  };
   let copied = 0;
   await withProgressBar("Installing configuration files", files.length, async (bar) => {
-    await Promise.all(
-      files.map(async ({ source: sourcePath, destination }) => {
-        if (destination === "CLAUDE.md") {
-          assertSelectedSourceFile(source, sourcePath);
-          const content = await readFile(join(source, sourcePath), "utf8");
-          const targetPath = join(CLAUDE_DIR, destination);
-          await mkdir(dirname(targetPath), { recursive: true });
-          await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
-        } else {
-          await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
-        }
-        copied++;
-        bar.update(copied, files.length, `${copied}/${files.length} files`);
-      }),
-    );
+    await mapConcurrent(files, IO_CONCURRENCY, async ({ source: sourcePath, destination }) => {
+      assertSelectedSourceFile(source, sourcePath);
+      const targetPath = join(CLAUDE_DIR, destination);
+      await ensureDir(dirname(targetPath));
+      if (destination === "CLAUDE.md") {
+        const content = await readFile(join(source, sourcePath), "utf8");
+        await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
+      } else {
+        await cp(join(source, sourcePath), targetPath, { recursive: false, force: true });
+      }
+      copied++;
+      bar.update(copied, files.length, `${copied}/${files.length} files`);
+    });
   });
 }
 
@@ -488,18 +508,35 @@ async function installTsSources(source: string): Promise<void> {
     assertSelectedSourceFile(source, sourcePath);
   }
   await mkdir(dstTs, { recursive: true });
+  const createdDirs = new Map<string, Promise<void>>([[dstTs, Promise.resolve()]]);
+  const ensureDir = (dir: string): Promise<void> => {
+    let pending = createdDirs.get(dir);
+    if (!pending) {
+      pending = mkdir(dir, { recursive: true }).then(() => {});
+      createdDirs.set(dir, pending);
+    }
+    return pending;
+  };
   let copiedRuntime = 0;
   await withProgressBar("Installing runtime sources", runtimeFiles.length, async (bar) => {
-    await Promise.all(
-      runtimeFiles.map(async ({ source: sourcePath, destination }) => {
-        await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
+    await mapConcurrent(
+      runtimeFiles,
+      IO_CONCURRENCY,
+      async ({ source: sourcePath, destination }) => {
+        assertSelectedSourceFile(source, sourcePath);
+        const targetPath = join(CLAUDE_DIR, destination);
+        await ensureDir(dirname(targetPath));
+        await cp(join(source, sourcePath), targetPath, {
+          recursive: false,
+          force: true,
+        });
         copiedRuntime++;
         bar.update(
           copiedRuntime,
           runtimeFiles.length,
           `${copiedRuntime}/${runtimeFiles.length} files`,
         );
-      }),
+      },
     );
   });
 
