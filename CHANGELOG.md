@@ -6,9 +6,18 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.11.0] — 2026-12-22
+
+Claude asks before it edits an installed plugin, and the safety net stops dangerous commands written the Windows way.
+
 **Added:**
 - **Changelogs people can use.** Agents write changelog entries and release notes about what users will notice, and leave out internal details.
 - **Installed plugins (OSS-470).** Claude asks before it edits a file under `~/.claude/plugins`, because that code runs in your next session. It covers Claude's file tools, not shell commands that write there. To turn it off, add `Edit(~/.claude/plugins/**)` to `permissions.dropAsk` in your personal overrides (`config/30-permissions.json`).
+
+**Fixed:**
+- **Dangerous commands on Windows (OSS-468).** The safety net stops `git.exe push --force`, `rm.exe -rf ~`, `Remove-Item -Recurse ~` and `rd /s C:\Users`, as it does their Unix spellings. Clearing `node_modules` or `dist` inside a project still works. It also stops a recursive delete of a folder on a Windows drive outside the current one, or of a path in a variable such as `%TARGET%`; run those yourself in your own terminal. Commands sent through Claude Code's PowerShell tool aren't checked.
+- **Dangerous commands inside other commands (OSS-464).** The safety net also stops them inside `bun exec`, `cmd /c`, `powershell -Command` and `pwsh -c`, and in PowerShell's encoded commands.
+- **Compaction status (OSS-466).** `setup --status` and the session banner notice `fast-jev-compaction` whichever marketplace it came from, and in worktrees and subfolders. They could say conversations were compacted natively while it was on. The warning names the copy that is on and the file to edit, and says "unknown" when a settings file can't be read.
 
 ## [17.10.0] — 2026-12-22
 
