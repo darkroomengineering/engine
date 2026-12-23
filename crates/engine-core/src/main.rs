@@ -268,17 +268,16 @@ fn cmd_dispatch(args: &[String]) {
         .and_then(|v| v.get("tool_name").and_then(Value::as_str))
         .unwrap_or("");
 
-    let has_knowledge_index = claude_home_dir().join("tmp").join("knowledge-index.json").exists();
-    let has_overrides = allow.is_some()
-        || env::var("CC_SAFETY_TEST_CRASH").is_ok()
-        || claude_home_dir().join("safety-net-overrides.json").exists();
-
     let mut block_reason: Option<String> = None;
     let mut needs_bun_fallback = false;
 
     if tool_name == "Bash" {
+        let has_overrides = script.is_some()
+            && (allow.is_some()
+                || env::var("CC_SAFETY_TEST_CRASH").is_ok()
+                || claude_home_dir().join("safety-net-overrides.json").exists());
         if has_overrides {
-            needs_bun_fallback = script.is_some();
+            needs_bun_fallback = true;
         } else {
             let verdict = safety_net::evaluate_hook_stdin(&raw);
             if verdict.decision == SafetyDecision::Block {
@@ -290,7 +289,9 @@ fn cmd_dispatch(args: &[String]) {
                     .and_then(|v| v.get("command"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if has_knowledge_index || !is_fast_safe_bash(cmd_str) {
+                if !is_fast_safe_bash(cmd_str)
+                    || claude_home_dir().join("tmp").join("knowledge-index.json").exists()
+                {
                     needs_bun_fallback = true;
                 }
             }
@@ -307,7 +308,10 @@ fn cmd_dispatch(args: &[String]) {
             let edit_target_missing = tool_name == "Edit"
                 && !file_path.is_empty()
                 && fs::metadata(freeze_guard::resolve_lexical(&cwd, file_path)).is_err();
-            if has_knowledge_index || edit_target_missing || !is_fast_safe_edit_path(file_path) {
+            if edit_target_missing
+                || !is_fast_safe_edit_path(file_path)
+                || claude_home_dir().join("tmp").join("knowledge-index.json").exists()
+            {
                 needs_bun_fallback = true;
             }
         }
