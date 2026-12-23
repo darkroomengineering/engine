@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { currentClaudeManagedSourceFiles } from "./claude-managed-file-manifests.ts";
 import { validateClaudeManagedFileOwnership } from "./claude-managed-files.ts";
-import { error, withProgress } from "./colors.ts";
+import { error, withProgress, withProgressBar } from "./colors.ts";
 import { renderClaudeMd } from "./darkroom-layer.ts";
 import type { Profile } from "./light-profile.ts";
 import { MANAGED_TOP_LEVEL_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";
@@ -459,19 +459,24 @@ async function installConfigFiles(
   const files = currentClaudeManagedSourceFiles(profile, darkroom).filter(
     ({ destination }) => !destination.startsWith("src/"),
   );
-  await Promise.all(
-    files.map(async ({ source: sourcePath, destination }) => {
-      if (destination === "CLAUDE.md") {
-        assertSelectedSourceFile(source, sourcePath);
-        const content = await readFile(join(source, sourcePath), "utf8");
-        const targetPath = join(CLAUDE_DIR, destination);
-        await mkdir(dirname(targetPath), { recursive: true });
-        await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
-        return;
-      }
-      await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
-    }),
-  );
+  let copied = 0;
+  await withProgressBar("Installing configuration files", files.length, async (bar) => {
+    await Promise.all(
+      files.map(async ({ source: sourcePath, destination }) => {
+        if (destination === "CLAUDE.md") {
+          assertSelectedSourceFile(source, sourcePath);
+          const content = await readFile(join(source, sourcePath), "utf8");
+          const targetPath = join(CLAUDE_DIR, destination);
+          await mkdir(dirname(targetPath), { recursive: true });
+          await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
+        } else {
+          await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
+        }
+        copied++;
+        bar.update(copied, files.length, `${copied}/${files.length} files`);
+      }),
+    );
+  });
 }
 
 async function installTsSources(source: string): Promise<void> {
@@ -483,11 +488,20 @@ async function installTsSources(source: string): Promise<void> {
     assertSelectedSourceFile(source, sourcePath);
   }
   await mkdir(dstTs, { recursive: true });
-  await Promise.all(
-    runtimeFiles.map(({ source: sourcePath, destination }) =>
-      copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination)),
-    ),
-  );
+  let copiedRuntime = 0;
+  await withProgressBar("Installing runtime sources", runtimeFiles.length, async (bar) => {
+    await Promise.all(
+      runtimeFiles.map(async ({ source: sourcePath, destination }) => {
+        await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
+        copiedRuntime++;
+        bar.update(
+          copiedRuntime,
+          runtimeFiles.length,
+          `${copiedRuntime}/${runtimeFiles.length} files`,
+        );
+      }),
+    );
+  });
 
   const dstNm = join(dstTs, "node_modules");
   const existingDestination = await lstat(dstNm).catch((cause) => {

@@ -1,10 +1,11 @@
 // Native Rust + SIMD codemap bridge (`engine-core`) with zero third-party
-// dependencies. Resolves the compiled `engine-core` binary first; returns null
-// only if neither the binary nor any project TS/JS files exist.
+// dependencies and automatic in-process zero-dep fallback when `engine-core`
+// has not been built or downloaded yet.
 
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { runFallbackCodemap } from "./fallback.ts";
 
 const BIN_NAME = process.platform === "win32" ? "engine-core.exe" : "engine-core";
 
@@ -14,8 +15,9 @@ let cachedBin: string | null | undefined;
 export function resolveEngineCoreBin(): string | null {
   if (cachedBin !== undefined) return cachedBin;
   const envBin = process.env.CC_ENGINE_CORE_BIN;
-  if (envBin && existsSync(envBin)) {
-    cachedBin = envBin;
+  if (envBin !== undefined) {
+    // Explicit override (including empty / nonexistent path in tests to exercise fallback).
+    cachedBin = envBin && existsSync(envBin) ? envBin : null;
     return cachedBin;
   }
 
@@ -44,21 +46,23 @@ export function resetEngineCoreBinCache(): void {
   cachedBin = undefined;
 }
 
-/** Invoke `engine-core codemap <verb> ...args` and decode its JSON stdout. */
+/** Invoke `engine-core codemap <verb> ...args`, falling back to zero-dep JS when absent. */
 export async function runNativeCodemap<T>(verb: string, args: string[]): Promise<T | null> {
   const bin = resolveEngineCoreBin();
-  if (!bin) return null;
+  if (!bin) {
+    return runFallbackCodemap<T>(verb, args);
+  }
   const proc = Bun.spawn([bin, "codemap", verb, ...args], {
     stdout: "pipe",
     stderr: "pipe",
   });
   const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-  if (exitCode !== 0) return null;
+  if (exitCode !== 0) return runFallbackCodemap<T>(verb, args);
   const trimmed = stdout.trim();
   if (!trimmed || trimmed === "null") return null;
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    return null;
+    return runFallbackCodemap<T>(verb, args);
   }
 }

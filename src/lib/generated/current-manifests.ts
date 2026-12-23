@@ -560,6 +560,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/schema.ts"], removed: [] },
     light: { added: ["src/lib/schema.ts"], removed: [] },
   },
+  {
+    version: 98,
+    full: { added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
+    light: { added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -869,4 +874,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   },
   { version: 80, added: ["skills/research-sources/references/rednote.md"], removed: [] },
   { version: 81, added: ["src/lib/schema.ts"], removed: [] },
+  { version: 82, added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
 ];

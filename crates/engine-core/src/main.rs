@@ -5,8 +5,10 @@ use engine_core::policy::{dispatch_outcome, DispatchOutcome, SafetyDecision};
 use engine_core::safety_net;
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, Read};
-use std::process;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{self, Command, Stdio};
 
 fn read_stdin_all() -> String {
     let mut buf = String::new();
@@ -129,26 +131,188 @@ fn cmd_freeze_guard() {
     }
 }
 
+fn claude_home_dir() -> PathBuf {
+    if let Ok(h) = env::var("CC_SETTINGS_HOME") {
+        return PathBuf::from(h);
+    }
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".claude")
+}
+
+fn delegate_to_bun(
+    config: Option<&str>,
+    script: &str,
+    event: &str,
+    allow: Option<&str>,
+    raw_stdin: &str,
+) -> ! {
+    let bun = env::var("CC_BUN_BIN").unwrap_or_else(|_| "bun".to_string());
+    let mut cmd = Command::new(&bun);
+    cmd.arg("--no-env-file");
+    if let Some(cfg) = config {
+        cmd.arg(format!("--config={cfg}"));
+    }
+    cmd.arg(script).arg(event);
+    if let Some(a) = allow {
+        cmd.arg(format!("--safety-net-allow={a}"));
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(raw_stdin.as_bytes());
+            }
+            let code = child
+                .wait()
+                .ok()
+                .and_then(|s| s.code())
+                .unwrap_or(1);
+            process::exit(code);
+        }
+        Err(err) => {
+            eprintln!("[engine-core] failed to delegate to {bun}: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn is_fast_safe_bash(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if engine_core::simd::find_shell_meta(trimmed.as_bytes()).is_some() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(&prog) = parts.first() else {
+        return true;
+    };
+    match prog {
+        "pwd" | "ls" | "true" | "false" | "which" | "whoami" | "uname" | "date" | "wc" => true,
+        "rg" | "grep" | "fd" | "head" | "tail" => {
+            !parts[1..].iter().any(|a| a.contains(".env") || a.contains(".ssh") || a.contains("id_rsa"))
+        }
+        "git" => matches!(
+            parts.get(1).copied(),
+            Some("status" | "diff" | "log" | "branch" | "rev-parse" | "show" | "ls-files")
+        ),
+        "bun" => matches!(
+            parts.get(1).copied(),
+            Some("test" | "check")
+        ) || (parts.get(1).copied() == Some("run")
+            && matches!(parts.get(2).copied(), Some("typecheck" | "lint" | "test"))),
+        "cargo" => matches!(
+            parts.get(1).copied(),
+            Some("test" | "build" | "check" | "clippy" | "fmt")
+        ),
+        _ => false,
+    }
+}
+
+fn is_fast_safe_edit_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".json")
+        || lower.ends_with(".toml")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+    {
+        return false;
+    }
+    true
+}
+
 /// Fast native PreToolUse dispatcher for hot Bash/Edit/Write paths.
-fn cmd_dispatch(event: &str) {
+/// Accepts either:
+///   `engine-core dispatch PreToolUse` (standalone native mode)
+///   `engine-core dispatch --config=<bunfig> <dispatch.ts> <Event> [--safety-net-allow=<ids>]`
+///     (delegates complex/advisory cases to Bun so 100% of TS handlers keep working).
+fn cmd_dispatch(args: &[String]) {
+    let mut config: Option<String> = None;
+    let mut script: Option<String> = None;
+    let mut event: Option<String> = None;
+    let mut allow: Option<String> = None;
+
+    for a in args {
+        if let Some(v) = a.strip_prefix("--config=") {
+            config = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--safety-net-allow=") {
+            allow = Some(v.to_string());
+        } else if a.ends_with(".ts") {
+            script = Some(a.clone());
+        } else if event.is_none() {
+            event = Some(a.clone());
+        }
+    }
+
+    let event_name = event.as_deref().unwrap_or("PreToolUse");
     let raw = read_stdin_all();
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    if event != "PreToolUse" {
+
+    if event_name != "PreToolUse" {
+        if let Some(sc) = script.as_deref() {
+            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+        }
         return;
     }
-    let tool_name = engine_core::json::parse(&raw)
-        .ok()
-        .and_then(|v| v.get("tool_name").and_then(Value::as_str).map(String::from))
-        .unwrap_or_default();
+
+    let parsed = engine_core::json::parse(&raw).ok();
+    let tool_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("tool_name").and_then(Value::as_str))
+        .unwrap_or("");
+
+    let has_knowledge_index = claude_home_dir().join("tmp").join("knowledge-index.json").exists();
+    let has_overrides = allow.is_some()
+        || env::var("CC_SAFETY_TEST_CRASH").is_ok()
+        || claude_home_dir().join("safety-net-overrides.json").exists();
 
     let mut block_reason: Option<String> = None;
+    let mut needs_bun_fallback = false;
+
     if tool_name == "Bash" {
-        let verdict = safety_net::evaluate_hook_stdin(&raw);
-        if verdict.decision == SafetyDecision::Block {
-            block_reason = verdict.reason;
+        if has_overrides {
+            needs_bun_fallback = script.is_some();
+        } else {
+            let verdict = safety_net::evaluate_hook_stdin(&raw);
+            if verdict.decision == SafetyDecision::Block {
+                block_reason = verdict.reason;
+            } else if script.is_some() {
+                let cmd_str = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("tool_input"))
+                    .and_then(|v| v.get("command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if has_knowledge_index || !is_fast_safe_bash(cmd_str) {
+                    needs_bun_fallback = true;
+                }
+            }
         }
-    } else if matches!(tool_name.as_str(), "Edit" | "Write") {
+    } else if matches!(tool_name, "Edit" | "Write") {
         block_reason = freeze_guard::evaluate_hook_stdin(&raw, &cwd);
+        if block_reason.is_none() && script.is_some() {
+            let file_path = parsed
+                .as_ref()
+                .and_then(|v| v.get("tool_input"))
+                .and_then(|v| v.get("file_path"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let edit_target_missing = tool_name == "Edit"
+                && !file_path.is_empty()
+                && fs::metadata(freeze_guard::resolve_lexical(&cwd, file_path)).is_err();
+            if has_knowledge_index || edit_target_missing || !is_fast_safe_edit_path(file_path) {
+                needs_bun_fallback = true;
+            }
+        }
+    } else if script.is_some() {
+        needs_bun_fallback = true;
     }
 
     if dispatch_outcome(block_reason.is_some(), false, false, false, false)
@@ -157,6 +321,12 @@ fn cmd_dispatch(event: &str) {
         let reason = block_reason.unwrap_or_else(|| "Blocked by Engine hook.".to_string());
         println!("{}", freeze_guard::format_block_json(&reason));
         process::exit(2);
+    }
+
+    if needs_bun_fallback {
+        if let Some(sc) = script.as_deref() {
+            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+        }
     }
 }
 
@@ -175,10 +345,7 @@ fn main() {
         }
         "safety-net" => cmd_safety_net(),
         "freeze-guard" => cmd_freeze_guard(),
-        "dispatch" => {
-            let event = args.get(1).map(String::as_str).unwrap_or("PreToolUse");
-            cmd_dispatch(event);
-        }
+        "dispatch" => cmd_dispatch(&args[1..]),
         "--version" | "version" => {
             println!("engine-core {}", env!("CARGO_PKG_VERSION"));
         }

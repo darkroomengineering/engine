@@ -64,6 +64,14 @@ export function validSafetyNetSuffix(command: string): boolean {
 export const MANAGED_HOOK_CMD: RegExp =
   /^bun(?:[ \t]+--no-env-file(?<config>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)?)?[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<rel>(?:scripts|hooks)\/[a-zA-Z0-9_-]+\.ts)"?(?:[ \t]+[A-Za-z0-9_.:=/-]+)*[ \t]*$/;
 
+/** Strictly anchored native Rust + SIMD dispatcher command installed when `~/.claude/bin/engine-core` is present. */
+export const MANAGED_NATIVE_HOOK_CMD: RegExp =
+  /^"?\$\{?HOME\}?\/\.claude\/bin\/engine-core(?:\.exe)?"?[ \t]+dispatch(?<config>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<rel>hooks\/dispatch\.ts)"?[ \t]+(?:PreToolUse|PostToolUse|UserPromptSubmit)[ \t]*$/;
+
+/** Native runtime prefix for hot hooks when `~/.claude/bin/engine-core` is installed. */
+export const MANAGED_NATIVE_DISPATCH_PREFIX =
+  '"$HOME/.claude/bin/engine-core" dispatch --config="$HOME/.claude/src/bunfig.toml" ';
+
 /** Install-manifest key of the bunfig every shipped hook command passes. */
 export const MANAGED_BUNFIG_REL = "bunfig.toml";
 
@@ -92,15 +100,18 @@ export interface ParsedHookCommand {
 
 /** Parse a hook command string against the managed pattern. */
 export function parseHookCommand(command: string): ParsedHookCommand {
-  const m = validSafetyNetSuffix(command)
-    ? command.replace(/[ \t]+--safety-net-allow=[a-z,-]+$/, "").match(MANAGED_HOOK_CMD)
+  const stripped = validSafetyNetSuffix(command)
+    ? command.replace(/[ \t]+--safety-net-allow=[a-z,-]+$/, "")
+    : null;
+  const m = stripped
+    ? (stripped.match(MANAGED_HOOK_CMD) ?? stripped.match(MANAGED_NATIVE_HOOK_CMD))
     : null;
   const relPath = m?.groups?.rel;
   if (!relPath) {
     return { raw: command, managed: false, dir: null, relPath: null, usesConfig: false };
   }
   const dir = relPath.startsWith("scripts/") ? "scripts" : "hooks";
-  return { raw: command, managed: true, dir, relPath, usesConfig: Boolean(m.groups?.config) };
+  return { raw: command, managed: true, dir, relPath, usesConfig: Boolean(m?.groups?.config) };
 }
 
 /** Shorthand predicate — equivalent to parseHookCommand(command).managed */

@@ -1,0 +1,286 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { getContext, getImpact, getStatus, getStructure } from "../src/codemap/index.ts";
+import { resetEngineCoreBinCache } from "../src/codemap/program.ts";
+import { classifyHookCommand } from "../src/lib/audit-hooks.ts";
+import { renderProgressBar, withProgressBar } from "../src/lib/colors.ts";
+import {
+  installEngineCoreBinary,
+  parseSha256Sums,
+  releaseAssetName,
+} from "../src/lib/engine-core-bin.ts";
+import { parseHookCommand } from "../src/lib/hook-command.ts";
+import { mergeSettings } from "../src/lib/settings-merge.ts";
+import { spawnCapture } from "./support/proc.ts";
+
+const ROOT = resolve(import.meta.dir, "..");
+const ENGINE_CORE_BIN = resolve(
+  ROOT,
+  "target",
+  "release",
+  process.platform === "win32" ? "engine-core.exe" : "engine-core",
+);
+const DISPATCH_TS = resolve(ROOT, "src", "hooks", "dispatch.ts");
+const BUNFIG = resolve(ROOT, "bunfig.toml");
+
+describe("CLI progress bars", () => {
+  test("renderProgressBar clamps bounds and renders percentage", () => {
+    const zero = Bun.stripANSI(renderProgressBar(0, 10, 10));
+    const half = Bun.stripANSI(renderProgressBar(5, 10, 10));
+    const full = Bun.stripANSI(renderProgressBar(20, 10, 10));
+    expect(zero).toContain("0%");
+    expect(half).toContain("50%");
+    expect(full).toContain("100%");
+  });
+
+  test("withProgressBar executes work and passes an update controller", async () => {
+    const seen: number[] = [];
+    const value = await withProgressBar("Test step", 3, async (bar) => {
+      for (let i = 1; i <= 3; i++) {
+        bar.update(i, 3, `${i}/3`);
+        seen.push(i);
+      }
+      return "ok";
+    });
+    expect(value).toBe("ok");
+    expect(seen).toEqual([1, 2, 3]);
+  });
+});
+
+describe("engine-core binary distribution", () => {
+  test("maps supported OS/arch pairs to release asset names", () => {
+    expect(releaseAssetName("darwin", "arm64")).toBe("engine-core-darwin-arm64");
+    expect(releaseAssetName("darwin", "x64")).toBe("engine-core-darwin-x64");
+    expect(releaseAssetName("linux", "x64")).toBe("engine-core-linux-x64");
+    expect(releaseAssetName("linux", "arm64")).toBe("engine-core-linux-arm64");
+    expect(releaseAssetName("win32", "x64")).toBe("engine-core-win32-x64.exe");
+    expect(releaseAssetName("freebsd", "x64")).toBeNull();
+  });
+
+  test("parseSha256Sums parses standard checksum manifests", () => {
+    const hash = "a".repeat(64);
+    const parsed = parseSha256Sums(`# comment\n${hash}  engine-core-darwin-arm64\n`);
+    expect(parsed.get("engine-core-darwin-arm64")).toBe(hash);
+  });
+
+  test("downloads and verifies SHA-256 checksum, rejecting tampered bytes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-core-dl-"));
+    const src = join(dir, "empty-src");
+    const claude = join(dir, "claude");
+    const prevSkip = process.env.CC_SKIP_DEPS;
+    const prevForce = process.env.CC_INSTALL_NATIVE_BIN;
+    const prevNoBuild = process.env.CC_SKIP_NATIVE_BUILD;
+    try {
+      process.env.CC_SKIP_DEPS = "0";
+      process.env.CC_INSTALL_NATIVE_BIN = "1";
+      process.env.CC_SKIP_NATIVE_BUILD = "1";
+      const asset = releaseAssetName();
+      if (!asset) return;
+      const payload = new TextEncoder().encode("#!/bin/sh\necho ok\n");
+      const hasher = new Bun.CryptoHasher("sha256");
+      hasher.update(payload);
+      const digest = hasher.digest("hex");
+
+      const mockFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith("SHA256SUMS.txt")) return new Response(`${digest}  ${asset}\n`);
+        if (u.endsWith(asset)) return new Response(payload);
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const ok = await installEngineCoreBinary(src, "17.10.0", claude, mockFetch);
+      expect(ok.installed).toBe(true);
+      expect(ok.source).toBe("release-download");
+      expect(ok.path && existsSync(ok.path)).toBe(true);
+
+      // Tampered payload fails SHA-256 verification and is never installed.
+      const badFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith("SHA256SUMS.txt")) return new Response(`${"0".repeat(64)}  ${asset}\n`);
+        if (u.endsWith(asset)) return new Response(payload);
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      const claude2 = join(dir, "claude-bad");
+      const bad = await installEngineCoreBinary(src, "17.10.0", claude2, badFetch);
+      expect(bad.installed).toBe(false);
+      expect(bad.reason).toContain("SHA-256 mismatch");
+    } finally {
+      if (prevSkip === undefined) delete process.env.CC_SKIP_DEPS;
+      else process.env.CC_SKIP_DEPS = prevSkip;
+      if (prevForce === undefined) delete process.env.CC_INSTALL_NATIVE_BIN;
+      else process.env.CC_INSTALL_NATIVE_BIN = prevForce;
+      if (prevNoBuild === undefined) delete process.env.CC_SKIP_NATIVE_BUILD;
+      else process.env.CC_SKIP_NATIVE_BUILD = prevNoBuild;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("zero-dep codemap fallback when engine-core is absent", () => {
+  test("resolves renamed imports and generic class methods without native binary", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-codemap-fb-"));
+    const prevBin = process.env.CC_ENGINE_CORE_BIN;
+    try {
+      process.env.CC_ENGINE_CORE_BIN = "";
+      resetEngineCoreBinCache();
+      await writeFile(join(dir, "a.ts"), "export function alpha() { return 1; }\n");
+      await writeFile(
+        join(dir, "b.ts"),
+        'import { alpha as renamed } from "./a";\nexport function run() { return renamed(); }\n',
+      );
+      await writeFile(
+        join(dir, "box.ts"),
+        'export class Box<T> { use(v: T) { return v; } }\nconst b = new Box<string>();\nexport function callBox() { return b.use("hi"); }\n',
+      );
+
+      expect((await getStatus(dir)).available).toBe(true);
+      expect((await getStructure(dir))?.symbols.some((s) => s.name === "alpha")).toBe(true);
+      const impact = await getImpact(dir, "alpha");
+      expect(impact?.references.some((r) => r.file === "b.ts" && r.line === 2)).toBe(true);
+      const ctx = await getContext(dir, "Box.use");
+      expect(ctx?.callers.some((c) => c.file === "box.ts" && c.line === 3)).toBe(true);
+    } finally {
+      if (prevBin === undefined) delete process.env.CC_ENGINE_CORE_BIN;
+      else process.env.CC_ENGINE_CORE_BIN = prevBin;
+      resetEngineCoreBinCache();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("hot hook native cutover & security invariants", () => {
+  const nativeCmd =
+    '"$HOME/.claude/bin/engine-core" dispatch --config="$HOME/.claude/src/bunfig.toml" "$HOME/.claude/src/hooks/dispatch.ts" PreToolUse';
+
+  test("parseHookCommand and classifyHookCommand trust exact native dispatch and reject tampering", () => {
+    const parsed = parseHookCommand(nativeCmd);
+    expect(parsed.managed).toBe(true);
+    expect(parsed.relPath).toBe("hooks/dispatch.ts");
+    expect(parsed.usesConfig).toBe(true);
+
+    // Reject newline / shell injection
+    expect(parseHookCommand(`${nativeCmd}\necho pwned`).managed).toBe(false);
+    expect(parseHookCommand(`${nativeCmd}; echo pwned`).managed).toBe(false);
+
+    const files = new Map([
+      ["hooks/dispatch.ts", true],
+      ["bunfig.toml", true],
+    ]);
+    const integrity = { files, fileExists: (rel: string) => files.has(rel) };
+    expect(classifyHookCommand(nativeCmd, integrity).severity).toBe("trusted");
+
+    files.set("hooks/dispatch.ts", false);
+    expect(classifyHookCommand(nativeCmd, integrity).severity).toBe("suspicious");
+  });
+
+  test("mergeSettings upgrades PreToolUse Bash/Edit hooks to engine-core when binary is installed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-native-merge-"));
+    const prevHome = process.env.CC_SETTINGS_HOME;
+    try {
+      process.env.CC_SETTINGS_HOME = dir;
+      await writeFile(join(dir, "existing.json"), "{}\n");
+      const binDir = join(dir, "bin");
+      await Bun.write(
+        join(binDir, process.platform === "win32" ? "engine-core.exe" : "engine-core"),
+        "stub",
+      );
+      const outPath = join(dir, "out.json");
+      const team = {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'bun --no-env-file --config="$HOME/.claude/src/bunfig.toml" "$HOME/.claude/src/hooks/dispatch.ts" PreToolUse',
+                },
+              ],
+            },
+            {
+              matcher: "Edit|Write",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'bun --no-env-file --config="$HOME/.claude/src/bunfig.toml" "$HOME/.claude/src/hooks/dispatch.ts" PreToolUse',
+                },
+              ],
+            },
+          ],
+        },
+      };
+      await mergeSettings(join(dir, "existing.json"), team, outPath);
+      const written = JSON.parse(await readFile(outPath, "utf8")) as typeof team;
+      expect(written.hooks.PreToolUse[0]?.hooks[0]?.command).toBe(nativeCmd);
+      expect(written.hooks.PreToolUse[1]?.hooks[0]?.command).toBe(nativeCmd);
+    } finally {
+      if (prevHome === undefined) delete process.env.CC_SETTINGS_HOME;
+      else process.env.CC_SETTINGS_HOME = prevHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!existsSync(ENGINE_CORE_BIN))(
+    "engine-core dispatch fast-paths safe/blocked Bash and delegates advisory hooks to Bun",
+    async () => {
+      const home = await mkdtemp(join(tmpdir(), "cc-native-dispatch-"));
+      try {
+        const env = { HOME: home, USERPROFILE: home, CC_SETTINGS_HOME: join(home, ".claude") };
+        const baseArgs = [
+          ENGINE_CORE_BIN,
+          "dispatch",
+          `--config=${BUNFIG}`,
+          DISPATCH_TS,
+          "PreToolUse",
+        ];
+
+        // 1. Safe Bash fast-path (handled natively in Rust)
+        const safe = await spawnCapture(baseArgs, {
+          stdin: JSON.stringify({ tool_name: "Bash", tool_input: { command: "git status -sb" } }),
+          env,
+        });
+        expect(safe.exit).toBe(0);
+        expect(safe.stdout).toBe("");
+
+        // 2. Destructive Bash fast-path block (handled natively in Rust)
+        const blocked = await spawnCapture(baseArgs, {
+          stdin: JSON.stringify({ tool_name: "Bash", tool_input: { command: "rm -rf /etc/x" } }),
+          env,
+        });
+        expect(blocked.exit).toBe(2);
+        expect(JSON.parse(blocked.stdout).decision).toBe("block");
+
+        // 3. Test-protect ask (delegated seamlessly to Bun dispatch.ts)
+        const ask = await spawnCapture(baseArgs, {
+          stdin: JSON.stringify({
+            tool_name: "Bash",
+            tool_input: { command: "rm tests/x.test.ts" },
+          }),
+          env,
+        });
+        expect(ask.exit).toBe(0);
+        const askOut = JSON.parse(ask.stdout).hookSpecificOutput;
+        expect(askOut.permissionDecision).toBe("ask");
+        expect(askOut.permissionDecisionReason).toContain("[Test Guard]");
+
+        // 4. Missing Edit target (delegated seamlessly to Bun pre-edit-validate)
+        const missing = await spawnCapture(baseArgs, {
+          stdin: JSON.stringify({
+            tool_name: "Edit",
+            tool_input: { file_path: join(home, "does-not-exist.ts"), old_string: "a" },
+          }),
+          env,
+        });
+        expect(missing.exit).toBe(2);
+        expect(JSON.parse(missing.stdout).reason).toContain("[Harness] File does not exist");
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+});

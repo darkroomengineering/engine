@@ -59,8 +59,30 @@ function color(s: string, ansi: string): string {
 // duration line.
 
 const LIVE = COLORS_FORCED && TERM !== "dumb" && process.env.CI !== "true";
-const FRAMES = ["|", "/", "-", "\\"] as const;
-let live: { label: string; startedAt: number; frame: number } | null = null;
+const FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+let live: {
+  label: string;
+  startedAt: number;
+  frame: number;
+  completed?: number;
+  total?: number;
+  detail?: string;
+} | null = null;
+
+/** Render a fixed-width progress bar (`██████░░░░░░ 50%`). */
+export function renderProgressBar(completed: number, total: number, width = 18): string {
+  const safeTotal = total > 0 ? total : 1;
+  const clamped = Math.max(0, Math.min(completed, safeTotal));
+  const ratio = clamped / safeTotal;
+  const filled = Math.round(ratio * width);
+  const empty = Math.max(0, width - filled);
+  const pct = `${Math.round(ratio * 100)}%`.padStart(4);
+  if (COLORS_FORCED) {
+    const bar = `${palette.green}${"█".repeat(filled)}${palette.dim}${"░".repeat(empty)}${palette.reset}`;
+    return `${bar} ${palette.dim}${pct}${palette.reset}`;
+  }
+  return `[${"#".repeat(filled)}${"-".repeat(empty)}] ${pct}`;
+}
 
 function clearLive(): void {
   if (live) process.stdout.write("\r\x1b[2K");
@@ -68,16 +90,22 @@ function clearLive(): void {
 
 function drawLive(): void {
   if (!live) return;
-  const seconds = Math.floor((Date.now() - live.startedAt) / 1000);
-  const frame = FRAMES[live.frame++ % FRAMES.length];
+  const seconds = formatSeconds(Date.now() - live.startedAt);
+  const frame = FRAMES[live.frame++ % FRAMES.length] ?? "⠋";
+  const bar =
+    live.total !== undefined && live.total > 0
+      ? ` ${renderProgressBar(live.completed ?? 0, live.total, 16)}`
+      : "";
+  const extra = live.detail ? ` ${palette.dim}${live.detail}${palette.reset}` : "";
   process.stdout.write(
-    `\r\x1b[2K  ${color(frame ?? "|", palette.cyan)} ${live.label} ${palette.dim}${seconds}s${palette.reset}`,
+    `\r\x1b[2K  ${color(frame, palette.cyan)} ${live.label}${bar}${extra} ${palette.dim}${seconds}${palette.reset}`,
   );
 }
 
 function out(line: string): void {
   clearLive();
   console.log(line);
+  if (live) drawLive();
 }
 
 let phaseTotal = 0;
@@ -91,11 +119,14 @@ export function startPhases(total: number): void {
 
 export function phase(label: string): void {
   phaseIndex++;
-  const counter =
-    phaseTotal > 0
-      ? `${palette.dim}[${Math.min(phaseIndex, phaseTotal)}/${phaseTotal}]${palette.reset} `
-      : "";
-  out(`${color("●", palette.blue)} ${counter}${palette.bold}${label}${palette.reset}`);
+  if (phaseTotal > 0) {
+    const current = Math.min(phaseIndex, phaseTotal);
+    const counter = `${palette.dim}[${current}/${phaseTotal}]${palette.reset}`;
+    const bar = renderProgressBar(current, phaseTotal, 14);
+    out(`${color("●", palette.blue)} ${counter} ${bar} ${palette.bold}${label}${palette.reset}`);
+    return;
+  }
+  out(`${color("●", palette.blue)} ${palette.bold}${label}${palette.reset}`);
 }
 
 function formatSeconds(ms: number): string {
@@ -104,7 +135,7 @@ function formatSeconds(ms: number): string {
 
 /**
  * Run one slow step under a live spinner with elapsed seconds. On success the
- * spinner becomes "✓ label (Ns)"; on failure it is cleared and the error
+ * spinner becomes "✓ label Ns"; on failure it is cleared and the error
  * propagates for the caller to report. Nested calls run plainly inside the
  * outer spinner.
  */
@@ -121,7 +152,7 @@ export async function withProgress<T>(label: string, work: () => Promise<T>): Pr
   }
   live = { label, startedAt, frame: 0 };
   drawLive();
-  const timer = setInterval(drawLive, 100);
+  const timer = setInterval(drawLive, 80);
   try {
     const result = await work();
     clearInterval(timer);
@@ -129,6 +160,58 @@ export async function withProgress<T>(label: string, work: () => Promise<T>): Pr
     live = null;
     console.log(
       `  ${color("✓", palette.green)} ${label} ${palette.dim}${formatSeconds(Date.now() - startedAt)}${palette.reset}`,
+    );
+    return result;
+  } finally {
+    clearInterval(timer);
+    clearLive();
+    live = null;
+  }
+}
+
+export interface ProgressBarController {
+  update(completed: number, total?: number, detail?: string): void;
+}
+
+/**
+ * Run a step with a determinate live progress bar (`label ██████░░░░ 50% detail 0.4s`).
+ * Degrades cleanly to plain lines when stdout is not an interactive TTY.
+ */
+export async function withProgressBar<T>(
+  label: string,
+  total: number,
+  work: (bar: ProgressBarController) => Promise<T>,
+): Promise<T> {
+  const noop: ProgressBarController = { update: () => {} };
+  if (live) return work(noop);
+  const startedAt = Date.now();
+  if (!LIVE || Bun.stringWidth(label) + 34 > process.stdout.columns) {
+    console.log(`  ${color("→", palette.cyan)} ${label}...`);
+    const result = await work(noop);
+    const elapsed = Date.now() - startedAt;
+    if (elapsed > 2000)
+      console.log(`  ${color("→", palette.cyan)} ...took ${formatSeconds(elapsed)}`);
+    return result;
+  }
+  live = { label, startedAt, frame: 0, completed: 0, total: Math.max(1, total) };
+  drawLive();
+  const timer = setInterval(drawLive, 80);
+  const controller: ProgressBarController = {
+    update(completed, nextTotal, detail) {
+      if (!live) return;
+      live.completed = completed;
+      if (nextTotal !== undefined && nextTotal > 0) live.total = nextTotal;
+      if (detail !== undefined) live.detail = detail;
+      drawLive();
+    },
+  };
+  try {
+    const result = await work(controller);
+    clearInterval(timer);
+    clearLive();
+    live = null;
+    console.log(
+      `  ${color("✓", palette.green)} ${label} ${renderProgressBar(1, 1, 16)} ${palette.dim}${formatSeconds(Date.now() - startedAt)}${palette.reset}`,
     );
     return result;
   } finally {
