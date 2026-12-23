@@ -3,7 +3,7 @@
 // without Cargo or unsupported OS/arch). Mirrors `crates/engine-core/src/codemap/`
 // with identical output shapes and alias/generic-method resolution.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { runGit } from "../lib/git.ts";
 import type {
@@ -587,8 +587,24 @@ function parseFile(rel: string, abs: string, src: string): ParsedFile {
   return { rel, abs, lines, symbols, imports, calls, uses };
 }
 
+function isSupportedSource(p: string): boolean {
+  return !p.endsWith(".d.ts") && SOURCE_EXTS.some((ext) => p.endsWith(ext));
+}
+
+function isInsideRoot(canonRoot: string, canonFile: string): boolean {
+  const prefix = canonRoot.endsWith(sep) ? canonRoot : `${canonRoot}${sep}`;
+  return canonFile === canonRoot || canonFile.startsWith(prefix);
+}
+
 function discoverFiles(root: string): string[] {
-  const tsconfigPath = join(root, "tsconfig.json");
+  const canonRoot = (() => {
+    try {
+      return realpathSync(root);
+    } catch {
+      return resolve(root);
+    }
+  })();
+  const tsconfigPath = join(canonRoot, "tsconfig.json");
   if (existsSync(tsconfigPath)) {
     try {
       const raw = readFileSync(tsconfigPath, "utf8")
@@ -597,10 +613,23 @@ function discoverFiles(root: string): string[] {
         .replace(/,\s*([}\]])/g, "$1");
       const parsed = JSON.parse(raw) as { files?: unknown };
       if (Array.isArray(parsed.files)) {
-        const explicit = parsed.files
-          .filter((f): f is string => typeof f === "string" && !f.endsWith(".d.ts"))
-          .map((f) => resolve(root, f))
-          .filter((f) => existsSync(f) && statSync(f).isFile());
+        const explicit: string[] = [];
+        for (const f of parsed.files) {
+          if (typeof f !== "string" || !isSupportedSource(f)) continue;
+          const abs = resolve(canonRoot, f);
+          try {
+            const canon = realpathSync(abs);
+            if (
+              isInsideRoot(canonRoot, canon) &&
+              statSync(canon).isFile() &&
+              isSupportedSource(canon)
+            ) {
+              explicit.push(canon);
+            }
+          } catch {
+            // skip missing or unreadable entry
+          }
+        }
         if (explicit.length > 0) return explicit;
       }
     } catch {
@@ -620,16 +649,12 @@ function discoverFiles(root: string): string[] {
       const name = String(e.name);
       if (e.isDirectory()) {
         if (!name.startsWith(".") && !SKIP_DIRS.has(name)) walk(join(dir, name));
-      } else if (
-        e.isFile() &&
-        !name.endsWith(".d.ts") &&
-        SOURCE_EXTS.some((ext) => name.endsWith(ext))
-      ) {
+      } else if (e.isFile() && isSupportedSource(name)) {
         out.push(join(dir, name));
       }
     }
   };
-  walk(root);
+  walk(canonRoot);
   return out.sort();
 }
 
@@ -639,7 +664,13 @@ function loadProject(projectDir: string): {
   byRel: Map<string, ParsedFile>;
   resolveSpec: (fromRel: string, spec: string) => string | undefined;
 } | null {
-  const root = resolve(projectDir);
+  const root = (() => {
+    try {
+      return realpathSync(projectDir);
+    } catch {
+      return resolve(projectDir);
+    }
+  })();
   const paths = discoverFiles(root);
   if (paths.length === 0) return null;
   const files: ParsedFile[] = [];
@@ -764,7 +795,13 @@ export async function runFallbackCodemap<T>(verb: string, args: string[]): Promi
   }
 
   if (verb === "tree") {
-    const root = resolve(projectDir);
+    const root = (() => {
+      try {
+        return realpathSync(projectDir);
+      } catch {
+        return resolve(projectDir);
+      }
+    })();
     const files = discoverFiles(root);
     if (files.length === 0) return null;
     const res: TreeResult = {

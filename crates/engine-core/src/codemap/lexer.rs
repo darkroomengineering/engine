@@ -110,11 +110,15 @@ pub fn lex(src: &str) -> Vec<Token> {
                     line += count_newlines(&bytes[i..pos]);
                     if bytes[pos] == b'\\' {
                         if pos + 1 < len {
-                            if bytes[pos + 1] == b'\n' {
-                                line += 1;
+                            if let Some(ch) = src[pos + 1..].chars().next() {
+                                if ch == '\n' {
+                                    line += 1;
+                                }
+                                val.push(ch);
+                                i = pos + 1 + ch.len_utf8();
+                            } else {
+                                i = len;
                             }
-                            val.push(bytes[pos + 1] as char);
-                            i = pos + 2;
                         } else {
                             i = len;
                         }
@@ -147,10 +151,14 @@ pub fn lex(src: &str) -> Vec<Token> {
             while i < len {
                 let c = bytes[i];
                 if c == b'\\' && i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
-                        line += 1;
+                    if let Some(ch) = src[i + 1..].chars().next() {
+                        if ch == '\n' {
+                            line += 1;
+                        }
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        i = len;
                     }
-                    i += 2;
                     continue;
                 }
                 if c == b'\n' {
@@ -173,9 +181,14 @@ pub fn lex(src: &str) -> Vec<Token> {
                 }
                 i += 1;
             }
+            let end_inner = if i > start + 1 && bytes[i - 1] == b'`' {
+                i - 1
+            } else {
+                i
+            };
             tokens.push(Token {
                 kind: TokKind::String,
-                text: src[start + 1..i.saturating_sub(1).max(start + 1)].to_string(),
+                text: src[start + 1..end_inner].to_string(),
                 line: start_line,
                 start,
                 end: i,

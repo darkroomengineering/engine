@@ -491,8 +491,8 @@ export class ZodNumber extends ZodType<number> {
   }
 
   _parse(input: unknown): ParseResult<number> {
-    if (typeof input !== "number" || Number.isNaN(input)) {
-      return fail("Expected number", [], "invalid_type");
+    if (typeof input !== "number" || !Number.isFinite(input)) {
+      return fail("Expected finite number", [], "invalid_type");
     }
     for (const check of this.checks) {
       if (!check.test(input)) return fail(check.message, [], "too_small");

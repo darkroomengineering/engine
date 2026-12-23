@@ -3,15 +3,15 @@
 // has not been built or downloaded yet.
 
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { installedEngineCorePath, isVerifiedEngineCoreInstalled } from "../lib/engine-core-bin.ts";
 import { runFallbackCodemap } from "./fallback.ts";
 
 const BIN_NAME = process.platform === "win32" ? "engine-core.exe" : "engine-core";
 
 let cachedBin: string | null | undefined;
 
-/** Locate the compiled Rust + SIMD `engine-core` executable, if present. */
+/** Locate a trusted compiled Rust + SIMD `engine-core` executable, if present. */
 export function resolveEngineCoreBin(): string | null {
   if (cachedBin !== undefined) return cachedBin;
   const envBin = process.env.CC_ENGINE_CORE_BIN;
@@ -21,23 +21,21 @@ export function resolveEngineCoreBin(): string | null {
     return cachedBin;
   }
 
-  const repoRoot = resolve(import.meta.dir, "..", "..");
-  const candidates = [
-    join(repoRoot, "target", "release", BIN_NAME),
-    join(repoRoot, "bin", BIN_NAME),
-    join(dirname(repoRoot), "bin", BIN_NAME),
-    join(process.env.CC_SETTINGS_HOME ?? join(homedir(), ".claude"), "bin", BIN_NAME),
-  ];
-
-  for (const cand of candidates) {
-    if (existsSync(cand)) {
-      cachedBin = cand;
-      return cachedBin;
-    }
+  // 1. Installed binary in ~/.claude/bin/ verified against its .sha256 sidecar.
+  if (isVerifiedEngineCoreInstalled()) {
+    cachedBin = installedEngineCorePath();
+    return cachedBin;
   }
 
-  const onPath = Bun.which(BIN_NAME);
-  cachedBin = onPath ?? null;
+  // 2. Repo-local release build when running directly from an Engine checkout.
+  const repoRoot = resolve(import.meta.dir, "..", "..");
+  const localBuild = join(repoRoot, "target", "release", BIN_NAME);
+  if (existsSync(localBuild)) {
+    cachedBin = localBuild;
+    return cachedBin;
+  }
+
+  cachedBin = null;
   return cachedBin;
 }
 

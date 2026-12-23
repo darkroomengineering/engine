@@ -116,29 +116,40 @@ pub fn resolve_lexical(cwd: &Path, p: &str) -> PathBuf {
     out
 }
 
-/// Resolve a path to its canonical form by canonicalizing the deepest existing
-/// ancestor (resolving symlinks) and appending any non-existent trailing segments.
+/// Resolve a path to its canonical form in filesystem order (resolving symlinks
+/// before applying `..` so `symlink/../target` matches OS kernel semantics).
 pub fn resolve_canonical(cwd: &Path, p: &str) -> PathBuf {
-    let lex = resolve_lexical(cwd, p);
-    if let Ok(canon) = fs::canonicalize(&lex) {
+    let raw = if Path::new(p).is_absolute() {
+        PathBuf::from(p)
+    } else {
+        let base = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        base.join(p)
+    };
+    if let Ok(canon) = fs::canonicalize(&raw) {
         return canon;
     }
-    let mut missing = Vec::new();
-    let mut cur = lex.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            missing.push(name.to_os_string());
-        }
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for seg in missing.into_iter().rev() {
-                out.push(seg);
+    let mut cur = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::Prefix(pre) => cur.push(pre.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Canonicalize current prefix first so `symlink/..` pops the symlink target's parent.
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
             }
-            return out;
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
         }
-        cur = parent;
     }
-    lex
+    cur
 }
 
 pub fn is_within_boundary(file_path: &str, root: Option<&str>, cwd: &Path) -> bool {

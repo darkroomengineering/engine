@@ -164,18 +164,38 @@ fn delegate_to_bun(
     match cmd.spawn() {
         Ok(mut child) => {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(raw_stdin.as_bytes());
+                if let Err(err) = stdin.write_all(raw_stdin.as_bytes()) {
+                    let _ = child.wait();
+                    println!(
+                        "{}",
+                        freeze_guard::format_block_json(&format!(
+                            "[engine-core] failed to pass hook stdin to {bun}: {err}"
+                        ))
+                    );
+                    process::exit(2);
+                }
             }
-            let code = child
-                .wait()
-                .ok()
-                .and_then(|s| s.code())
-                .unwrap_or(1);
-            process::exit(code);
+            match child.wait().ok().and_then(|s| s.code()) {
+                Some(code) => process::exit(code),
+                None => {
+                    println!(
+                        "{}",
+                        freeze_guard::format_block_json(
+                            "[engine-core] delegated hook process terminated without exit code"
+                        )
+                    );
+                    process::exit(2);
+                }
+            }
         }
         Err(err) => {
-            eprintln!("[engine-core] failed to delegate to {bun}: {err}");
-            process::exit(1);
+            println!(
+                "{}",
+                freeze_guard::format_block_json(&format!(
+                    "[engine-core] failed to delegate hook to {bun}: {err}"
+                ))
+            );
+            process::exit(2);
         }
     }
 }
