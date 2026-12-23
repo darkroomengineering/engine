@@ -1,7 +1,9 @@
 {
   "schemaVersion": "2.0",
   "project": "engine-site",
-  "status": "draft",
+  "status": "approved",
+  "approvedBy": "franco",
+  "approvedAt": "2026-12-23T01:02:00Z",
   "deviceProfiles": {
     "desktop": {
       "name": "Local Chromium desktop",

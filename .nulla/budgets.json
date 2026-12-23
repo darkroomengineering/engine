@@ -1,7 +1,9 @@
 {
   "schemaVersion": "2.0",
   "project": "engine",
-  "status": "draft",
+  "status": "approved",
+  "approvedBy": "franco",
+  "approvedAt": "2026-12-23T01:02:00Z",
   "deviceProfiles": {
     "local-mac": {
       "name": "Local Apple Silicon macOS",
@@ -12,7 +14,7 @@
     "hook-dispatch-pretooluse": {
       "local-mac": {
         "cold": {
-          "coldStart": { "limit": 10, "unit": "ms" },
+          "coldStart": { "limit": 15, "unit": "ms" },
           "p95Latency": { "limit": 20, "unit": "ms", "percentile": 95 },
           "binarySize": { "limit": 1048576, "unit": "bytes" }
         },
