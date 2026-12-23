@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
 fn read_stdin_all() -> String {
@@ -200,6 +200,9 @@ fn delegate_to_bun(
     }
 }
 
+/// Commands no Bun handler blocks, asks about or comments on. The Bun safety net
+/// owns every rule about what is dangerous, so commands that print file contents
+/// (`head`, `tail`, `grep`, `rg`) stay out of this list.
 fn is_fast_safe_bash(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -215,15 +218,6 @@ fn is_fast_safe_bash(cmd: &str) -> bool {
     let rest = &parts[1..];
     match prog {
         "pwd" | "ls" | "true" | "false" | "which" | "whoami" | "uname" | "date" | "wc" => true,
-        "rg" | "grep" | "head" | "tail" => !rest.iter().any(|a| {
-            a.contains(".env")
-                || a.contains(".ssh")
-                || a.contains("id_rsa")
-                || *a == "--pre"
-                || a.starts_with("--pre=")
-                || *a == "--pre-glob"
-                || a.starts_with("--pre-glob=")
-        }),
         "git" => {
             let sub = rest.first().copied();
             matches!(
@@ -252,18 +246,28 @@ fn is_fast_safe_bash(cmd: &str) -> bool {
     }
 }
 
+/// A path outside every test directory and test file name `test-protect.ts` knows.
 fn is_fast_safe_edit_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".json")
-        || lower.ends_with(".toml")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
-        || lower.contains("/tests/")
-        || lower.contains("/__tests__/")
-    {
-        return false;
+    let mut parts = lower.split(['/', '\\']).rev();
+    let name = parts.next().unwrap_or("");
+    let is_test_name = name.contains(".test.")
+        || name.contains(".spec.")
+        || name.contains("_test.")
+        || name.starts_with("test_");
+    !(name.ends_with(".json")
+        || name.ends_with(".toml")
+        || is_test_name
+        || parts.any(|dir| matches!(dir, "__tests__" | "tests" | "test" | "e2e")))
+}
+
+/// Whether `pre-edit-validate.ts` would stay silent: the file exists, and the old
+/// text is empty or occurs exactly once.
+fn edit_applies_once(path: &Path, old_string: &str) -> bool {
+    match fs::read_to_string(path) {
+        Ok(content) => old_string.is_empty() || content.matches(old_string).count() == 1,
+        Err(_) => false,
     }
-    true
 }
 
 /// Fast native PreToolUse dispatcher for hot Bash/Edit/Write paths.
@@ -321,49 +325,38 @@ fn cmd_dispatch(args: &[String]) {
     let mut block_reason: Option<String> = None;
     let mut needs_bun_fallback = false;
 
+    let input_str = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get("tool_input"))
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+    };
+    let has_knowledge_index =
+        || claude_home_dir().join("tmp").join("knowledge-index.json").exists();
+
     if tool_name == "Bash" {
-        let has_overrides = script.is_some()
-            && (allow.is_some()
+        if script.is_some() {
+            needs_bun_fallback = allow.is_some()
                 || env::var("CC_SAFETY_TEST_CRASH").is_ok()
-                || claude_home_dir().join("safety-net-overrides.json").exists());
-        if has_overrides {
-            needs_bun_fallback = true;
+                || claude_home_dir().join("safety-net-overrides.json").exists()
+                || !input_str("command").is_some_and(is_fast_safe_bash)
+                || has_knowledge_index();
         } else {
             let verdict = safety_net::evaluate_hook_stdin(&raw);
             if verdict.decision == SafetyDecision::Block {
                 block_reason = verdict.reason;
-            } else if script.is_some() {
-                let cmd_str = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("tool_input"))
-                    .and_then(|v| v.get("command"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !is_fast_safe_bash(cmd_str)
-                    || claude_home_dir().join("tmp").join("knowledge-index.json").exists()
-                {
-                    needs_bun_fallback = true;
-                }
             }
         }
     } else if matches!(tool_name, "Edit" | "Write") {
         block_reason = freeze_guard::evaluate_hook_stdin(&raw, &cwd);
         if block_reason.is_none() && script.is_some() {
-            let file_path = parsed
-                .as_ref()
-                .and_then(|v| v.get("tool_input"))
-                .and_then(|v| v.get("file_path"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let edit_target_missing = tool_name == "Edit"
+            let file_path = input_str("file_path").unwrap_or("");
+            let edit_needs_check = tool_name == "Edit"
                 && !file_path.is_empty()
-                && fs::metadata(freeze_guard::resolve_lexical(&cwd, file_path)).is_err();
-            if edit_target_missing
-                || !is_fast_safe_edit_path(file_path)
-                || claude_home_dir().join("tmp").join("knowledge-index.json").exists()
-            {
-                needs_bun_fallback = true;
-            }
+                && !edit_applies_once(&cwd.join(file_path), input_str("old_string").unwrap_or(""));
+            needs_bun_fallback =
+                edit_needs_check || !is_fast_safe_edit_path(file_path) || has_knowledge_index();
         }
     } else if script.is_some() {
         needs_bun_fallback = true;
