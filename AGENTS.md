@@ -153,6 +153,8 @@ Fix reported bugs immediately without asking whether to proceed.
 
 Code and docs read as if the current state is the only one that ever existed. Remove, don't annotate: text describing what changed ("replaces X", "no longer", "previously", "renamed from", "current violations: 0") gets deleted or reworded to present tense, and the repo swept for the same pattern in one pass. Delete artifact files (a "Fixed Violations" ledger, a "moved to X" tombstone) and whatever enforced them. Keep "why" comments that prevent a bad future edit, minus the historical framing. History lives in `CHANGELOG.md`.
 
+A changelog entry, release note or update note says what users will notice: what they can do, or what stops going wrong. Mechanism, file names and internal refactors stay in the commit or PR; a change nobody will notice gets no entry.
+
 ## Code Review Rules
 
 ### Independent Advice and Review
