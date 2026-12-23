@@ -1,8 +1,7 @@
-// Public surface of the native TS codemap engine. The cli and mcp-server import
-// only from here. program.getContext (the ts.Program builder) stays internal —
-// getStatus is the only thing here that touches it.
+// Public surface of the native Rust + SIMD codemap engine. The cli and
+// mcp-server import only from here.
 
-import { getContext as buildContext } from "./program.ts";
+import { runNativeCodemap } from "./program.ts";
 import type { StatusResult } from "./types.ts";
 
 export { getCalls, getContext, getImpact } from "./callgraph.ts";
@@ -11,14 +10,16 @@ export { getImporters, getImports } from "./imports.ts";
 export { getArch, getStructure, getTree, resolveFile } from "./structure.ts";
 export type * from "./types.ts";
 
-/** Engine health — whether `typescript` resolved and a program built. */
+/** Engine health — whether `engine-core` resolved and found TS/JS project files. */
 export async function getStatus(projectDir: string): Promise<StatusResult> {
-  const ctx = await buildContext(projectDir);
-  return {
-    engine: "native-ts",
-    available: ctx !== null,
-    project: projectDir,
-    files: ctx?.rootFiles.length ?? 0,
-    languages: "ts-js",
-  };
+  const res = await runNativeCodemap<StatusResult>("status", ["--project", projectDir]);
+  return (
+    res ?? {
+      engine: "native-ts",
+      available: false,
+      project: projectDir,
+      files: 0,
+      languages: "ts-js",
+    }
+  );
 }

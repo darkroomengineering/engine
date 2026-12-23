@@ -93,6 +93,7 @@ import {
   success,
   terminalText,
   warn,
+  withProgress,
 } from "./lib/colors.ts";
 import { composeSettings } from "./lib/compose-settings.ts";
 import { reportCopilotSync } from "./lib/copilot-instructions.ts";
@@ -648,11 +649,16 @@ async function main(): Promise<number> {
   }
 
   if (target === "antigravity") {
+    startPhases(1);
     const installCode = await underInstallLock(target, async () => {
       if (!(await normalInstallVersionGuard(target))) return 1;
-      await installAntigravity(args.sourceDir, VERSION, undefined, antigravityDarkroom);
+      phase("Antigravity");
+      await withProgress("Installing Antigravity plugin and rules", () =>
+        installAntigravity(args.sourceDir, VERSION, undefined, antigravityDarkroom),
+      );
       return 0;
     });
+    startPhases(0);
     if (installCode !== 0) return installCode;
     await printAntigravityStatus();
     info("Rollback if needed: bun src/setup.ts --target=antigravity --rollback");
@@ -665,17 +671,23 @@ async function main(): Promise<number> {
     // on the Claude path below; this one keeps its marker in Codex's home.
     const { codexHome } = codexInstallPaths();
     const rsrcAnswer = await askRsrcUpfront(args.profile, args.fresh, codexHome);
+    startPhases(2);
     const installCode = await underInstallLock(target, async () => {
       if (!(await normalInstallVersionGuard(target))) return 1;
-      await installCodex({
-        sourceDir: args.sourceDir,
-        version: VERSION,
-        profile: args.profile,
-        darkroom: codexDarkroom,
-      });
+      phase("Codex");
+      await withProgress("Installing Codex runtime and agents", () =>
+        installCodex({
+          sourceDir: args.sourceDir,
+          version: VERSION,
+          profile: args.profile,
+          darkroom: codexDarkroom,
+        }),
+      );
+      phase("Optional tools");
       await installRsrc(args.profile, rsrcAnswer, args.fresh, codexHome);
       return 0;
     });
+    startPhases(0);
     if (installCode !== 0) return installCode;
     await printCodexStatus(args.sourceDir);
     console.log("");
@@ -855,24 +867,23 @@ async function main(): Promise<number> {
           phase("Codex");
           txn.dispatch({
             type: "codex",
-            compensation: await installCodex({
-              sourceDir: args.sourceDir,
-              version: VERSION,
-              profile: args.profile,
-              backupId,
-              darkroom: codexDarkroom,
-            }),
+            compensation: await withProgress("Installing Codex runtime and agents", () =>
+              installCodex({
+                sourceDir: args.sourceDir,
+                version: VERSION,
+                profile: args.profile,
+                backupId,
+                darkroom: codexDarkroom,
+              }),
+            ),
           });
         }
         if (includesTarget(target, "antigravity")) {
           phase("Antigravity");
           txn.dispatch({
             type: "antigravity",
-            compensation: await installAntigravity(
-              args.sourceDir,
-              VERSION,
-              backupId,
-              antigravityDarkroom,
+            compensation: await withProgress("Installing Antigravity plugin and rules", () =>
+              installAntigravity(args.sourceDir, VERSION, backupId, antigravityDarkroom),
             ),
           });
         }

@@ -1,4 +1,4 @@
-import { realpath, rm } from "node:fs/promises";
+import { readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -43,8 +43,9 @@ import {
   uninstallCodex,
   validateCodexInstallBoundaries,
 } from "./codex-install.ts";
-import { error, info, phase, success, warn } from "./colors.ts";
+import { error, info, phase, success, warn, withProgress } from "./colors.ts";
 import { composeSettings } from "./compose-settings.ts";
+import { installEngineCoreBinary } from "./engine-core-bin.ts";
 import { writeSrcManifest } from "./hooks-fingerprint.ts";
 import {
   ClaudePrewriteOwnershipChangedError,
@@ -773,13 +774,19 @@ export async function runFullInstall(
   await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
   if (backup) {
     phase("Backup");
-    await createBackup({ backupId, managedFiles: priorManagedFiles });
+    await withProgress("Backing up existing configuration", () =>
+      createBackup({ backupId, managedFiles: priorManagedFiles }),
+    );
     await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
   }
 
   phase("Configuration files");
   await removeClaudeFilesWithHashes(priorManagedFiles, priorNodeModulesTarget);
   await createDirectories();
+  const pkgVersion = await readFile(join(args.sourceDir, "package.json"), "utf8")
+    .then((raw) => (JSON.parse(raw) as { version?: string }).version ?? "0.0.0")
+    .catch(() => "0.0.0");
+  await installEngineCoreBinary(args.sourceDir, pkgVersion, CLAUDE_DIR);
   // Disjoint destination trees (config dirs vs ~/.claude/src), so install both
   // in parallel. Both must follow the clean above. For light, installConfigFiles
   // owns the full footprint: it copies the LIGHT_SKILLS subset and prunes every

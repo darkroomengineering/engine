@@ -5,7 +5,6 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { z } from "zod";
 import {
   buildClaudeArgs,
   CLAUDE_BRIDGE_DEFAULT_MODEL,
@@ -14,6 +13,7 @@ import {
   preflightClaudeBridge,
   resolveClaudeModel,
 } from "../src/lib/claude-bridge.ts";
+import { z } from "../src/lib/schema.ts";
 import { gitBashPath, prependTestPath } from "./support/portable-process.ts";
 
 const BRIDGE = resolve(import.meta.dir, "../src/lib/claude-bridge.ts");

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "2.0",
+  "project": "engine",
+  "status": "approved",
+  "approvedBy": "franco",
+  "approvedAt": "2026-12-23T01:02:00Z",
+  "deviceProfiles": {
+    "local-mac": {
+      "name": "Local Apple Silicon macOS",
+      "tier": "full"
+    }
+  },
+  "journeys": {
+    "hook-dispatch-pretooluse": {
+      "local-mac": {
+        "cold": {
+          "coldStart": { "limit": 15, "unit": "ms" },
+          "p95Latency": { "limit": 20, "unit": "ms", "percentile": 95 },
+          "binarySize": { "limit": 1048576, "unit": "bytes" }
+        },
+        "warm": {
+          "coldStart": { "limit": 10, "unit": "ms" },
+          "p95Latency": { "limit": 25, "unit": "ms", "percentile": 95 },
+          "binarySize": { "limit": 1048576, "unit": "bytes" }
+        }
+      }
+    }
+  }
+}

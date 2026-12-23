@@ -17,9 +17,9 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { z } from "zod";
 import { runGit } from "./git.ts";
 import { atomicWriteJson } from "./json-io.ts";
+import { z } from "./schema.ts";
 
 export interface ChangelogEntry {
   version: string;

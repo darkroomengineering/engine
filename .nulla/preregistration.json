@@ -1,0 +1,25 @@
+{
+  "taskId": "engine-pretooluse-rust-simd",
+  "kind": "improvement",
+  "base": "original",
+  "candidate": "local",
+  "rules": [
+    {
+      "metric": "coldStart",
+      "unit": "ms",
+      "direction": "lowerIsBetter",
+      "deterministic": false,
+      "threshold": 15
+    },
+    {
+      "metric": "p95Latency",
+      "unit": "ms",
+      "direction": "lowerIsBetter",
+      "deterministic": false,
+      "threshold": 15
+    }
+  ],
+  "approver": "franco",
+  "protected": true,
+  "status": "approved"
+}

@@ -12,8 +12,8 @@
 
 import { open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import { readValidatedState } from "./hook-runtime.ts";
+import { z } from "./schema.ts";
 
 const SubagentMetaSchema = z.object({
   finished: z.boolean().nullable().optional(),

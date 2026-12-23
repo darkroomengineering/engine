@@ -1,0 +1,163 @@
+{
+  "schemaVersion": "2.0",
+  "project": "engine",
+  "nullaRevision": "7addd6020f30e6ce77c2c4d157ce176330d5ed5c",
+  "builds": {
+    "original": {
+      "revision": "original-snapshot"
+    },
+    "local": {
+      "revision": "59776ba5",
+      "uncommittedChanges": false
+    }
+  },
+  "profiles": {
+    "local-mac": {
+      "measuredAt": "2026-12-23T00:10:22.754Z",
+      "warmedUp": true,
+      "device": {
+        "model": "darwin-arm64 Apple M1 Max"
+      },
+      "rawLog": {
+        "path": ".nulla/evidence/bench-raw-2026-12-23T00-10-22-753Z.jsonl",
+        "sha256": "f9882deb5108aaa1e0f2e4fead08b9f45c7d03870a3a5e8376bc75ccdc1df2f4"
+      },
+      "journeys": {
+        "hook-dispatch-pretooluse": {
+          "cold": {
+            "original": {
+              "coldStart": {
+                "median": 128.992,
+                "min": 90.74,
+                "max": 210.298,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  103.913,
+                  156.035
+                ]
+              },
+              "p95Latency": {
+                "median": 156.035,
+                "min": 116.174,
+                "max": 286.881,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  128.992,
+                  215.816
+                ]
+              },
+              "binarySize": {
+                "value": 138704976,
+                "unit": "bytes"
+              },
+              "workloadCheck": {
+                "value": 1,
+                "unit": "count"
+              }
+            },
+            "local": {
+              "coldStart": {
+                "median": 11.718,
+                "min": 3.958,
+                "max": 97.181,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  5.325,
+                  12.656
+                ]
+              },
+              "p95Latency": {
+                "median": 18.749,
+                "min": 7.349,
+                "max": 97.181,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  11.718,
+                  30.129
+                ]
+              },
+              "binarySize": {
+                "value": 552832,
+                "unit": "bytes"
+              },
+              "workloadCheck": {
+                "value": 1,
+                "unit": "count"
+              }
+            }
+          },
+          "warm": {
+            "original": {
+              "coldStart": {
+                "median": 73.293,
+                "min": 41.252,
+                "max": 131.687,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  41.431,
+                  113.238
+                ]
+              },
+              "p95Latency": {
+                "median": 153.561,
+                "min": 111.648,
+                "max": 184.925,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  137.107,
+                  178.074
+                ]
+              },
+              "binarySize": {
+                "value": 138704976,
+                "unit": "bytes"
+              },
+              "workloadCheck": {
+                "value": 1,
+                "unit": "count"
+              }
+            },
+            "local": {
+              "coldStart": {
+                "median": 6.57,
+                "min": 3.451,
+                "max": 36.475,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  4.414,
+                  18.443
+                ]
+              },
+              "p95Latency": {
+                "median": 21.773,
+                "min": 4.646,
+                "max": 63.701,
+                "runs": 7,
+                "unit": "ms",
+                "ci95": [
+                  14.18,
+                  52.769
+                ]
+              },
+              "binarySize": {
+                "value": 552832,
+                "unit": "bytes"
+              },
+              "workloadCheck": {
+                "value": 1,
+                "unit": "count"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

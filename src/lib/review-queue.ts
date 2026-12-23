@@ -16,6 +16,7 @@
 import { randomUUID } from "node:crypto";
 import { intEnv } from "./hook-config.ts";
 import { readState, withStateLock, writeState } from "./hook-runtime.ts";
+import { z } from "./schema.ts";
 
 export type ReviewQueueState =
   | { kind: "empty"; lastHead?: string }
@@ -28,7 +29,6 @@ export type ReviewQueueState =
     };
 
 export function parseReviewQueueState(raw: unknown): ReviewQueueState {
-  const { z }: typeof import("zod") = require("zod");
   // Shape-validated the same way version-delta.ts / quota.ts schema-adjacent
   // state validate on read: review-queue.json is hand-editable and every
   // consumer (statusline.ts, tool-cadence.ts, session-start.ts, review-batch.ts)

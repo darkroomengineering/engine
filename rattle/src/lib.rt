@@ -1,0 +1,110 @@
+// Formal Rattle specification for Engine's correctness-critical hook decision
+// kernels. Mirrors `crates/engine-core/src/policy.rs` 1:1.
+//
+// Outcome encodings:
+//   dispatch_outcome:    0 = Allow, 1 = ContextOrNotice, 2 = Ask, 3 = Block
+//   safety_net_decision: 0 = Allow, 1 = Ask, 2 = Block
+
+#[total]
+pub fn dispatch_outcome(
+    blocked: bool,
+    fail_closed_errored: bool,
+    has_ask: bool,
+    has_context: bool,
+    has_notice: bool,
+) -> u32
+    ensures explicit_block { blocked ≡ true → result ≡ 3 }
+    ensures fail_closed_block { fail_closed_errored ≡ true → result ≡ 3 }
+    ensures ask_when_unblocked {
+        blocked ≡ false → fail_closed_errored ≡ false → has_ask ≡ true → result ≡ 2
+    }
+    ensures context_when_clean {
+        blocked ≡ false → fail_closed_errored ≡ false → has_ask ≡ false →
+        has_context ≡ true → result ≡ 1
+    }
+    ensures notice_when_clean {
+        blocked ≡ false → fail_closed_errored ≡ false → has_ask ≡ false →
+        has_notice ≡ true → result ≡ 1
+    }
+    ensures allow_default {
+        blocked ≡ false → fail_closed_errored ≡ false → has_ask ≡ false →
+        has_context ≡ false → has_notice ≡ false → result ≡ 0
+    }
+{
+    if blocked || fail_closed_errored {
+        3
+    } else if has_ask {
+        2
+    } else if has_context || has_notice {
+        1
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn safety_net_decision(
+    internal_error: bool,
+    hard_block: bool,
+    soft_block: bool,
+    needs_ask: bool,
+    override_matched: bool,
+) -> u32
+    ensures error_fails_closed { internal_error ≡ true → result ≡ 2 }
+    ensures hard_block_unoverridable { hard_block ≡ true → result ≡ 2 }
+    ensures soft_block_default {
+        internal_error ≡ false → hard_block ≡ false → soft_block ≡ true →
+        override_matched ≡ false → result ≡ 2
+    }
+    ensures soft_block_override {
+        internal_error ≡ false → hard_block ≡ false → soft_block ≡ true →
+        override_matched ≡ true → result ≡ 0
+    }
+    ensures ask_default {
+        internal_error ≡ false → hard_block ≡ false → soft_block ≡ false →
+        needs_ask ≡ true → override_matched ≡ false → result ≡ 1
+    }
+    ensures ask_override {
+        internal_error ≡ false → hard_block ≡ false → soft_block ≡ false →
+        needs_ask ≡ true → override_matched ≡ true → result ≡ 0
+    }
+    ensures clean_allow {
+        internal_error ≡ false → hard_block ≡ false → soft_block ≡ false →
+        needs_ask ≡ false → result ≡ 0
+    }
+{
+    if internal_error || hard_block {
+        2
+    } else if soft_block {
+        if override_matched { 0 } else { 2 }
+    } else if needs_ask {
+        if override_matched { 0 } else { 1 }
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn freeze_allows(
+    has_root: bool,
+    session_mismatch: bool,
+    exact_match: bool,
+    strict_descendant: bool,
+) -> bool
+    ensures no_freeze { has_root ≡ false → result ≡ true }
+    ensures foreign_session { session_mismatch ≡ true → result ≡ true }
+    ensures exact_root { has_root ≡ true → session_mismatch ≡ false → exact_match ≡ true → result ≡ true }
+    ensures child_allowed {
+        has_root ≡ true → session_mismatch ≡ false → strict_descendant ≡ true → result ≡ true
+    }
+    ensures outside_blocked {
+        has_root ≡ true → session_mismatch ≡ false → exact_match ≡ false →
+        strict_descendant ≡ false → result ≡ false
+    }
+{
+    if !has_root || session_mismatch {
+        true
+    } else {
+        exact_match || strict_descendant
+    }
+}

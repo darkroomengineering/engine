@@ -11,7 +11,6 @@
 // There is no OpenAI endpoint for "does this account have Codex" — entitlement and
 // quota are only observable by attempting a call, so L2 is call-based by necessity.
 
-import { z } from "zod";
 import { readState, withStateLock, writeState } from "./hook-runtime.ts";
 import { hasCommand } from "./platform.ts";
 import {
@@ -22,6 +21,7 @@ import {
   stripSensitiveEnv,
 } from "./process-tree.ts";
 import { redactSecrets } from "./redact.ts";
+import { z } from "./schema.ts";
 
 const VERDICT_FILE = "codex-verdict.json";
 

@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { z } from "zod";
 import {
   assessWorkerResult,
   buildExecPrompt,
@@ -21,6 +20,7 @@ import {
   type WorkerResult,
   workerResultJsonSchema,
 } from "../src/lib/codex.ts";
+import { z } from "../src/lib/schema.ts";
 import { gitBashPath, prependTestPath } from "./support/portable-process.ts";
 
 // Above the 10s spawn timeout in verdictScenario, so a hung scenario fails on its

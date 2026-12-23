@@ -1,0 +1,17 @@
+[package]
+name = "engine-core"
+version = "17.10.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency Rust + SIMD runtime for Engine hooks, safety-net, and native TS/JS codemap"
+
+[[bin]]
+name = "engine-core"
+path = "src/main.rs"
+
+[lib]
+name = "engine_core"
+path = "src/lib.rs"
+
+[dependencies]
+# Zero external dependencies by design (Nulla standard).

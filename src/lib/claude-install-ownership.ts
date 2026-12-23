@@ -460,6 +460,7 @@ async function historicalClaudeOwnership(
     profile === "full"
       ? [
           "CLAUDE-FULL.md",
+          "standards/AGENTS.md",
           "AGENTS.md",
           "agents",
           "skills",
@@ -488,15 +489,20 @@ async function historicalClaudeOwnership(
     if (["src/package.json", "src/tsconfig.json", "src/bun.lock"].includes(path)) continue;
     sourceFiles.push(path);
   }
+  const hasStandardsAgents = sourceFiles.includes("standards/AGENTS.md");
+  const filteredSourceFiles = hasStandardsAgents
+    ? sourceFiles.filter((path) => path !== "AGENTS.md")
+    : sourceFiles;
   const sourceToDestination = (path: string): string => {
     if (path === "CLAUDE-FULL.md") return "CLAUDE.md";
+    if (path === "standards/AGENTS.md") return "AGENTS.md";
     if (path === "package.json") return "src/package.json";
     if (path === "tsconfig.json") return "src/tsconfig.json";
     if (path === "bun.lock") return "src/bun.lock";
     return path;
   };
   const ownership: Record<string, string> = {};
-  for (const sourcePath of sourceFiles) {
+  for (const sourcePath of filteredSourceFiles) {
     const destination = sourceToDestination(sourcePath);
     const expected = sha256(await gitOutput(sourceDir, ["show", `${commit}:${sourcePath}`]));
     if ((await regularFileHash(claudeManagedPath(destination))) !== expected) {

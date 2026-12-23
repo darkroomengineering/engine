@@ -1,4 +1,3 @@
-import { z } from "zod";
 import {
   IsoTimestampSchema,
   ProofVerdictSchema,
@@ -6,6 +5,7 @@ import {
   type RunLedgerPatchInput,
   RunOutcomeSchema,
 } from "../schemas/run-ledger.ts";
+import { z } from "./schema.ts";
 import { promptSize } from "./token-usage.ts";
 
 const Count = z.int().nonnegative();

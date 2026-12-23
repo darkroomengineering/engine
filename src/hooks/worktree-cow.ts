@@ -20,9 +20,9 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { z } from "zod";
 import { createCowWorktree } from "../lib/cow-worktree.ts";
 import { acquireInstallLock, InstallLockError } from "../lib/install-lock.ts";
+import { z } from "../lib/schema.ts";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const WORKTREES_DIR = join(".claude", "worktrees");

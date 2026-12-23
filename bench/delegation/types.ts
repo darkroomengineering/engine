@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../../src/lib/schema.ts";
 
 export type DelegationDecision = "local" | "delegate";
 

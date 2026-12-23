@@ -5,9 +5,8 @@
   "type": "object",
   "properties": {
     "schemaVersion": {
-      "default": 1,
-      "type": "number",
-      "const": 1
+      "const": 1,
+      "default": 1
     },
     "runId": {
       "type": "string",
@@ -17,13 +16,11 @@
     },
     "createdAt": {
       "type": "string",
-      "format": "date-time",
-      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+      "format": "date-time"
     },
     "updatedAt": {
       "type": "string",
-      "format": "date-time",
-      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+      "format": "date-time"
     },
     "trigger": {
       "type": "object",
@@ -72,7 +69,6 @@
       "minLength": 1
     },
     "steps": {
-      "default": [],
       "type": "array",
       "items": {
         "type": "object",
@@ -94,18 +90,15 @@
           },
           "startedAt": {
             "type": "string",
-            "format": "date-time",
-            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            "format": "date-time"
           },
           "endedAt": {
             "type": "string",
-            "format": "date-time",
-            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            "format": "date-time"
           },
           "durationMs": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
+            "minimum": 0
           },
           "detail": {
             "type": "string"
@@ -116,10 +109,10 @@
           "status"
         ],
         "additionalProperties": false
-      }
+      },
+      "default": []
     },
     "proofReceipts": {
-      "default": [],
       "type": "array",
       "items": {
         "type": "object",
@@ -144,8 +137,7 @@
           },
           "recordedAt": {
             "type": "string",
-            "format": "date-time",
-            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            "format": "date-time"
           }
         },
         "required": [
@@ -153,10 +145,10 @@
           "verdict"
         ],
         "additionalProperties": false
-      }
+      },
+      "default": []
     },
     "artifacts": {
-      "default": [],
       "type": "array",
       "items": {
         "type": "object",
@@ -187,40 +179,36 @@
           "kind"
         ],
         "additionalProperties": false
-      }
+      },
+      "default": []
     },
     "usage": {
       "type": "object",
       "properties": {
         "inputTokens": {
-          "default": 0,
           "type": "integer",
           "minimum": 0,
-          "maximum": 9007199254740991
+          "default": 0
         },
         "outputTokens": {
-          "default": 0,
           "type": "integer",
           "minimum": 0,
-          "maximum": 9007199254740991
+          "default": 0
         },
         "cachedTokens": {
-          "default": 0,
           "type": "integer",
           "minimum": 0,
-          "maximum": 9007199254740991
+          "default": 0
         },
         "wallClockMs": {
           "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991
+          "minimum": 0
         },
         "costUsd": {
           "type": "number",
           "minimum": 0
         },
         "models": {
-          "default": [],
           "type": "array",
           "items": {
             "type": "object",
@@ -234,22 +222,19 @@
                 "minLength": 1
               },
               "inputTokens": {
-                "default": 0,
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9007199254740991
+                "default": 0
               },
               "outputTokens": {
-                "default": 0,
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9007199254740991
+                "default": 0
               },
               "cachedTokens": {
-                "default": 0,
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 9007199254740991
+                "default": 0
               },
               "costUsd": {
                 "type": "number",
@@ -258,21 +243,13 @@
             },
             "required": [
               "provider",
-              "model",
-              "inputTokens",
-              "outputTokens",
-              "cachedTokens"
+              "model"
             ],
             "additionalProperties": false
-          }
+          },
+          "default": []
         }
       },
-      "required": [
-        "inputTokens",
-        "outputTokens",
-        "cachedTokens",
-        "models"
-      ],
       "additionalProperties": false
     },
     "outcome": {
@@ -298,24 +275,28 @@
         "type": "string"
       },
       "additionalProperties": {
-        "type": [
-          "string",
-          "number",
-          "boolean",
-          "null"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
         ]
       }
     }
   },
   "required": [
-    "schemaVersion",
     "runId",
     "createdAt",
     "updatedAt",
     "trigger",
-    "steps",
-    "proofReceipts",
-    "artifacts",
     "outcome"
   ],
   "additionalProperties": false

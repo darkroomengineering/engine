@@ -1070,6 +1070,9 @@ export function currentClaudeManagedSourceFiles(
       if (destination === "CLAUDE.md") {
         return { source: "CLAUDE-FULL.md", destination };
       }
+      if (destination === "AGENTS.md") {
+        return { source: "standards/AGENTS.md", destination };
+      }
       if (destination === "src/package.json") {
         return { source: "package.json", destination };
       }

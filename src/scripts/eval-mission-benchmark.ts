@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 import { ModelUsageSchema, RunLedgerEntrySchema, RunUsageSchema } from "../schemas/run-ledger.ts";
 
 const sizes = [1, 3, 5, 10] as const;

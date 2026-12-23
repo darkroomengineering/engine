@@ -16,11 +16,11 @@
 
 import { appendFile, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import { runGit } from "./git.ts";
 import { withStateLock } from "./hook-runtime.ts";
 import { claudePath, sha256 } from "./platform.ts";
 import { FAMILIES, type Family, storable } from "./review-reuse.ts";
+import { z } from "./schema.ts";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const REVISION = /^(?:[0-9a-f]{7,64}|unborn)$/;

@@ -30,12 +30,12 @@
           ]
         },
         "verbs": {
-          "minItems": 1,
           "type": "array",
           "items": {
             "type": "string",
             "minLength": 1
-          }
+          },
+          "minItems": 1
         }
       },
       "required": [
@@ -109,7 +109,6 @@
       "type": "object",
       "properties": {
         "type": {
-          "type": "string",
           "const": "command"
         },
         "command": {
@@ -118,8 +117,7 @@
         },
         "refreshInterval": {
           "type": "integer",
-          "exclusiveMinimum": 0,
-          "maximum": 9007199254740991
+          "exclusiveMinimum": 0
         }
       },
       "required": [
@@ -138,8 +136,7 @@
     },
     "maxProseWidth": {
       "type": "integer",
-      "exclusiveMinimum": 0,
-      "maximum": 9007199254740991
+      "exclusiveMinimum": 0
     },
     "emojiCompletionEnabled": {
       "type": "boolean"
@@ -158,7 +155,6 @@
     "attribution": {
       "anyOf": [
         {
-          "type": "boolean",
           "const": false
         },
         {
@@ -336,15 +332,13 @@
               "type": "string"
             },
             "hooks": {
-              "minItems": 1,
               "type": "array",
               "items": {
-                "oneOf": [
+                "anyOf": [
                   {
                     "type": "object",
                     "properties": {
                       "type": {
-                        "type": "string",
                         "const": "command"
                       },
                       "command": {
@@ -362,8 +356,7 @@
                       },
                       "timeout": {
                         "type": "integer",
-                        "exclusiveMinimum": 0,
-                        "maximum": 9007199254740991
+                        "exclusiveMinimum": 0
                       },
                       "async": {
                         "type": "boolean"
@@ -395,7 +388,6 @@
                     "type": "object",
                     "properties": {
                       "type": {
-                        "type": "string",
                         "const": "http"
                       },
                       "url": {
@@ -422,8 +414,7 @@
                       },
                       "timeout": {
                         "type": "integer",
-                        "exclusiveMinimum": 0,
-                        "maximum": 9007199254740991
+                        "exclusiveMinimum": 0
                       },
                       "async": {
                         "type": "boolean"
@@ -455,7 +446,6 @@
                     "type": "object",
                     "properties": {
                       "type": {
-                        "type": "string",
                         "const": "prompt"
                       },
                       "prompt": {
@@ -470,8 +460,7 @@
                       },
                       "timeout": {
                         "type": "integer",
-                        "exclusiveMinimum": 0,
-                        "maximum": 9007199254740991
+                        "exclusiveMinimum": 0
                       },
                       "async": {
                         "type": "boolean"
@@ -503,7 +492,6 @@
                     "type": "object",
                     "properties": {
                       "type": {
-                        "type": "string",
                         "const": "agent"
                       },
                       "prompt": {
@@ -518,8 +506,7 @@
                       },
                       "timeout": {
                         "type": "integer",
-                        "exclusiveMinimum": 0,
-                        "maximum": 9007199254740991
+                        "exclusiveMinimum": 0
                       },
                       "async": {
                         "type": "boolean"
@@ -551,7 +538,6 @@
                     "type": "object",
                     "properties": {
                       "type": {
-                        "type": "string",
                         "const": "mcp_tool"
                       },
                       "server": {
@@ -574,8 +560,7 @@
                       },
                       "timeout": {
                         "type": "integer",
-                        "exclusiveMinimum": 0,
-                        "maximum": 9007199254740991
+                        "exclusiveMinimum": 0
                       },
                       "async": {
                         "type": "boolean"
@@ -605,7 +590,8 @@
                     "additionalProperties": false
                   }
                 ]
-              }
+              },
+              "minItems": 1
             }
           },
           "required": [
@@ -626,7 +612,6 @@
             "type": "object",
             "properties": {
               "type": {
-                "type": "string",
                 "const": "http"
               },
               "url": {
@@ -647,8 +632,7 @@
               },
               "request_timeout_ms": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "exclusiveMinimum": 0
               },
               "bareElicitationCapability": {
                 "type": "boolean"
@@ -691,7 +675,6 @@
             "type": "object",
             "properties": {
               "type": {
-                "type": "string",
                 "const": "sse"
               },
               "url": {
@@ -712,8 +695,7 @@
               },
               "request_timeout_ms": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "exclusiveMinimum": 0
               },
               "bareElicitationCapability": {
                 "type": "boolean"
@@ -756,7 +738,6 @@
             "type": "object",
             "properties": {
               "type": {
-                "type": "string",
                 "const": "stdio"
               },
               "command": {
@@ -783,8 +764,7 @@
               },
               "request_timeout_ms": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "exclusiveMinimum": 0
               },
               "bareElicitationCapability": {
                 "type": "boolean"
@@ -946,13 +926,11 @@
     },
     "cleanupPeriodDays": {
       "type": "integer",
-      "minimum": 1,
-      "maximum": 9007199254740991
+      "minimum": 1
     },
     "desktopSessionCleanupPeriodDays": {
       "type": "integer",
-      "minimum": 1,
-      "maximum": 9007199254740991
+      "minimum": 1
     },
     "timeFormat": {
       "type": "string"
@@ -992,7 +970,6 @@
             "type": "object",
             "properties": {
               "type": {
-                "type": "string",
                 "const": "http"
               },
               "url": {
@@ -1013,8 +990,7 @@
               },
               "request_timeout_ms": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "exclusiveMinimum": 0
               },
               "bareElicitationCapability": {
                 "type": "boolean"
@@ -1057,7 +1033,6 @@
             "type": "object",
             "properties": {
               "type": {
-                "type": "string",
                 "const": "sse"
               },
               "url": {
@@ -1078,8 +1053,7 @@
               },
               "request_timeout_ms": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "exclusiveMinimum": 0
               },
               "bareElicitationCapability": {
                 "type": "boolean"
@@ -1122,7 +1096,6 @@
             "type": "object",
             "properties": {
               "type": {
-                "type": "string",
                 "const": "stdio"
               },
               "command": {
@@ -1149,8 +1122,7 @@
               },
               "request_timeout_ms": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
+                "exclusiveMinimum": 0
               },
               "bareElicitationCapability": {
                 "type": "boolean"
@@ -1546,8 +1518,7 @@
       "anyOf": [
         {
           "type": "integer",
-          "exclusiveMinimum": 0,
-          "maximum": 9007199254740991
+          "exclusiveMinimum": 0
         },
         {
           "type": "string"
@@ -1658,8 +1629,7 @@
     },
     "maxSkillDescriptionChars": {
       "type": "integer",
-      "exclusiveMinimum": 0,
-      "maximum": 9007199254740991
+      "exclusiveMinimum": 0
     },
     "otelHeadersHelper": {
       "type": "string"

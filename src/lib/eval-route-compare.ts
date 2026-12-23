@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { distribution } from "../scripts/eval-mission-benchmark.ts";
 import { Harness } from "./audit-routing.ts";
 import {
@@ -7,6 +6,7 @@ import {
   type RouteDecision,
   RouteDecisionInput,
 } from "./route-decision.ts";
+import { z } from "./schema.ts";
 
 // Offline paired comparison of the approved order against the adaptive ranking.
 // It replays frozen trial observations: no clock, network, provider or file is read.

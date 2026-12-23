@@ -6,9 +6,9 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, writeSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { z } from "zod";
 import { isPlainObject } from "./merge-keyed.ts";
 import { claudePath } from "./platform.ts";
+import type { z } from "./schema.ts";
 
 const TMP_DIR = claudePath("tmp");
 const STATE_LOCK_WAIT_MS = 20_000;

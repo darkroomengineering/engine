@@ -1,0 +1,23 @@
+{
+  "id": "engine-site-static-delivery",
+  "outcome": "Visitors load Engine's setup, privacy, and support pages instantaneously with zero frameworks, full keyboard accessibility, and Markdown mirrors",
+  "limitingResource": "bytes",
+  "workload": {
+    "description": "Load / in Chromium and verify semantic landmarks, skip link, and Markdown mirrors across /, /privacy, /support, and 404",
+    "inputs": {
+      "check": "document.querySelector('main#main') !== null && document.querySelector('a.skip-link') !== null && document.querySelectorAll('section[aria-labelledby]').length === 3"
+    }
+  },
+  "assertions": [
+    "bun -e 'for (const p of [\"/\", \"/privacy\", \"/support\"]) { const h = await fetch(process.env.NULLA_BUILD_URL + p); const m = await fetch(process.env.NULLA_BUILD_URL + p, { headers: { accept: \"text/markdown\" } }); if (h.status !== 200 || !h.headers.get(\"link\")?.includes(\"text/markdown\") || m.status !== 200 || !m.headers.get(\"content-type\")?.includes(\"text/markdown\")) process.exit(1); }'",
+    "bun -e 'const r = await fetch(process.env.NULLA_BUILD_URL + \"/missing-route\", { headers: { accept: \"text/markdown\" } }); if (r.status !== 404 || !r.headers.get(\"content-type\")?.includes(\"text/markdown\") || !r.headers.get(\"x-robots-tag\")?.includes(\"noindex\")) process.exit(1);'",
+    "bun -e 'const r = await fetch(process.env.NULLA_BUILD_URL + \"/llms-full.txt\"); if (r.status !== 200 || !(await r.text()).includes(\"# Engine\")) process.exit(1);'"
+  ],
+  "build": {
+    "command": "bun --cwd site run build",
+    "settings": {
+      "minify": true,
+      "target": "browser"
+    }
+  }
+}

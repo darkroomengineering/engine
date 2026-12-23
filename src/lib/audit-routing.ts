@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { CACHE_STALE_MS } from "./quota.ts";
+import { z } from "./schema.ts";
 
 export const Harness = z.enum(["claude", "codex", "agy"]);
 const Harnesses = z.array(Harness);

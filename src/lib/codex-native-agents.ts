@@ -281,7 +281,7 @@ export async function writeManagedInstructions(
     await assertRuntimeSourceFile(sourceDir, "darkroom/AGENTS.md");
   }
   const [repoAgents, codexAppend, darkroomAgents, existing] = await Promise.all([
-    readFile(join(sourceDir, "AGENTS.md"), "utf8"),
+    readFile(join(sourceDir, "standards", "AGENTS.md"), "utf8"),
     readFile(join(sourceDir, "codex", "AGENTS.append.md"), "utf8"),
     hasDarkroomAgents ? readFile(darkroomAgentsPath, "utf8") : Promise.resolve(undefined),
     readFile(paths.globalInstructionsPath, "utf8").catch(() => ""),

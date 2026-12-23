@@ -20,10 +20,12 @@ import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { debug, info, success } from "./colors.ts";
 import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
+import { isVerifiedEngineCoreInstalled } from "./engine-core-bin.ts";
 import {
   isManagedHookCommand,
   knownSafetyNetIds,
   MANAGED_BUN_PREFIX,
+  MANAGED_NATIVE_DISPATCH_PREFIX,
   parseHookCommand,
 } from "./hook-command.ts";
 import { iterCommandHooks } from "./hooks-block.ts";
@@ -747,10 +749,9 @@ export const hooksStrategy: Strategy = async (_key, team, user, ctx) => {
     const rawUserExtras = subtractByKey(userGroups, teamGroups, keyOf);
     const commandMatches = (commands: Set<string>, command: string): boolean =>
       [...commands].some((teamCommand) =>
-        [command, withManagedPrefix(command)].some(
+        [command, withManagedPrefix(command), withNativeDispatchPrefix(command)].some(
           (candidate) =>
-            teamCommand.replace(/[ \t]+--safety-net-allow=[a-z,-]+$/, "") ===
-            candidate.replace(/[ \t]+--safety-net-allow=[a-z,-]+$/, ""),
+            normalizeDispatchCommand(teamCommand) === normalizeDispatchCommand(candidate),
         ),
       );
 
@@ -878,6 +879,22 @@ export const envStrategy: Strategy = async (_key, team, user, ctx) => {
 /** The current shipped form of an older managed bun command. */
 function withManagedPrefix(command: string): string {
   return command.replace(/^bun[ \t]+(?:--no-env-file[ \t]+)?/, () => MANAGED_BUN_PREFIX);
+}
+
+function withNativeDispatchPrefix(command: string): string {
+  return command.replace(
+    /^bun[ \t]+--no-env-file[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?[ \t]+/,
+    () => MANAGED_NATIVE_DISPATCH_PREFIX,
+  );
+}
+
+function normalizeDispatchCommand(command: string): string {
+  return command
+    .replace(/[ \t]+--safety-net-allow=[a-z,-]+$/, "")
+    .replace(
+      /^"?\$\{?HOME\}?\/\.claude\/bin\/engine-core(?:\.exe)?"?[ \t]+dispatch[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?[ \t]+/,
+      () => MANAGED_BUN_PREFIX,
+    );
 }
 
 // statusLine: object — user's value normally wins. Exception: if user's
@@ -1139,6 +1156,7 @@ export async function mergeSettings(
 ): Promise<MergeAccounting | null> {
   teamSettings = structuredClone(teamSettings);
   const allow = knownSafetyNetIds(opts.personalOverrides?.safetyNet?.allow).join(",");
+  const useNativeDispatch = isVerifiedEngineCoreInstalled();
   for (const entry of iterCommandHooks(teamSettings)) {
     if (entry.event !== "PreToolUse" || !/\/hooks\/dispatch\.ts"? PreToolUse$/.test(entry.command))
       continue;
@@ -1146,8 +1164,15 @@ export async function mergeSettings(
     const groups = hooks.PreToolUse as { matcher?: string; hooks: { command?: string }[] }[];
     const group = groups[entry.groupIndex];
     const hook = group?.hooks[entry.hookIndex];
-    if (group?.matcher === "Bash" && hook && allow)
-      hook.command = `${entry.command} --safety-net-allow=${allow}`;
+    if (!hook) continue;
+    let cmd = entry.command;
+    if (useNativeDispatch && (group?.matcher === "Bash" || group?.matcher === "Edit|Write")) {
+      cmd = withNativeDispatchPrefix(cmd);
+    }
+    if (group?.matcher === "Bash" && allow) {
+      cmd = `${cmd} --safety-net-allow=${allow}`;
+    }
+    hook.command = cmd;
   }
   const existing = (await readJsonOrNull(existingPath)) as UnknownRecord | null;
 

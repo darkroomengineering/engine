@@ -61,7 +61,7 @@ export const PROFILE_MANIFEST: Record<Profile, ProfileManifest> = {
   full: {
     rootFiles: [
       ["CLAUDE-FULL.md", "CLAUDE.md"],
-      ["AGENTS.md", "AGENTS.md"],
+      ["standards/AGENTS.md", "AGENTS.md"],
     ],
     dirs: ["agents", "skills", "profiles", "rules", "hooks", "docs", "output-styles"],
     retainedDirs: [],

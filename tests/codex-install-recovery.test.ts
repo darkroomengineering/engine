@@ -1553,7 +1553,7 @@ exit 0
           ),
         ),
       );
-      await writeFile(join(source, "AGENTS.md"), "changed source instructions\n");
+      await writeFile(join(source, "standards", "AGENTS.md"), "changed source instructions\n");
       await writeFile(
         join(source, "agents", "implementer.md"),
         `${await readFile(join(source, "agents", "implementer.md"), "utf8")}\nchanged\n`,

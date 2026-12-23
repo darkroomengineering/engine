@@ -8,7 +8,7 @@
 // the disk work.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import {
   chmod,
   cp,
@@ -24,7 +24,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { currentClaudeManagedSourceFiles } from "./claude-managed-file-manifests.ts";
 import { validateClaudeManagedFileOwnership } from "./claude-managed-files.ts";
-import { error, withProgress } from "./colors.ts";
+import { error, withProgress, withProgressBar } from "./colors.ts";
 import { renderClaudeMd } from "./darkroom-layer.ts";
 import type { Profile } from "./light-profile.ts";
 import { MANAGED_TOP_LEVEL_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";
@@ -87,15 +87,17 @@ export function preflightInstallSource(sourceDir: string, profile: Profile, dark
       problems.push(`${relativePath}${detail}`);
     }
   }
-  try {
-    const dependencies = lstatSync(join(resolve(sourceDir), "node_modules"));
-    if (dependencies.isSymbolicLink() || !dependencies.isDirectory()) {
-      problems.push("node_modules: not a real directory");
-    }
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-    if (!(process.env.NODE_ENV === "test" && process.env.CC_SKIP_DEPS === "1")) {
-      problems.push("node_modules: missing runtime dependencies");
+  if (hasRuntimeDependencies(resolve(sourceDir))) {
+    try {
+      const dependencies = lstatSync(join(resolve(sourceDir), "node_modules"));
+      if (dependencies.isSymbolicLink() || !dependencies.isDirectory()) {
+        problems.push("node_modules: not a real directory");
+      }
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+      if (!(process.env.NODE_ENV === "test" && process.env.CC_SKIP_DEPS === "1")) {
+        problems.push("node_modules: missing runtime dependencies");
+      }
     }
   }
   if (problems.length > 0) {
@@ -104,6 +106,16 @@ export function preflightInstallSource(sourceDir: string, profile: Profile, dark
         `Missing, unsafe, or wrong type: ${problems.sort().join(", ")}. Refusing to install — the ` +
         "destructive clean phase would wipe your working install and then have nothing to copy.",
     );
+  }
+}
+
+function hasRuntimeDependencies(dir: string): boolean {
+  try {
+    const raw = readFileSync(join(dir, "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { dependencies?: Record<string, string> };
+    return Object.keys(parsed.dependencies ?? {}).length > 0;
+  } catch {
+    return true;
   }
 }
 
@@ -447,19 +459,24 @@ async function installConfigFiles(
   const files = currentClaudeManagedSourceFiles(profile, darkroom).filter(
     ({ destination }) => !destination.startsWith("src/"),
   );
-  await Promise.all(
-    files.map(async ({ source: sourcePath, destination }) => {
-      if (destination === "CLAUDE.md") {
-        assertSelectedSourceFile(source, sourcePath);
-        const content = await readFile(join(source, sourcePath), "utf8");
-        const targetPath = join(CLAUDE_DIR, destination);
-        await mkdir(dirname(targetPath), { recursive: true });
-        await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
-        return;
-      }
-      await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
-    }),
-  );
+  let copied = 0;
+  await withProgressBar("Installing configuration files", files.length, async (bar) => {
+    await Promise.all(
+      files.map(async ({ source: sourcePath, destination }) => {
+        if (destination === "CLAUDE.md") {
+          assertSelectedSourceFile(source, sourcePath);
+          const content = await readFile(join(source, sourcePath), "utf8");
+          const targetPath = join(CLAUDE_DIR, destination);
+          await mkdir(dirname(targetPath), { recursive: true });
+          await writeFile(targetPath, renderClaudeMd(content, darkroom), "utf8");
+        } else {
+          await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
+        }
+        copied++;
+        bar.update(copied, files.length, `${copied}/${files.length} files`);
+      }),
+    );
+  });
 }
 
 async function installTsSources(source: string): Promise<void> {
@@ -471,11 +488,20 @@ async function installTsSources(source: string): Promise<void> {
     assertSelectedSourceFile(source, sourcePath);
   }
   await mkdir(dstTs, { recursive: true });
-  await Promise.all(
-    runtimeFiles.map(({ source: sourcePath, destination }) =>
-      copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination)),
-    ),
-  );
+  let copiedRuntime = 0;
+  await withProgressBar("Installing runtime sources", runtimeFiles.length, async (bar) => {
+    await Promise.all(
+      runtimeFiles.map(async ({ source: sourcePath, destination }) => {
+        await copySelectedSourceFile(source, sourcePath, join(CLAUDE_DIR, destination));
+        copiedRuntime++;
+        bar.update(
+          copiedRuntime,
+          runtimeFiles.length,
+          `${copiedRuntime}/${runtimeFiles.length} files`,
+        );
+      }),
+    );
+  });
 
   const dstNm = join(dstTs, "node_modules");
   const existingDestination = await lstat(dstNm).catch((cause) => {
@@ -485,7 +511,7 @@ async function installTsSources(source: string): Promise<void> {
   if (existingDestination) {
     throw new Error("Claude managed destination collision: src/node_modules");
   }
-  if (process.env.CC_SKIP_DEPS === "1") return;
+  if (process.env.CC_SKIP_DEPS === "1" || !hasRuntimeDependencies(dstTs)) return;
   const [stdout, stderr, code] = await withProgress("Installing runtime dependencies", () => {
     const install = Bun.spawn(
       ["bun", "install", "--production", "--frozen-lockfile", "--ignore-scripts"],

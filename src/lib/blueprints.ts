@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
-import type { z } from "zod";
 import {
   type Blueprint,
   BLUEPRINT_SCHEMA_VERSION,
@@ -30,6 +29,7 @@ import {
   posixCheckGone,
   settlesWithin,
 } from "./process-tree.ts";
+import type { z } from "./schema.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
 export type BlueprintFormat = "json" | "yaml";

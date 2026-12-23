@@ -177,7 +177,9 @@ function standardsChunks(): string[] {
   const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
   // additionalContext does not resolve @-imports; AGENTS.md is inlined instead.
   const full = read("CLAUDE-FULL.md").replace(/^@\S+\.md\s*$/gm, "");
-  const text = [read("AGENTS.md"), full, read("output-styles/darkroom.md")].join("\n\n---\n\n");
+  const text = [read("standards/AGENTS.md"), full, read("output-styles/darkroom.md")].join(
+    "\n\n---\n\n",
+  );
   const chunks: string[] = [];
   let cur = "";
   for (const para of text.split("\n\n")) {

@@ -12,7 +12,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { z } from "zod";
 import { CLAUDE_BRIDGE_ALLOWED_TOOLS, CLAUDE_BRIDGE_TOOLS } from "./claude-bridge.ts";
 import { sanitizeOutput } from "./codex.ts";
 import { isPlainObject } from "./merge-keyed.ts";
@@ -23,6 +22,7 @@ import {
   settlesWithin,
   stopTimedOutProvider,
 } from "./process-tree.ts";
+import { z } from "./schema.ts";
 import {
   type AllowedProviders,
   DEFAULT_MODE_BY_ROLE,

@@ -10,9 +10,9 @@
 import { randomUUID } from "node:crypto";
 import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import { withStateLock, writeState } from "./hook-runtime.ts";
 import { CLAUDE_DIR } from "./platform.ts";
+import { z } from "./schema.ts";
 
 export const UPDATE_RESUME_FILE = "update-resume.json";
 const MAX_AGE_MS = 2 * 60 * 60 * 1000;

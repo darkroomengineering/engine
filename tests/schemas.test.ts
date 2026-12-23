@@ -5,9 +5,9 @@
 import { describe, expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { z } from "zod";
 import { composeSettings } from "../src/lib/compose-settings.ts";
 import { parseFrontmatter } from "../src/lib/frontmatter.ts";
+import type { z } from "../src/lib/schema.ts";
 import { buildSchema, OUT, targets } from "../src/schemas/emit.ts";
 import { HookEvent, HooksBlock } from "../src/schemas/hooks.ts";
 import { Settings } from "../src/schemas/settings.ts";

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 export const RUN_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 

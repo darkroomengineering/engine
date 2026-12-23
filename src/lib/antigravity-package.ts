@@ -136,8 +136,8 @@ export async function buildAntigravityPackage(
   if (!source.isDirectory() || source.isSymbolicLink()) {
     throw new Error(`Antigravity install source is not a safe directory: ${sourceDir}`);
   }
-  await assertRuntimeSourceFile(sourceDir, "AGENTS.md");
-  const rules = await readFile(join(sourceDir, "AGENTS.md"), "utf8");
+  await assertRuntimeSourceFile(sourceDir, "standards/AGENTS.md");
+  const rules = await readFile(join(sourceDir, "standards", "AGENTS.md"), "utf8");
   assertAntigravityRuleSize("rules/AGENTS.md", rules);
   assertAntigravityRuleSize("rules/darkroom-antigravity.md", HOST_RULES);
   const darkroomAgentsPath = join(sourceDir, "darkroom", "AGENTS.md");

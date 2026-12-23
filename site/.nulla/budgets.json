@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "2.0",
+  "project": "engine-site",
+  "status": "approved",
+  "approvedBy": "franco",
+  "approvedAt": "2026-12-23T01:02:00Z",
+  "deviceProfiles": {
+    "desktop": {
+      "name": "Local Chromium desktop",
+      "tier": "full"
+    }
+  },
+  "routes": {
+    "/": {
+      "desktop": {
+        "cold": {
+          "content": {
+            "mainContentVisible": { "limit": 600, "unit": "ms" },
+            "firstInteractionResponse": { "limit": 50, "unit": "ms" },
+            "layoutShift": { "limit": 0.01, "unit": "score" },
+            "compressedJavaScript": { "limit": 1500, "unit": "bytes" },
+            "javaScriptExecution": { "limit": 25, "unit": "ms" }
+          }
+        },
+        "warm": {
+          "content": {
+            "mainContentVisible": { "limit": 350, "unit": "ms" },
+            "firstInteractionResponse": { "limit": 50, "unit": "ms" },
+            "layoutShift": { "limit": 0.01, "unit": "score" },
+            "compressedJavaScript": { "limit": 1500, "unit": "bytes" },
+            "javaScriptExecution": { "limit": 25, "unit": "ms" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
-import { z } from "zod";
 import { Harness, seatOf } from "./audit-routing.ts";
 import type { QuotaBand } from "./quota.ts";
+import { z } from "./schema.ts";
 import { findPathOverlaps, normalizeRepoPaths, type RepoContext } from "./writer-scope.ts";
 
 export type SwarmHarness = z.infer<typeof Harness>;

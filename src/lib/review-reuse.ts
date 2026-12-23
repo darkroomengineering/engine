@@ -26,7 +26,6 @@
 import { readFileSync, rmSync } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import type { ReviewScope } from "./codex.ts";
 import { runGit } from "./git.ts";
 import { withStateLock, withStateLockSync } from "./hook-runtime.ts";
@@ -34,6 +33,7 @@ import { atomicWriteJson } from "./json-io.ts";
 import { claudePath, sha256 } from "./platform.ts";
 import { PRIVATE_KEY_HEADER, redactReviewText } from "./redact.ts";
 import { appendRun } from "./run-ledger.ts";
+import { z } from "./schema.ts";
 
 export const FAMILIES = ["claude", "codex", "gemini"] as const;
 export type Family = (typeof FAMILIES)[number];

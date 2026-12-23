@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 
 export const DEFAULT_MAX_ATTEMPTS = 2;
 export const DEFAULT_SAME_PREMISE_LIMIT = 2;

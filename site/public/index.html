@@ -40,43 +40,51 @@
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "SoftwareApplication",
-        "name": "Engine",
-        "url": "https://engine.darkroom.engineering/",
-        "description": "Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine.",
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "macOS, Linux, Windows",
-        "softwareRequirements": "Claude Code, Codex CLI, or Antigravity",
-        "installUrl": "https://github.com/darkroomengineering/engine/blob/main/docs/install.md",
-        "image": "https://engine.darkroom.engineering/icon-512.png",
-        "license": "https://opensource.org/licenses/MIT",
-        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-        "featureList": [
-          "Darkroom’s coding standards and safety checks",
-          "Skills for fixes, builds, reviews, audits and handoffs",
-          "Specialist agents for planning, coding, testing and review",
-          "Hooks that supply context and block destructive commands",
-          "Backups for each tool so you can roll back or uninstall Engine"
-        ],
-        "publisher": {
-          "@type": "Organization",
-          "name": "Darkroom Engineering",
-          "url": "https://darkroom.engineering"
-        }
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://darkroom.engineering/#organization",
+            "name": "Darkroom Engineering",
+            "url": "https://darkroom.engineering"
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://engine.darkroom.engineering/#website",
+            "name": "Engine",
+            "url": "https://engine.darkroom.engineering/",
+            "publisher": { "@id": "https://darkroom.engineering/#organization" }
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://engine.darkroom.engineering/#software",
+            "name": "Engine",
+            "url": "https://engine.darkroom.engineering/",
+            "description": "Set up Claude Code, Codex and Antigravity with Darkroom’s coding standards, review checklist and safety checks. Run npx darkroom-settings to install Engine.",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "macOS, Linux, Windows",
+            "softwareRequirements": "Claude Code, Codex CLI, or Antigravity",
+            "installUrl": "https://github.com/darkroomengineering/engine/blob/main/docs/install.md",
+            "image": "https://engine.darkroom.engineering/icon-512.png",
+            "license": "https://opensource.org/licenses/MIT",
+            "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+            "featureList": [
+              "Darkroom’s coding standards and safety checks",
+              "Skills for fixes, builds, reviews, audits and handoffs",
+              "Specialist agents for planning, coding, testing and review",
+              "Hooks that supply context and block destructive commands",
+              "Backups for each tool so you can roll back or uninstall Engine"
+            ],
+            "publisher": { "@id": "https://darkroom.engineering/#organization" }
+          }
+        ]
       }
     </script>
-    <script type="application/ld+json">
-      {
-        "@context": "https://schema.org",
-        "@type": "WebSite",
-        "name": "Engine",
-        "url": "https://engine.darkroom.engineering/"
-      }
-    </script>
+    <link rel="alternate" type="text/markdown" href="/index.md" />
     <link rel="stylesheet" href="/assets/site.css" />
   </head>
   <body>
-    <main tabindex="-1" style="outline: none">
+    <a class="skip-link" href="#main">Skip to main content</a>
+    <main id="main" tabindex="-1" style="outline: none">
       <header class="max-inline-size-frame mis-auto mie-auto pis-safe pie-safe">
         <div
           class="intro d-grid rg-dp20 pbs-dp48 pbe-dp48 desktop-rg-dp28 desktop-pbs-dp96 desktop-pbe-dp72"
@@ -158,9 +166,11 @@
       <div class="max-inline-size-frame mis-auto mie-auto pis-safe pie-safe">
         <div class="pbe-dp40">
           <section
+            aria-labelledby="what-to-ask"
             class="d-grid rg-dp16 pbs-dp32 pbe-dp32 border-block-start-width-1px border-block-start-style-solid border-block-start-color-rule desktop-d-grid desktop-gtc-xf3lv9 desktop-cg-gap desktop-pbs-dp48 desktop-pbe-dp48"
           >
             <h2
+              id="what-to-ask"
               class="ff-sans fs-max-calc-28-dp-0-75rem lh-1_1 ls-n0_025em fw-700 desktop-fs-max-calc-36-dp-0-75rem desktop-gc-span-5"
             >
               What to ask your agent
@@ -183,9 +193,11 @@
             </ul>
           </section>
           <section
+            aria-labelledby="what-engine-installs"
             class="d-grid rg-dp16 pbs-dp32 pbe-dp32 border-block-start-width-1px border-block-start-style-solid border-block-start-color-rule desktop-d-grid desktop-gtc-xf3lv9 desktop-cg-gap desktop-pbs-dp48 desktop-pbe-dp48"
           >
             <h2
+              id="what-engine-installs"
               class="ff-sans fs-max-calc-28-dp-0-75rem lh-1_1 ls-n0_025em fw-700 desktop-fs-max-calc-36-dp-0-75rem desktop-gc-span-5"
             >
               What Engine installs
@@ -214,9 +226,11 @@
             </ul>
           </section>
           <section
+            aria-labelledby="your-personal-settings"
             class="d-grid rg-dp16 pbs-dp32 pbe-dp32 border-block-start-width-1px border-block-start-style-solid border-block-start-color-rule desktop-d-grid desktop-gtc-xf3lv9 desktop-cg-gap desktop-pbs-dp48 desktop-pbe-dp48"
           >
             <h2
+              id="your-personal-settings"
               class="ff-sans fs-max-calc-28-dp-0-75rem lh-1_1 ls-n0_025em fw-700 desktop-fs-max-calc-36-dp-0-75rem desktop-gc-span-5"
             >
               Your personal settings

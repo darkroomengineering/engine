@@ -253,7 +253,7 @@ describe("Codex installer lifecycle", () => {
 
   test.each(
     [
-      "AGENTS.md",
+      "standards/AGENTS.md",
       "codex/AGENTS.append.md",
       "codex/rules/darkroom.rules",
       "agents/implementer.md",
@@ -305,7 +305,7 @@ describe("Codex installer lifecycle", () => {
           await mkdir(join(agents, "nested"));
           await writeFile(join(agents, "nested", "foo.md"), "nested\n");
         } else if (mutation === "symlink") {
-          await symlink(join(source, "AGENTS.md"), join(agents, "foo.md"));
+          await symlink(join(source, "standards", "AGENTS.md"), join(agents, "foo.md"));
         } else {
           await rm(join(agents, "implementer.md"));
         }

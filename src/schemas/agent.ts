@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+import { z } from "../lib/schema.ts";
 import { PermissionMode } from "./permissions.ts";
 
 // Agent frontmatter lives at the top of each agents/<name>.md file.

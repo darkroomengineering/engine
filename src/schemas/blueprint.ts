@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+import { z } from "../lib/schema.ts";
 import { ArtifactKindSchema, IsoTimestampSchema, ProofVerdictSchema } from "./run-ledger.ts";
 
 // Declarative workflow blueprint schema.

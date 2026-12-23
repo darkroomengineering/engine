@@ -73,7 +73,9 @@ export async function copySourceFixture(parent: string): Promise<string> {
       const relative = path.slice(REPO.length).replace(/^[/\\]/, "");
       return !relative
         .split(/[/\\]+/)
-        .some((part) => [".git", "node_modules", ".venv", ".tldr", "backups"].includes(part));
+        .some((part) =>
+          [".git", "node_modules", ".venv", ".tldr", "backups", "target"].includes(part),
+        );
     },
   });
   return source;

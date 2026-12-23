@@ -1,9 +1,9 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import { lstatOrNull, SHARED_BACKUP_ID } from "./codex-install-state.ts";
 import { readJsonOrNull } from "./json-io.ts";
+import { z } from "./schema.ts";
 
 export const ANTIGRAVITY_PLUGIN = "darkroom";
 export const PLUGIN_PATH = `config/plugins/${ANTIGRAVITY_PLUGIN}`;

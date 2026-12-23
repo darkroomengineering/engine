@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
+import { z } from "../lib/schema.ts";
 
 // Knowledge note frontmatter lives at the top of each <name>.md file in the
 // team-knowledge repo. The content between the `---` delimiters is YAML,

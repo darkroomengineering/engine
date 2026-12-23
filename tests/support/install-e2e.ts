@@ -271,6 +271,7 @@ export async function installHistoricalClaudeFiles(
   const archive = join(home, "historical-source.tar");
   const candidates = [
     "CLAUDE-FULL.md",
+    "standards/AGENTS.md",
     "AGENTS.md",
     "agents",
     "skills",
@@ -290,7 +291,10 @@ export async function installHistoricalClaudeFiles(
       .split("\n")
       .filter(Boolean),
   );
-  const selected = candidates.filter((path) => present.has(path));
+  const hasStandards = present.has("standards");
+  const selected = candidates.filter((path) =>
+    path === "standards/AGENTS.md" ? hasStandards : present.has(path),
+  );
   await mkdir(staging);
   await writeFile(
     archive,
@@ -310,19 +314,29 @@ export async function installHistoricalClaudeFiles(
     .trim()
     .split("\n")
     .filter(Boolean);
-  const destinations: string[] = [];
+  const sourcePaths: string[] = [];
   for (const line of listing) {
     const match = /^(100644|100755) blob [a-f0-9]+\t(.+)$/.exec(line);
     if (!match) continue;
     const sourcePath = match[2] as string;
     if (sourcePath.includes("/.tldr/") || sourcePath.endsWith("/.tldrignore")) continue;
     if (["src/package.json", "src/tsconfig.json", "src/bun.lock"].includes(sourcePath)) continue;
+    sourcePaths.push(sourcePath);
+  }
+  const hasStandardsAgents = sourcePaths.includes("standards/AGENTS.md");
+  const filteredPaths = hasStandardsAgents
+    ? sourcePaths.filter((path) => path !== "AGENTS.md")
+    : sourcePaths;
+  const destinations: string[] = [];
+  for (const sourcePath of filteredPaths) {
     const destination =
       sourcePath === "CLAUDE-FULL.md"
         ? "CLAUDE.md"
-        : ["package.json", "tsconfig.json", "bun.lock"].includes(sourcePath)
-          ? `src/${sourcePath}`
-          : sourcePath;
+        : sourcePath === "standards/AGENTS.md"
+          ? "AGENTS.md"
+          : ["package.json", "tsconfig.json", "bun.lock"].includes(sourcePath)
+            ? `src/${sourcePath}`
+            : sourcePath;
     const destinationPath = join(home, ".claude", destination);
     await mkdir(dirname(destinationPath), { recursive: true });
     await cp(join(staging, sourcePath), destinationPath);

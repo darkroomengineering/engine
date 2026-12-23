@@ -9,7 +9,7 @@
 
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { z } from "zod";
+import { z } from "../lib/schema.ts";
 import { AgentFrontmatter } from "./agent.ts";
 import { BlueprintSchema } from "./blueprint.ts";
 import { ClaudeJson } from "./claude-json.ts";

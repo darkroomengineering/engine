@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { z } from "zod";
+import { z } from "../src/lib/schema.ts";
 import { envWithoutPath, prependTestPath } from "./support/portable-process.ts";
 
 const CLI = resolve(import.meta.dir, "../src/scripts/independent-review.ts");
