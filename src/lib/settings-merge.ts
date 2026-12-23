@@ -20,7 +20,7 @@ import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { debug, info, success } from "./colors.ts";
 import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
-import { installedEngineCorePath } from "./engine-core-bin.ts";
+import { isVerifiedEngineCoreInstalled } from "./engine-core-bin.ts";
 import {
   isManagedHookCommand,
   knownSafetyNetIds,
@@ -1156,7 +1156,7 @@ export async function mergeSettings(
 ): Promise<MergeAccounting | null> {
   teamSettings = structuredClone(teamSettings);
   const allow = knownSafetyNetIds(opts.personalOverrides?.safetyNet?.allow).join(",");
-  const useNativeDispatch = existsSync(installedEngineCorePath());
+  const useNativeDispatch = isVerifiedEngineCoreInstalled();
   for (const entry of iterCommandHooks(teamSettings)) {
     if (entry.event !== "PreToolUse" || !/\/hooks\/dispatch\.ts"? PreToolUse$/.test(entry.command))
       continue;

@@ -764,10 +764,6 @@ export async function runFullInstall(
   await installDependencies(args.profile, engine);
   await installPinnedTools(args.profile);
   await installRsrc(args.profile, optionalTools.rsrc, args.fresh);
-  const pkgVersion = await readFile(join(args.sourceDir, "package.json"), "utf8")
-    .then((raw) => (JSON.parse(raw) as { version?: string }).version ?? "0.0.0")
-    .catch(() => "0.0.0");
-  await installEngineCoreBinary(args.sourceDir, pkgVersion, CLAUDE_DIR);
   printPreflightReport(checkCliTools());
   // Light installs set no model, so any Claude Code version works there.
   if (args.profile === "full") warnOnOldClaudeCode();
@@ -787,6 +783,10 @@ export async function runFullInstall(
   phase("Configuration files");
   await removeClaudeFilesWithHashes(priorManagedFiles, priorNodeModulesTarget);
   await createDirectories();
+  const pkgVersion = await readFile(join(args.sourceDir, "package.json"), "utf8")
+    .then((raw) => (JSON.parse(raw) as { version?: string }).version ?? "0.0.0")
+    .catch(() => "0.0.0");
+  await installEngineCoreBinary(args.sourceDir, pkgVersion, CLAUDE_DIR);
   // Disjoint destination trees (config dirs vs ~/.claude/src), so install both
   // in parallel. Both must follow the clean above. For light, installConfigFiles
   // owns the full footprint: it copies the LIGHT_SKILLS subset and prunes every

@@ -13,6 +13,7 @@ import {
   releaseAssetName,
 } from "../src/lib/engine-core-bin.ts";
 import { parseHookCommand } from "../src/lib/hook-command.ts";
+import { z } from "../src/lib/schema.ts";
 import { mergeSettings } from "../src/lib/settings-merge.ts";
 import { spawnCapture } from "./support/proc.ts";
 
@@ -183,10 +184,13 @@ describe("hot hook native cutover & security invariants", () => {
       process.env.CC_SETTINGS_HOME = dir;
       await writeFile(join(dir, "existing.json"), "{}\n");
       const binDir = join(dir, "bin");
-      await Bun.write(
-        join(binDir, process.platform === "win32" ? "engine-core.exe" : "engine-core"),
-        "stub",
+      const binPath = join(
+        binDir,
+        process.platform === "win32" ? "engine-core.exe" : "engine-core",
       );
+      const stubBytes = new TextEncoder().encode("#!/bin/sh\nexit 0\n");
+      await Bun.write(binPath, stubBytes);
+      if (process.platform !== "win32") await Bun.spawn(["chmod", "+x", binPath]).exited;
       const outPath = join(dir, "out.json");
       const team = {
         hooks: {
@@ -214,6 +218,14 @@ describe("hot hook native cutover & security invariants", () => {
           ],
         },
       };
+      // Without a matching .sha256 sidecar, mergeSettings refuses to activate native dispatch.
+      await mergeSettings(join(dir, "existing.json"), team, outPath);
+      const unverified = JSON.parse(await readFile(outPath, "utf8")) as typeof team;
+      expect(unverified.hooks.PreToolUse[0]?.hooks[0]?.command).toContain("bun --no-env-file");
+
+      // With a matching .sha256 sidecar and executable permissions, mergeSettings upgrades hot hooks.
+      const digest = new Bun.CryptoHasher("sha256").update(stubBytes).digest("hex");
+      await Bun.write(`${binPath}.sha256`, `${digest}\n`);
       await mergeSettings(join(dir, "existing.json"), team, outPath);
       const written = JSON.parse(await readFile(outPath, "utf8")) as typeof team;
       expect(written.hooks.PreToolUse[0]?.hooks[0]?.command).toBe(nativeCmd);
@@ -278,9 +290,40 @@ describe("hot hook native cutover & security invariants", () => {
         });
         expect(missing.exit).toBe(2);
         expect(JSON.parse(missing.stdout).reason).toContain("[Harness] File does not exist");
+
+        // 5. Malformed JSON in standalone native mode fails closed
+        const malformed = await spawnCapture([ENGINE_CORE_BIN, "dispatch", "PreToolUse"], {
+          stdin: "{not valid json",
+          env,
+        });
+        expect(malformed.exit).toBe(2);
+        expect(JSON.parse(malformed.stdout).decision).toBe("block");
       } finally {
         await rm(home, { recursive: true, force: true });
       }
     },
   );
+});
+
+describe("schema security hardening", () => {
+  test("passthrough objects and records define __proto__ as own data without mutating prototype", () => {
+    const raw = JSON.parse('{"known":"ok","__proto__":{"polluted":true}}') as unknown;
+    const obj = z.looseObject({ known: z.string() }).parse(raw) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(obj)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.hasOwn(obj, "__proto__")).toBe(true);
+
+    const rec = z.record(z.string(), z.unknown()).parse(raw);
+    expect(Object.getPrototypeOf(rec)).toBe(Object.prototype);
+    expect(Object.hasOwn(rec, "__proto__")).toBe(true);
+  });
+
+  test("iso.datetime rejects impossible calendar dates and out-of-range times", () => {
+    const dt = z.iso.datetime({ offset: true });
+    expect(dt.safeParse("2026-12-23T01:02:03Z").success).toBe(true);
+    expect(dt.safeParse("2026-12-23T01:02:03-03:00").success).toBe(true);
+    expect(dt.safeParse("2026-02-30T12:00:00Z").success).toBe(false);
+    expect(dt.safeParse("2026-12-23T25:00:00Z").success).toBe(false);
+    expect(dt.safeParse("2026-12-23T12:00:00+25:00").success).toBe(false);
+  });
 });

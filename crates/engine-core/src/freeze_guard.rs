@@ -116,12 +116,37 @@ pub fn resolve_lexical(cwd: &Path, p: &str) -> PathBuf {
     out
 }
 
+/// Resolve a path to its canonical form by canonicalizing the deepest existing
+/// ancestor (resolving symlinks) and appending any non-existent trailing segments.
+pub fn resolve_canonical(cwd: &Path, p: &str) -> PathBuf {
+    let lex = resolve_lexical(cwd, p);
+    if let Ok(canon) = fs::canonicalize(&lex) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = lex.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in missing.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    lex
+}
+
 pub fn is_within_boundary(file_path: &str, root: Option<&str>, cwd: &Path) -> bool {
     let Some(root_str) = root.filter(|s| !s.is_empty()) else {
         return freeze_allows(false, false, false, false);
     };
-    let abs_root = resolve_lexical(cwd, root_str);
-    let abs_file = resolve_lexical(cwd, file_path);
+    let abs_root = resolve_canonical(cwd, root_str);
+    let abs_file = resolve_canonical(cwd, file_path);
     let exact = abs_file == abs_root;
     let strict_descendant = abs_file.starts_with(&abs_root) && !exact;
     freeze_allows(true, false, exact, strict_descendant)
@@ -186,8 +211,8 @@ pub fn evaluate_hook_stdin(raw: &str, cwd: &Path) -> Option<String> {
         _ => false,
     };
 
-    let abs_root = resolve_lexical(cwd, root_str);
-    let abs_file = resolve_lexical(cwd, &file_path);
+    let abs_root = resolve_canonical(cwd, root_str);
+    let abs_file = resolve_canonical(cwd, &file_path);
     let exact = abs_file == abs_root;
     let strict_descendant = abs_file.starts_with(&abs_root) && !exact;
 
@@ -226,5 +251,26 @@ mod tests {
         assert!(is_within_boundary("/repo/src", Some("/repo/src"), cwd));
         assert!(!is_within_boundary("/repo/src-extra/a.ts", Some("/repo/src"), cwd));
         assert!(!is_within_boundary("src/../etc/passwd", Some("/repo/src"), cwd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boundary_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let base = env::temp_dir().join(format!("engine-freeze-sym-{}", std::process::id()));
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = inside.join("escape");
+        symlink(&outside, &link).unwrap();
+        let target = link.join("secret.ts");
+        assert!(!is_within_boundary(
+            target.to_str().unwrap(),
+            Some(inside.to_str().unwrap()),
+            &base
+        ));
+        let _ = fs::remove_dir_all(&base);
     }
 }

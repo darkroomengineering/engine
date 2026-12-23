@@ -216,12 +216,7 @@ fn check_segment(prog: &str, args: &[String]) -> Option<String> {
                 targets.push(arg.as_str());
             }
             if recursive && force {
-                let all_tmp = !targets.is_empty()
-                    && targets.iter().all(|t| {
-                        t.starts_with("/tmp/")
-                            || t.starts_with("/var/tmp/")
-                            || t.starts_with("$TMPDIR/")
-                    });
+                let all_tmp = !targets.is_empty() && targets.iter().all(|t| is_safe_tmp_target(t));
                 if !all_tmp {
                     return Some(
                         "[Safety Net] Blocked `rm -rf` outside temporary directories. Remove targeted paths without `-rf` or confirm explicitly.".to_string(),
@@ -314,25 +309,66 @@ fn check_segment(prog: &str, args: &[String]) -> Option<String> {
     None
 }
 
-/// Evaluate PreToolUse Bash stdin JSON payload.
+/// Validate a literal temporary-directory target without traversal or shell expansion.
+fn is_safe_tmp_target(target: &str) -> bool {
+    if target.contains('$') || target.contains('`') || target.contains('~') || target.contains('\0') {
+        return false;
+    }
+    if !(target.starts_with("/tmp/") || target.starts_with("/var/tmp/")) {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    let rest = target
+        .strip_prefix("/tmp/")
+        .or_else(|| target.strip_prefix("/var/tmp/"))
+        .unwrap_or("");
+    if rest.is_empty() {
+        return false;
+    }
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return false;
+        }
+        depth += 1;
+    }
+    depth >= 1
+}
+
+/// Evaluate PreToolUse Bash stdin JSON payload (fail-closed on malformed JSON).
 pub fn evaluate_hook_stdin(raw: &str) -> Verdict {
+    if raw.trim().is_empty() {
+        return Verdict {
+            decision: safety_net_decision(true, false, false, false, false),
+            reason: Some("[Safety Net] Blocked: empty hook payload (fail-closed).".to_string()),
+        };
+    }
     let parsed = match json::parse(raw) {
         Ok(v) => v,
         Err(_) => {
             return Verdict {
-                decision: safety_net_decision(false, false, false, false, false),
-                reason: None,
+                decision: safety_net_decision(true, false, false, false, false),
+                reason: Some("[Safety Net] Blocked: malformed JSON hook payload (fail-closed).".to_string()),
             };
         }
     };
+    let tool = parsed.get("tool_name").and_then(Value::as_str);
+    if matches!(tool, Some(t) if t != "Bash") {
+        return Verdict {
+            decision: safety_net_decision(false, false, false, false, false),
+            reason: None,
+        };
+    }
     let Some(cmd) = parsed
         .get("tool_input")
         .and_then(|ti| ti.get("command"))
         .and_then(Value::as_str)
     else {
         return Verdict {
-            decision: safety_net_decision(false, false, false, false, false),
-            reason: None,
+            decision: safety_net_decision(true, false, false, false, false),
+            reason: Some("[Safety Net] Blocked: missing Bash command in hook payload (fail-closed).".to_string()),
         };
     };
     evaluate_command(cmd)
@@ -347,7 +383,12 @@ mod tests {
         assert_eq!(evaluate_command("git status -sb").decision, SafetyDecision::Allow);
         assert_eq!(evaluate_command("bun run typecheck").decision, SafetyDecision::Allow);
         assert_eq!(evaluate_command("rm -rf /tmp/foo").decision, SafetyDecision::Allow);
+        assert_eq!(evaluate_command("rm -rf /tmp/foo/../../etc").decision, SafetyDecision::Block);
+        assert_eq!(evaluate_command("rm -rf $TMPDIR/../src").decision, SafetyDecision::Block);
+        assert_eq!(evaluate_command("rm -rf /tmp/").decision, SafetyDecision::Block);
         assert_eq!(evaluate_command("rm -rf ./src").decision, SafetyDecision::Block);
+        assert_eq!(evaluate_hook_stdin("{invalid json").decision, SafetyDecision::Block);
+        assert_eq!(evaluate_hook_stdin(r#"{"tool_name":"Bash","tool_input":{}}"#).decision, SafetyDecision::Block);
         assert_eq!(evaluate_command("git push --force origin main").decision, SafetyDecision::Block);
         assert_eq!(evaluate_command("git reset --hard HEAD~1").decision, SafetyDecision::Block);
         assert_eq!(evaluate_command("git commit --no-verify -m x").decision, SafetyDecision::Block);

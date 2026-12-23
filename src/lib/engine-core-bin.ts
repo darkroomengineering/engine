@@ -3,7 +3,7 @@
 // `~/.claude/bin/engine-core(.exe)`. Fail-open: when neither a local build nor
 // a verified release binary is available, callers fall back to zero-dep JS/TS.
 
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
 import { chmod, copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -41,6 +41,36 @@ export function installedEngineCorePath(
   return join(claudeDir, "bin", ENGINE_CORE_BIN_NAME);
 }
 
+export function installedEngineCoreDigestPath(
+  claudeDir: string = process.env.CC_SETTINGS_HOME ?? join(homedir(), ".claude"),
+): string {
+  return `${installedEngineCorePath(claudeDir)}.sha256`;
+}
+
+/**
+ * Verify that `<claudeDir>/bin/engine-core(.exe)` is a regular (non-symlink)
+ * executable file whose SHA-256 matches the installer-recorded `.sha256` sidecar.
+ */
+export function isVerifiedEngineCoreInstalled(
+  claudeDir: string = process.env.CC_SETTINGS_HOME ?? join(homedir(), ".claude"),
+): boolean {
+  const binPath = installedEngineCorePath(claudeDir);
+  const digestPath = installedEngineCoreDigestPath(claudeDir);
+  try {
+    const st = lstatSync(binPath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    const dst = lstatSync(digestPath);
+    if (!dst.isFile() || dst.isSymbolicLink()) return false;
+    if (process.platform !== "win32") accessSync(binPath, constants.X_OK);
+    const expected = readFileSync(digestPath, "utf8").trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(expected)) return false;
+    const actual = sha256Bytes(new Uint8Array(readFileSync(binPath)));
+    return actual === expected;
+  } catch {
+    return false;
+  }
+}
+
 /** Parse a standard `sha256sum` / `shasum -a 256` manifest (`<hex>  <filename>`). */
 export function parseSha256Sums(text: string): Map<string, string> {
   const map = new Map<string, string>();
@@ -67,6 +97,18 @@ function formatBytes(n: number): string {
   return `${n} B`;
 }
 
+async function writeDigestSidecar(bytes: Uint8Array, destPath: string): Promise<void> {
+  const digestPath = `${destPath}.sha256`;
+  const tmp = `${digestPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    await writeFile(tmp, `${sha256Bytes(bytes)}\n`, { mode: 0o600 });
+    await rename(tmp, digestPath);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 async function atomicInstallBinary(bytes: Uint8Array, destPath: string): Promise<void> {
   await mkdir(dirname(destPath), { recursive: true });
   const tmp = `${destPath}.tmp-${process.pid}-${Date.now()}`;
@@ -74,6 +116,7 @@ async function atomicInstallBinary(bytes: Uint8Array, destPath: string): Promise
     await writeFile(tmp, bytes);
     if (process.platform !== "win32") await chmod(tmp, 0o755);
     await rename(tmp, destPath);
+    await writeDigestSidecar(bytes, destPath);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
     throw err;
@@ -87,6 +130,7 @@ async function copyLocalBinary(srcPath: string, destPath: string): Promise<void>
     await copyFile(srcPath, tmp);
     if (process.platform !== "win32") await chmod(tmp, 0o755);
     await rename(tmp, destPath);
+    await writeDigestSidecar(new Uint8Array(readFileSync(destPath)), destPath);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
     throw err;

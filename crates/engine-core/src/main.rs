@@ -192,24 +192,42 @@ fn is_fast_safe_bash(cmd: &str) -> bool {
     let Some(&prog) = parts.first() else {
         return true;
     };
+    let rest = &parts[1..];
     match prog {
         "pwd" | "ls" | "true" | "false" | "which" | "whoami" | "uname" | "date" | "wc" => true,
-        "rg" | "grep" | "fd" | "head" | "tail" => {
-            !parts[1..].iter().any(|a| a.contains(".env") || a.contains(".ssh") || a.contains("id_rsa"))
+        "rg" | "grep" | "head" | "tail" => !rest.iter().any(|a| {
+            a.contains(".env")
+                || a.contains(".ssh")
+                || a.contains("id_rsa")
+                || *a == "--pre"
+                || a.starts_with("--pre=")
+                || *a == "--pre-glob"
+                || a.starts_with("--pre-glob=")
+        }),
+        "git" => {
+            let sub = rest.first().copied();
+            matches!(
+                sub,
+                Some("status" | "diff" | "log" | "rev-parse" | "show" | "ls-files")
+            ) && !rest[1..].iter().any(|a| {
+                *a == "-c"
+                    || *a == "--ext-diff"
+                    || *a == "--textconv"
+                    || *a == "--output"
+                    || a.starts_with("--output=")
+                    || a.starts_with("--exec")
+            })
         }
-        "git" => matches!(
-            parts.get(1).copied(),
-            Some("status" | "diff" | "log" | "branch" | "rev-parse" | "show" | "ls-files")
-        ),
-        "bun" => matches!(
-            parts.get(1).copied(),
-            Some("test" | "check")
-        ) || (parts.get(1).copied() == Some("run")
-            && matches!(parts.get(2).copied(), Some("typecheck" | "lint" | "test"))),
+        "bun" => {
+            matches!(rest.first().copied(), Some("test" | "check"))
+                || (rest.first().copied() == Some("run")
+                    && matches!(rest.get(1).copied(), Some("typecheck" | "lint" | "test"))
+                    && rest.len() == 2)
+        }
         "cargo" => matches!(
-            parts.get(1).copied(),
+            rest.first().copied(),
             Some("test" | "build" | "check" | "clippy" | "fmt")
-        ),
+        ) && !rest[1..].iter().any(|a| a.starts_with("--config")),
         _ => false,
     }
 }
@@ -263,6 +281,18 @@ fn cmd_dispatch(args: &[String]) {
     }
 
     let parsed = engine_core::json::parse(&raw).ok();
+    if parsed.is_none() {
+        if let Some(sc) = script.as_deref() {
+            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+        }
+        println!(
+            "{}",
+            freeze_guard::format_block_json(
+                "[Safety Net] Blocked: malformed JSON hook payload (fail-closed)."
+            )
+        );
+        process::exit(2);
+    }
     let tool_name = parsed
         .as_ref()
         .and_then(|v| v.get("tool_name").and_then(Value::as_str))

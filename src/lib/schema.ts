@@ -815,7 +815,12 @@ export class ZodObject<S extends ZodRawShape, Loose extends boolean = false> ext
           message: `Unrecognized key: "${key}"`,
         });
       } else if (this.mode === "passthrough") {
-        out[key] = val;
+        Object.defineProperty(out, key, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
 
@@ -861,8 +866,14 @@ class ZodRecord<
         continue;
       }
       const vr = this.valueSchema._parse(v);
-      if (vr.ok) out[kr.value] = vr.value;
-      else issues.push(...prefixIssues(vr.issues, k));
+      if (vr.ok) {
+        Object.defineProperty(out, kr.value, {
+          value: vr.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else issues.push(...prefixIssues(vr.issues, k));
     }
     return issues.length === 0
       ? { ok: true, value: out as Record<K["_output"], V["_output"]> }
@@ -960,6 +971,18 @@ function isValidIsoDate(s: string): boolean {
 function isValidIsoDatetime(s: string, offset: boolean): boolean {
   const re = offset ? ISO_DATETIME_OFFSET_RE : ISO_DATETIME_Z_RE;
   if (!re.test(s)) return false;
+  const datePart = s.slice(0, 10);
+  if (!isValidIsoDate(datePart)) return false;
+  const hour = Number(s.slice(11, 13));
+  const minute = Number(s.slice(14, 16));
+  const second = Number(s.slice(17, 19));
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (offset && !s.endsWith("Z")) {
+    const tz = s.slice(-5);
+    const tzH = Number(tz.slice(0, 2));
+    const tzM = Number(tz.slice(3, 5));
+    if (tzH > 23 || tzM > 59) return false;
+  }
   return !Number.isNaN(Date.parse(s));
 }
 

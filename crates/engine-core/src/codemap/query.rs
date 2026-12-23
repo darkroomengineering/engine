@@ -187,6 +187,14 @@ impl Project {
     }
 }
 
+fn is_supported_source(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.ends_with(".d.ts") {
+        return false;
+    }
+    SOURCE_EXTS.iter().any(|ext| name.ends_with(ext))
+}
+
 fn discover_files(root: &Path) -> Vec<PathBuf> {
     let tsconfig = root.join("tsconfig.json");
     if let Ok(raw) = fs::read_to_string(&tsconfig) {
@@ -196,8 +204,10 @@ fn discover_files(root: &Path) -> Vec<PathBuf> {
                 for item in files_arr {
                     if let Some(s) = item.as_str() {
                         let p = root.join(s);
-                        if p.is_file() && !s.ends_with(".d.ts") {
-                            out.push(fs::canonicalize(&p).unwrap_or(p));
+                        if let Ok(canon) = fs::canonicalize(&p) {
+                            if canon.starts_with(root) && canon.is_file() && is_supported_source(&canon) {
+                                out.push(canon);
+                            }
                         }
                     }
                 }
@@ -323,13 +333,20 @@ pub fn query_structure(project_dir: &str, max: usize) -> Value {
 }
 
 pub fn query_extract(project_dir: &str, file: &str) -> Value {
-    let root = fs::canonicalize(project_dir).unwrap_or_else(|_| PathBuf::from(project_dir));
+    let Ok(root) = fs::canonicalize(project_dir) else {
+        return Value::Null;
+    };
     let target = if Path::new(file).is_absolute() {
         PathBuf::from(file)
     } else {
         root.join(file)
     };
-    let abs = fs::canonicalize(&target).unwrap_or(target);
+    let Ok(abs) = fs::canonicalize(&target) else {
+        return Value::Null;
+    };
+    if !abs.starts_with(&root) || !abs.is_file() || !is_supported_source(&abs) {
+        return Value::Null;
+    }
     let Ok(src) = fs::read_to_string(&abs) else {
         return Value::Null;
     };
@@ -665,23 +682,46 @@ pub fn query_change_impact(project_dir: &str) -> Value {
                 }
             }
         }
-        let imp_val = query_importers(project_dir, rel);
-        if let Some(arr) = imp_val.get("importers").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    affected.insert(s.to_string());
-                }
+        // Reuse already-loaded `proj` instead of reparsing per changed file.
+        for f in &proj.files {
+            if f.rel_path == *rel {
+                continue;
+            }
+            if f.imports.iter().any(|imp| {
+                proj.resolve_specifier(&f.rel_path, &imp.specifier).as_deref() == Some(rel.as_str())
+            }) {
+                affected.insert(f.rel_path.clone());
             }
         }
     }
 
     for sym in &changed_symbols {
-        let impact_val = query_impact(project_dir, &sym.name);
-        if let Some(arr) = impact_val.get("references").and_then(Value::as_array) {
-            for r in arr {
-                if let Some(f) = r.get("file").and_then(Value::as_str) {
-                    affected.insert(f.to_string());
+        let simple = sym.name.rsplit('.').next().unwrap_or(&sym.name);
+        let decl = proj.find_decl(&sym.name);
+        for f in &proj.files {
+            let patterns: Vec<String> = match decl {
+                Some((decl_file, decl_sym)) => match proj.local_names_for_symbol(f, decl_file, decl_sym) {
+                    Some(p) => p,
+                    None => continue,
+                },
+                None => vec![simple.to_string()],
+            };
+            let hit = f.uses.iter().any(|u| {
+                if u.is_import_spec {
+                    decl.map(|(df, ds)| {
+                        u.name == ds.name
+                            && f.imports.iter().any(|imp| {
+                                proj.resolve_specifier(&f.rel_path, &imp.specifier).as_deref()
+                                    == Some(df.rel_path.as_str())
+                            })
+                    })
+                    .unwrap_or(false)
+                } else {
+                    matches_target(&patterns, &u.name, u.receiver.as_deref(), u.receiver_class.as_deref())
                 }
+            });
+            if hit {
+                affected.insert(f.rel_path.clone());
             }
         }
     }

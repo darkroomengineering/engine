@@ -52,11 +52,20 @@ export async function runNativeCodemap<T>(verb: string, args: string[]): Promise
   if (!bin) {
     return runFallbackCodemap<T>(verb, args);
   }
-  const proc = Bun.spawn([bin, "codemap", verb, ...args], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn([bin, "codemap", verb, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch {
+    return runFallbackCodemap<T>(verb, args);
+  }
+  const [stdout, _stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout as ReadableStream).text(),
+    new Response(proc.stderr as ReadableStream).text(),
+    proc.exited,
+  ]);
   if (exitCode !== 0) return runFallbackCodemap<T>(verb, args);
   const trimmed = stdout.trim();
   if (!trimmed || trimmed === "null") return null;
