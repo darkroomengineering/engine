@@ -677,16 +677,32 @@ export function looksLikeCodexVersion(output: string): boolean {
   return /\bcodex[\w-]*\s+\d+\.\d+/i.test(output);
 }
 
-export async function assertRuntimeSourceFile(sourceDir: string, label: string): Promise<void> {
+export async function assertRuntimeSourceFile(
+  sourceDir: string,
+  label: string,
+  dirCache?: Map<string, Promise<void>>,
+): Promise<void> {
+  const segments = label.split("/");
   let current = sourceDir;
-  for (const segment of label.split("/")) {
-    current = join(current, segment);
-    const metadata = await lstat(current);
-    if (metadata.isSymbolicLink()) {
-      throw new Error(`Codex source contains a symlink: ${label}`);
+  for (let index = 0; index < segments.length - 1; index++) {
+    current = join(current, segments[index] as string);
+    const dirPath = current;
+    let check = dirCache?.get(dirPath);
+    if (!check) {
+      check = lstat(dirPath).then((metadata) => {
+        if (metadata.isSymbolicLink()) {
+          throw new Error(`Codex source contains a symlink: ${label}`);
+        }
+      });
+      dirCache?.set(dirPath, check);
     }
+    await check;
   }
+  current = join(current, segments[segments.length - 1] as string);
   const metadata = await lstat(current);
+  if (metadata.isSymbolicLink()) {
+    throw new Error(`Codex source contains a symlink: ${label}`);
+  }
   if (!metadata.isFile()) throw new Error(`Codex runtime artifact is not a file: ${label}`);
 }
 
@@ -733,6 +749,12 @@ export async function runCommand(
   const explicitCodex = command[0] === "codex" ? testCodexCommand() : null;
   const resolvedCommand = explicitCodex ? [...explicitCodex, ...command.slice(1)] : command;
   const env: NodeJS.ProcessEnv = { ...process.env };
+  if (command[0] === "codex") {
+    // Global plugin management is not a surface agent session; clearing this
+    // lets wrappers like Programa pass through directly instead of querying
+    // per-surface MCP config on every invocation.
+    delete env.PROGRAMA_SURFACE_ID;
+  }
   if (codexHome !== undefined) env.CODEX_HOME = codexHome;
   if (explicitCodex) {
     if (env.HOME) env.HOME = env.HOME.replaceAll("\\", "/");

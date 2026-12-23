@@ -21,21 +21,44 @@ import {
   runtimeSourceFiles,
 } from "./codex-runtime-manifests.ts";
 import { isDarkroomCodexPath } from "./darkroom-layer.ts";
+import { createConcurrencyLimiter, mapConcurrent } from "./platform.ts";
 
-async function runtimeSourceFileExists(sourceDir: string, label: string): Promise<boolean> {
+const IO_CONCURRENCY = 32;
+
+async function runtimeSourceFileExists(
+  sourceDir: string,
+  label: string,
+  dirCache?: Map<string, Promise<boolean>>,
+): Promise<boolean> {
   let current = sourceDir;
   const segments = label.split("/");
-  for (let index = 0; index < segments.length; index++) {
+  for (let index = 0; index < segments.length - 1; index++) {
     current = join(current, segments[index] as string);
-    const metadata = await lstatOrNull(current);
-    if (!metadata) return false;
-    if (metadata.isSymbolicLink()) {
-      throw new Error(`Codex managed source contains a symlink: ${label}`);
+    const dirPath = current;
+    let check = dirCache?.get(dirPath);
+    if (!check) {
+      check = lstatOrNull(dirPath).then((metadata) => {
+        if (!metadata) return false;
+        if (metadata.isSymbolicLink()) {
+          throw new Error(`Codex managed source contains a symlink: ${label}`);
+        }
+        if (!metadata.isDirectory()) {
+          throw new Error(`Codex managed runtime artifact has the wrong type: ${label}`);
+        }
+        return true;
+      });
+      dirCache?.set(dirPath, check);
     }
-    const isLast = index === segments.length - 1;
-    if (isLast ? !metadata.isFile() : !metadata.isDirectory()) {
-      throw new Error(`Codex managed runtime artifact has the wrong type: ${label}`);
-    }
+    if (!(await check)) return false;
+  }
+  current = join(current, segments[segments.length - 1] as string);
+  const metadata = await lstatOrNull(current);
+  if (!metadata) return false;
+  if (metadata.isSymbolicLink()) {
+    throw new Error(`Codex managed source contains a symlink: ${label}`);
+  }
+  if (!metadata.isFile()) {
+    throw new Error(`Codex managed runtime artifact has the wrong type: ${label}`);
   }
   return true;
 }
@@ -46,22 +69,35 @@ export async function copyRuntimeManifest(
   artifacts: readonly string[] = RUNTIME_SOURCE_FILES,
 ): Promise<void> {
   await mkdir(destinationDir, { recursive: true });
-  for (const artifact of artifacts) {
-    if (!(await runtimeSourceFileExists(sourceDir, artifact))) continue;
+  const createdDirs = new Map<string, Promise<void>>();
+  const ensureDir = (dir: string): Promise<void> => {
+    let pending = createdDirs.get(dir);
+    if (!pending) {
+      pending = mkdir(dir, { recursive: true }).then(() => {});
+      createdDirs.set(dir, pending);
+    }
+    return pending;
+  };
+  await mapConcurrent(artifacts, IO_CONCURRENCY, async (artifact) => {
+    if (!(await runtimeSourceFileExists(sourceDir, artifact))) return;
     const destination = join(destinationDir, artifact);
-    await mkdir(dirname(destination), { recursive: true });
+    await ensureDir(dirname(destination));
     await cp(join(sourceDir, artifact), destination, { force: true });
-  }
+  });
 }
 
 export async function runtimeManifestHashes(
   sourceDir: string,
   artifacts: readonly string[] = RUNTIME_SOURCE_FILES,
 ): Promise<Record<string, string>> {
+  const dirCache = new Map<string, Promise<boolean>>();
+  const entries = await mapConcurrent(artifacts, IO_CONCURRENCY, async (artifact) => {
+    if (!(await runtimeSourceFileExists(sourceDir, artifact, dirCache))) return null;
+    return [artifact, contentHash(await readFile(join(sourceDir, artifact)))] as const;
+  });
   const hashes: Record<string, string> = {};
-  for (const artifact of artifacts) {
-    if (!(await runtimeSourceFileExists(sourceDir, artifact))) continue;
-    hashes[artifact] = contentHash(await readFile(join(sourceDir, artifact)));
+  for (const entry of entries) {
+    if (entry) hashes[entry[0]] = entry[1];
   }
   return hashes;
 }
@@ -78,29 +114,37 @@ async function assertManagedSourceContainsOnlyRuntime(
       allowedDirectories.add(segments.slice(0, index).join("/"));
     }
   }
+  const limiter = createConcurrencyLimiter(IO_CONCURRENCY);
   const visit = async (directory: string, prefix = ""): Promise<void> => {
-    for (const entry of await readdir(directory)) {
-      const relativePath = prefix ? `${prefix}/${entry}` : entry;
-      const path = join(directory, entry);
-      const metadata = await lstat(path);
-      if (relativePath === "node_modules") {
-        if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-          throw new Error(`Unsafe managed dependency directory: ${path}`);
-        }
-        continue;
-      }
-      if (metadata.isSymbolicLink()) {
-        throw new Error(`Unexpected symlink in managed Codex source: ${path}`);
-      }
-      if (metadata.isDirectory()) {
-        if (!allowedDirectories.has(relativePath)) {
-          throw new Error(`Unexpected directory in managed Codex source: ${path}`);
-        }
-        await visit(path, relativePath);
-      } else if (!metadata.isFile() || !allowedFiles.has(relativePath)) {
-        throw new Error(`Unexpected file in managed Codex source: ${path}`);
-      }
-    }
+    const entries = await limiter.run(() => readdir(directory));
+    const subdirs: Array<readonly [path: string, relativePath: string]> = [];
+    await Promise.all(
+      entries.map((entry) =>
+        limiter.run(async () => {
+          const relativePath = prefix ? `${prefix}/${entry}` : entry;
+          const path = join(directory, entry);
+          const metadata = await lstat(path);
+          if (relativePath === "node_modules") {
+            if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+              throw new Error(`Unsafe managed dependency directory: ${path}`);
+            }
+            return;
+          }
+          if (metadata.isSymbolicLink()) {
+            throw new Error(`Unexpected symlink in managed Codex source: ${path}`);
+          }
+          if (metadata.isDirectory()) {
+            if (!allowedDirectories.has(relativePath)) {
+              throw new Error(`Unexpected directory in managed Codex source: ${path}`);
+            }
+            subdirs.push([path, relativePath]);
+          } else if (!metadata.isFile() || !allowedFiles.has(relativePath)) {
+            throw new Error(`Unexpected file in managed Codex source: ${path}`);
+          }
+        }),
+      ),
+    );
+    await Promise.all(subdirs.map(([path, relativePath]) => visit(path, relativePath)));
   };
   await visit(sourceDir);
 }
@@ -184,19 +228,21 @@ export async function preflightCodexSource(
   const runtimeArtifacts = runtimeSourceFiles(darkroom);
   const hasDarkroomInstructions =
     darkroom && (await lstatOrNull(join(sourceDir, "darkroom", "AGENTS.md"))) !== null;
-  await Promise.all([
-    ...[
-      "standards/AGENTS.md",
-      "codex/AGENTS.append.md",
-      ...(hasDarkroomInstructions ? ["darkroom/AGENTS.md"] : []),
-      `codex/rules/${MANAGED_RULE_NAME}`,
-      ".claude-plugin/marketplace.json",
-      "plugin.json",
-      ...(darkroom ? [".mcp.json", "mcp.json"] : []),
-      "codex/hooks.json",
-    ].map((artifact) => assertRuntimeSourceFile(sourceDir, artifact)),
-    ...runtimeArtifacts.map((artifact) => assertRuntimeSourceFile(sourceDir, artifact)),
-  ]);
+  const dirCache = new Map<string, Promise<void>>();
+  const allArtifacts = [
+    "standards/AGENTS.md",
+    "codex/AGENTS.append.md",
+    ...(hasDarkroomInstructions ? ["darkroom/AGENTS.md"] : []),
+    `codex/rules/${MANAGED_RULE_NAME}`,
+    ".claude-plugin/marketplace.json",
+    "plugin.json",
+    ...(darkroom ? [".mcp.json", "mcp.json"] : []),
+    "codex/hooks.json",
+    ...runtimeArtifacts,
+  ];
+  await mapConcurrent(allArtifacts, IO_CONCURRENCY, (artifact) =>
+    assertRuntimeSourceFile(sourceDir, artifact, dirCache),
+  );
   await assertRuntimeImportClosure(sourceDir, runtimeArtifacts);
   return await loadNativeAgents(sourceDir);
 }
@@ -208,10 +254,10 @@ export async function missingLocalImports(
 ): Promise<string[]> {
   const selected = new Set<string>(artifacts);
   const missing = new Set<string>();
-  const importPattern = /(?:from\s*|import\s*\()\s*["'](\.[^"']+)["']/g;
-  for (const artifact of artifacts) {
-    if (!artifact.endsWith(".ts")) continue;
+  const tsArtifacts = artifacts.filter((artifact) => artifact.endsWith(".ts"));
+  await mapConcurrent(tsArtifacts, IO_CONCURRENCY, async (artifact) => {
     const content = await readFile(join(sourceDir, artifact), "utf8");
+    const importPattern = /(?:from\s*|import\s*\()\s*["'](\.[^"']+)["']/g;
     for (const match of content.matchAll(importPattern)) {
       const specifier = match[1] as string;
       const imported = relative(sourceDir, resolve(dirname(join(sourceDir, artifact)), specifier))
@@ -219,7 +265,7 @@ export async function missingLocalImports(
         .join("/");
       if (imported.endsWith(".ts") && !selected.has(imported)) missing.add(imported);
     }
-  }
+  });
   return [...missing].sort();
 }
 

@@ -86,33 +86,51 @@ export async function canonicalManagedSourcePath(paths: CodexInstallPaths): Prom
   return join(codexRoot, relative(paths.codexHome, paths.managedSource));
 }
 
+const UNSUPPORTED_MARKETPLACE_FLAG =
+  /(?:unexpected argument|unknown option|unrecognized option|no such option|invalid option)\s+['"`]?(?:-m|--marketplace)['"`]?(?=$|[\s,.:;])|(?:^|[\s'"`])(?:-m|--marketplace)['"`]?\s+(?:is not a valid|is an? (?:unknown|unrecognized|invalid)|option is (?:unknown|unrecognized|unsupported))/i;
+
+/** Query only the cc-settings marketplace so Codex does not refresh remote
+ *  curated marketplaces over the network. Falls back to an unfiltered list
+ *  only when an older Codex CLI explicitly rejects `-m`. */
+async function listCcSettingsPlugins(paths: CodexInstallPaths) {
+  const scoped = await runCommand(
+    ["codex", "plugin", "list", "-m", "cc-settings", "--json"],
+    paths.codexHome,
+  );
+  if (scoped.exitCode === 0) return scoped;
+  const detail = `${scoped.stdout}\n${scoped.stderr}`;
+  if (UNSUPPORTED_MARKETPLACE_FLAG.test(detail)) {
+    return await runCommand(["codex", "plugin", "list", "--json"], paths.codexHome);
+  }
+  return scoped;
+}
+
 export async function readCodexPluginState(
   paths: CodexInstallPaths,
 ): Promise<CodexPluginState | null> {
   if (isCodexCliSkippedForTests() || !codexCliAvailable()) return null;
-  const plugins = await runCommand(["codex", "plugin", "list", "--json"], paths.codexHome);
+  const [plugins, marketplaces] = await Promise.all([
+    listCcSettingsPlugins(paths),
+    runCommand(["codex", "plugin", "marketplace", "list", "--json"], paths.codexHome),
+  ]);
   if (plugins.exitCode !== 0) {
     throw new Error(
       `Codex plugin state query failed: ${(plugins.stderr || plugins.stdout).trim()}`,
     );
   }
   const plugin = parsePluginList(plugins.stdout);
-  const marketplaces = await runCommand(
-    ["codex", "plugin", "marketplace", "list", "--json"],
-    paths.codexHome,
-  );
   if (marketplaces.exitCode !== 0) {
     throw new Error(
       `Codex marketplace state query failed: ${(marketplaces.stderr || marketplaces.stdout).trim()}`,
     );
   }
   const marketplace = parseMarketplaceList(marketplaces.stdout);
-  const pluginSource = plugin.source
-    ? await canonicalPluginSource(plugin.source, "Codex plugin source")
-    : null;
-  const marketplaceSource = marketplace.source
-    ? await canonicalPluginSource(marketplace.source, "Codex marketplace source")
-    : null;
+  const [pluginSource, marketplaceSource] = await Promise.all([
+    plugin.source ? canonicalPluginSource(plugin.source, "Codex plugin source") : null,
+    marketplace.source
+      ? canonicalPluginSource(marketplace.source, "Codex marketplace source")
+      : null,
+  ]);
   return {
     pluginInstalled: plugin.installed,
     pluginEnabled: plugin.enabled,
@@ -289,7 +307,7 @@ export async function removePlugin(paths: CodexInstallPaths, required = false): 
 
 export async function discoverPlugin(paths: CodexInstallPaths): Promise<boolean | null> {
   if (isCodexCliSkippedForTests() || !codexCliAvailable()) return null;
-  const result = await runCommand(["codex", "plugin", "list", "--json"], paths.codexHome);
+  const result = await listCcSettingsPlugins(paths);
   if (result.exitCode !== 0) return null;
   try {
     return parsePluginList(result.stdout).installed;

@@ -16,6 +16,65 @@ export function sha256(data: string | Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(data).digest("hex");
 }
 
+/** Run `fn` over `items` with at most `limit` operations in flight, preserving input order.
+ *  On failure, stops claiming queued items and waits for all in-flight workers to settle
+ *  before rethrowing the first error so background work cannot race rollback/compensation. */
+export async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  let next = 0;
+  const state: { failure: { error: unknown } | null } = { failure: null };
+  async function worker(): Promise<void> {
+    while (state.failure === null) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index] as T, index);
+      } catch (error) {
+        state.failure ??= { error };
+        return;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  if (state.failure !== null) throw state.failure.error;
+  return results;
+}
+
+export interface ConcurrencyLimiter {
+  run<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+/** Shared counting semaphore for recursive traversals so nested directories cannot
+ *  multiply concurrency past `limit`. Callers must release permits before recursing. */
+export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
+  const max = Math.max(1, limit);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return {
+    async run<T>(fn: () => Promise<T>): Promise<T> {
+      if (active >= max) {
+        // Permit is transferred directly by the releaser; `active` stays unchanged.
+        await new Promise<void>((resolveWaiter) => waiters.push(resolveWaiter));
+      } else {
+        active++;
+      }
+      try {
+        return await fn();
+      } finally {
+        const wake = waiters.shift();
+        if (wake) wake();
+        else active--;
+      }
+    },
+  };
+}
+
 /**
  * Recursive directory walk shared by the lint scripts: prune `opts.skipDirs`
  * directories, keep files that pass `opts.keep(name)`. An unreadable
