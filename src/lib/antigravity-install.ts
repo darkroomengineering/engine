@@ -252,18 +252,28 @@ async function transition(current: Snapshot, desired: Snapshot, restoring: boole
     const destination = await safeAntigravityPath(relative, "either");
     const oldHash = previousFiles[relative];
     const nextHash = nextFiles[relative];
-    const old = await releaseCopy(previous, relative, "backup");
+    let old: string | null = null;
+    let source: string | null = null;
     if (oldHash) {
-      await verifyCopy(destination, oldHash, "managed file");
-    } else if (await lstatOrNull(destination)) {
-      if (relative === PLUGIN_PATH || relative === RUNTIME_PATH || restoring) {
-        throw new Error(`Antigravity destination is user-owned: ${destination}`);
+      [old, source] = await Promise.all([
+        releaseCopy(previous, relative, "backup"),
+        releaseCopy(next, relative, "package file"),
+        verifyCopy(destination, oldHash, "managed file"),
+      ]);
+    } else {
+      if (await lstatOrNull(destination)) {
+        if (relative === PLUGIN_PATH || relative === RUNTIME_PATH || restoring) {
+          throw new Error(`Antigravity destination is user-owned: ${destination}`);
+        }
+        console.log(`Preserved user Antigravity path: ${destination}`);
+        delete nextFiles[relative];
+        continue;
       }
-      console.log(`Preserved user Antigravity path: ${destination}`);
-      delete nextFiles[relative];
-      continue;
+      [old, source] = await Promise.all([
+        releaseCopy(previous, relative, "backup"),
+        releaseCopy(next, relative, "package file"),
+      ]);
     }
-    const source = await releaseCopy(next, relative, "package file");
     if (relative === PLUGIN_PATH || oldHash !== nextHash) {
       units.push({ relative, destination, old, next: source });
     }
@@ -484,20 +494,18 @@ export async function installAntigravity(
   darkroom = true,
 ): Promise<string> {
   await recoverPendingTransition();
-  const current = await captureCurrent();
   if (!BACKUP_ID.test(backupId)) throw new Error(`Invalid Antigravity backup ID: ${backupId}`);
   const storage = releaseDir(backupId);
   await mkdir(dirname(storage), { recursive: true, mode: 0o700 });
   await mkdir(storage, { mode: 0o700 });
   try {
-    const release = await prepareAntigravityRelease(
-      sourceDir,
-      version,
-      backupId,
-      storage,
-      darkroom,
-    );
-    await backedTransition(backupId, current, { release }, false);
+    const [currentResult, releaseResult] = await Promise.allSettled([
+      captureCurrent(),
+      prepareAntigravityRelease(sourceDir, version, backupId, storage, darkroom),
+    ]);
+    if (currentResult.status === "rejected") throw currentResult.reason;
+    if (releaseResult.status === "rejected") throw releaseResult.reason;
+    await backedTransition(backupId, currentResult.value, { release: releaseResult.value }, false);
   } catch (cause) {
     if (!(cause instanceof AggregateError)) await rm(storage, { recursive: true, force: true });
     throw cause;

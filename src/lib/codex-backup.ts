@@ -61,7 +61,14 @@ import {
 } from "./codex-runtime.ts";
 import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { isPlainObject } from "./merge-keyed.ts";
-import { getTimestamp } from "./platform.ts";
+import {
+  type ConcurrencyLimiter,
+  createConcurrencyLimiter,
+  getTimestamp,
+  mapConcurrent,
+} from "./platform.ts";
+
+const IO_CONCURRENCY = 32;
 
 type ExactBackupPayload = Omit<BackupManifest, "createdAt" | "restoreScope">;
 
@@ -460,11 +467,11 @@ async function assertBackupManifestConsistency(
   if (JSON.stringify(Object.keys(payloadHashes).sort()) !== JSON.stringify(expectedHashPaths)) {
     throw new Error(`Codex backup payload hash coverage is incomplete: ${backup}`);
   }
-  for (const path of expectedHashPaths) {
+  await mapConcurrent(expectedHashPaths, IO_CONCURRENCY, async (path) => {
     if ((await regularFileHash(join(filesRoot, path))) !== payloadHashes[path]) {
       throw new Error(`Codex backup payload hash mismatch: ${path}`);
     }
-  }
+  });
 
   const ruleRel = backupRelativePath(join(paths.rulesDir, MANAGED_RULE_NAME), paths);
   const instructionsRel = backupRelativePath(paths.globalInstructionsPath, paths);
@@ -636,19 +643,32 @@ async function assertBackupPayload(
   }
 }
 
-async function assertSafeBackupDirectory(directory: string, relativePath: string): Promise<void> {
-  for (const entry of await readdir(directory)) {
-    const child = join(directory, entry);
-    const metadata = await lstat(child);
-    if (metadata.isSymbolicLink()) {
-      throw new Error(`Unsafe symlink in Codex backup payload: ${relativePath}`);
-    }
-    if (metadata.isDirectory()) {
-      await assertSafeBackupDirectory(child, relativePath);
-    } else if (!metadata.isFile()) {
-      throw new Error(`Unsupported entry in Codex backup payload: ${relativePath}`);
-    }
-  }
+async function assertSafeBackupDirectory(
+  directory: string,
+  relativePath: string,
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(IO_CONCURRENCY),
+): Promise<void> {
+  const entries = await limiter.run(() => readdir(directory));
+  const subdirs: string[] = [];
+  await Promise.all(
+    entries.map((entry) =>
+      limiter.run(async () => {
+        const child = join(directory, entry);
+        const metadata = await lstat(child);
+        if (metadata.isSymbolicLink()) {
+          throw new Error(`Unsafe symlink in Codex backup payload: ${relativePath}`);
+        }
+        if (metadata.isDirectory()) {
+          subdirs.push(child);
+        } else if (!metadata.isFile()) {
+          throw new Error(`Unsupported entry in Codex backup payload: ${relativePath}`);
+        }
+      }),
+    ),
+  );
+  await Promise.all(
+    subdirs.map((child) => assertSafeBackupDirectory(child, relativePath, limiter)),
+  );
 }
 
 async function assertRuntimeBackupDirectory(
@@ -664,23 +684,31 @@ async function assertRuntimeBackupDirectory(
       allowedDirectories.add(segments.slice(0, index).join("/"));
     }
   }
+  const limiter = createConcurrencyLimiter(IO_CONCURRENCY);
   const visit = async (current: string, rel = ""): Promise<void> => {
-    for (const entry of await readdir(current)) {
-      const childRel = rel ? `${rel}/${entry}` : entry;
-      const child = join(current, entry);
-      const metadata = await lstat(child);
-      if (metadata.isSymbolicLink()) {
-        throw new Error(`Unsafe symlink in Codex backup payload: ${relativePath}/${childRel}`);
-      }
-      if (metadata.isDirectory()) {
-        if (!allowedDirectories.has(childRel)) {
-          throw new Error(`Unmanaged Codex runtime directory in backup: ${childRel}`);
-        }
-        await visit(child, childRel);
-      } else if (!metadata.isFile() || !allowedFiles.has(childRel)) {
-        throw new Error(`Unmanaged Codex runtime file in backup: ${childRel}`);
-      }
-    }
+    const entries = await limiter.run(() => readdir(current));
+    const subdirs: Array<readonly [child: string, childRel: string]> = [];
+    await Promise.all(
+      entries.map((entry) =>
+        limiter.run(async () => {
+          const childRel = rel ? `${rel}/${entry}` : entry;
+          const child = join(current, entry);
+          const metadata = await lstat(child);
+          if (metadata.isSymbolicLink()) {
+            throw new Error(`Unsafe symlink in Codex backup payload: ${relativePath}/${childRel}`);
+          }
+          if (metadata.isDirectory()) {
+            if (!allowedDirectories.has(childRel)) {
+              throw new Error(`Unmanaged Codex runtime directory in backup: ${childRel}`);
+            }
+            subdirs.push([child, childRel]);
+          } else if (!metadata.isFile() || !allowedFiles.has(childRel)) {
+            throw new Error(`Unmanaged Codex runtime file in backup: ${childRel}`);
+          }
+        }),
+      ),
+    );
+    await Promise.all(subdirs.map(([child, childRel]) => visit(child, childRel)));
   };
   await visit(directory);
 }

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { lstatOrNull, SHARED_BACKUP_ID } from "./codex-install-state.ts";
 import { readJsonOrNull } from "./json-io.ts";
+import { type ConcurrencyLimiter, createConcurrencyLimiter } from "./platform.ts";
 import { z } from "./schema.ts";
 
 export const ANTIGRAVITY_PLUGIN = "darkroom";
@@ -98,17 +99,43 @@ export async function validateAntigravityStatePaths(): Promise<void> {
   await safeAntigravityPath("cc-settings/install.lock.guard", "file");
 }
 
-export async function unitDigest(path: string): Promise<string> {
-  const metadata = await lstat(path);
+export async function unitDigest(
+  path: string,
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(32),
+  abort: { failure: { error: unknown } | null } = { failure: null },
+): Promise<string> {
+  const entry = await limiter.run(async () => {
+    if (abort.failure !== null) throw abort.failure.error;
+    try {
+      const metadata = await lstat(path);
+      if (metadata.isFile()) {
+        return {
+          kind: "file" as const,
+          digest: new Bun.CryptoHasher("sha256")
+            .update("file\0")
+            .update(await readFile(path))
+            .digest("hex"),
+        };
+      }
+      if (!metadata.isDirectory()) throw new Error(`Unsafe Antigravity artifact: ${path}`);
+      return { kind: "dir" as const, names: (await readdir(path)).sort() };
+    } catch (error) {
+      abort.failure ??= { error };
+      throw error;
+    }
+  });
+  if (entry.kind === "file") return entry.digest;
+  const settled = await Promise.allSettled(
+    entry.names.map((name) => unitDigest(join(path, name), limiter, abort)),
+  );
+  if (abort.failure !== null) throw abort.failure.error;
   const hash = new Bun.CryptoHasher("sha256");
-  if (metadata.isFile())
-    return hash
-      .update("file\0")
-      .update(await readFile(path))
-      .digest("hex");
-  if (!metadata.isDirectory()) throw new Error(`Unsafe Antigravity artifact: ${path}`);
-  for (const name of (await readdir(path)).sort()) {
-    hash.update(JSON.stringify([name, await unitDigest(join(path, name))]));
+  for (let index = 0; index < entry.names.length; index++) {
+    const result = settled[index];
+    if (!result || result.status === "rejected") {
+      throw result?.status === "rejected" ? result.reason : new Error(`Missing digest for ${path}`);
+    }
+    hash.update(JSON.stringify([entry.names[index], result.value]));
   }
   return hash.update("directory").digest("hex");
 }

@@ -18,7 +18,7 @@ import { MANAGED_BUNFIG_REL } from "./hook-command.ts";
 import { readValidatedState } from "./hook-runtime.ts";
 import { iterCommandHooks } from "./hooks-block.ts";
 import { atomicWriteJson } from "./json-io.ts";
-import { CLAUDE_DIR } from "./platform.ts";
+import { CLAUDE_DIR, mapConcurrent } from "./platform.ts";
 import { z } from "./schema.ts";
 
 // `installedAt` is echoed verbatim into the terminal warning banner, and the
@@ -428,14 +428,16 @@ export async function writeSrcManifest(
   const selectedPaths = managedRelativePaths
     ? [...managedRelativePaths, ...dependencyPaths]
     : await walkIntegrityFiles(installedSrcDir);
-  for (const rel of [...new Set(selectedPaths)].sort()) {
+  const sortedPaths = [...new Set(selectedPaths)].sort();
+  const hashed = await mapConcurrent(sortedPaths, 32, async (rel) => {
     if (rel.startsWith("/") || rel.split(/[/\\]/).includes("..")) {
       throw new Error(`Invalid managed runtime manifest path: ${rel}`);
     }
     const hash = await hashFileOrNull(join(installedSrcDir, rel));
     if (!hash) throw new Error(`Missing or unsafe managed runtime manifest file: ${rel}`);
-    files[rel] = hash;
-  }
+    return [rel, hash] as const;
+  });
+  for (const [rel, hash] of hashed) files[rel] = hash;
   const record: SrcManifestRecord = { files, installedAt: new Date().toISOString() };
   await atomicWriteJson(join(dir, SRC_MANIFEST_FILENAME), record);
   return record;
@@ -474,11 +476,12 @@ export async function verifySrcManifest(claudeDir?: string): Promise<SrcVerifyRe
   const srcDir = join(dir, "src");
   const onDisk = existsSync(srcDir) ? await walkIntegrityFiles(srcDir) : [];
 
-  const changed: string[] = [];
-  for (const [rel, expected] of Object.entries(manifest.files)) {
+  const entries = Object.entries(manifest.files);
+  const mismatches = await mapConcurrent(entries, 32, async ([rel, expected]) => {
     const actual = await hashFileOrNull(join(srcDir, rel));
-    if (actual !== expected) changed.push(rel);
-  }
+    return actual !== expected ? rel : null;
+  });
+  const changed = mismatches.filter((rel): rel is string => rel !== null);
   const unmanifested = onDisk.filter((rel) => !(rel in manifest.files));
 
   return { status: "checked", changed, unmanifested };

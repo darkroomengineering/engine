@@ -703,15 +703,17 @@ export async function engineMarketplaceVerified(entries: ParsedMarketplaceEntry[
   const cwd = entry.installLocation;
   try {
     // Git for Windows can spell a worktree differently from the native filesystem.
-    const location = await runGit(["rev-parse", "--is-inside-work-tree", "--show-prefix"], {
-      cwd,
-      throwOnFailure: true,
-    });
+    const [location, origin] = await Promise.all([
+      runGit(["rev-parse", "--is-inside-work-tree", "--show-prefix"], {
+        cwd,
+        throwOnFailure: true,
+      }),
+      runGit(["remote", "get-url", "--all", "origin"], {
+        cwd,
+        throwOnFailure: true,
+      }),
+    ]);
     if (location !== "true") return false;
-    const origin = await runGit(["remote", "get-url", "--all", "origin"], {
-      cwd,
-      throwOnFailure: true,
-    });
     return /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)darkroomengineering\/engine(?:\.git)?\/?$/.test(
       origin,
     );
@@ -930,13 +932,25 @@ function commandLabel(args: readonly string[]): string {
   return args.join(" ");
 }
 
+function claudeCommandEnv(
+  overrides?: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env, ...overrides };
+  // Global plugin management is not a surface Claude session; clearing this lets
+  // wrappers like Programa pass through directly instead of probing sockets and
+  // injecting session flags (~1.2s per invocation).
+  delete env.PROGRAMA_SURFACE_ID;
+  return env;
+}
+
 // The list probes only read local state, so they skip Claude Code's update
 // check and telemetry, about a second of startup on every probe.
-const OFFLINE_PROBE_ENV = {
-  ...process.env,
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-  DISABLE_AUTOUPDATER: "1",
-};
+function offlineProbeEnv(): Record<string, string | undefined> {
+  return claudeCommandEnv({
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    DISABLE_AUTOUPDATER: "1",
+  });
+}
 
 async function runClaudeCommand(
   args: readonly string[],
@@ -944,7 +958,7 @@ async function runClaudeCommand(
   env?: Record<string, string | undefined>,
 ): Promise<ClaudeCommandResult> {
   const child = Bun.spawn(["claude", ...args], {
-    ...(env ? { env } : {}),
+    env: env ?? claudeCommandEnv(),
     detached: isolatePluginCommands,
     stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
     stdout: "pipe",
@@ -1128,12 +1142,13 @@ export async function installPlugins(
   // plugin ... list` call erroring, timing out, or printing unparseable
   // JSON) fails open: decidePluginCommands below then runs every command,
   // matching the pre-skip-logic behavior.
+  const probeEnv = offlineProbeEnv();
   const [pluginListResult, marketplaceListResult] = await withProgress(
     "Checking installed plugins",
     () =>
       Promise.all([
-        runClaudeCommand(["plugin", "list", "--json"], undefined, OFFLINE_PROBE_ENV),
-        runClaudeCommand(["plugin", "marketplace", "list", "--json"], undefined, OFFLINE_PROBE_ENV),
+        runClaudeCommand(["plugin", "list", "--json"], undefined, probeEnv),
+        runClaudeCommand(["plugin", "marketplace", "list", "--json"], undefined, probeEnv),
       ]),
   );
   const installedPlugins = parsePluginListJson(pluginListResult);
@@ -1182,25 +1197,31 @@ export async function installPlugins(
     registeredMarketplaces,
     {},
   );
+  const ranMarketplaceAdd = marketplaceDecision.toRun.some((args) => args[2] === "add");
   for (const args of marketplaceDecision.toRun) {
     if (args[2] === "add") await execute(args);
   }
   // Adding a marketplace by URL can leave a pre-existing clone under the same name.
-  const marketplacesAfterAdd = parseMarketplaceListJson(
-    await runClaudeCommand(
-      ["plugin", "marketplace", "list", "--json"],
-      undefined,
-      OFFLINE_PROBE_ENV,
-    ),
-  );
-  const verified = await engineMarketplaceVerified(marketplacesAfterAdd);
+  // Only re-query when an `add` actually ran; otherwise the list probed above is current.
+  const marketplacesAfterAdd = ranMarketplaceAdd
+    ? parseMarketplaceListJson(
+        await runClaudeCommand(
+          ["plugin", "marketplace", "list", "--json"],
+          undefined,
+          offlineProbeEnv(),
+        ),
+      )
+    : registeredMarketplaces;
   // A project install takes whatever this checkout holds, so check it on
   // every run, fresh machines included. The list is read after the adds so a
   // marketplace registered just now is in it.
   const fastJevCheckout = marketplacesAfterAdd?.find(
     (m) => m.name === "fast-jev-compaction",
   )?.installLocation;
-  const fastJevCloneHead = fastJevCheckout ? await readGitHead(fastJevCheckout) : null;
+  const [verified, fastJevCloneHead] = await Promise.all([
+    engineMarketplaceVerified(marketplacesAfterAdd),
+    fastJevCheckout ? readGitHead(fastJevCheckout) : Promise.resolve(null),
+  ]);
   if (verified) {
     for (const args of marketplaceDecision.toRun) {
       if (args[2] === "update") await execute(args);

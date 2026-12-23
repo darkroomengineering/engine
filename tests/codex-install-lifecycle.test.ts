@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AUDIT_PERFORMANCE_RESOURCES } from "../src/lib/install-source-inventory.ts";
+import { createConcurrencyLimiter, mapConcurrent } from "../src/lib/platform.ts";
 import {
   copySourceFixture,
   createStatefulCodex,
@@ -1060,4 +1061,163 @@ describe("Codex Browsee MCP registration", () => {
     },
     180_000,
   );
+});
+
+describe("Codex plugin list scoping and wrapper isolation", () => {
+  test("scopes codex plugin list to -m cc-settings and clears PROGRAMA_SURFACE_ID", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-codex-scoped-list-"));
+    try {
+      const fake = await createStatefulCodex(home);
+      const bin = join(home, "wrap-bin");
+      const envLog = join(home, ".fake-programa-env");
+      await mkdir(bin);
+      await writeFile(
+        join(bin, "codex"),
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.173.0"; exit 0; fi
+printf '%s\\n' "\${PROGRAMA_SURFACE_ID:-unset}" >> "${gitBashPath(envLog)}"
+exec sh "${gitBashPath(join(fake.bin, "codex"))}" "$@"
+`,
+      );
+      await chmod(join(bin, "codex"), 0o755);
+
+      const install = await runCodex(home, [], "codex", {
+        CC_SKIP_CODEX_CLI: "0",
+        PROGRAMA_SURFACE_ID: "surface-123",
+        PATH: prependTestPath(bin),
+      });
+
+      expectSuccess(install);
+      const calls = (await readFile(fake.calls, "utf8")).trim().split("\n");
+      const listCalls = calls.filter((line) => line.startsWith("plugin list"));
+      expect(listCalls.length).toBeGreaterThan(0);
+      expect(listCalls.every((line) => line === "plugin list -m cc-settings --json")).toBe(true);
+      const seenSurface = (await readFile(envLog, "utf8")).trim().split("\n");
+      expect(seenSurface.length).toBeGreaterThan(0);
+      expect(seenSurface.every((val) => val === "unset")).toBe(true);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("falls back to unfiltered codex plugin list when an older CLI rejects -m", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-codex-list-fallback-"));
+    try {
+      const fake = await createStatefulCodex(home);
+      const bin = join(home, "older-bin");
+      await mkdir(bin);
+      await writeFile(
+        join(bin, "codex"),
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.150.0"; exit 0; fi
+if [ "$1:$2:$3" = "plugin:list:-m" ]; then
+  echo "error: unexpected argument '-m' found" >&2
+  exit 2
+fi
+exec sh "${gitBashPath(join(fake.bin, "codex"))}" "$@"
+`,
+      );
+      await chmod(join(bin, "codex"), 0o755);
+
+      const install = await runCodex(home, [], "codex", {
+        CC_SKIP_CODEX_CLI: "0",
+        PATH: prependTestPath(bin),
+      });
+
+      expectSuccess(install);
+      const calls = (await readFile(fake.calls, "utf8")).trim().split("\n");
+      expect(calls).toContain("plugin list --json");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    ["unrelated unrecognized error", "error: unrecognized config syntax in config.toml"],
+    ["unknown marketplace with -m", "error: -m cc-settings: unknown marketplace"],
+  ])("does not fall back to unfiltered plugin list on %s", async (_label, stderrLine) => {
+    const home = await mkdtemp(join(tmpdir(), "cc-codex-list-no-fallback-"));
+    try {
+      const fake = await createStatefulCodex(home);
+      const bin = join(home, "broken-bin");
+      const invoked = join(home, ".fake-invoked");
+      await mkdir(bin);
+      await writeFile(
+        join(bin, "codex"),
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.173.0"; exit 0; fi
+printf '%s\\n' "$*" >> "${gitBashPath(invoked)}"
+if [ "$1:$2:$3" = "plugin:list:-m" ]; then
+  echo ${JSON.stringify(stderrLine)} >&2
+  exit 1
+fi
+exec sh "${gitBashPath(join(fake.bin, "codex"))}" "$@"
+`,
+      );
+      await chmod(join(bin, "codex"), 0o755);
+
+      const install = await runCodex(home, [], "codex", {
+        CC_SKIP_CODEX_CLI: "0",
+        PATH: prependTestPath(bin),
+      });
+
+      expect(install.exitCode).not.toBe(0);
+      const calls = (await readFile(invoked, "utf8")).trim().split("\n");
+      expect(calls).not.toContain("plugin list --json");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("mapConcurrent stops claiming work on failure and awaits active workers before rejecting", async () => {
+    expect(await mapConcurrent([], 4, async (x: number) => x * 2)).toEqual([]);
+
+    let inFlight = 0;
+    let peak = 0;
+    const out = await mapConcurrent([1, 2, 3, 4, 5, 6], 2, async (item) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await Bun.sleep(10);
+      inFlight--;
+      return item * 10;
+    });
+    expect(out).toEqual([10, 20, 30, 40, 50, 60]);
+    expect(peak).toBeLessThanOrEqual(2);
+
+    // Failure test: worker 0 fails immediately while worker 1 is mid-flight.
+    // Remaining queued items (2..5) must never start, and worker 1 must finish
+    // before mapConcurrent rejects.
+    const started: number[] = [];
+    let worker1Finished = false;
+    await expect(
+      mapConcurrent([0, 1, 2, 3, 4, 5], 2, async (item) => {
+        started.push(item);
+        if (item === 0) throw new Error("boom");
+        await Bun.sleep(30);
+        if (item === 1) worker1Finished = true;
+        return item;
+      }),
+    ).rejects.toThrow("boom");
+    expect(worker1Finished).toBe(true);
+    expect(started.sort((a, b) => a - b)).toEqual([0, 1]);
+  });
+
+  test("createConcurrencyLimiter bounds nested recursive tasks globally", async () => {
+    const limiter = createConcurrencyLimiter(3);
+    let active = 0;
+    let peak = 0;
+    const visit = async (depth: number): Promise<void> => {
+      await limiter.run(async () => {
+        active++;
+        peak = Math.max(peak, active);
+        await Bun.sleep(5);
+        active--;
+      });
+      if (depth > 0) {
+        await Promise.all([visit(depth - 1), visit(depth - 1), visit(depth - 1)]);
+      }
+    };
+    await visit(2);
+    expect(peak).toBeLessThanOrEqual(3);
+  });
 });

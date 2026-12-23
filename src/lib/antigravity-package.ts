@@ -22,6 +22,7 @@ import { isDarkroomAgent, isDarkroomManagedPath, isDarkroomMcpServer } from "./d
 import { FRONTMATTER_RE, parseFrontmatter } from "./frontmatter.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { isPlainObject } from "./merge-keyed.ts";
+import { mapConcurrent } from "./platform.ts";
 
 export const ANTIGRAVITY_RULE_BYTES = 24_000;
 
@@ -170,34 +171,13 @@ export async function buildAntigravityPackage(
       "src/lib/installed-hook-runner.ts",
     ]),
   ];
-  await Promise.all(artifacts.map((path) => assertRuntimeSourceFile(sourceDir, path)));
+  const dirCache = new Map<string, Promise<void>>();
+  await mapConcurrent(artifacts, 32, (path) => assertRuntimeSourceFile(sourceDir, path, dirCache));
   await copyRuntimeManifest(sourceDir, destination, artifacts);
   // Antigravity packages have no dependency tree. Resolve Zod from the installer
   // so offline routing, workflow decisions and receipts never need a registry.
   const scripts = ["audit-route.ts", "blueprints.ts", "run-ledger.ts", "swarm-run.ts"];
   const entrypoints = scripts.map((script) => join(destination, "src/scripts", script));
-  const bundle = await Bun.build({
-    entrypoints,
-    naming: "[name].ts",
-    target: "bun",
-    minify: { whitespace: true },
-    plugins: [
-      {
-        name: "installer-dependencies",
-        setup(build) {
-          build.onResolve({ filter: /^zod$/ }, () => ({
-            path: Bun.resolveSync("zod", import.meta.dir),
-          }));
-        },
-      },
-    ],
-  });
-  const bundles = new Map(bundle.outputs.map((file) => [basename(file.path), file]));
-  for (const entry of entrypoints) {
-    const output = bundles.get(basename(entry));
-    if (!output) throw new Error(`Missing Antigravity bundle for ${entry}`);
-    await writeFile(entry, await output.text());
-  }
   const files = {
     "plugin.json": json({
       $schema: "https://antigravity.google/schemas/v1/plugin.json",
@@ -215,12 +195,46 @@ export async function buildAntigravityPackage(
     "mcp_config.json": json(mcp),
     ...Object.fromEntries(agentPrompts),
   };
-  await Promise.all(
-    ["agents", "rules"].map((dir) => mkdir(join(destination, dir), { recursive: true })),
+  const writeStaticFiles = async (): Promise<void> => {
+    const dirs = await Promise.allSettled(
+      ["agents", "rules"].map((dir) => mkdir(join(destination, dir), { recursive: true })),
+    );
+    for (const dir of dirs) if (dir.status === "rejected") throw dir.reason;
+    const writes = await Promise.allSettled(
+      Object.entries(files).map(([path, contents]) =>
+        writeFile(join(destination, path), contents, { flag: "wx" }),
+      ),
+    );
+    for (const write of writes) if (write.status === "rejected") throw write.reason;
+  };
+  const [bundleResult, staticResult] = await Promise.allSettled([
+    Bun.build({
+      entrypoints,
+      naming: "[name].ts",
+      target: "bun",
+      minify: { whitespace: true },
+      plugins: [
+        {
+          name: "installer-dependencies",
+          setup(build) {
+            build.onResolve({ filter: /^zod$/ }, () => ({
+              path: Bun.resolveSync("zod", import.meta.dir),
+            }));
+          },
+        },
+      ],
+    }),
+    writeStaticFiles(),
+  ]);
+  if (bundleResult.status === "rejected") throw bundleResult.reason;
+  if (staticResult.status === "rejected") throw staticResult.reason;
+  const bundles = new Map(bundleResult.value.outputs.map((file) => [basename(file.path), file]));
+  const entryWrites = await Promise.allSettled(
+    entrypoints.map(async (entry) => {
+      const output = bundles.get(basename(entry));
+      if (!output) throw new Error(`Missing Antigravity bundle for ${entry}`);
+      await writeFile(entry, await output.text());
+    }),
   );
-  await Promise.all(
-    Object.entries(files).map(([path, contents]) =>
-      writeFile(join(destination, path), contents, { flag: "wx" }),
-    ),
-  );
+  for (const write of entryWrites) if (write.status === "rejected") throw write.reason;
 }
