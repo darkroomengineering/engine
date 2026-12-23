@@ -29,8 +29,12 @@ export function formatCommand(filePath: string): { cmd: string[]; cwd: string } 
   // Relative, because ignore patterns do not match an absolute path that
   // reaches the directory through a symlink.
   const path = relative(cwd, file);
+  // The Bun running this hook, because usesBunFmt checks its version and the
+  // `bun` on PATH may be an older one.
   const cmd =
-    cwd === biomeDir ? ["biome", "check", "--write", path] : ["bun", "fmt", "--no-script", path];
+    cwd === biomeDir
+      ? ["biome", "check", "--write", path]
+      : [process.execPath, "fmt", "--no-script", path];
   return { cmd, cwd };
 }
 
@@ -43,11 +47,17 @@ function usesBunFmt(dir: string): boolean {
     const manifest = join(dir, "package.json");
     if (!existsSync(manifest)) return false;
     const { scripts } = JSON.parse(readFileSync(manifest, "utf8")) as { scripts?: unknown };
-    return Object.values(scripts ?? {}).some((script) => /\bbun fmt\b/.test(String(script)));
+    return Object.values(scripts ?? {}).some((script) => callsBunFmt(String(script)));
   } catch {
     // Unreadable config: it names no formatter.
     return false;
   }
+}
+
+/** True when `bun fmt` is one of the commands the script runs, not text in an argument. */
+function callsBunFmt(script: string): boolean {
+  const unquoted = script.replace(/"[^"]*"|'[^']*'/g, "_");
+  return /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*bun\s+fmt(?=$|[\s;&|)])/.test(unquoted);
 }
 
 /** Nearest directory at or above the file that holds one of `names`, searched up to the repo root. */
