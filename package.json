@@ -8,7 +8,7 @@
 		"bun": ">=1.2.21"
 	},
 	"scripts": {
-		"typecheck": "bun check",
+		"typecheck": "bun check && bun run typecheck:plugins",
 		"typecheck:plugins": "bun check --project plugins/compaction-trigger/tsconfig.json && bun check --project plugins/context-report/tsconfig.json && bun check --project plugins/drift-fuse/tsconfig.json && bun check --project plugins/engine-jev/tsconfig.json",
 		"test": "bun test --parallel --path-ignore-patterns '**/*.acceptance.test.ts' && bun run test:acceptance",
 		"test:acceptance": "bun test tests/codex-package.acceptance.test.ts tests/antigravity-package.acceptance.test.ts",

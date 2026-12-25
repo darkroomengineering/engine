@@ -7,7 +7,12 @@ import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { type EngineDescriptor, ensureEngineInstalled } from "./code-intel-engine.ts";
 import { debug, info, progressArrow, progressOk, warn, withProgress } from "./colors.ts";
-import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
+import {
+  ENGINE_JEV_PLUGIN_ID,
+  FAST_JEV_PLUGIN_ID,
+  isEngineJevPlugin,
+  isLegacyCompactionPlugin,
+} from "./compaction-consent.ts";
 import { composeSettings } from "./compose-settings.ts";
 import {
   applyDarkroomSettingsFilter,
@@ -438,10 +443,11 @@ export const UPSTREAM_PINNED_SHA = "e3f262a7f4d42bd8dd32ced30d26176f7cb545b0";
 
 // Exported so the --dry-run reporter (install-display.ts) prints exactly what
 // installPlugins would run, instead of a second hand-maintained copy.
-// fast-jev-compaction is never installed here: `claude plugin install` has no
-// disabled option and enables at the scope it installs to, so a setup killed
-// before its follow-up disable would leave the plugin on for every project.
-// A project installs it at its own scope (FAST_JEV_PROJECT_INSTALL_COMMAND).
+// Neither engine-jev nor legacy fast-jev-compaction is installed here:
+// `claude plugin install` has no disabled option and enables at the scope it
+// installs to, so a setup killed before a follow-up disable would leave a
+// compaction sender enabled at user scope. A project installs engine-jev at
+// its own scope (ENGINE_JEV_PROJECT_INSTALL_COMMAND).
 export const PLUGIN_INSTALL_COMMANDS: readonly (readonly string[])[] = [
   ["plugin", "marketplace", "add", "darkroomengineering/engine"],
   ["plugin", "marketplace", "add", "tamaratran/fast-jev-compaction"],
@@ -494,14 +500,15 @@ function canonical(path: string): string {
   return abs.replace(/[\\/]+$/, "");
 }
 
-/** The supported opt-in: run from a project, it enables the plugin in that
- *  project's .claude/settings.json only (`--scope local` uses the uncommitted
- *  settings.local.json instead). compactAtPercent comes from the managed
- *  pluginConfigs. */
-export const FAST_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${FAST_JEV_PLUGIN_ID} --scope project`;
+/** The supported opt-in: run from a project, it installs Engine's verified
+ *  engine-jev plugin at project scope (`--scope local` uses the uncommitted
+ *  settings.local.json instead). Its manifest sets defaultEnabled: false, and
+ *  it sends only with CC_TYPESAFE_PROJECT=1, "engine-jev@cc-settings": true in
+ *  project/local settings, and per-folder Touch ID confirmation on Mac. */
+export const ENGINE_JEV_PROJECT_INSTALL_COMMAND = `claude plugin install ${ENGINE_JEV_PLUGIN_ID} --scope project`;
 
-/** The one opt-in setup describes, matching what setup --status reports as consented. */
-export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev: first CC_TYPESAFE_PROJECT=1 in its own .claude/settings.json, which also turns on drift scoring, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} as the last step. An enabled plugin can still send without that variable (OSS-412). Drift scoring checks the current project's settings before each request.`;
+/** The one opt-in setup describes, matching what setup --status reports as engine-jev. */
+export const NATIVE_DEFAULT_SUMMARY = `Compaction is native by default. A project authorizes Jev with Engine's verified ${ENGINE_JEV_PLUGIN_ID} plugin (off by default): set CC_TYPESAFE_PROJECT=1 and "${ENGINE_JEV_PLUGIN_ID}": true in its own .claude/settings.json (or .claude/settings.local.json), install with ${ENGINE_JEV_PROJECT_INSTALL_COMMAND}, then run /engine-jev on to confirm the folder with Touch ID on this Mac. CC_TYPESAFE_PROJECT=1 also turns on drift scoring, which checks the current project's settings before each request.`;
 
 /** How to store a key later without typing it: the credential manager writes
  *  the JSON to stdin, so the key never lands in shell history or argv. */
@@ -522,19 +529,19 @@ export type ResolvedTypesafeKey = { key: string; source: KeySource } | null;
 export const TYPESAFE_DISCLOSURE: readonly string[] = [
   "TypeSafe sends session content to api.typesafe.ai, a third party. With a key:",
   "  - drift-fuse sends the task prompt, edited file paths, Bash command heads and the start of the answer, each scored turn",
-  "  - fast-jev-compaction sends the conversation (messages, tool calls and results) when a session compacts",
+  `  - ${ENGINE_JEV_PLUGIN_ID} sends message texts, tool names and tool inputs (with tool results replaced by their length and credentials masked best-effort) when a session compacts`,
+  `  - legacy ${FAST_JEV_PLUGIN_ID} (if installed and enabled) sends full conversations (including messages, tool calls and tool results) to api.typesafe.ai without checking CC_TYPESAFE_PROJECT`,
   "That can be client material. A project authorizes them only in its own .claude/settings.json or settings.local.json:",
   '  "env": { "CC_TYPESAFE_PROJECT": "1" } turns on drift scoring.',
-  `  Jev compaction needs that variable first, then ${FAST_JEV_PROJECT_INSTALL_COMMAND} run in the project as the last step.`,
-  '  It writes "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true } to the shared .claude/settings.json,',
-  "  a team decision; --scope local writes it to settings.local.json, for an individual opt-in.",
+  `  Jev compaction uses Engine's verified ${ENGINE_JEV_PLUGIN_ID} plugin (off by default): install with ${ENGINE_JEV_PROJECT_INSTALL_COMMAND} (or --scope local),`,
+  `  set "CC_TYPESAFE_PROJECT": "1" and "enabledPlugins": { "${ENGINE_JEV_PLUGIN_ID}": true } in the project's settings,`,
+  "  and confirm each folder with Touch ID on this Mac by running /engine-jev on.",
   "  Authorizing Jev this way also turns on drift scoring.",
-  "Setup never installs fast-jev-compaction and keeps fast-jev-compaction off in ~/.claude/settings.json.",
-  "  Where the plugin is not enabled, Claude Code compacts natively; CC_TYPESAFE_PROJECT does not gate an enabled plugin.",
-  "Upstream behavior Engine cannot change: the plugin does not read CC_TYPESAFE_PROJECT. Wherever it is",
-  "  enabled it sends with the key it holds; setup --status flags an enable without the variable as unconsented (OSS-412).",
+  "Setup never installs engine-jev or legacy fast-jev-compaction and keeps both off in ~/.claude/settings.json.",
+  "  Where neither plugin is enabled, Claude Code compacts natively.",
+  "  Legacy fast-jev-compaction does not read CC_TYPESAFE_PROJECT and is deprecated; migrate existing projects to engine-jev@cc-settings.",
   "  Drift scoring checks local settings first, then project settings. A shell or user setting cannot authorize scoring.",
-  "To withdraw Jev, set the plugin to false in the project's .claude/settings.local.json and start a new session.",
+  `To withdraw Jev, set "${ENGINE_JEV_PLUGIN_ID}": false and "${FAST_JEV_PLUGIN_ID}": false in the project's .claude/settings.local.json, run /engine-jev off, and start a new session.`,
 ];
 
 /** Find a TypeSafe key: the flag, the environment, the installed settings'
@@ -822,14 +829,31 @@ export function parsePluginInventory(
   }
 }
 
-function parsePluginListJson(result: ClaudeCommandResult): ParsedPluginEntry[] | null {
+export function parsePluginListJson(result: ClaudeCommandResult): ParsedPluginEntry[] | null {
   const inventory = parsePluginInventory(result);
   if (!inventory) return null;
+  // Fail closed when any row is malformed or has an invalid scope so corrupt
+  // output can never be mistaken for an empty inventory.
+  if (inventory.some((entry) => entry === null || entry.scope === null)) return null;
   // A project or local install cannot satisfy a user-wide install.
   return inventory.filter(
     (entry): entry is PluginInventoryEntry =>
       entry !== null && (entry.scope === undefined || entry.scope === "user"),
   );
+}
+
+/** Probes Claude Code's installed plugin inventory for `homeDir` without
+ *  modifying anything. Returns null when the CLI fails, times out, or prints
+ *  unparseable JSON; malformed rows remain `null` in the returned array. */
+export async function probeInstalledPluginInventory(
+  homeDir: string,
+): Promise<readonly (PluginInventoryEntry | null)[] | null> {
+  const result = await runClaudeCommand(["plugin", "list", "--json"], undefined, {
+    ...offlineProbeEnv(),
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+  });
+  return parsePluginInventory(result);
 }
 
 function parseMarketplaceListJson(result: ClaudeCommandResult): ParsedMarketplaceEntry[] | null {
@@ -1013,26 +1037,78 @@ const PLUGIN_CONFIGURE_ARGS = [
  *  2.1.285+. On an older CLI the key is not stored in the plugin: the only
  *  other route, `plugin install --config apiKey=<key>`, enables the plugin at
  *  user scope with the key before setup could disable it again. */
-/** `claude plugin install` enables at user scope, where the plugin would send
- *  every project's conversations. Disable it there through Claude Code, which
- *  owns settings.json; a project enables it in its own .claude/settings.json. */
-/** Returns false when the disable failed and the plugin may be on at user scope. */
-async function holdThirdPartyCompactionOff(): Promise<boolean> {
-  const result = await runClaudeCommand(PLUGIN_HOLD_OFF_ARGS);
+/** Disables a compaction plugin at user scope through Claude Code, which owns
+ *  settings.json; projects enable compaction senders in their own settings.
+ *  Returns false when the disable failed and the plugin may remain enabled at
+ *  user scope. */
+async function holdPluginOffAtUserScope(
+  args: readonly string[],
+  label: string,
+  failureWarning: string,
+): Promise<boolean> {
+  const result = await runClaudeCommand(args);
   if (claudeCommandSucceeded(result)) {
-    progressArrow("fast-jev-compaction held off at user scope; projects enable it themselves");
+    progressArrow(`${label} held off at user scope; projects enable it themselves`);
     return true;
   }
-  warn(
-    `fast-jev-compaction may be on in every project: disabling it at user scope failed. Run: claude ${PLUGIN_HOLD_OFF_ARGS.join(" ")}`,
-  );
+  warn(`${failureWarning} Run: claude ${args.join(" ")}`);
   return false;
+}
+
+const SAFE_PLUGIN_ID_RE = /^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/;
+
+/** Disables user-scope enablement for legacy fast-jev-compaction and/or
+ *  engine-jev (including non-canonical marketplace IDs) without installing
+ *  either or touching project/local settings. */
+async function holdThirdPartyCompactionOff(opts: {
+  fastJevIds: readonly string[];
+  engineJevIds: readonly string[];
+}): Promise<{ fastJevHeldOff: boolean; engineJevHeldOff: boolean }> {
+  const disableAll = async (
+    ids: readonly string[],
+    label: string,
+    failureWarning: string,
+  ): Promise<boolean> => {
+    let allHeldOff = true;
+    for (const id of new Set(ids)) {
+      if (!SAFE_PLUGIN_ID_RE.test(id)) {
+        warn(
+          `${failureWarning} Refused to pass unsafe plugin id to claude CLI; disable it manually in ~/.claude/settings.json.`,
+        );
+        allHeldOff = false;
+        continue;
+      }
+      const args = ["plugin", "disable", id, "--scope", "user"] as const;
+      const ok = await holdPluginOffAtUserScope(args, label, failureWarning);
+      if (!ok) allHeldOff = false;
+    }
+    return allHeldOff;
+  };
+  const fastJevHeldOff = await disableAll(
+    opts.fastJevIds,
+    "fast-jev-compaction",
+    "fast-jev-compaction may be on in every project: disabling it at user scope failed.",
+  );
+  const engineJevHeldOff = await disableAll(
+    opts.engineJevIds,
+    "engine-jev",
+    "engine-jev may remain enabled at user scope: disabling it at user scope failed.",
+  );
+  return { fastJevHeldOff, engineJevHeldOff };
 }
 
 export const PLUGIN_HOLD_OFF_ARGS = [
   "plugin",
   "disable",
   FAST_JEV_PLUGIN_ID,
+  "--scope",
+  "user",
+] as const;
+
+export const ENGINE_JEV_HOLD_OFF_ARGS = [
+  "plugin",
+  "disable",
+  ENGINE_JEV_PLUGIN_ID,
   "--scope",
   "user",
 ] as const;
@@ -1102,7 +1178,6 @@ export async function installPlugins(
   const storeKey = resolved && (resolved.source === "flag" || resolved.source === "prompt");
   // The prompt shows the disclosure itself; a flag skips the prompt.
   if (resolved?.source === "flag" && !dryRun) for (const line of TYPESAFE_DISCLOSURE) info(line);
-  if (storeKey && !dryRun) await persistTypesafeKeyToSettingsEnv(resolved.key);
   const commands = PLUGIN_INSTALL_COMMANDS;
   const shown = (args: readonly string[]) => redactKey(`claude ${args.join(" ")}`, resolved?.key);
 
@@ -1250,20 +1325,34 @@ export async function installPlugins(
     offeredVersions,
   );
   for (const args of installDecision.toRun) await execute(args);
-  // Setup installs nothing that enables fast-jev-compaction. An install left
-  // by an earlier setup, or by the user at user scope, is held off before a
-  // key is stored in it, so a usable key never sits in a plugin enabled for
-  // every project. An unreadable probe (null) counts as enabled.
+  // Setup installs nothing that enables fast-jev-compaction or engine-jev. Any
+  // install left enabled at user scope is held off before a key is stored in
+  // legacy fast-jev-compaction, so a usable key never sits in a plugin enabled
+  // for every project. An unreadable probe (null) counts as enabled for
+  // fast-jev-compaction; for engine-jev, disable any user-scope entry not
+  // explicitly false (or when the probe failed). Never install engine-jev,
+  // never touch project/local settings, never copy keys or translate grants.
   // installedPlugins holds user-scope (or unscoped) entries only; parsePluginListJson
   // drops project and local installs, so a project's own choice never triggers
-  // the user-scope disable. Every user-scope entry counts, and one without an `enabled` field counts as
-  // on: only an explicit false lets setup skip the disable.
-  const fastJevEntries = installedPlugins?.filter((p) => p.id === FAST_JEV_PLUGIN_ID) ?? [];
-  const fastJevMayBeEnabled =
-    installedPlugins === null || fastJevEntries.some((p) => p.enabled !== false);
-  const heldOff = fastJevMayBeEnabled ? await holdThirdPartyCompactionOff() : true;
-  // A successful disable after an unreadable probe shows the plugin exists.
-  const fastJevInstalled = installedPlugins === null ? heldOff : fastJevEntries.length > 0;
+  // the user-scope disable. Every user-scope entry counts, and one without an
+  // `enabled` field counts as on: only an explicit false lets setup skip the disable.
+  const fastJevEntries = installedPlugins?.filter((p) => isLegacyCompactionPlugin(p.id)) ?? [];
+  const fastJevIdsToDisable =
+    installedPlugins === null
+      ? [FAST_JEV_PLUGIN_ID]
+      : fastJevEntries.filter((p) => p.enabled !== false).map((p) => p.id);
+  const engineJevEntries = installedPlugins?.filter((p) => isEngineJevPlugin(p.id)) ?? [];
+  const engineJevIdsToDisable =
+    installedPlugins === null
+      ? [ENGINE_JEV_PLUGIN_ID]
+      : engineJevEntries.filter((p) => p.enabled !== false).map((p) => p.id);
+  const { fastJevHeldOff: heldOff, engineJevHeldOff } = await holdThirdPartyCompactionOff({
+    fastJevIds: fastJevIdsToDisable,
+    engineJevIds: engineJevIdsToDisable,
+  });
+  // A successful disable after an unreadable probe shows the canonical plugin exists.
+  const fastJevInstalled =
+    installedPlugins === null ? heldOff : fastJevEntries.some((p) => p.id === FAST_JEV_PLUGIN_ID);
   // A project install takes whatever this checkout holds, so warn before any
   // project opts in. The checkout's HEAD says nothing about the revision an
   // existing install already runs.
@@ -1276,14 +1365,28 @@ export async function installPlugins(
       `The fast-jev-compaction marketplace checkout is at ${fastJevCloneHead.slice(0, 7)}, not the reviewed ${UPSTREAM_PINNED_SHA.slice(0, 7)}; a project install would take that revision`,
     );
   }
-  if (storeKey && !heldOff) {
-    warn("Did not store the TypeSafe key in fast-jev-compaction while it may be on everywhere");
-  } else if (storeKey && fastJevInstalled) {
-    await storePluginKey(resolved.key);
-  } else if (storeKey) {
-    progressArrow(
-      `No user-scope fast-jev-compaction install, so no plugin key was set; TYPESAFE_API_KEY is in settings env. A project install keeps its own stored key: update it from that project with ${LATER_KEY_COMMAND}`,
+  // Persist TYPESAFE_API_KEY only when the plugin inventory was readable AND
+  // every user-scope compaction sender (legacy fast-jev-compaction and
+  // engine-jev) was verified held off. An unreadable inventory cannot rule out
+  // an enabled legacy copy under another marketplace.
+  const canPersistSettingsKey = installedPlugins !== null && heldOff && engineJevHeldOff;
+  if (storeKey && !canPersistSettingsKey) {
+    warn(
+      installedPlugins === null
+        ? "Did not store the TypeSafe key in settings env: plugin inventory could not be read, so an enabled compaction sender under another marketplace cannot be ruled out"
+        : !heldOff
+          ? "Did not store the TypeSafe key in settings env or fast-jev-compaction while it may be on everywhere"
+          : "Did not store the TypeSafe key in settings env while engine-jev may remain enabled at user scope",
     );
+  } else if (storeKey) {
+    await persistTypesafeKeyToSettingsEnv(resolved.key);
+    if (fastJevInstalled) {
+      await storePluginKey(resolved.key);
+    } else {
+      progressArrow(
+        `No user-scope fast-jev-compaction install, so no plugin key was set; TYPESAFE_API_KEY is in settings env. A project install keeps its own stored key: update it from that project with ${LATER_KEY_COMMAND}`,
+      );
+    }
   }
 
   const allSkipped = [
@@ -1298,9 +1401,11 @@ export async function installPlugins(
     // Fail-open like the rest of this phase, but never report native
     // compaction when the user-scope disable did not land.
     warn("Compaction may send to api.typesafe.ai from every project until that command succeeds");
+  } else if (!engineJevHeldOff) {
+    warn("engine-jev may remain enabled at user scope until that command succeeds");
   } else if (resolved) {
     progressOk(
-      `TypeSafe key from ${resolved.source}${storeKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. ${NATIVE_DEFAULT_SUMMARY}; setup --status shows a project's state`,
+      `TypeSafe key from ${resolved.source}${storeKey && canPersistSettingsKey ? "; TYPESAFE_API_KEY written to settings env" : ""}. ${NATIVE_DEFAULT_SUMMARY}; setup --status shows a project's state`,
     );
   } else {
     progressArrow(`${NATIVE_DEFAULT_SUMMARY}; store a key with ${LATER_KEY_COMMAND}`);

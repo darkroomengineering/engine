@@ -1387,14 +1387,16 @@ describe("userWinsScalarStrategy", () => {
     expect(ctx.accounting.defaultsAdded).toBe(2);
   });
 
-  test("enabledPlugins: an upgrade turns a user-scope fast-jev-compaction true off", async () => {
+  test("enabledPlugins: an upgrade turns user-scope fast-jev-compaction and engine-jev off", async () => {
     const ctx = makeCtx();
     const team = {
       "fast-jev-compaction@fast-jev-compaction": false,
+      "engine-jev@cc-settings": false,
       "compaction-trigger@cc-settings": true,
     };
     const user = {
       "fast-jev-compaction@fast-jev-compaction": true,
+      "engine-jev@cc-settings": true,
       "compaction-trigger@cc-settings": false,
       "my-own-plugin@my-marketplace": true,
     };
@@ -1403,39 +1405,92 @@ describe("userWinsScalarStrategy", () => {
     if (!result.keep) return;
     expect(result.value).toEqual({
       "fast-jev-compaction@fast-jev-compaction": false,
+      "engine-jev@cc-settings": false,
       "compaction-trigger@cc-settings": false,
       "my-own-plugin@my-marketplace": true,
     });
-    expect(ctx.accounting.defaultsUpdated).toBe(1);
+    expect(ctx.accounting.defaultsUpdated).toBe(2);
   });
 
-  test("enabledPlugins: clean install and no user block both get fast-jev-compaction false", async () => {
+  test("enabledPlugins: clean install and no user block both get fast-jev-compaction and engine-jev false", async () => {
     for (const user of [undefined, {}]) {
       const ctx = makeCtx();
-      const team = { "fast-jev-compaction@fast-jev-compaction": false };
+      const team = {
+        "fast-jev-compaction@fast-jev-compaction": false,
+        "engine-jev@cc-settings": false,
+      };
       const result = await enabledPluginsStrategy("enabledPlugins", team, user, ctx);
       expect(result).toEqual({
         keep: true,
-        value: { "fast-jev-compaction@fast-jev-compaction": false },
+        value: {
+          "fast-jev-compaction@fast-jev-compaction": false,
+          "engine-jev@cc-settings": false,
+        },
       });
-      expect(ctx.accounting.defaultsAdded).toBe(1);
+      expect(ctx.accounting.defaultsAdded).toBe(2);
     }
   });
 
-  test("enabledPlugins: an interactive run never asks about fast-jev-compaction", async () => {
+  test("enabledPlugins: an interactive run never asks about fast-jev-compaction or engine-jev", async () => {
     const ask = spyOn(prompts, "promptYn").mockResolvedValue(false);
     try {
       const ctx = makeCtx({ interactive: true });
       const result = await enabledPluginsStrategy(
         "enabledPlugins",
-        { "fast-jev-compaction@fast-jev-compaction": false },
-        { "fast-jev-compaction@fast-jev-compaction": true },
+        {
+          "fast-jev-compaction@fast-jev-compaction": false,
+          "engine-jev@cc-settings": false,
+        },
+        {
+          "fast-jev-compaction@fast-jev-compaction": true,
+          "engine-jev@cc-settings": true,
+        },
         ctx,
       );
       expect(ask).not.toHaveBeenCalled();
       expect(result).toEqual({
         keep: true,
-        value: { "fast-jev-compaction@fast-jev-compaction": false },
+        value: {
+          "fast-jev-compaction@fast-jev-compaction": false,
+          "engine-jev@cc-settings": false,
+        },
+      });
+    } finally {
+      ask.mockRestore();
+    }
+  });
+
+  test("enabledPlugins: clamps non-canonical marketplaces, bare names, and version arrays for both senders", async () => {
+    const ask = spyOn(prompts, "promptYn").mockResolvedValue(false);
+    try {
+      const ctx = makeCtx({ interactive: true });
+      const result = await enabledPluginsStrategy(
+        "enabledPlugins",
+        {
+          "fast-jev-compaction@fast-jev-compaction": false,
+          "engine-jev@cc-settings": false,
+        },
+        {
+          "fast-jev-compaction@other": true,
+          "fast-jev-compaction": ["1.0.0"],
+          "engine-jev@fork": ["0.2.0"],
+          "engine-jev": true,
+          "my-own-plugin@my-marketplace": true,
+        },
+        ctx,
+      );
+      expect(ask).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        keep: true,
+        value: {
+          "my-own-plugin@my-marketplace": true,
+          "fast-jev-compaction@fast-jev-compaction": false,
+          "engine-jev@cc-settings": false,
+          "fast-jev-compaction@other": false,
+          "fast-jev-compaction": false,
+          "engine-jev@fork": false,
+          "engine-jev": false,
+        },
       });
     } finally {
       ask.mockRestore();

@@ -38,7 +38,7 @@ The value must be exactly `1`. Claude Code exposes the merged settings to plugin
 
 **Compaction consent is project-specific.** Engine's compaction checks (compaction-trigger, `setup --status` and the SessionStart banner) count only the value in the project's `.claude/settings.local.json`, then its `.claude/settings.json`. A value in `settings.local.json` decides, so a local `"0"` overrides a project `"1"`. A value in the shell or in `~/.claude/settings.json` applies to every project, so these checks ignore it. A settings file that exists but cannot be read, or a file, `env` block or value that does not parse as expected, withholds consent, and `setup --status` and the banner say it is unknown whether `fast-jev-compaction` can send, unless a file they can read turns it on. A missing file decides nothing.
 
-**What status cannot see.** `setup --status` and the banner read the user, project and local settings files. They can say native while `fast-jev-compaction` is loaded another way: by managed settings, by `--settings` or `--plugin-dir`, or as a copy in a `.claude/skills/` folder, which loads without a settings entry.
+**What status cannot see.** `SessionStart` reads only the user, project and local settings files on disk without spawning subprocesses (catching legacy active, overlapping legacy + `engine-jev`, and unreadable settings, but not a live host's in-memory plugin list). `setup --status` reads those settings files and also probes Claude Code's plugin inventory (`claude plugin list --json`) when `claude` is available, reporting `restart required` if legacy `fast-jev-compaction` still appears enabled in the inventory or `unknown` if the inventory cannot be read. Neither can see a plugin loaded solely through managed settings, `--settings`, `--plugin-dir`, or a copy in `.claude/skills/`, nor inspect a running session's in-memory module table.
 
 **Drift scoring** checks the project's settings before each scoring attempt. An explicit local value takes precedence. An unreadable or malformed settings file, a malformed value or a missing opt-in leaves scoring off. A value inherited from the shell or user settings cannot authorize a project.
 
@@ -55,26 +55,22 @@ What the log says, never quoting a settings file:
 
 The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: it sends wherever Claude Code enables it, with a key from its own `apiKey` option, the session env or the merged settings. Engine cannot stop that from inside the plugin. What Engine does:
 
-- Setup never installs the plugin. `claude plugin install` has no disabled option: an install writes the plugin's entry from its manifest's `defaultEnabled`, at the scope it installs to, so a setup interrupted between an install and a disable would leave the plugin on for every project. The managed settings declare it `false` in `~/.claude/settings.json`, and an install that already exists is held off with `claude plugin disable --scope user` before setup stores a key in it. Claude Code compacts natively by default.
-- When the plugin's marketplace checkout is not at the commit Engine reviewed, or setup cannot read its revision, setup warns, since a project install takes whatever the checkout holds. Claude Code cannot pin a marketplace to a commit. The check compares the checkout's commit only: it does not detect local file changes in the checkout, or the revision an existing install runs.
+- Setup never installs `engine-jev` or legacy `fast-jev-compaction`. `claude plugin install` has no disabled option and enables at the scope it installs to, so a setup interrupted between an install and a disable would leave a compaction sender enabled at user scope. The managed settings declare both `false` in `~/.claude/settings.json`, and any existing user-scope enablement for either plugin is held off with `claude plugin disable <id> --scope user` (before setup stores a key in legacy `fast-jev-compaction`). Claude Code compacts natively by default.
+- When the legacy `fast-jev-compaction` marketplace checkout is not at the commit Engine reviewed, or setup cannot read its revision, setup warns, since a project install takes whatever the checkout holds. Claude Code cannot pin a marketplace to a commit. The check compares the checkout's commit only: it does not detect local file changes in the checkout, or the revision an existing install runs.
 - Without the project's own consent, compaction-trigger takes `TYPESAFE_API_KEY` out of the session env and reads it back. It then requests a compaction only when fast-jev-compaction is off, both in the settings and, on Claude Code versions with that list, among the plugins the session has loaded. If the plugin is on, if that cannot be determined, or if the key is still in the env, it requests nothing and logs why. With consent, it checks again right before the request. It recognizes the plugin by the name `fast-jev-compaction`, from any marketplace; a fork under another plugin name cannot be detected.
-- A manual `/compact` and Claude Code's own auto-compaction do not pass through compaction-trigger, so it cannot stop them. If the plugin is enabled without the project's consent, both send the conversation, with the key setup stores in `~/.claude/settings.json` or the plugin's own `apiKey`. Only turning the plugin off prevents that.
-- `bun src/setup.ts --status`, run in a project, reports its compaction state. Status and the SessionStart banner warn when the plugin is enabled at user scope, or enabled in the project without the project's own consent.
+- A manual `/compact` and Claude Code's own auto-compaction do not pass through compaction-trigger, so it cannot stop legacy `fast-jev-compaction`. If the legacy plugin is enabled without the project's consent, both send the conversation, with the key setup stores in `~/.claude/settings.json` or the plugin's own `apiKey`. Only turning the legacy plugin off prevents that.
+- `bun src/setup.ts --status`, run in a project, reports its compaction state (`native`, `legacy active`, `restart required`, `unknown`, or `engine-jev` approved) from the settings files and Claude Code's plugin inventory (`claude plugin list --json`). Both `setup --status` and the SessionStart banner warn when legacy `fast-jev-compaction` is enabled at user scope, enabled without consent, or still active as a legacy sender to retire, or when overlapping legacy and `engine-jev` settings require a restart or `/reload-plugins`; `setup --status` additionally warns when the plugin inventory still shows legacy `fast-jev-compaction` loaded or cannot be read.
 
-**Authorizing Jev in a project** takes both of these, in the project's own files. This is the state `setup --status` reports as consented. Check the project's confidentiality terms first: the same variable also turns on drift scoring, which sends its own data (see the table above).
+**Authorizing Jev in a project** uses Engine's verified `engine-jev@cc-settings` plugin (off by default, `defaultEnabled: false`) and requires project approval plus per-folder Touch ID confirmation on macOS. This is the state `setup --status` reports as `engine-jev`. Check the project's confidentiality terms first: `CC_TYPESAFE_PROJECT=1` also turns on drift scoring, which sends its own data (see the table above).
 
-1. Run `bun src/setup.ts --status` in the project first. It should report third-party compaction off; if the plugin is already enabled there, for example from a collaborator's committed settings, it can already send, and the order below no longer protects anything. Then record consent, in `.claude/settings.json` or `.claude/settings.local.json`. With the plugin off, Jev does not send yet, but drift scoring starts immediately for a session with a key.
+1. Run `bun src/setup.ts --status` in the project first. It should report third-party compaction off (`native`). If legacy `fast-jev-compaction` is enabled, follow [Migrating from fast-jev-compaction to engine-jev](#migrating-from-fast-jev-compaction-to-engine-jev) before turning on `engine-jev`. Ensure `TYPESAFE_API_KEY` is set in `~/.claude/settings.json` (`engine-jev` reads the key from user settings alone).
 
-   ```json
-   { "env": { "CC_TYPESAFE_PROJECT": "1" } }
-   ```
-
-2. Install the plugin from the project directory, as the last step. This enables Jev compaction, and from then on it can send. Choose the scope deliberately:
-   - `--scope project` records the enable in the committed `.claude/settings.json`. That is a shared decision: every collaborator who pulls it and has the plugin installed and a key inherits an active sender. Commit the consent variable and the enable together only when the whole team has agreed.
-   - `--scope local` records it in `.claude/settings.local.json`, for this machine only. Use it, with the consent variable in the same file, for an individual opt-in.
+2. Install `engine-jev@cc-settings` from the project directory and enable both `CC_TYPESAFE_PROJECT=1` and `"engine-jev@cc-settings": true` in the project's own settings. Choose the scope deliberately:
+   - `--scope project` records the enable in the committed `.claude/settings.json` (a shared team decision; each collaborator still confirms their own folder with Touch ID on macOS before anything is sent).
+   - `--scope local` records it in `.claude/settings.local.json`, for this machine only. Use it, with `CC_TYPESAFE_PROJECT=1` in the same file, for an individual opt-in.
 
    ```sh
-   claude plugin install fast-jev-compaction@fast-jev-compaction --scope project
+   claude plugin install engine-jev@cc-settings --scope project
    ```
 
    The project's files then hold both:
@@ -82,15 +78,17 @@ The compaction plugin is upstream code and does not read `CC_TYPESAFE_PROJECT`: 
    ```json
    {
      "env": { "CC_TYPESAFE_PROJECT": "1" },
-     "enabledPlugins": { "fast-jev-compaction@fast-jev-compaction": true }
+     "enabledPlugins": { "engine-jev@cc-settings": true }
    }
    ```
 
-Store a key in the plugin with `claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`, which reads `{"apiKey": "<your key>"}` as JSON on stdin. Have your existing credential manager write that JSON into the command's stdin. Never type the key into the command line itself: shell history keeps it, and other users can read process arguments.
+3. Start a Claude Code session in the folder, send a message, and run `/engine-jev on` to confirm that folder with Touch ID on macOS. Each git worktree is its own folder and needs its own confirmation.
 
-**What the upstream plugin does regardless.** The plugin does not read `CC_TYPESAFE_PROJECT`. Wherever Claude Code enables it, it sends that project's conversations on each compaction with any key it holds. A project with the plugin enabled but no consent variable is not a supported setup: `setup --status` and the SessionStart banner flag it as unconsented, and the plugin still sends there (OSS-412). In that state compaction-trigger requests no compaction, so Engine does not cause a send. A manual `/compact` and Claude Code's own auto-compaction still send: the plugin looks for a key in its own `apiKey` option, then the session env, then the merged settings, where setup stores one.
+Store a key in the plugin with `claude plugin configure fast-jev-compaction@fast-jev-compaction --values-stdin`, which reads `{"apiKey": "<your key>"}` as JSON on stdin (applies only to legacy `fast-jev-compaction` installs; `engine-jev` reads `TYPESAFE_API_KEY` from `~/.claude/settings.json` and has no plugin options). Have your existing credential manager write that JSON into the command's stdin. Never type the key into the command line itself: shell history keeps it, and other users can read process arguments.
 
-**Withdrawing.** Set the plugin to `false` in the project's `.claude/settings.local.json`: that overrides an enable in `.claude/settings.json` or `~/.claude/settings.json`, which deleting an entry would expose. In a worktree or a subfolder, set it in the `.claude/settings.local.json` of the repository's main folder: an enable there wins over a `false` in the folder you are in. A copy from another marketplace has its own entry, so turn that one off by its own name. To stop drift scoring for yourself, set `"CC_TYPESAFE_PROJECT": "0"` in the project's `.claude/settings.local.json`: a local value decides, and only `"1"` counts. Remove the committed value from `.claude/settings.json` only to withdraw for the whole team. Then run `/reload-plugins` or start a new session, since a running session keeps the plugins it loaded. Clearing the variable alone stops drift scoring and the compactions compaction-trigger requests, not the plugin itself (OSS-412).
+**What the legacy upstream plugin does regardless.** Legacy `fast-jev-compaction` does not read `CC_TYPESAFE_PROJECT` and is deprecated. Wherever Claude Code enables it, it sends that project's conversations on each compaction with any key it holds. `setup --status` and the SessionStart banner warn on every active legacy state (global, unconsented, or legacy-active with `CC_TYPESAFE_PROJECT=1`). In an unconsented state compaction-trigger requests no compaction, so Engine does not cause a send, but manual `/compact` and Claude Code's own auto-compaction still send until the legacy plugin is turned off and the session restarts.
+
+**Withdrawing.** See [Rollback](#rollback) below.
 
 ### Verbatim compaction with Jev
 
@@ -138,6 +136,22 @@ Limits to know before turning it on:
 - Masking recognizes credentials by their shape or by the name beside them. A secret with neither, such as a password in plain prose, leaves as written.
 
 `bun test tests/engine-jev.test.ts` runs in CI. It checks that the project rules match those in compaction-trigger and drift-fuse, and that the registered handler sends nothing once approval ends between its first check and the request. `claude plugin test plugins/engine-jev` runs every rule above on Claude Code's own plugin host with a fake network and a fake sensor. No test raises a Touch ID dialog. CI has no Claude Code, so run that one by hand after a change.
+
+#### Migrating from fast-jev-compaction to engine-jev
+
+There is no automatic switch: Engine setup never installs or enables `engine-jev`, never copies keys into `engine-jev` (it has no plugin options and reads `TYPESAFE_API_KEY` from `~/.claude/settings.json`), and never translates legacy grants.
+
+1. **Disable legacy `fast-jev-compaction` across every effective scope.** Set `"fast-jev-compaction@fast-jev-compaction": false` (and `false` for any copy from another marketplace by its own plugin id) in `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. For a git worktree or subfolder, also set it to `false` in the main repository folder's `.claude/settings.local.json`. `engine-jev` refuses to send while any scope enables `fast-jev-compaction`, and `setup --status` and `SessionStart` report `restart required` if both are configured (`setup --status` also checks `claude plugin list --json` for still-enabled legacy entries).
+2. **Restart existing sessions and verify legacy absence.** Restart running Claude Code sessions (or run `/reload-plugins`) so the loaded legacy plugin is dropped. Run `bun src/setup.ts --status` in the project and verify it reports `native` with no legacy or `restart required` warning.
+3. **Opt the project into `engine-jev@cc-settings`.** Put `TYPESAFE_API_KEY` in `~/.claude/settings.json` (never in project or local settings), set `"CC_TYPESAFE_PROJECT": "1"` and `"engine-jev@cc-settings": true` in the project's `.claude/settings.json` or `.claude/settings.local.json`, install with `claude plugin install engine-jev@cc-settings --scope project` (or `--scope local`), start a session, send a message, and run `/engine-jev on` to confirm that folder with Touch ID on macOS.
+
+#### Rollback
+
+Return a project to native compaction immediately without ever rolling back to legacy `fast-jev-compaction`:
+
+1. **Disable both senders locally.** Set both `"engine-jev@cc-settings": false` and `"fast-jev-compaction@fast-jev-compaction": false` (plus any copy from another marketplace by its own plugin id) under `enabledPlugins` in `.claude/settings.local.json` — and in a git worktree or subfolder, also in the main repository folder's `.claude/settings.local.json`. Run `/engine-jev off` in the session to delete the Touch ID confirmation record for that folder.
+2. **Optional: withdraw all TypeSafe sending.** Set `"CC_TYPESAFE_PROJECT": "0"` under `env` in `.claude/settings.local.json` (note: that also disables TypeSafe drift scoring). Remove committed settings from `.claude/settings.json` only when withdrawing for the whole team.
+3. **Restart and verify.** Restart existing sessions (or run `/reload-plugins`) so any loaded plugin is unloaded, run `bun src/setup.ts --status` to confirm `native`, and verify zero outbound requests to `api.typesafe.ai` on compaction. Never re-enable or roll back to legacy `fast-jev-compaction`.
 
 ## Tool Input
 

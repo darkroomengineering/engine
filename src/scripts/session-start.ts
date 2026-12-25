@@ -486,12 +486,12 @@ try {
 }
 for (const l of await onePassword) console.log(l);
 
-// Third-party compaction: prints when fast-jev-compaction would send this
-// project's conversation without its consent (enabled at user scope, or enabled
-// here without CC_TYPESAFE_PROJECT=1), and when engine-jev can send it: a
-// project's shared settings can turn that on for everyone who opens it. Native
-// compaction, the default, prints nothing, and not knowing prints that. An
-// unreadable project file counts as no consent.
+// Third-party compaction: prints on every warning state (legacy
+// fast-jev-compaction enabled globally, unconsented, or legacy-active;
+// restart-required from overlapping legacy + engine-jev or still-loaded legacy;
+// unknown from unreadable settings or missing main repo folder) and when
+// engine-jev is approved for this project. Native compaction, the default,
+// prints nothing. An unreadable project file counts as no consent.
 try {
   const consent = resolveCompactionConsent(
     await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
@@ -499,7 +499,7 @@ try {
   const { line, warn } = describeCompactionConsent(consent);
   if (warn || consent.kind === "engine-jev") console.log(`Compaction: ${line}`);
 } catch {
-  // Skip the line rather than fail the session start.
+  console.log("Compaction: unknown whether third-party compaction can send (consent check failed)");
 }
 
 // Code-intel engine status — engine-aware. The native engine has no index to

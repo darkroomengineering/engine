@@ -709,16 +709,18 @@ export async function runSelectedUninstall(
     ...(includesTarget(target, "antigravity") ? ["Antigravity"] : []),
   ];
   success(`Removed cc-settings from ${products.join(" + ")}`);
-  // Plugins are never auto-removed (a user may still want fast-jev-compaction
-  // or compaction-trigger without the rest of cc-settings) — just point at
-  // the command that does.
+  // Plugins are never auto-removed (a user may still want engine-jev,
+  // compaction-trigger, or legacy fast-jev-compaction without the rest of
+  // cc-settings) — just point at the command that does.
   if (includesTarget(target, "claude")) {
     info(
-      "Plugins fast-jev-compaction, compaction-trigger, context-report and drift-fuse were left installed: " +
-        "claude plugin remove fast-jev-compaction@fast-jev-compaction && " +
-        "claude plugin remove compaction-trigger@cc-settings && " +
+      "Engine plugins compaction-trigger, context-report and drift-fuse were left installed:\n" +
+        "  claude plugin remove compaction-trigger@cc-settings && " +
         "claude plugin remove context-report@cc-settings && " +
-        "claude plugin remove drift-fuse@cc-settings",
+        "claude plugin remove drift-fuse@cc-settings\n" +
+        "If you also installed compaction senders per project, remove them separately:\n" +
+        "  claude plugin remove engine-jev@cc-settings ; " +
+        "claude plugin remove fast-jev-compaction@fast-jev-compaction",
     );
   }
   return 0;

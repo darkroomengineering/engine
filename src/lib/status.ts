@@ -12,7 +12,13 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Settings } from "../schemas/settings.ts";
 import {
+  pluginInstallAllowed,
+  type PluginInventoryEntry,
+  probeInstalledPluginInventory,
+} from "./claude-install-settings.ts";
+import {
   describeCompactionConsent,
+  hasLoadedLegacyPlugin,
   readConsentLayers,
   resolveCompactionConsent,
 } from "./compaction-consent.ts";
@@ -26,7 +32,7 @@ import { readState } from "./hook-runtime.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { LIGHT_SKILLS } from "./light-profile.ts";
 import { MANAGED_SKILLS } from "./managed-skills.ts";
-import { type InstallPaths, os } from "./platform.ts";
+import { hasCommand, type InstallPaths, os } from "./platform.ts";
 import { autoUpdateStatus } from "./schedule.ts";
 import type {
   AutoUpdateData,
@@ -79,6 +85,7 @@ export async function gatherStatus(
   paths: InstallPaths,
   packagedVersion: string,
   projectDir: string = process.cwd(),
+  probePluginInventory?: () => Promise<readonly (PluginInventoryEntry | null)[] | null>,
 ): Promise<StatusData> {
   const { claudeDir } = paths;
   // --- Sentinel ---
@@ -187,7 +194,19 @@ export async function gatherStatus(
   };
 
   // --- Third-party compaction ---
-  const consent = resolveCompactionConsent(await readConsentLayers(claudeDir, projectDir));
+  const layers = await readConsentLayers(claudeDir, projectDir);
+  const shouldProbeInventory =
+    probePluginInventory !== undefined ||
+    (hasCommand("claude") && pluginInstallAllowed(process.env, paths.homeDir));
+  const legacyInventory = shouldProbeInventory
+    ? hasLoadedLegacyPlugin(
+        probePluginInventory
+          ? await probePluginInventory().catch(() => null)
+          : await probeInstalledPluginInventory(paths.homeDir).catch(() => null),
+        projectDir,
+      )
+    : undefined;
+  const consent = resolveCompactionConsent({ ...layers, legacyInventory });
   const compaction = { projectDir, consent };
 
   // --- Warnings ---

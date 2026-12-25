@@ -19,7 +19,11 @@ import { join } from "node:path";
 import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { debug, info, success } from "./colors.ts";
-import { FAST_JEV_PLUGIN_ID } from "./compaction-consent.ts";
+import {
+  ENGINE_JEV_PLUGIN_ID,
+  FAST_JEV_PLUGIN_ID,
+  isCompactionSenderPlugin,
+} from "./compaction-consent.ts";
 import { isVerifiedEngineCoreInstalled } from "./engine-core-bin.ts";
 import {
   isManagedHookCommand,
@@ -1014,25 +1018,42 @@ function retiredDefaultStrategy(): Strategy {
 }
 
 // enabledPlugins: the user's entries win like any deep merge, except
-// fast-jev-compaction, which the team holds off at user scope. A user-scope
-// `true` sends every project's conversations to a third party, so it is not a
-// per-project authorization; a project enables the plugin in its own
-// .claude/settings.json. The user's value is taken out before the merge so an
-// interactive run never asks about it.
+// fast-jev-compaction and engine-jev (from any marketplace, bare name, or
+// version-list form), which the team holds off at user scope. A user-scope
+// enablement applies to every project, so it is not a per-project
+// authorization; a project enables a compaction sender in its own
+// .claude/settings.json or .claude/settings.local.json. The user's values are
+// taken out before the merge so an interactive run never asks about them.
+const HELD_OFF_PLUGIN_IDS = [FAST_JEV_PLUGIN_ID, ENGINE_JEV_PLUGIN_ID] as const;
+
 export const enabledPluginsStrategy: Strategy = async (key, team, user, ctx) => {
-  if (!isPlainObject(team) || typeof team[FAST_JEV_PLUGIN_ID] !== "boolean") {
+  const teamObj = isPlainObject(team) ? team : undefined;
+  const userObj = isPlainObject(user) ? user : undefined;
+  const teamHeldIds = teamObj
+    ? HELD_OFF_PLUGIN_IDS.filter((id) => typeof teamObj[id] === "boolean")
+    : [];
+  const userSenderIds = userObj
+    ? Object.keys(userObj).filter((id) => isCompactionSenderPlugin(id))
+    : [];
+  const heldIds = [...new Set([...teamHeldIds, ...userSenderIds])];
+  if (heldIds.length === 0) {
     return userWinsScalarStrategy(key, team, user, ctx);
   }
-  const held = team[FAST_JEV_PLUGIN_ID];
-  const userRest = isPlainObject(user) ? { ...user } : user;
-  const userHeld = isPlainObject(userRest) ? userRest[FAST_JEV_PLUGIN_ID] : undefined;
-  if (isPlainObject(userRest)) delete userRest[FAST_JEV_PLUGIN_ID];
-  const { [FAST_JEV_PLUGIN_ID]: _held, ...teamRest } = team;
+  const userRest = userObj ? { ...userObj } : user;
+  const teamRest = teamObj ? { ...teamObj } : team;
+  const heldEntries: Array<[string, boolean]> = [];
+  for (const id of heldIds) {
+    const held = teamObj && typeof teamObj[id] === "boolean" ? (teamObj[id] as boolean) : false;
+    const userHeld = isPlainObject(userRest) ? userRest[id] : undefined;
+    if (isPlainObject(userRest)) delete userRest[id];
+    if (isPlainObject(teamRest)) delete teamRest[id];
+    heldEntries.push([id, held]);
+    if (userHeld === undefined) ctx.accounting.defaultsAdded++;
+    else if (userHeld !== held) ctx.accounting.defaultsUpdated++;
+  }
   const merged = await userWinsScalarStrategy(key, teamRest, userRest, ctx);
   const base = merged.keep && isPlainObject(merged.value) ? merged.value : {};
-  if (userHeld === undefined) ctx.accounting.defaultsAdded++;
-  else if (userHeld !== held) ctx.accounting.defaultsUpdated++;
-  return { keep: true, value: { ...base, [FAST_JEV_PLUGIN_ID]: held } };
+  return { keep: true, value: { ...base, ...Object.fromEntries(heldEntries) } };
 };
 
 // extraKnownMarketplaces: the entries cc-settings ships (cc-settings,

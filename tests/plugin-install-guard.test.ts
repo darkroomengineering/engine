@@ -11,11 +11,12 @@ import {
   marketplaceCloneMatchesSource,
   type ParsedMarketplaceEntry,
   type ParsedPluginEntry,
+  parsePluginListJson,
   PLUGIN_INSTALL_COMMANDS,
   pluginInstallAllowed,
   UPSTREAM_PINNED_SHA,
 } from "../src/lib/claude-install-settings.ts";
-import { FAST_JEV_PLUGIN_ID } from "../src/lib/compaction-consent.ts";
+import { ENGINE_JEV_PLUGIN_ID, FAST_JEV_PLUGIN_ID } from "../src/lib/compaction-consent.ts";
 import { killProcessTree } from "../src/lib/process-tree.ts";
 import { GIT_ISOLATION_ENV } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
@@ -312,8 +313,9 @@ describe("decidePluginCommands", () => {
     expect(decision.skipped).toEqual([]);
   });
 
-  test("4. setup never installs fast-jev-compaction", () => {
+  test("4. setup never installs fast-jev-compaction or engine-jev", () => {
     expect(PLUGIN_INSTALL_COMMANDS.some((args) => args.includes(FAST_JEV_PLUGIN_ID))).toBe(false);
+    expect(PLUGIN_INSTALL_COMMANDS.some((args) => args.includes(ENGINE_JEV_PLUGIN_ID))).toBe(false);
     expect(PLUGIN_INSTALL_COMMANDS.some((args) => args[1] === "enable")).toBe(false);
   });
 
@@ -461,7 +463,7 @@ describe("marketplaceCloneMatchesSource", () => {
   });
 });
 
-test("holds fast-jev-compaction off at user scope through the CLI, never by writing settings", async () => {
+test("holds fast-jev-compaction and engine-jev off at user scope through the CLI, never by writing settings", async () => {
   const script = `
 import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
 import { existsSync } from "node:fs";
@@ -471,7 +473,7 @@ Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
 const commands = [];
 Bun.spawn = ([, ...args]) => {
   commands.push(args);
-  const out = args[1] === "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
+  const out = args[1] === "list" ? '[{"id":"${FAST_JEV_PLUGIN_ID}","enabled":true},{"id":"${ENGINE_JEV_PLUGIN_ID}","enabled":true}]' : "[]";
   return {
     exitCode: 0,
     exited: Promise.resolve(0),
@@ -502,6 +504,20 @@ console.log(JSON.stringify({ commands, settingsWritten: existsSync(CLAUDE_DIR + 
       "--scope",
       "user",
     ]);
+    expect(out.commands).toContainEqual([
+      "plugin",
+      "disable",
+      ENGINE_JEV_PLUGIN_ID,
+      "--scope",
+      "user",
+    ]);
+    expect(
+      out.commands.some(
+        (c: string[]) =>
+          (c[1] === "install" || c[1] === "enable" || c[1] === "configure") &&
+          c[2] === ENGINE_JEV_PLUGIN_ID,
+      ),
+    ).toBe(false);
     expect(out.settingsWritten).toBe(false);
   } finally {
     await rm(home, { recursive: true, force: true });
@@ -601,7 +617,7 @@ console.log("COMMANDS " + JSON.stringify(commands));
     );
   });
 
-  test("a failed disable stores no key in the plugin and says so", async () => {
+  test("a failed disable stores no key in the plugin or settings env and says so", async () => {
     const { commands, output } = await run({ disable: "always" });
     expect(commands.some((c) => c.startsWith(`plugin configure ${FAST_JEV_PLUGIN_ID}`))).toBe(
       false,
@@ -609,6 +625,125 @@ console.log("COMMANDS " + JSON.stringify(commands));
     expect(commands.some((c) => c.includes("apiKey="))).toBe(false);
     expect(output).toContain("Did not store the TypeSafe key");
     expect(output).not.toContain("Compaction stays native");
+  });
+
+  test("parsePluginListJson fails closed on malformed rows or invalid scope", () => {
+    for (const rows of [[null], [{ id: 8 }], [{ id: "  " }], [{ id: "a@b", scope: null }]]) {
+      expect(
+        parsePluginListJson({
+          kind: "exited",
+          exitCode: 0,
+          stdout: JSON.stringify(rows),
+          stderr: "",
+        }),
+      ).toBeNull();
+    }
+  });
+
+  test("non-canonical user-scope sender IDs are disabled and a failed hold-off never persists TYPESAFE_API_KEY", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-plugin-noncanon-home-"));
+    const settingsPath = join(home, ".claude", "settings.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(settingsPath, JSON.stringify({ env: {} }));
+    const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const commands = [];
+Bun.spawn = ([, ...args]) => {
+  commands.push(args.join(" "));
+  if (args[1] === "list" && args[2] !== "list") {
+    const out = JSON.stringify([
+      { id: "fast-jev-compaction@other", enabled: true },
+      { id: "engine-jev@other", enabled: true },
+    ]);
+    return { exitCode: 0, exited: Promise.resolve(0), kill() {}, stdout: new Blob([out]).stream(), stderr: new Blob().stream() };
+  }
+  const failDisable = args[1] === "disable" && args[2] === "fast-jev-compaction@other";
+  return {
+    exitCode: failDisable ? 1 : 0,
+    exited: Promise.resolve(failDisable ? 1 : 0),
+    kill() {},
+    stdout: new Blob(["[]"]).stream(),
+    stderr: new Blob([failDisable ? "refused" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: { key: "tsk-dummy-fail-closed", source: "flag" } });
+console.log("COMMANDS " + JSON.stringify(commands));
+`;
+    try {
+      const result = await spawnCapture([process.execPath, "-e", script], {
+        env: {
+          HOME: home,
+          USERPROFILE: home,
+          CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+          CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+        },
+      });
+      expect(result.exit).toBe(0);
+      const line =
+        result.stdout.split("\n").find((l) => l.startsWith("COMMANDS ")) ?? "COMMANDS []";
+      const commands: string[] = JSON.parse(line.slice("COMMANDS ".length));
+      expect(commands).toContain("plugin disable fast-jev-compaction@other --scope user");
+      expect(commands).toContain("plugin disable engine-jev@other --scope user");
+      const saved = JSON.parse(await Bun.file(settingsPath).text()) as {
+        env?: Record<string, unknown>;
+      };
+      expect(saved.env?.TYPESAFE_API_KEY).toBeUndefined();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("unreadable plugin inventory or failed engine-jev disable never persists TYPESAFE_API_KEY", async () => {
+    for (const mode of ["unreadable-inventory", "failed-engine-jev-disable"] as const) {
+      const home = await mkdtemp(join(tmpdir(), `cc-plugin-${mode}-`));
+      const settingsPath = join(home, ".claude", "settings.json");
+      await mkdir(join(home, ".claude"), { recursive: true });
+      await writeFile(settingsPath, JSON.stringify({ env: {} }));
+      const script = `
+import { installPlugins } from ${JSON.stringify(resolve(import.meta.dir, "../src/lib/claude-install-settings.ts"))};
+Bun.which = () => "claude";
+Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
+const mode = ${JSON.stringify(mode)};
+Bun.spawn = ([, ...args]) => {
+  if (args[1] === "list" && args[2] !== "list") {
+    if (mode === "unreadable-inventory") {
+      return { exitCode: 1, exited: Promise.resolve(1), kill() {}, stdout: new Blob([""]).stream(), stderr: new Blob(["probe failed"]).stream() };
+    }
+    const out = JSON.stringify([{ id: ${JSON.stringify(ENGINE_JEV_PLUGIN_ID)}, enabled: true }]);
+    return { exitCode: 0, exited: Promise.resolve(0), kill() {}, stdout: new Blob([out]).stream(), stderr: new Blob().stream() };
+  }
+  const failEngineDisable = mode === "failed-engine-jev-disable" && args[1] === "disable" && args[2] === ${JSON.stringify(ENGINE_JEV_PLUGIN_ID)};
+  return {
+    exitCode: failEngineDisable ? 1 : 0,
+    exited: Promise.resolve(failEngineDisable ? 1 : 0),
+    kill() {},
+    stdout: new Blob(["[]"]).stream(),
+    stderr: new Blob([failEngineDisable ? "disable failed" : ""]).stream(),
+  };
+};
+await installPlugins("full", false, { resolvedKey: { key: "tsk-dummy-withheld", source: "flag" } });
+`;
+      try {
+        const result = await spawnCapture([process.execPath, "-e", script], {
+          env: {
+            HOME: home,
+            USERPROFILE: home,
+            CC_SETTINGS_FORCE_PLUGIN_INSTALL: "1",
+            CC_SETTINGS_SKIP_PLUGIN_INSTALL: undefined,
+          },
+        });
+        expect(result.exit).toBe(0);
+        expect(result.stdout).toContain("Did not store the TypeSafe key in settings env");
+        const saved = JSON.parse(await Bun.file(settingsPath).text()) as {
+          env?: Record<string, unknown>;
+        };
+        expect(saved.env?.TYPESAFE_API_KEY).toBeUndefined();
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    }
   });
 
   test("a failed configure's output is redacted before it is cut to length", async () => {
@@ -633,13 +768,15 @@ console.log("COMMANDS " + JSON.stringify(commands));
 // keeps user-scope plugin state in a file the way Claude Code does: `install`
 // enables at the scope it installs to, `disable --scope user` turns it off.
 // Setup is killed inside each command in turn, after the command's effect,
-// and the recorded effects must never enable fast-jev-compaction at user
-// scope or store a key in it while it is on.
-describe("an interrupted setup never turns fast-jev-compaction on", () => {
+// and the recorded effects must never install or enable fast-jev-compaction or
+// engine-jev at user scope, or store a key in fast-jev-compaction while it is on.
+describe("an interrupted setup never turns fast-jev-compaction or engine-jev on", () => {
   interface Scenario {
     name: string;
     installed: boolean;
     enabled: boolean;
+    engineInstalled?: boolean;
+    engineEnabled?: boolean;
     key: { key: string; source: "flag" | "settings" } | null;
   }
   // Dummy keys: the fake CLI never reaches a network or the real store.
@@ -668,6 +805,14 @@ describe("an interrupted setup never turns fast-jev-compaction on", () => {
       enabled: true,
       key: { key: "tsk-dummy-existing", source: "settings" },
     },
+    {
+      name: "engine-jev left enabled at user scope",
+      installed: false,
+      enabled: false,
+      engineInstalled: true,
+      engineEnabled: true,
+      key: { key: "tsk-dummy-flag", source: "flag" },
+    },
   ];
 
   async function run(s: Scenario, killAt: number | null) {
@@ -680,6 +825,7 @@ Bun.which = () => "claude";
 Bun.spawnSync = () => ({ stdout: Buffer.alloc(0) });
 const file = ${JSON.stringify(stateFile)};
 const FAST = ${JSON.stringify(FAST_JEV_PLUGIN_ID)};
+const ENGINE = ${JSON.stringify(ENGINE_JEV_PLUGIN_ID)};
 const killAt = ${JSON.stringify(killAt)};
 const PINNED = ${JSON.stringify(UPSTREAM_PINNED_SHA)};
 // A verified Engine marketplace, so the cc-settings update and installs run.
@@ -716,14 +862,16 @@ Bun.spawn = ([bin, ...args]) => {
     out = JSON.stringify(st.installed.map((p) => ({ id: p, enabled: st.user[p] === true })));
   if (verb === "install" || verb === "enable") {
     if (!st.installed.includes(id)) st.installed.push(id);
+    if (id === ENGINE) st.violations.push("engine-jev touched by: " + args.join(" "));
     if (scope === "user") {
       st.user[id] = true;
-      if (id === FAST) st.violations.push("enabled at user scope by: " + args.join(" "));
+      if (id === FAST || id === ENGINE) st.violations.push("enabled at user scope by: " + args.join(" "));
     }
   } else if (verb === "disable") {
     if (st.installed.includes(id)) { if (scope === "user") st.user[id] = false; }
     else code = 1;
   } else if (verb === "configure") {
+    if (id === ENGINE) st.violations.push("key configured on engine-jev");
     if (st.user[FAST] === true) st.violations.push("key stored while enabled at user scope");
   }
   writeFileSync(file, JSON.stringify(st));
@@ -739,11 +887,18 @@ Bun.spawn = ([bin, ...args]) => {
 await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
 `;
     try {
+      const initialInstalled = [
+        ...(s.installed ? [FAST_JEV_PLUGIN_ID] : []),
+        ...(s.engineInstalled ? [ENGINE_JEV_PLUGIN_ID] : []),
+      ];
+      const initialUser: Record<string, boolean> = {};
+      if (s.installed) initialUser[FAST_JEV_PLUGIN_ID] = s.enabled;
+      if (s.engineInstalled) initialUser[ENGINE_JEV_PLUGIN_ID] = s.engineEnabled === true;
       await writeFile(
         stateFile,
         JSON.stringify({
-          installed: s.installed ? [FAST_JEV_PLUGIN_ID] : [],
-          user: s.installed ? { [FAST_JEV_PLUGIN_ID]: s.enabled } : {},
+          installed: initialInstalled,
+          user: initialUser,
           commands: [],
           violations: [],
         }),
@@ -758,6 +913,7 @@ await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
         },
       });
       const state = JSON.parse(await Bun.file(stateFile).text()) as {
+        installed: string[];
         user: Record<string, boolean>;
         commands: string[];
         violations: string[];
@@ -784,6 +940,11 @@ await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
         expect(full.commands).toContain("plugin install drift-fuse@cc-settings");
         if (s.installed) expect(full.user[FAST_JEV_PLUGIN_ID]).toBe(false);
         else expect(full.user[FAST_JEV_PLUGIN_ID]).toBeUndefined();
+        if (s.engineInstalled) expect(full.user[ENGINE_JEV_PLUGIN_ID]).toBe(false);
+        else {
+          expect(full.installed).not.toContain(ENGINE_JEV_PLUGIN_ID);
+          expect(full.user[ENGINE_JEV_PLUGIN_ID]).toBeUndefined();
+        }
         // Kill setup inside each command in turn.
         for (let k = 1; k <= full.commands.length; k++) {
           const cut = await run(s, k);
@@ -794,6 +955,13 @@ await installPlugins("full", false, { resolvedKey: ${JSON.stringify(s.key)} });
             k,
             on: s.enabled && cut.user[FAST_JEV_PLUGIN_ID] === true,
           });
+          expect({ k, engineOn: cut.user[ENGINE_JEV_PLUGIN_ID] === true }).toEqual({
+            k,
+            engineOn: s.engineEnabled === true && cut.user[ENGINE_JEV_PLUGIN_ID] === true,
+          });
+          if (!s.engineInstalled) {
+            expect(cut.installed).not.toContain(ENGINE_JEV_PLUGIN_ID);
+          }
         }
       },
       60_000,

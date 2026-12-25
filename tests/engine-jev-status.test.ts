@@ -10,6 +10,7 @@ import {
   describeCompactionConsent,
   ENGINE_JEV_PLUGIN_ID,
   FAST_JEV_PLUGIN_ID,
+  hasLoadedLegacyPlugin,
   MALFORMED,
   NOT_FOUND_OUT,
   readConsentLayers,
@@ -61,9 +62,9 @@ describe("resolveCompactionConsent with engine-jev", () => {
     expect(at(null, null, null, { ...user, ...consent("1") })).toEqual(native);
   });
 
-  test("a main folder git could not name leaves it unknown, unless the rest already sends", () => {
+  test("a main folder git could not name leaves it unknown even when project sets engine-jev", () => {
     expect(at(null, null, NOT_FOUND_OUT)).toEqual({ kind: "unknown", because: "main folder" });
-    expect(at(both, null, NOT_FOUND_OUT).kind).toBe("engine-jev");
+    expect(at(both, null, NOT_FOUND_OUT)).toEqual({ kind: "unknown", because: "main folder" });
     const { line, warn } = describeCompactionConsent({
       kind: "unknown",
       because: "main folder",
@@ -92,9 +93,93 @@ describe("resolveCompactionConsent with engine-jev", () => {
     }
   });
 
-  test("fast-jev-compaction being on is still reported as itself", () => {
+  test("fast-jev-compaction being on at user scope is still reported as global", () => {
     const beside = { enabledPlugins: { [FAST_JEV_PLUGIN_ID]: true } };
     expect(at(both, null, null, beside).kind).toBe("global");
+  });
+
+  test("overlapping legacy + engine-jev or still-loaded legacy reports restart-required", () => {
+    const overlap = {
+      ...both,
+      enabledPlugins: { ...both.enabledPlugins, [FAST_JEV_PLUGIN_ID]: true },
+    };
+    expect(at(overlap)).toEqual({
+      kind: "restart-required",
+      reason: "overlap",
+      enabledAt: "project",
+    });
+    // Local disables legacy, but project still enables legacy while engine-jev is opted in:
+    // engine-jev blocks until legacy is disabled in every scope and the session restarts.
+    const localLegacyOff = { enabledPlugins: { [FAST_JEV_PLUGIN_ID]: false } };
+    expect(at(overlap, localLegacyOff)).toEqual({
+      kind: "restart-required",
+      reason: "overlap",
+      enabledAt: "project",
+    });
+    // Active session / plugin inventory still shows legacy loaded after settings disable it.
+    expect(
+      resolveCompactionConsent({
+        user: USER,
+        project: both,
+        local: localLegacyOff,
+        legacyInventory: hasLoadedLegacyPlugin([{ id: FAST_JEV_PLUGIN_ID, enabled: true }]),
+      }),
+    ).toEqual({
+      kind: "restart-required",
+      reason: "legacy-loaded",
+      enabledAt: "project",
+    });
+    expect(
+      resolveCompactionConsent({
+        user: USER,
+        project: null,
+        local: localLegacyOff,
+        legacyInventory: hasLoadedLegacyPlugin([{ name: "fast-jev-compaction", state: "enabled" }]),
+      }),
+    ).toEqual({
+      kind: "restart-required",
+      reason: "legacy-loaded",
+    });
+    // Non-canonical marketplace in inventory is detected as loaded.
+    expect(hasLoadedLegacyPlugin([{ id: "fast-jev-compaction@fork", enabled: true }])).toBe(
+      "loaded",
+    );
+    // Explicitly disabled entries report unloaded; projectPath filters unrelated projects.
+    expect(hasLoadedLegacyPlugin([{ id: FAST_JEV_PLUGIN_ID, enabled: false }])).toBe("unloaded");
+    expect(hasLoadedLegacyPlugin([{ name: "fast-jev-compaction", state: "disabled" }])).toBe(
+      "unloaded",
+    );
+    expect(
+      hasLoadedLegacyPlugin(
+        [{ id: FAST_JEV_PLUGIN_ID, scope: "project", projectPath: "/other/repo", enabled: true }],
+        "/my/repo",
+      ),
+    ).toBe("unloaded");
+    expect(
+      hasLoadedLegacyPlugin(
+        [{ id: FAST_JEV_PLUGIN_ID, scope: "project", projectPath: "/my/repo", enabled: true }],
+        "/my/repo/sub",
+      ),
+    ).toBe("loaded");
+    // Null/undefined inventory, malformed rows, empty id/name, or null scope fail closed to unknown.
+    expect(hasLoadedLegacyPlugin(null)).toBe("unknown");
+    expect(hasLoadedLegacyPlugin(undefined)).toBe("unknown");
+    expect(hasLoadedLegacyPlugin([null])).toBe("unknown");
+    expect(hasLoadedLegacyPlugin([{ id: "  ", name: "" }])).toBe("unknown");
+    expect(hasLoadedLegacyPlugin([{ id: FAST_JEV_PLUGIN_ID, scope: null, enabled: false }])).toBe(
+      "unknown",
+    );
+    expect(
+      resolveCompactionConsent({
+        user: USER,
+        project: both,
+        local: localLegacyOff,
+        legacyInventory: "unknown",
+      }),
+    ).toEqual({
+      kind: "unknown",
+      because: "plugin inventory",
+    });
   });
 
   test("the line names where it sends, and is not a warning", () => {
@@ -191,10 +276,45 @@ describe("on disk", () => {
   });
   afterAll(() => cleanup(home));
 
-  test("setup --status reports it without a warning", async () => {
+  test("setup --status reports it without a warning, and checks plugin inventory when probed", async () => {
     const data = await gatherStatus(home, installPaths(claudeDir, home), "0.0.0", project);
     expect(data.compaction.consent).toEqual({ kind: "engine-jev", enabledAt: "project" });
     expect(data.warnings.some((w) => w.message.includes("engine-jev"))).toBe(false);
+
+    // When plugin inventory still shows legacy enabled, setup --status reports restart-required.
+    const withLoadedLegacy = await gatherStatus(
+      home,
+      installPaths(claudeDir, home),
+      "0.0.0",
+      project,
+      async () => [{ id: FAST_JEV_PLUGIN_ID, scope: "user", enabled: true }],
+    );
+    expect(withLoadedLegacy.compaction.consent).toEqual({
+      kind: "restart-required",
+      reason: "legacy-loaded",
+      enabledAt: "project",
+    });
+    expect(withLoadedLegacy.warnings.some((w) => w.message.includes("restart required"))).toBe(
+      true,
+    );
+
+    // When plugin inventory probe fails or has malformed rows, setup --status fails closed to unknown.
+    for (const bad of [null, [null]] as const) {
+      const withFailedProbe = await gatherStatus(
+        home,
+        installPaths(claudeDir, home),
+        "0.0.0",
+        project,
+        async () => bad,
+      );
+      expect(withFailedProbe.compaction.consent).toEqual({
+        kind: "unknown",
+        because: "plugin inventory",
+      });
+      expect(withFailedProbe.warnings.some((w) => w.message.includes("plugin inventory"))).toBe(
+        true,
+      );
+    }
   });
 
   const banner = async (projectDir: string) => {
@@ -215,11 +335,49 @@ describe("on disk", () => {
     return stdout;
   };
 
-  test("the session banner says it can send, and says nothing in a native project", async () => {
+  test("the session banner announces engine-jev, warns on legacy-active and restart-required, and stays silent on native", async () => {
     expect(await banner(project)).toMatch(/^Compaction: engine-jev is on .*api\.typesafe\.ai/m);
     const other = join(home, "work", "other");
     await mkdir(join(other, ".claude"), { recursive: true });
     expect(await banner(other)).not.toContain("Compaction:");
+
+    const legacyProject = join(home, "work", "legacy-active");
+    await mkdir(join(legacyProject, ".claude"), { recursive: true });
+    await write(legacyProject, "settings.json", {
+      enabledPlugins: { [FAST_JEV_PLUGIN_ID]: true },
+      env: { CC_TYPESAFE_PROJECT: "1" },
+    });
+    const legacyStatus = await gatherStatus(
+      home,
+      installPaths(claudeDir, home),
+      "0.0.0",
+      legacyProject,
+    );
+    expect(legacyStatus.compaction.consent).toEqual({ kind: "consented", enabledAt: "project" });
+    expect(legacyStatus.warnings.some((w) => w.message.includes("legacy"))).toBe(true);
+    expect(await banner(legacyProject)).toMatch(
+      /^Compaction: legacy fast-jev-compaction is active/m,
+    );
+
+    const overlapProject = join(home, "work", "overlap");
+    await mkdir(join(overlapProject, ".claude"), { recursive: true });
+    await write(overlapProject, "settings.json", {
+      enabledPlugins: { [FAST_JEV_PLUGIN_ID]: true, [ENGINE_JEV_PLUGIN_ID]: true },
+      env: { CC_TYPESAFE_PROJECT: "1" },
+    });
+    const overlapStatus = await gatherStatus(
+      home,
+      installPaths(claudeDir, home),
+      "0.0.0",
+      overlapProject,
+    );
+    expect(overlapStatus.compaction.consent).toEqual({
+      kind: "restart-required",
+      reason: "overlap",
+      enabledAt: "project",
+    });
+    expect(overlapStatus.warnings.some((w) => w.message.includes("restart required"))).toBe(true);
+    expect(await banner(overlapProject)).toMatch(/^Compaction: restart required:/m);
   }, 30_000);
 
   test("a grant in the main tree's local settings shows from a folder inside it", async () => {
