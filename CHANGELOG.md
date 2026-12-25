@@ -6,6 +6,13 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.12.1] — 2026-12-23
+
+Setup finishes in seconds instead of stalling on Codex plugin checks.
+
+**Fixed:**
+- **Faster setup across Claude Code, Codex, and Antigravity (OSS-485).** Re-running `setup.sh` no longer stalls for minutes waiting on unrelated remote Codex marketplaces, and installs inside Programa skip the extra per-command wrapper delay. On a Mac installing all three products, an upgrade drops from about 34 seconds to around 4.
+
 ## [17.12.0] — 2026-12-23
 
 Simple commands start faster, agents lint and format Darkroom web projects with Bun, and Engine's own Jev plugin sends a conversation only from folders you confirmed with your fingerprint.
