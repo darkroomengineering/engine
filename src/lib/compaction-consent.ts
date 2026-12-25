@@ -19,12 +19,26 @@
 // folder was confirmed is in the plugin's own store, and is not reported here.
 
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { runGit } from "./git.ts";
 
 export const FAST_JEV_PLUGIN_ID = "fast-jev-compaction@fast-jev-compaction";
 export const ENGINE_JEV_PLUGIN_ID = "engine-jev@cc-settings";
 export const CONSENT_ENV_KEY = "CC_TYPESAFE_PROJECT";
+
+/** Pure: whether a plugin id is fast-jev-compaction, from any marketplace (or bare name). */
+export const isLegacyCompactionPlugin = (id: string): boolean =>
+  id.split("@")[0] === "fast-jev-compaction";
+
+/** Pure: whether a plugin id is engine-jev, from any marketplace (or bare name). */
+export const isEngineJevPlugin = (id: string): boolean => id.split("@")[0] === "engine-jev";
+
+/** Pure: whether a plugin id is any third-party compaction sender managed/held off by Engine. */
+export const isCompactionSenderPlugin = (id: string): boolean =>
+  isLegacyCompactionPlugin(id) || isEngineJevPlugin(id);
+
+/** Result of inspecting a plugin inventory or host plugin list for legacy fast-jev-compaction. */
+export type LegacyInventoryState = "loaded" | "unloaded" | "unknown";
 
 /** Settings files Claude Code reads for a project, lowest precedence first. */
 export type SettingsScope = "user" | "project" | "local";
@@ -48,6 +62,10 @@ export interface ConsentLayers {
   /** The project files that are the user's own settings file: on the home folder, or
    *  by a link. What they grant is no project's approval. */
   usersOwn?: readonly ProjectFile[];
+  /** Result of inspecting Claude Code's plugin inventory or host plugin list for
+   *  legacy fast-jev-compaction, when probed (e.g. by `setup --status`). Omitted
+   *  when no inventory probe was performed (e.g. subprocess-free SessionStart). */
+  legacyInventory?: LegacyInventoryState;
 }
 
 /** The fast-jev-compaction entries that are on, as the settings spell them. Absent when
@@ -62,16 +80,25 @@ export type CompactionConsent =
   /** Enabled in ~/.claude/settings.json: it sends in every project that does
    *  not turn it off itself, whatever this project decided. */
   | ({ kind: "global"; consented: boolean } & Copies)
-  /** This project enables it without its own CC_TYPESAFE_PROJECT=1. */
+  /** This project enables legacy fast-jev-compaction without its own CC_TYPESAFE_PROJECT=1. */
   | ({ kind: "unconsented"; enabledAt: ProjectScope } & Copies)
-  /** This project enables it and set CC_TYPESAFE_PROJECT=1 itself. */
+  /** This project enables legacy fast-jev-compaction and set CC_TYPESAFE_PROJECT=1 itself. */
   | ({ kind: "consented"; enabledAt: ProjectScope } & Copies)
+  /** Overlapping legacy fast-jev-compaction + engine-jev configuration, or
+   *  legacy disabled on disk while an active session / plugin inventory still
+   *  shows it loaded. engine-jev blocks until legacy is disabled across every
+   *  effective scope and running sessions restart or reload plugins. */
+  | ({
+      kind: "restart-required";
+      reason: "overlap" | "legacy-loaded";
+      enabledAt?: ProjectScope;
+    } & Copies)
   /** fast-jev-compaction is off, and this project turned on engine-jev and set
    *  CC_TYPESAFE_PROJECT=1 itself. */
   | { kind: "engine-jev"; enabledAt: ProjectScope }
-  /** Neither plugin is on in the files that were read, and one that can turn on
-   *  fast-jev-compaction could not be looked for, or could not be read. */
-  | { kind: "unknown"; because: "main folder" | "unreadable file" };
+  /** Neither plugin is on in the files that were read, and a file, repository
+   *  main folder, or plugin inventory check could not be trusted. */
+  | { kind: "unknown"; because: "main folder" | "unreadable file" | "plugin inventory" };
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -80,14 +107,97 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** Pure: whether a plugin id is fast-jev-compaction, from any marketplace. */
-const isLegacy = (id: string): boolean => id.split("@")[0] === "fast-jev-compaction";
+const isLegacy = isLegacyCompactionPlugin;
+
+/** Pure: inspect a parsed plugin inventory or host plugin list for legacy
+ *  fast-jev-compaction. Fails closed to "unknown" on null/undefined inventory,
+ *  malformed (null) rows, empty id/name fields, or invalid scope values. */
+export function hasLoadedLegacyPlugin(
+  inventory:
+    | readonly ({
+        id?: string;
+        name?: string;
+        enabled?: boolean;
+        state?: string;
+        scope?: string | null;
+        projectPath?: string;
+      } | null)[]
+    | null
+    | undefined,
+  projectDir?: string,
+): LegacyInventoryState {
+  if (!Array.isArray(inventory)) return "unknown";
+  let sawUnknown = false;
+  const normalizedProject = projectDir ? resolve(projectDir) : undefined;
+  for (const entry of inventory) {
+    if (!entry) {
+      sawUnknown = true;
+      continue;
+    }
+    const id =
+      typeof entry.id === "string" && entry.id.trim().length > 0 ? entry.id.trim() : undefined;
+    const name =
+      typeof entry.name === "string" && entry.name.trim().length > 0
+        ? entry.name.trim()
+        : undefined;
+    if (!id && !name) {
+      sawUnknown = true;
+      continue;
+    }
+    const matchesLegacy =
+      (id !== undefined && isLegacy(id)) || (name !== undefined && isLegacy(name));
+    if (!matchesLegacy) {
+      if (entry.scope === null) sawUnknown = true;
+      continue;
+    }
+    if (entry.scope === null) {
+      sawUnknown = true;
+      continue;
+    }
+    // Filter project/local entries by projectPath when both are known. If
+    // projectPath is absent for a project/local entry, fail closed (apply it).
+    if (normalizedProject && (entry.scope === "project" || entry.scope === "local")) {
+      if (entry.projectPath) {
+        const entryPath = resolve(entry.projectPath);
+        const sameOrAncestor =
+          normalizedProject === entryPath || normalizedProject.startsWith(entryPath + sep);
+        if (!sameOrAncestor) continue;
+      }
+    }
+    const explicitlyOff =
+      typeof entry.state === "string" ? entry.state === "disabled" : entry.enabled === false;
+    if (!explicitlyOff) return "loaded";
+  }
+  return sawUnknown ? "unknown" : "unloaded";
+}
+
+/** Pure: whether a settings layer is malformed, has a non-object `enabledPlugins`
+ *  block, or sets a non-boolean / non-string-array value on a compaction sender key. */
+function hasMalformedCompactionPluginConfig(layer: unknown): boolean {
+  if (layer === null || layer === undefined || layer === NOT_FOUND_OUT) return false;
+  if (layer === MALFORMED) return true;
+  const settings = record(layer);
+  if (!settings) return true;
+  if (settings.enabledPlugins === undefined) return false;
+  const plugins = record(settings.enabledPlugins);
+  if (!plugins) return true;
+  return Object.entries(plugins).some(([id, value]) => {
+    if (!isCompactionSenderPlugin(id)) return false;
+    if (typeof value === "boolean") return false;
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) return false;
+    return true;
+  });
+}
 
 /** Pure: what a file says about each fast-jev-compaction, as Claude Code reads it: `true`
- *  or a list of versions, even an empty one, loads it. Any other value but `false` is
- *  skipped as invalid. */
+ *  or a list of version strings, even an empty one, loads it. */
 function legacyEntries(layer: unknown): Array<[id: string, isOn: boolean]> {
   return Object.entries(record(record(layer)?.enabledPlugins) ?? {})
-    .filter(([id, on]) => isLegacy(id) && (typeof on === "boolean" || Array.isArray(on)))
+    .filter(
+      ([id, on]) =>
+        isLegacy(id) &&
+        (typeof on === "boolean" || (Array.isArray(on) && on.every((v) => typeof v === "string"))),
+    )
     .map(([id, on]) => [id, on !== false]);
 }
 
@@ -161,18 +271,40 @@ function holdsKey(layer: unknown): boolean {
   return !values || Object.keys(values).some((name) => name.toUpperCase() === "TYPESAFE_API_KEY");
 }
 
-/** Pure: whether a settings file stops engine-jev whatever the project approves. */
-function isHeld(layers: ConsentLayers): boolean {
+/** Pure: whether a settings file stops engine-jev for a non-legacy reason. */
+function isHeldByNonLegacy(layers: ConsentLayers): boolean {
   const { user, usersOwn = [] } = layers;
   const files = PROJECT_FILES.map((name) => layers[name]);
   return (
-    [user, ...files].some((file) => file === MALFORMED || turnsLegacyOn(file)) ||
+    [user, ...files].some((file) => file === MALFORMED) ||
     saysConsent(user) === "refused" ||
     files.some(holdsKey) ||
     usersOwn.some((name) =>
       [saysEnabled, saysConsent].some((ask) => ask(layers[name]) === "granted"),
     )
   );
+}
+
+/** Pure: whether a settings file stops engine-jev whatever the project approves. */
+function isHeld(layers: ConsentLayers): boolean {
+  const files = [layers.user, ...PROJECT_FILES.map((name) => layers[name])];
+  return isHeldByNonLegacy(layers) || files.some(turnsLegacyOn);
+}
+
+/** Pure: whether any settings layer explicitly enables legacy fast-jev-compaction. */
+function hasExplicitLegacyEnable(layers: ConsentLayers): boolean {
+  return [layers.user, ...PROJECT_FILES.map((name) => layers[name])].some((file) =>
+    legacyEntries(file).some(([, isOn]) => isOn),
+  );
+}
+
+/** Pure: non-default legacy plugin ids enabled in any layer. */
+function anyLegacyCopies(layers: ConsentLayers): Copies {
+  const ids = [layers.user, ...PROJECT_FILES.map((name) => layers[name])]
+    .flatMap(legacyEntries)
+    .filter(([, isOn]) => isOn)
+    .map(([id]) => id);
+  return ids.some((id) => id !== FAST_JEV_PLUGIN_ID) ? { ids } : {};
 }
 
 /** Pure: the project file that grants what `ask` asks, a local value deciding first. */
@@ -217,17 +349,44 @@ function engineJevAt(layers: ConsentLayers): ProjectScope | undefined {
 /** Pure: the compaction path a session in this project gets. */
 export function resolveCompactionConsent(layers: ConsentLayers): CompactionConsent {
   const { onAt, namedAt, ...copies } = legacyAt(layers);
+  const candidateEngineAt = isHeldByNonLegacy(layers) ? undefined : engineJevAt(layers);
   if (!onAt) {
-    const enabledAt = isHeld(layers) ? undefined : engineJevAt(layers);
-    if (enabledAt) return { kind: "engine-jev", enabledAt };
-    if ([layers.user, ...PROJECT_FILES.map((name) => layers[name])].includes(MALFORMED)) {
+    if (layers.legacyInventory === "loaded") {
+      return {
+        kind: "restart-required",
+        reason: "legacy-loaded",
+        ...(candidateEngineAt ? { enabledAt: candidateEngineAt } : {}),
+        ...anyLegacyCopies(layers),
+      };
+    }
+    if (candidateEngineAt && hasExplicitLegacyEnable(layers)) {
+      return {
+        kind: "restart-required",
+        reason: "overlap",
+        enabledAt: candidateEngineAt,
+        ...anyLegacyCopies(layers),
+      };
+    }
+    if (
+      [layers.user, ...PROJECT_FILES.map((name) => layers[name])].some(
+        hasMalformedCompactionPluginConfig,
+      )
+    ) {
       return { kind: "unknown", because: "unreadable file" };
     }
     if (layers.repoLocal === NOT_FOUND_OUT) return { kind: "unknown", because: "main folder" };
+    if (layers.legacyInventory === "unknown") {
+      return { kind: "unknown", because: "plugin inventory" };
+    }
+    const enabledAt = isHeld(layers) ? undefined : engineJevAt(layers);
+    if (enabledAt) return { kind: "engine-jev", enabledAt };
     return { kind: "native", offAt: namedAt };
   }
   const consented = projectConsented(layers);
   if (onAt === "user") return { kind: "global", consented, ...copies };
+  if (candidateEngineAt) {
+    return { kind: "restart-required", reason: "overlap", enabledAt: onAt, ...copies };
+  }
   return consented
     ? { kind: "consented", enabledAt: onAt, ...copies }
     : { kind: "unconsented", enabledAt: onAt, ...copies };
@@ -352,8 +511,16 @@ export function describeCompactionConsent(consent: CompactionConsent): {
       };
     case "consented":
       return {
-        line: `third-party compaction on for this project (${consent.ids ? `${named(consent)} in ` : ""}${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): conversations go to api.typesafe.ai when it compacts`,
-        warn: false,
+        line: `legacy ${named(consent)} is active for this project (${SCOPE_FILE[consent.enabledAt]}, ${CONSENT_ENV_KEY}=1): conversations go to api.typesafe.ai without Touch ID. Retire it: disable ${consent.ids ? "every copy" : "it"} (false) across effective scopes (including the main folder's ${SCOPE_FILE.local}), restart or run /reload-plugins, and migrate to ${ENGINE_JEV_PLUGIN_ID} if you still want Jev compaction`,
+        warn: true,
+      };
+    case "restart-required":
+      return {
+        line:
+          consent.reason === "legacy-loaded"
+            ? `restart required: settings disable legacy ${named(consent)}, but an active session or plugin inventory still shows it loaded${consent.enabledAt ? " (engine-jev stays blocked until reload)" : ""}. Restart existing sessions or run /reload-plugins`
+            : `restart required: both legacy ${named(consent)} and ${ENGINE_JEV_PLUGIN_ID} are configured${consent.enabledAt ? ` (${SCOPE_FILE[consent.enabledAt]})` : ""}; engine-jev stays blocked while legacy fast-jev-compaction is enabled in any scope. Set ${consent.ids ? "every copy" : "fast-jev-compaction"} to false across effective scopes (including the main folder's ${SCOPE_FILE.local}) and restart or run /reload-plugins`,
+        warn: true,
       };
     case "engine-jev":
       return {
@@ -365,7 +532,9 @@ export function describeCompactionConsent(consent: CompactionConsent): {
         line:
           consent.because === "main folder"
             ? "unknown whether fast-jev-compaction or engine-jev can send this project's conversations to api.typesafe.ai: git could not say where this repository's main folder is, and its .claude/settings.local.json can turn either on"
-            : "unknown whether fast-jev-compaction can send this project's conversations to api.typesafe.ai: a settings file that can turn it on could not be read. Check that ~/.claude/settings.json and the project's .claude/settings.json and .claude/settings.local.json hold valid JSON",
+            : consent.because === "plugin inventory"
+              ? "unknown whether legacy fast-jev-compaction is still loaded in Claude Code's plugin inventory: claude plugin list could not be read or contained malformed entries. Run claude plugin list --json and restart or run /reload-plugins if fast-jev-compaction appears"
+              : "unknown whether fast-jev-compaction can send this project's conversations to api.typesafe.ai: a settings file that can turn it on could not be read or holds malformed enabledPlugins entries. Check that ~/.claude/settings.json and the project's .claude/settings.json and .claude/settings.local.json hold valid JSON",
         warn: true,
       };
   }

@@ -142,12 +142,23 @@ describe("resolveCompactionConsent", () => {
     expect(resolve(on(true), consent("1"))).toEqual({ kind: "global", consented: true });
   });
 
-  test("malformed layers count as absent", () => {
+  test("malformed layers or invalid sender values fail closed to unknown", () => {
     expect(resolve("nope", [1, 2], { enabledPlugins: "x" })).toEqual({
-      kind: "native",
-      offAt: null,
+      kind: "unknown",
+      because: "unreadable file",
     });
-    expect(resolve({ enabledPlugins: { [FAST_JEV_PLUGIN_ID]: "true" } }, null).kind).toBe("native");
+    expect(resolve({ enabledPlugins: { [FAST_JEV_PLUGIN_ID]: "true" } }, null)).toEqual({
+      kind: "unknown",
+      because: "unreadable file",
+    });
+    expect(resolve({ enabledPlugins: { "engine-jev@cc-settings": 1 } }, null)).toEqual({
+      kind: "unknown",
+      because: "unreadable file",
+    });
+    expect(resolve({ enabledPlugins: [] }, null)).toEqual({
+      kind: "unknown",
+      because: "unreadable file",
+    });
   });
 });
 
@@ -158,23 +169,43 @@ describe("describeCompactionConsent", () => {
     { kind: "global", consented: false },
     { kind: "unconsented", enabledAt: "local" },
     { kind: "consented", enabledAt: "project" },
+    { kind: "restart-required", reason: "overlap", enabledAt: "project" },
+    { kind: "restart-required", reason: "legacy-loaded" },
+    { kind: "unknown", because: "unreadable file" },
+    { kind: "engine-jev", enabledAt: "project" },
   ];
 
-  test("warns exactly on the states that send without this project's consent", () => {
+  test("warns on every legacy active, unconsented, global, restart-required, and unknown state", () => {
     expect(states.map((s) => describeCompactionConsent(s).warn)).toEqual([
       false,
       false,
+      true,
+      true,
+      true,
+      true,
       true,
       true,
       false,
     ]);
   });
 
-  test("names the file to change and never a key", () => {
+  test("names the file to change, migration/restart guidance, and never a key", () => {
     for (const s of states) expect(describeCompactionConsent(s).line).not.toContain(DUMMY_KEY);
     expect(describeCompactionConsent(states[3] as CompactionConsent).line).toContain(
       ".claude/settings.local.json",
     );
+    const legacyActive = describeCompactionConsent(states[4] as CompactionConsent);
+    expect(legacyActive.line).toContain("legacy");
+    expect(legacyActive.line).toContain("fast-jev-compaction");
+    expect(legacyActive.line).toContain("engine-jev@cc-settings");
+    expect(legacyActive.line).toContain("/reload-plugins");
+    const overlap = describeCompactionConsent(states[5] as CompactionConsent);
+    expect(overlap.line).toContain("restart required");
+    expect(overlap.line).toContain("engine-jev@cc-settings");
+    expect(overlap.line).toContain("/reload-plugins");
+    const loaded = describeCompactionConsent(states[6] as CompactionConsent);
+    expect(loaded.line).toContain("restart required");
+    expect(loaded.line).toContain("/reload-plugins");
   });
 });
 

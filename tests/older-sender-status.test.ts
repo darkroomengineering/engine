@@ -59,15 +59,22 @@ describe("an older sender from another marketplace or by a list of versions", ()
     expect(resolve({ user, project }).kind).toBe("global");
   });
 
-  test("another plugin, or a value Claude Code skips, is not one", () => {
+  test("another plugin is not one; invalid values on a legacy key fail closed to unknown", () => {
+    expect(resolve({ project: plugins({ "other@fast-jev-compaction": true }) })).toEqual({
+      kind: "native",
+      offAt: "user",
+    });
     for (const entry of [
-      { "other@fast-jev-compaction": true },
       { [FORK]: "true" },
       { [FORK]: 1 },
       { [FORK]: null },
       { [FORK]: { version: "1" } },
+      { [FORK]: [123] },
     ]) {
-      expect(resolve({ project: plugins(entry) })).toEqual({ kind: "native", offAt: "user" });
+      expect(resolve({ project: plugins(entry) })).toEqual({
+        kind: "unknown",
+        because: "unreadable file",
+      });
     }
   });
 });

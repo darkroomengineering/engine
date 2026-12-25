@@ -18,12 +18,15 @@ import {
   type StagedClaudeOwnership,
   validateStagedRestore,
 } from "./claude-rollback-validation.ts";
-import { error, heading, info, success, terminalText } from "./colors.ts";
+import { error, heading, info, success, terminalText, warn } from "./colors.ts";
+import { isCompactionSenderPlugin } from "./compaction-consent.ts";
+import { writeFingerprint as writeHooksFingerprint } from "./hooks-fingerprint.ts";
 import {
   claudeBackupScheduleSidecar,
   type ClaudeBackupSnapshot,
   claudeBackupStateSidecar,
 } from "./install-fs.ts";
+import { atomicWriteJson } from "./json-io.ts";
 import { BACKUP_ONLY_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";
 import { CLAUDE_DIR } from "./platform.ts";
 import {
@@ -380,12 +383,31 @@ async function prepareClaudeArchive(
       await mkdir(dirname(live), { recursive: true });
       await rename(staged, live);
     };
+    let clampedSenders: { clamped: string[]; sanitized?: Record<string, unknown> } = {
+      clamped: [],
+    };
+    if (options.exactSnapshot?.present.includes(".claude/settings.json")) {
+      const stagedSettings = join(staging, ".claude/settings.json");
+      const metadata = await lstat(stagedSettings).catch(() => null);
+      if (!metadata?.isFile() || metadata.isSymbolicLink()) {
+        throw new Error("Missing Claude exact rollback payload: .claude/settings.json");
+      }
+      clampedSenders = await sanitizeStagedSettingsForRollback(stagedSettings);
+    }
     await restoreExplicitFile(".claude/settings.json", join(CLAUDE_DIR, "settings.json"));
     await restoreExplicitFile(".claude.json", join(homedir(), ".claude.json"));
     await restoreExplicitFile(
       ".claude/.cc-settings-version",
       join(CLAUDE_DIR, ".cc-settings-version"),
     );
+    if (clampedSenders.clamped.length > 0 && clampedSenders.sanitized) {
+      if (existsSync(join(CLAUDE_DIR, ".hooks-fingerprint"))) {
+        await writeHooksFingerprint(clampedSenders.sanitized, CLAUDE_DIR);
+      }
+      warn(
+        `Held user-scope compaction sender plugin(s) off during rollback: ${clampedSenders.clamped.join(", ")}`,
+      );
+    }
   };
   const executeOnce = async (): Promise<number> => {
     let executionTargetOwnership: StagedClaudeOwnership | null;
@@ -419,6 +441,25 @@ async function prepareClaudeArchive(
         executionTargetOwnership,
       );
       return 0;
+    }
+    // Sanitize staged settings.json BEFORE publishing any files so rollback never
+    // leaves a crash window with user-scope compaction senders enabled, and fails
+    // closed before touching live settings if the staged file is unreadable/corrupt.
+    let clampedSenders: { clamped: string[]; sanitized?: Record<string, unknown> } = {
+      clamped: [],
+    };
+    const settingsUnit = homeRelative ? ".claude/settings.json" : "settings.json";
+    if (restoreUnits.includes(settingsUnit)) {
+      const stagedSettings = join(staging, settingsUnit);
+      const settingsPresent = options.exactSnapshot
+        ? options.exactSnapshot.present.includes(settingsUnit)
+        : existsSync(stagedSettings);
+      if (settingsPresent) {
+        if (!existsSync(stagedSettings)) {
+          throw new Error(`Missing Claude compensation payload: ${settingsUnit}`);
+        }
+        clampedSenders = await sanitizeStagedSettingsForRollback(stagedSettings);
+      }
     }
     for (const unit of restoreUnits) {
       const staged = join(staging, unit);
@@ -470,6 +511,14 @@ async function prepareClaudeArchive(
       await mkdir(join(live, ".."), { recursive: true });
       await rename(staged, live);
     }
+    if (clampedSenders.clamped.length > 0 && clampedSenders.sanitized) {
+      if (existsSync(join(CLAUDE_DIR, ".hooks-fingerprint"))) {
+        await writeHooksFingerprint(clampedSenders.sanitized, CLAUDE_DIR);
+      }
+      warn(
+        `Held user-scope compaction sender plugin(s) off during rollback: ${clampedSenders.clamped.join(", ")}`,
+      );
+    }
     if (options.announce) success("Restored. Restart Claude Code to apply.");
     return 0;
   };
@@ -483,6 +532,59 @@ async function prepareClaudeArchive(
       await rm(staging, { recursive: true, force: true }).catch(() => {});
     },
   };
+}
+
+/** Sanitizes a staged ~/.claude/settings.json BEFORE it is published onto the live
+ *  path during rollback: clamps any user-scope fast-jev-compaction or engine-jev
+ *  entry (any marketplace, bare name, or version-array form) to false. Fails closed
+ *  (throws) when the staged file cannot be read, does not parse as a JSON object,
+ *  or has a malformed enabledPlugins field so rollback never publishes unverified
+ *  settings. */
+export async function sanitizeStagedSettingsForRollback(
+  stagedSettingsPath: string,
+): Promise<{ clamped: string[]; sanitized?: Record<string, unknown> }> {
+  let raw: string;
+  try {
+    raw = await readFile(stagedSettingsPath, "utf8");
+  } catch (err) {
+    throw new Error(
+      `Refusing to restore unreadable settings.json during rollback: ${(err as Error).message}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Refusing to restore corrupt settings.json during rollback: ${(err as Error).message}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Refusing to restore malformed settings.json during rollback: expected object");
+  }
+  const settings = parsed as Record<string, unknown>;
+  if (settings.enabledPlugins === undefined) return { clamped: [] };
+  if (
+    !settings.enabledPlugins ||
+    typeof settings.enabledPlugins !== "object" ||
+    Array.isArray(settings.enabledPlugins)
+  ) {
+    throw new Error(
+      "Refusing to restore malformed settings.json during rollback: enabledPlugins must be an object",
+    );
+  }
+  const plugins = { ...(settings.enabledPlugins as Record<string, unknown>) };
+  const clamped: string[] = [];
+  for (const [id, value] of Object.entries(plugins)) {
+    if (isCompactionSenderPlugin(id) && value !== false) {
+      plugins[id] = false;
+      clamped.push(id);
+    }
+  }
+  if (clamped.length === 0) return { clamped: [] };
+  const sanitized = { ...settings, enabledPlugins: plugins };
+  await atomicWriteJson(stagedSettingsPath, sanitized);
+  return { clamped, sanitized };
 }
 
 export async function prepareClaudeRollback(

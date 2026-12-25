@@ -339,13 +339,13 @@ export async function cmdDryRun(
     console.log("");
     console.log(
       terminalText(
-        "A key supplied at the prompt or with --typesafe-key=<key> goes to TYPESAFE_API_KEY in settings.json env, and to the plugin's apiKey option on stdin (claude plugin configure --values-stdin) only when fast-jev-compaction is already installed and held off at user scope.",
+        "A key supplied at the prompt or with --typesafe-key=<key> goes to TYPESAFE_API_KEY in settings.json env, and to legacy fast-jev-compaction's apiKey option on stdin (claude plugin configure --values-stdin) only when it is already installed and held off at user scope.",
       ),
     );
     console.log(terminalText("Plugins: compaction-trigger, context-report, drift-fuse"));
     console.log(
       terminalText(
-        `Setup never installs fast-jev-compaction and keeps it off in settings.json. ${NATIVE_DEFAULT_SUMMARY}. The plugin itself does not read that variable (OSS-412).`,
+        `Setup never installs engine-jev or legacy fast-jev-compaction and keeps both off in settings.json. ${NATIVE_DEFAULT_SUMMARY}`,
       ),
     );
   }
