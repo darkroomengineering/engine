@@ -1487,6 +1487,30 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
       await writeFile(join(wtA, "src", "clash"), "file content\n");
       await mkdir(join(wtB, "src", "clash"), { recursive: true });
       await writeFile(join(wtB, "src", "clash", "nested.ts"), "export const x = 1;\n");
+      const digestFor = async (wt: string, rel: string) => {
+        await runGit(["add", "-N", "--", rel], wt);
+        const proc = Bun.spawn(
+          [
+            "git",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--binary",
+            currentHead,
+          ],
+          { cwd: wt, stdout: "pipe", stderr: "pipe" },
+        );
+        const diff = await new Response(proc.stdout).text();
+        return new Bun.CryptoHasher("sha256").update(diff).digest("hex");
+      };
+      const digestA = await digestFor(wtA, "src/clash");
+      const digestB = await digestFor(wtB, "src/clash/nested.ts");
       await writeFile(
         join(collisionRoot, ".engine-swarm-root.json"),
         JSON.stringify({
@@ -1494,10 +1518,11 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
           runId: "collision-test",
           repoRoot: await realpath(repo),
           baseHead: currentHead,
+          batchStatus: "succeeded",
           lanes: ["lane-a", "lane-b"],
           laneStates: {
-            "lane-a": { status: "succeeded" },
-            "lane-b": { status: "succeeded" },
+            "lane-a": { status: "succeeded", diffDigest: digestA },
+            "lane-b": { status: "succeeded", diffDigest: digestB },
           },
         }),
       );
@@ -1693,6 +1718,95 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
       expect(typeof parsed.ts).toBe("string");
     } finally {
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("landSwarmWorktrees refuses failed batches (failed review lane) and post-verification tampered worktrees", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-"));
+    let worktreeRootA: string | null = null;
+    let worktreeRootB: string | null = null;
+    try {
+      // Batch A: write lane succeeds, downstream review lane fails -> batchStatus is "failed"
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 10;\\n" > src/api/index.ts',
+          'echo "ok"',
+        ].join("\n"),
+      );
+      await writeStub(
+        binDir,
+        "agy",
+        ["cat >/dev/null", 'echo "review failed" >&2', "exit 1"].join("\n"),
+      );
+      await writeStub(
+        binDir,
+        "claude",
+        ["cat >/dev/null", 'echo "review failed" >&2', "exit 1"].join("\n"),
+      );
+
+      const failedBatch = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "api", role: "implement", paths: ["src/api"], prompt: "Update api" },
+            { id: "rev", role: "review", dependsOn: ["api"], prompt: "Review api" },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        {
+          repoRoot: repo,
+          env: { PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` },
+          allowProviders: "all",
+          allowFallback: false,
+        },
+      );
+      worktreeRootA = failedBatch.worktreeRoot;
+      expect(failedBatch.ok).toBe(false);
+      expect(worktreeRootA).not.toBeNull();
+      await expect(landSwarmWorktrees(repo, worktreeRootA as string)).rejects.toThrow(
+        'lane "rev" has status "failed"',
+      );
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 1;\n",
+      );
+
+      // Batch B: write lane succeeds, then someone mutates the worktree after verification -> digest mismatch
+      const okBatch = await executeSwarmBatch(
+        {
+          lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Update api" }],
+        },
+        makeStubEnv(binDir, "claude"),
+        {
+          repoRoot: repo,
+          env: { PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` },
+          allowProviders: "all",
+        },
+      );
+      worktreeRootB = okBatch.worktreeRoot;
+      expect(okBatch.ok).toBe(true);
+      expect(worktreeRootB).not.toBeNull();
+      await writeFile(
+        join(worktreeRootB as string, "api", "src", "api", "index.ts"),
+        "export const api = 999;\n",
+      );
+      await expect(landSwarmWorktrees(repo, worktreeRootB as string)).rejects.toThrow(
+        "worktree diff changed after verification",
+      );
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 1;\n",
+      );
+    } finally {
+      if (worktreeRootA && existsSync(worktreeRootA)) {
+        await cleanupSwarmWorktrees(repo, worktreeRootA).catch(() => {});
+      }
+      if (worktreeRootB && existsSync(worktreeRootB)) {
+        await cleanupSwarmWorktrees(repo, worktreeRootB).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
     }
   });
 });

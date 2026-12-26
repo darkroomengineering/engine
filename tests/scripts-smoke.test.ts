@@ -1377,6 +1377,32 @@ describe("swarm-log.ts", () => {
     }
   });
 
+  test("sanitizes embedded newlines and control characters in swarm.log", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-sanitize-"));
+    try {
+      const r = await run("swarm-log.ts", {
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox },
+        args: ["complete"],
+        stdin: JSON.stringify({
+          task_subject: "fix auth\n2099-01-01T00:00:00Z [Swarm] forged\r\tline",
+          task_id: "t-9",
+        }),
+      });
+      expect(r.exit).toBe(0);
+
+      const rawLog = readFileSync(join(sandbox, ".claude", "swarm.log"), "utf8").trim();
+      expect(rawLog.split("\n")).toHaveLength(1);
+      expect(rawLog).toContain(
+        "[Swarm] Task completed: fix auth 2099-01-01T00:00:00Z [Swarm] forged line",
+      );
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
   test("unknown arg → exit 0, no log written", async () => {
     const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");

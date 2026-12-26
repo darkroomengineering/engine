@@ -59,14 +59,21 @@ const MIN_VERIFY_RETRY_REMAINING_MS = 15_000;
 const SwarmLaneMarkerStateSchema = z.strictObject({
   status: z.enum(["pending", "succeeded", "failed", "timed-out", "scope-violation"]),
   paths: z.array(z.string().min(1)).optional(),
+  diffDigest: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
 });
 type SwarmLaneMarkerState = z.infer<typeof SwarmLaneMarkerStateSchema>;
+
+type SwarmBatchStatus = "running" | "succeeded" | "failed";
 
 const SwarmRootMarkerSchema = z.strictObject({
   marker: z.literal("engine-swarm-v1"),
   runId: z.string().min(1),
   repoRoot: z.string().min(1),
   baseHead: z.string().min(1).optional(),
+  batchStatus: z.enum(["running", "succeeded", "failed"]).optional(),
   lanes: z.array(z.string().min(1)),
   laneStates: z.record(z.string().min(1), SwarmLaneMarkerStateSchema).optional(),
 });
@@ -279,6 +286,7 @@ interface UpstreamLaneOutput {
   readonly output: string;
   readonly changedFiles?: readonly string[];
   readonly diff?: string;
+  readonly worktreePath?: string;
 }
 
 function buildLanePrompt(
@@ -305,15 +313,51 @@ function buildLanePrompt(
       if (upstream.changedFiles && upstream.changedFiles.length > 0) {
         lines.push(`Changed files: ${upstream.changedFiles.join(", ")}`);
       }
+      if (upstream.worktreePath) {
+        lines.push(`Worktree path: ${upstream.worktreePath}`);
+      }
       const excerpt = truncateUtf8(upstream.output, MAX_UPSTREAM_OUTPUT_BYTES);
       lines.push(excerpt || "(no output)");
       if (upstream.diff) {
+        const diffTruncated = Buffer.byteLength(upstream.diff, "utf8") > MAX_UPSTREAM_DIFF_BYTES;
+        if (diffTruncated) {
+          lines.push(
+            `Note: Upstream diff exceeded ${MAX_UPSTREAM_DIFF_BYTES} bytes and is truncated below; inspect the worktree above before claiming full diff coverage.`,
+          );
+        }
         lines.push("Diff:", truncateUtf8(upstream.diff, MAX_UPSTREAM_DIFF_BYTES));
       }
     }
   }
   lines.push("", lane.prompt);
   return lines.join("\n");
+}
+
+async function computeCanonicalWorktreeDiff(
+  worktreePath: string,
+  baseHead: string,
+): Promise<{ ok: true; diff: string; digest: string } | { ok: false; error: string }> {
+  const diffRes = await runGitIn(
+    [
+      "-c",
+      "diff.noprefix=false",
+      "-c",
+      "diff.mnemonicPrefix=false",
+      "diff",
+      "--no-ext-diff",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--no-color",
+      "--binary",
+      baseHead,
+    ],
+    worktreePath,
+  );
+  if (diffRes.exitCode !== 0) {
+    return { ok: false, error: `git diff failed: ${diffRes.stderr.trim()}` };
+  }
+  const digest = new Bun.CryptoHasher("sha256").update(diffRes.stdout).digest("hex");
+  return { ok: true, diff: diffRes.stdout, digest };
 }
 
 async function runBoundedProcess(
@@ -853,6 +897,7 @@ export async function executeSwarmBatch(
   let baseHead = "";
   let worktreeRoot: string | null = null;
   let markerRepoRoot = "";
+  let batchStatus: SwarmBatchStatus = "running";
   const createdWorktreeLanes = new Set<string>();
   const laneStates = new Map<string, SwarmLaneMarkerState>();
   let markerWriteChain: Promise<void> = Promise.resolve();
@@ -868,6 +913,7 @@ export async function executeSwarmBatch(
         runId,
         repoRoot: markerRepoRoot,
         baseHead,
+        batchStatus,
         lanes: [...createdWorktreeLanes].sort(),
         laneStates: Object.fromEntries(
           [...laneStates.entries()].sort(([a], [b]) => a.localeCompare(b)),
@@ -933,6 +979,7 @@ export async function executeSwarmBatch(
       runId,
       repoRoot: markerRepoRoot,
       baseHead,
+      batchStatus: "running",
       lanes: [],
       laneStates: {},
     });
@@ -1020,6 +1067,7 @@ export async function executeSwarmBatch(
           ? { changedFiles: upstream.changedFiles }
           : {}),
         ...(upstream.diff ? { diff: upstream.diff } : {}),
+        ...(upstream.worktreePath ? { worktreePath: upstream.worktreePath } : {}),
       });
     }
 
@@ -1394,15 +1442,21 @@ export async function executeSwarmBatch(
     const waveResults = await runWithConcurrency(wave, plan.maxConcurrency, async (laneId) => {
       const result = await runLane(laneId, waveIndex);
       if (result.status !== "delegate-native") {
+        let diffDigest: string | undefined;
+        if (result.status === "succeeded" && result.worktreePath && baseHead) {
+          const canonical = await computeCanonicalWorktreeDiff(result.worktreePath, baseHead);
+          if (canonical.ok) {
+            diffDigest = canonical.digest;
+          }
+        }
         const terminalStatus = result.status;
         await persistMarker((_lanes, states) => {
           const existing = states.get(result.laneId);
-          if (existing) {
-            states.set(result.laneId, {
-              ...existing,
-              status: terminalStatus,
-            });
-          }
+          states.set(result.laneId, {
+            ...(existing ?? {}),
+            status: terminalStatus,
+            ...(diffDigest ? { diffDigest } : {}),
+          });
         });
       }
       emitLaneDone(result);
@@ -1417,6 +1471,8 @@ export async function executeSwarmBatch(
     (lane) => completedByLaneId.get(lane.id) as LaneExecutionResult,
   );
   const ok = results.every((r) => r.status === "succeeded" || r.status === "delegate-native");
+  batchStatus = ok ? "succeeded" : "failed";
+  await persistMarker(() => {});
   return {
     ok,
     runId,
@@ -1601,6 +1657,14 @@ export async function landSwarmWorktrees(
   }
   const recordedStates = marker.laneStates;
 
+  for (const [laneId, laneState] of Object.entries(recordedStates)) {
+    if (laneState.status !== "succeeded") {
+      throw new Error(
+        `Refusing to land "${resolvedRoot}": lane "${laneId}" has status "${laneState.status}" (only succeeded lanes may be landed).`,
+      );
+    }
+  }
+
   for (const { laneId } of worktrees) {
     const laneState = recordedStates[laneId];
     if (laneState?.status !== "succeeded") {
@@ -1608,6 +1672,12 @@ export async function landSwarmWorktrees(
         `Refusing to land "${resolvedRoot}": lane "${laneId}" has status "${laneState?.status ?? "missing"}" (only succeeded lanes may be landed).`,
       );
     }
+  }
+
+  if (marker.batchStatus !== "succeeded") {
+    throw new Error(
+      `Refusing to land "${resolvedRoot}": swarm batch status is "${marker.batchStatus ?? "missing"}" (only finalized succeeded batches may be landed).`,
+    );
   }
 
   const headRes = await runGitIn(["rev-parse", "HEAD"], resolvedRepo);
@@ -1661,33 +1731,28 @@ export async function landSwarmWorktrees(
       );
     }
 
-    const diffRes = await runGitIn(
-      [
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "diff",
-        "--no-ext-diff",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--no-color",
-        "--binary",
-        baseHead,
-      ],
-      resolvedWt,
-    );
-    if (diffRes.exitCode !== 0) {
-      throw new Error(`git diff failed for lane "${laneId}": ${diffRes.stderr.trim()}`);
+    const canonical = await computeCanonicalWorktreeDiff(resolvedWt, baseHead);
+    if (!canonical.ok) {
+      throw new Error(`git diff failed for lane "${laneId}": ${canonical.error}`);
     }
-    if (diffRes.stdout.length === 0) {
+    if (!laneState?.diffDigest) {
+      throw new Error(
+        `Refusing to land lane "${laneId}": missing verified diffDigest in ${SWARM_ROOT_MARKER_FILE}.`,
+      );
+    }
+    if (canonical.digest !== laneState.diffDigest) {
+      throw new Error(
+        `Refusing to land lane "${laneId}": worktree diff changed after verification (expected ${laneState.diffDigest.slice(0, 12)}, got ${canonical.digest.slice(0, 12)}).`,
+      );
+    }
+    if (canonical.diff.length === 0) {
       skippedCleanLanes.push(laneId);
       continue;
     }
     patches.push({
       laneId,
       changedFiles: inspection.changedFiles,
-      diff: diffRes.stdout,
+      diff: canonical.diff,
     });
   }
 

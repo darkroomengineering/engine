@@ -452,7 +452,13 @@ export async function loadSwarmHostPolicy(
   let bestMatch: { length: number; policy: SwarmHostPolicy } | null = null;
 
   for (const [rawKey, policy] of Object.entries(config.repos ?? {})) {
-    const resolvedKey = await resolveRepoPath(rawKey);
+    const expandedKey = expandHome(rawKey);
+    if (!isAbsolute(expandedKey)) {
+      throw new Error(
+        `Invalid swarm host config in ${targetPath}: repo policy key "${rawKey}" must be an absolute path (or start with "~/").`,
+      );
+    }
+    const resolvedKey = await resolveRepoPath(expandedKey);
     const prefix = resolvedKey.endsWith(sep) ? resolvedKey : `${resolvedKey}${sep}`;
     if (resolvedRepo === resolvedKey || resolvedRepo.startsWith(prefix)) {
       if (!bestMatch || resolvedKey.length > bestMatch.length) {
@@ -1053,19 +1059,30 @@ export function planSwarmBatch(
     batch.lanes.map((lane) => [lane.id, lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role]]),
   );
 
+  const depsById = new Map<string, readonly string[]>(
+    batch.lanes.map((lane) => [lane.id, [...new Set(lane.dependsOn ?? [])]]),
+  );
+  const collectAncestors = (startId: string): string[] => {
+    const visited = new Set<string>();
+    const queue = [...(depsById.get(startId) ?? [])];
+    const order: string[] = [];
+    while (queue.length > 0) {
+      const depId = queue.shift() as string;
+      if (depId === startId || visited.has(depId) || !modeById.has(depId)) continue;
+      visited.add(depId);
+      order.push(depId);
+      for (const parentId of depsById.get(depId) ?? []) {
+        if (!visited.has(parentId)) queue.push(parentId);
+      }
+    }
+    return order;
+  };
+
   for (const lane of batch.lanes) {
     const laneMode = modeById.get(lane.id) ?? DEFAULT_MODE_BY_ROLE[lane.role];
-    const uniqueDeps = [...new Set(lane.dependsOn ?? [])];
+    const uniqueDeps = depsById.get(lane.id) ?? [];
     for (const depId of uniqueDeps) {
       if (depId === lane.id || !modeById.has(depId)) continue;
-      const depMode = modeById.get(depId);
-      if (laneMode === "write" && depMode === "write") {
-        dependencyErrors.push({
-          code: "UNSUPPORTED_DEPENDENCY",
-          lanes: [lane.id, depId],
-          message: `Write lane "${lane.id}" cannot depend on unlanded write lane "${depId}" because worktrees branch from the same base HEAD; land wave 1 first or make "${lane.id}" read-only.`,
-        });
-      }
       const depDecision = decisionById.get(depId);
       if (depDecision?.kind === "native-subagent") {
         dependencyErrors.push({
@@ -1073,6 +1090,17 @@ export function planSwarmBatch(
           lanes: [lane.id, depId],
           message: `Lane "${lane.id}" cannot depend on native-subagent lane "${depId}" because headless swarm execution does not run host-native subagent lanes.`,
         });
+      }
+    }
+    if (laneMode === "write") {
+      for (const ancestorId of collectAncestors(lane.id)) {
+        if (modeById.get(ancestorId) === "write") {
+          dependencyErrors.push({
+            code: "UNSUPPORTED_DEPENDENCY",
+            lanes: [lane.id, ancestorId],
+            message: `Write lane "${lane.id}" cannot depend on unlanded write lane "${ancestorId}" because worktrees branch from the same base HEAD; land wave 1 first or make "${lane.id}" read-only.`,
+          });
+        }
       }
     }
   }

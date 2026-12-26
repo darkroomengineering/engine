@@ -996,6 +996,38 @@ describe("planExecutionWaves & planSwarmBatch — DAG dependency waves", () => {
     expect(plan.dependencyErrors[0]?.lanes).toEqual(["fix-ui", "qa-mcp"]);
     expect(plan.dependencyErrors[0]?.message).toContain("native-subagent");
   });
+
+  test("rejects transitive write -> read -> write dependencies with UNSUPPORTED_DEPENDENCY", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "api", role: "implement", paths: ["src/api"], prompt: "Implement API" },
+          {
+            id: "review-api",
+            role: "explore",
+            dependsOn: ["api"],
+            prompt: "Summarize API diff",
+          },
+          {
+            id: "ui",
+            role: "implement",
+            paths: ["src/ui"],
+            dependsOn: ["review-api"],
+            prompt: "Build UI",
+          },
+        ],
+      },
+      makeEnv({ currentHost: "claude" }),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.waves).toEqual([]);
+    expect(plan.dependencyErrors).toHaveLength(1);
+    expect(plan.dependencyErrors[0]?.code).toBe("UNSUPPORTED_DEPENDENCY");
+    expect(plan.dependencyErrors[0]?.lanes).toEqual(["ui", "api"]);
+  });
 });
 
 describe("loadSwarmRepoConfig", () => {
@@ -1187,6 +1219,15 @@ describe("loadSwarmHostPolicy", () => {
         await symlink(realFile, linkFile);
         await expect(loadSwarmHostPolicy(dir, linkFile)).rejects.toThrow("symlink");
       }
+
+      const relKeyPath = join(dir, "relative-key.json");
+      await writeFile(
+        relKeyPath,
+        JSON.stringify({ repos: { ".": { allowProviders: "all", allowVerify: true } } }),
+      );
+      await expect(loadSwarmHostPolicy(dir, relKeyPath)).rejects.toThrow(
+        "must be an absolute path",
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -48,6 +48,25 @@ function nonEmpty(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function sanitizeLogText(value: string): string {
+  // Prevent embedded newlines or control characters from forging lines in swarm.log.
+  let out = "";
+  let inControl = false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      if (!inControl) {
+        out += " ";
+        inControl = true;
+      }
+    } else {
+      out += value[i];
+      inControl = false;
+    }
+  }
+  return out.trim();
+}
+
 await runHook(async () => {
   const rawEvent = process.argv[2] ?? "";
   if (!isSwarmEvent(rawEvent)) {
@@ -73,19 +92,22 @@ await runHook(async () => {
   const sessionId = nonEmpty(input.session_id) ?? nonEmpty(process.env.SESSION_ID);
 
   const ts = isoNow();
+  const safeAgentType = agentType ? sanitizeLogText(agentType) : "?";
+  const safeAgentId = agentId ? sanitizeLogText(agentId) : "?";
+  const safeTaskSubject = taskSubject ? sanitizeLogText(taskSubject) : "?";
   let line: string;
   switch (event) {
     case "start":
-      line = `${ts} [Swarm] Agent started: ${agentType ?? "?"} (${agentId ?? "?"})`;
+      line = `${ts} [Swarm] Agent started: ${safeAgentType} (${safeAgentId})`;
       break;
     case "stop":
-      line = `${ts} [Swarm] Agent stopped: ${agentType ?? "?"} (${agentId ?? "?"})`;
+      line = `${ts} [Swarm] Agent stopped: ${safeAgentType} (${safeAgentId})`;
       break;
     case "task":
-      line = `${ts} [Swarm] Task created: ${taskSubject ?? "?"}`;
+      line = `${ts} [Swarm] Task created: ${safeTaskSubject}`;
       break;
     case "complete":
-      line = `${ts} [Swarm] Task completed: ${taskSubject ?? "?"}`;
+      line = `${ts} [Swarm] Task completed: ${safeTaskSubject}`;
       break;
   }
 
