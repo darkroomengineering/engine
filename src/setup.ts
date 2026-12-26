@@ -165,7 +165,7 @@ import type { PersonalOverrides } from "./schemas/personal-overrides.ts";
 
 export type { InstallTarget } from "./lib/install-types.ts";
 
-const VERSION = "17.12.0";
+const VERSION = "17.13.0";
 const STRICT_VERSION = /^\d+\.\d+\.\d+$/;
 
 export function parseArgs(argv: string[]): InstallArgs {

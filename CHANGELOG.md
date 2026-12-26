@@ -6,6 +6,21 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.13.0] — 2026-12-26
+
+Multi-provider swarms run dependent stages and land passing work in one step, Engine-owned Jev compaction handles project consent and rollback cleanly, and setup finishes in seconds across all three products.
+
+**Added:**
+- **Multi-stage swarms, copy-on-write worktrees, self-heal retries, and atomic landing (OSS-488).** Swarms can declare dependencies between lanes so waves run in order and pass upstream diffs into downstream review lanes. Write worktrees clone dependencies automatically without cold installs, a failed verification command retries once with the failure output, and `swarm land` applies all passing disjoint diffs cleanly in one command while refusing failed, tampered, or mismatched runs. Trusted provider and verification defaults can be set once per folder in `~/.claude/swarm.json` instead of repeating flags on every run, with `--no-allow-verify` to opt out on any run.
+- **Project consent, status, and safe rollback for Engine's Jev compaction (OSS-412).** Setup and session status surface per-project consent for Engine-owned Jev compaction, guard against re-enabling the retired legacy compaction sender, and roll back cleanly during install and uninstall.
+
+**Changed:**
+- **Leaner orchestration workflow and briefing gate (OSS-488).** `/orchestrate` consolidates into two clear paths (native parallel subagents or multi-provider `swarm`) with a 2-round review fix cap, and implementers require only three briefing items: goal, owned paths, and verification.
+
+**Fixed:**
+- **Real subagent and task telemetry (OSS-488).** Subagent and task hook logs now record real agent types, IDs, and task subjects with timestamps alongside structured JSONL event and run logs instead of `? (?)` placeholders.
+- **Faster setup across Claude Code, Codex, and Antigravity (OSS-485).** Re-running `setup.sh` no longer stalls for minutes waiting on unrelated remote Codex marketplaces, and installs inside Programa skip the extra per-command wrapper delay. On a Mac installing all three products, an upgrade drops from about 34 seconds to around 4.
+
 ## [17.12.0] — 2026-12-23
 
 Simple commands start faster, agents lint and format Darkroom web projects with Bun, and Engine's own Jev plugin sends a conversation only from folders you confirmed with your fingerprint.
