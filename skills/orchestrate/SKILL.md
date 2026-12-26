@@ -15,210 +15,65 @@ The lead owns every git operation: subagents never commit, stash, switch
 branches, or touch worktrees. They leave changes in place and report them.
 The lead stages, verifies, and commits once per territory.
 
-## Phase 1: Research & Feasibility (GO/NO-GO Gate)
+## Phase 1: GO/NO-GO Gate
 
-Before delegating to agents:
+Reconcile before dispatching: check the current task, existing PR, worktrees, and running sessions first. Assign one owner per change and one release owner per product, resume a matching worker instead of duplicating it, and keep blocked work tracked with its prerequisite and next action. Confirm progress via prompts and running processes (never a terminal title alone), keep one watcher per run, check for unsent input, active helpers, and unsaved work before ending a session, and never answer a trust prompt as part of cleanup.
 
-Check the current task, existing PR, worktree and running sessions first. Assign one owner per change and one release owner per product. Resume an existing worker when its scope still matches. Keep blocked work in the tracker with its prerequisite and next action. Start a new worker only when it can make independent progress.
+Sort the work into two piles (maestro principle 3): *delegate-async* work (isolated, well-specified) fans out; *hold-the-lock* work (the judgment is the work) stays serial with you.
 
-Give each worker a bounded outcome, allowed data and destinations, and a reproducible check. Check the prompt and running processes to distinguish pending permission, idle, running and completed work. A terminal title alone cannot confirm progress. Keep one watcher per run. Before closing a session check for unsent input, active helpers and unsaved work. Never answer a trust prompt as part of cleanup.
+**Verdict (explicit before proceeding):**
+- **GO** — 3+ *delegate-async* workstreams, or 2+ independent lanes with distinct model/role strengths and clear boundaries. Fan out the first pile only.
+- **SIMPLIFY** — a single workstream, or mostly *hold-the-lock* work. Delegate isolated bits directly with subagent calls and keep judgment-heavy parts yourself.
+- **NO-GO** — unclear requirements, unbounded scope, or high file-conflict risk. Report and stop.
 
-1. **Parse requirements** - Break down what needs to happen
-2. **Identify workstreams** - Which are independent? Which have dependencies?
-3. **Assess scope** - Is this actually multi-agent work, or simpler than it looks?
-4. **Sort into two piles** (maestro principle 3): *delegate-async* work (isolated, well-specified) fans out; *hold-the-lock* work (the judgment is the work) stays with you, serially.
+## Phase 2: Choose One Road
 
-**GO/NO-GO Verdict**:
-- **GO** - 3+ *delegate-async* workstreams, OR 2+ independent lanes with distinct model/role strengths (e.g. `explore`/`perf` on Gemini + `implement`/`test` on Codex or Sonnet), clear boundaries, agents work independently. Proceed — fan out the first pile only.
-- **SIMPLIFY** - A single workstream, OR the work is mostly *hold-the-lock* regardless of size. Delegate isolated bits with direct subagent calls and keep the judgment-heavy parts yourself.
-- **NO-GO** - Requirements unclear, scope too large, or high risk of file conflicts. Report and stop.
+This skill runs as `maestro` (`agents/maestro.md`). Pick one primary road for the batch:
 
-Do not proceed past this gate without an explicit verdict.
+| Road | Use when | Execution |
+|------|----------|-----------|
+| **Native parallel subagents** (`Agent` / `invoke_subagent`) | Small fan-outs (2–4 lanes), interactive work, or host MCP lanes (`mcp:browsee`, `mcp:figma`, `mcp:linear`, `mcp:tldr`) | Send all independent calls in one message. Pass `isolation: "worktree"` for 2+ parallel writers (skip for a lone writer or parallel readers). Requires zero setup. |
+| **Multi-provider swarm** (`swarm-run.ts`) | Cross-provider routing (`claude`, `codex`, `agy`), multi-lane isolated worktree batches, or multi-stage `dependsOn` DAGs | `probe` → `plan` → `run` → `land` (or `cleanup`). Configure `~/.claude/swarm.json` or pass `--allow-providers=...` for cross-CLI dispatch; spawn any `delegate-native` MCP lanes via native subagents. See [multi-provider swarm](../../docs/swarm.md). |
 
-## Phase 2: Orchestrate
+*Exceptions:* Use **Agent Teams** (`~/.claude/CLAUDE.md` → "Agent teams") only when workers must challenge each other mid-flight; to collect independent results, fan-out is cheaper. Use **dynamic workflows** ([docs](https://code.claude.com/docs/en/workflows), `/effort ultracode`) only when a batch needs out-of-context replay or guards against premature stopping and self-review bias.
 
-This skill runs as the maestro agent: select agents, run them in parallel, and coordinate per `agents/maestro.md`. For simple delegation (1-2 agents), call `Agent()` directly without this skill.
+**Rule, don't stall.** When a finding conflicts with the plan, two briefs disagree, or a detail is ambiguous, decide and log one line: `Ruling: <decision> / <why> / <cost if wrong>`. Stop to ask only when the ruling changes the user's stated direction.
 
-**Rule, don't stall.** When a review finding conflicts with the plan, two briefs disagree, or a detail is ambiguous, decide it and record one line in the plan or status log: `Ruling: <what you decided> / <why> / <cost if wrong>`. Then keep going. Stop to ask only when the ruling would change the user's stated direction.
-
-**Workflow blueprints.** When the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill orchestrate` before fanning out. Drive outer stage progression through `bun run blueprints init|start|run-checks|complete|fail|status` so preconditions, required checks, and retry caps are enforced mechanically. Stop and surface the active approval token whenever `status` exits `2` (`awaiting_approval`); human approval gates cannot be skipped or bypassed. See [workflow blueprints](../../docs/blueprints.md).
+**Workflow blueprints.** When the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run `bun run blueprints discover --skill orchestrate` and drive stage progression via `bun run blueprints init|start|run-checks|complete|fail|status`. Stop and surface the approval token whenever `status` exits `2` (`awaiting_approval`). See [workflow blueprints](../../docs/blueprints.md).
 
 ## Verify Subagent Claims Independently
 
-A subagent's "done" is a claim, not a result. Before building on it, committing,
-or reporting success:
+A subagent's "done" is a claim, not proof. Before building on it, committing, or reporting success:
 
-1. **Re-run the briefed verification yourself** against the real artifact —
-   the actual build, the actual binary's output, the actual grep sweep. Never
-   forward a subagent's self-reported pass as your own verification.
-2. **Check the capability envelope.** Subagents may lack tools you assume
-   (a no-Bash implementer cannot run builds or delete files — it will
-   improvise, e.g. zeroing a file instead of removing it, and still report
-   done). Read what the agent *says it couldn't do*, then absorb the gap
-   yourself: run the deletion, the build, the test.
-3. **Re-delegate vs fix solo.** A trivial break found during verification
-   (single file, few lines) — fix it solo with a one-line stated reason;
-   round-tripping to a fresh subagent costs more than the fix. Anything that
-   adds scope goes back out as a new, fully-briefed delegation. A
-   `scope_expansion` status from an implementer is reviewed against its listed
-   paths before anything lands.
-4. **Resume, don't respawn.** If a subagent's report was cut off or is
-   missing a section, Claude uses SendMessage. In Codex, follow the native workflow above.
-5. **Review the diff, not the report.** Record the base (`git rev-parse HEAD`)
-   before dispatching each implementer. When it reports done, run
-   `git add -N .` so new files show, write `git diff <base>` from the tree it
-   wrote to into a scratch file, and hand the `reviewer` that path, the base
-   SHA, and the brief. The implementer's report goes along only as claims to
-   check, never as a summary in place of the diff. A verdict holds only for
-   the SHA it judged: any later commit in that territory gets a fresh diff and
-   a fresh verdict before it lands.
-6. **Five fix rounds per task, then stop.** A fix round is one fix dispatch
-   plus a re-review of the new diff. Rounds 1-3 resume the same implementer
-   (item 4) with the open findings verbatim. Rounds 4-5 spawn a fresh
-   implementer on a stronger reasoning model (the strongest model tier the
-   host offers), carrying the brief, the open findings, and what earlier
-   rounds tried; three failed resumes usually mean the implementer cannot see
-   its own mistake. If findings are still open after round 5, stop that task
-   and report it `blocked` with each round's attempt and the open findings;
-   other tasks continue. This cap covers review findings; crashed or timed-out
-   agents follow maestro's retry rule.
-
-Failure mode this section exists to prevent: chaining on an unverified "done"
-and discovering three phases later that the build never ran.
-
-## When to Fan Out
-
-Send parallel subagents instead of delegating in sequence when:
-
-| Scenario | Fan out? | Why |
-|----------|----------|-----|
-| 3+ independent file areas | Yes | Maximum parallelism, isolated context per agent |
-| Frontend + Backend + Tests | Yes | No file conflicts, clear boundaries |
-| Large codebase analysis | Yes | Independent context per agent prevents bleed |
-| Competing approaches | Yes | Explore alternatives in parallel before deciding |
-| Sequential dependent work | No | Use subagents in sequence; fan-out adds overhead |
-| Quick single investigation | No | Overhead not worth it; spawn the `explore` agent directly |
-
-### Prerequisites for fan-out
-
-Two different mechanisms get confused here, so be explicit about which one you want:
-
-- **Subagent fan-out** (`Agent` calls in one message) needs **nothing enabled**. This is what Engine actually uses, and what the rest of this skill assumes. Each subagent gets its own context window and reports back to you.
-- **Multi-provider fan-out** (`swarm-run.ts`) routes parallel lanes across whichever CLIs (`claude`, `codex`, `agy`) are installed, healthy, and allowed for the repository. Run `probe` (checks CLIs and quota bands without spawning models, reporting `unknown` when live usage is unavailable) → `plan --allow-providers=...` → `run --allow-providers=...` with the same list for cross-CLI lanes; without `--allow-providers`, routing stays on the current host and manifest provider fields can only narrow (never widen) what `--allow-providers` allows. Dispatch any `delegate-native` MCP lanes (`mcp:browsee`, `mcp:figma`, `mcp:linear`, `mcp:tldr`) with the current host's native subagent tool. Write lanes run in isolated detached worktrees with disjoint path fencing and out-of-scope checks; run `swarm-run.ts cleanup <worktreeRoot>` after landing. See [multi-provider swarm](../../docs/swarm.md).
-- **Agent teams** (teammates that message each other and share a task list) are available but not automatic. Pick a team over plain fan-out only when workers must challenge each other mid-flight; to collect N results, fan-out is cheaper. Rules and feasibility gates: `~/.claude/CLAUDE.md` → "Agent teams". For split panes, `config/10-core.json` pins `teammateMode: "auto"` (tmux, or iTerm2 with the `it2` CLI).
-
-### Alternative: dynamic workflows (research preview)
-
-A [dynamic workflow](https://code.claude.com/docs/en/workflows) is a JS harness that spawns subagents, holds plan state *outside* your context window, runs up to 16 agents concurrently (1000 total; raise the concurrency cap with `CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS`, 1–256, since v2.1.269), and resumes from cached results within a session. The trigger isn't task *size* — it's whether the task risks one of three failure modes a single context window is prone to:
-
-- **Agentic laziness** — stopping at 20 of 50 items and declaring done. → *fan-out-and-synthesize*: one agent per item, barrier-join the results.
-- **Self-preferential bias** — preferring your own output when you're also the judge. → *adversarial verification*: a separate agent refutes each finding; or a *tournament* of pairwise comparisons (more reliable than absolute scoring for ranking or taste).
-- **Goal drift** — losing "don't do X" constraints across compaction. → each subagent gets a focused, isolated goal that can't drift.
-
-Shapes worth naming when you build one: **classify-and-act**, **fan-out-and-synthesize**, **generate-and-filter**, **tournament**, **loop-until-done** (spawn until a stop condition, not a fixed count). Not only for marathons — a **quick workflow** is valid: _"quick workflow to adversarially check this one assumption."_
-
-- **Budget** — workflows burn more tokens; cap with _"…budget 10k tokens"_ and the harness enforces it.
-- **Size** — dynamic workflows default to a medium size guideline, aiming for fewer than 10 agents (Pro plans default to small); the running workflow's status line shows the current default. Override per-project via the `workflowSizeGuideline` settings key when a task genuinely needs more.
-- **Quarantine** — for triage over untrusted input, agents that read public/untrusted content must not also take privileged actions; split reading from acting so an injected page can't trigger a privileged step.
-
-Two entry points:
-- One-shot: say _"use a workflow to …"_ or the keyword `ultracode` in your prompt. Pair with `/loop` for repeatable triage/verification/research.
-- Session-wide: `/effort ultracode` — auto-orchestrates a workflow for every substantive task.
-
-The maestro `Agent()` fan-out above is the **default** in Engine; workflows are for replayability or scale beyond subagent fan-out. Don't rewire skills to *depend* on the Workflow tool — its API is still preview-stage — but a skill may ship an *opt-in* example (see `audit`'s `references/nuclear-review.workflow.js`): a template you adapt, never a runtime dependency.
+1. **Re-run verification yourself** against the real artifact (build, test output, grep sweep). Never forward a subagent's self-reported pass as your own.
+2. **Check the capability envelope.** Read what the agent could not run (e.g. missing Bash) and absorb the gap yourself.
+3. **Re-delegate vs. fix solo.** Fix trivial single-file breaks solo with a one-line reason. Re-delegate scope additions with a fresh brief. Review any `scope_expansion` path list before landing.
+4. **Resume, don't respawn.** For a cut-off or incomplete report, resume via `SendMessage` (Claude) or the native workflow above (Codex).
+5. **Review the diff, not the report.** Record `git rev-parse HEAD` before dispatch. When the worker finishes, run `git add -N .`, write `git diff <base>` to a scratch file, and pass `reviewer` that path, the base SHA, and the brief (treating the worker's report only as claims to check). Re-verify if any later commit touches the territory.
+6. **Two fix rounds per task, then stop.** A fix round is one fix dispatch plus a re-review of the new diff. Round 1 resumes the same implementer with the open findings verbatim. Round 2 escalates to a fresh implementer on a stronger reasoning tier carrying the brief, open findings, and what round 1 tried. If findings remain open after round 2, stop that task and report `blocked` because the spec or scope needs rework; other tasks continue. (Crashed or timed-out agents follow `agents/maestro.md`'s retry rule.)
 
 ## Output
 
-Report: team composition (when fan-out chosen), task assignments, coordination strategy, and progress.
+Report: chosen road and team composition, lane assignments, rulings, and verified status.
 
 ---
 
 ## Variant: Phased Long-Running Execution
 
-For tasks too large for a single context window. Implements git-commit checkpoints, automatic verification, and graceful recovery.
+Use for tasks spanning 10+ files, migrations, or >50% of a context window.
 
-### When to Use
+### Plan & Loop
 
-- Large refactors spanning 10+ files
-- Full feature implementation with tests
-- Migration tasks (dependency upgrades, API changes)
-- Any task estimated at >50% context window
+1. **Plan** with `Agent(planner, ...)`: open with a `## Functional DAG` (`docs/functional-dag.md`) so parallel waves read directly off its columns, followed by ordered phases, checkpoints, and per-phase verification criteria.
+2. **Execute each phase**: implement → verify → commit verified checkpoint → check context headroom. Set `/goal <completion condition>` for unattended multi-turn runs.
+3. **Verification stack**: pass Levels 1–3 at every checkpoint commit and Levels 1–5 at task completion. See [the verification check](references/verification-check.md).
 
-### Checkpoint Strategy
+### Checkpoints, Maintenance & Recovery
 
-#### Context Checkpoints
-
-The PreCompact and SessionEnd hooks save a handoff, but leave its current task,
-todos and notes as placeholders. Before you compact or hand off, commit finished
-work and write those yourself. **Effort and context** in `~/.claude/CLAUDE.md`
-says when to do each.
-
-#### Manual Checkpoints
-
-A checkpoint is a git commit of verified work. Commit at these milestones:
-- After completing a logical phase
-- Before risky operations (schema changes, large refactors)
-- After passing verification
-
-#### Maintenance Checkpoints
-
-A completed phase is a **commit checkpoint, not a stopping point** — the job is the whole plan, not the first green milestone; finishing a phase means starting the next, and you only hand back to the user on a genuine blocker. On long runs, spend one pass every few phases on maintenance before drift accumulates: prune plan bloat (tasks that no longer match what the code taught you), refresh the live handoff so a cold resume lands cleanly, delete dead TODOs, and reconcile the plan with the current architecture rather than preserving development-only shims the plan predates.
-
-Stamp the plan with the commit it was written against (`git rev-parse --short HEAD`) and re-stamp on every maintenance pass. The reconcile semantics: re-run the done-criteria of tasks marked complete (a "done" that no longer verifies gets reopened, not trusted), refresh file/line refs that drifted since the stamp, and retire tasks obsoleted by intervening changes with a one-line reason so they aren't re-litigated later.
-
-#### Rolling Back
-
-To undo a bad phase, use Claude Code's built-in `/rewind` (conversation and file state), or `git revert --no-edit <checkpoint-commit>..HEAD` to undo every commit after the last good one (a soft reset would leave the bad phase's changes staged). `/handoff` carries the plan, decisions, and remaining todos into a new session.
-
-### Verification Stack
-
-Every checkpoint commit must pass Levels 1-3 first. Full verification (Levels 1-5) at task completion. See [the verification check](references/verification-check.md) for the complete 5-level stack, per-agent requirements, and failure handling.
-
-### Workflow
-
-#### Phase 1: Planning
-
-```
-Agent(planner, "Break down [task] into phases with dependencies and estimates")
-```
-
-Produce a phased plan with:
-- A `## Functional DAG` up top (`docs/functional-dag.md`) — the fan-out piles are its
-  columns, so the parallelizable set is read off the diagram instead of guessed
-- Ordered phases with dependencies
-- Token estimates per phase
-- Checkpoint points identified
-- Verification criteria per phase
-
-#### Phase 2: Execution Loop
-
-For each phase:
-
-1. **Start**: Log phase start
-2. **Implement**: Execute the phase work
-3. **Verify**: Run verification stack
-4. **Checkpoint**: Commit verified work if a milestone was reached
-5. **Monitor**: Check context usage, and commit before you compact or hand off
-
-To drive this loop unattended, set a `/goal` whose condition matches the
-completion promise — e.g. `/goal all phases complete, tsc + lint + tests
-exit 0, git status is clean`. The goal evaluator runs after every turn and
-keeps the session going until the condition holds; it survives `--resume`
-so a goal set before a handoff carries into the next session.
-
-#### Phase 3: Completion
-
-End with the Completion Promise below.
-
-### Recovery from Interruption
-
-When resuming after interruption:
-
-1. Run `/handoff resume` to load the latest handoff, if one was saved
-2. Check git status and `git log` for the last checkpoint commit and uncommitted work
-3. Review remaining todos
-4. Run verification to confirm baseline
-5. Continue from next incomplete phase
+- **Commit before compacting or handing off.** Hooks save placeholder handoffs; commit verified work and fill in current task, todos, and notes yourself (`~/.claude/CLAUDE.md` → **Effort and context**).
+- **Keep moving through phases.** A completed phase is a commit checkpoint, not a stopping point — only hand back on a genuine blocker. Every few phases, stamp the plan with `git rev-parse --short HEAD`, prune obsolete tasks with a one-line reason, refresh drifted file refs, and re-run done-criteria on completed tasks.
+- **Rollback:** use `/rewind` or `git revert --no-edit <checkpoint-commit>..HEAD`.
+- **Resume after interruption:** run `/handoff resume`, inspect `git status` and `git log`, confirm baseline verification, and continue from the next incomplete phase.
 
 ### Completion Promise
 

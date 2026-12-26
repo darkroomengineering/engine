@@ -1,4 +1,8 @@
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Harness, seatOf } from "./audit-routing.ts";
+import { claudePath } from "./platform.ts";
 import type { QuotaBand } from "./quota.ts";
 import { z } from "./schema.ts";
 import { findPathOverlaps, normalizeRepoPaths, type RepoContext } from "./writer-scope.ts";
@@ -270,6 +274,7 @@ export const SwarmLaneSpecSchema = z.strictObject({
   paths: z.array(z.string().trim().min(1)).optional(),
   verify: z.string().trim().min(1).optional(),
   capabilities: z.array(SwarmCapability).optional(),
+  dependsOn: z.array(SafeLaneId).max(16).optional(),
   author: SwarmFamilySchema.optional(),
   coAuthors: z.array(SwarmFamilySchema).max(3).optional(),
   pin: z
@@ -302,6 +307,174 @@ export const SwarmBatchSpecSchema = z
     "lane ids must be unique",
   );
 export type SwarmBatchSpec = z.infer<typeof SwarmBatchSpecSchema>;
+
+export const SwarmRepoConfigSchema = z.strictObject({
+  maxConcurrency: z.number().int().min(1).max(8).optional(),
+  spread: z.boolean().optional(),
+});
+export type SwarmRepoConfig = z.infer<typeof SwarmRepoConfigSchema>;
+
+export const SwarmHostPolicySchema = z.strictObject({
+  allowProviders: z.union([z.literal("all"), z.array(Harness).min(1)]).optional(),
+  allowVerify: z.boolean().optional(),
+  maxConcurrency: z.number().int().min(1).max(8).optional(),
+  spread: z.boolean().optional(),
+});
+export type SwarmHostPolicy = z.infer<typeof SwarmHostPolicySchema>;
+
+export const SwarmHostConfigSchema = z.strictObject({
+  defaults: SwarmHostPolicySchema.optional(),
+  repos: z.record(z.string().min(1), SwarmHostPolicySchema).optional(),
+});
+export type SwarmHostConfig = z.infer<typeof SwarmHostConfigSchema>;
+
+function isEnoent(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
+}
+
+function isWithinDir(parentDir: string, childPath: string): boolean {
+  const rel = relative(parentDir, childPath);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function expandHome(pathStr: string): string {
+  if (pathStr === "~") return homedir();
+  if (pathStr.startsWith("~/") || pathStr.startsWith("~\\")) {
+    return join(homedir(), pathStr.slice(2));
+  }
+  return pathStr;
+}
+
+async function resolveRepoPath(pathStr: string): Promise<string> {
+  const abs = resolve(expandHome(pathStr));
+  try {
+    return await realpath(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** Load optional safe repo-level swarm defaults from `<repoRoot>/.engine/swarm.json`.
+ *  Only non-privileged settings (`maxConcurrency`, `spread`) are accepted; symlinks and
+ *  paths escaping `repoRoot` are rejected. Returns `null` when missing. */
+export async function loadSwarmRepoConfig(repoRoot: string): Promise<SwarmRepoConfig | null> {
+  const engineDir = join(repoRoot, ".engine");
+  const configPath = join(engineDir, "swarm.json");
+
+  try {
+    const dirStat = await lstat(engineDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink directory in swarm repo config path: ${engineDir}`);
+    }
+    if (!dirStat.isDirectory()) {
+      throw new Error(`Expected directory for swarm repo config: ${engineDir}`);
+    }
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+
+  try {
+    const fileStat = await lstat(configPath);
+    if (fileStat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink swarm repo config file: ${configPath}`);
+    }
+    if (!fileStat.isFile()) {
+      throw new Error(`Expected regular file for swarm repo config: ${configPath}`);
+    }
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+
+  const realRoot = await realpath(repoRoot);
+  const realConfig = await realpath(configPath);
+  if (!isWithinDir(realRoot, realConfig)) {
+    throw new Error(`Swarm repo config resolves outside repository root: ${configPath}`);
+  }
+
+  const raw = await readFile(realConfig, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid JSON in ${configPath}: ${message}`, { cause: err });
+  }
+  try {
+    return SwarmRepoConfigSchema.parse(parsed);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid swarm repo config in ${configPath}: ${message}`, { cause: err });
+  }
+}
+
+/** Load operator-level swarm policy for `repoRoot` from user-home config
+ *  (defaults to `claudePath("swarm.json")`). Matches the longest repo prefix and merges
+ *  it over `defaults`. Returns `null` when the file does not exist or nothing matches. */
+export async function loadSwarmHostPolicy(
+  repoRoot: string,
+  configPath?: string,
+): Promise<SwarmHostPolicy | null> {
+  const targetPath = configPath ?? claudePath("swarm.json");
+
+  try {
+    const fileStat = await lstat(targetPath);
+    if (fileStat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink swarm host config file: ${targetPath}`);
+    }
+    if (!fileStat.isFile()) {
+      throw new Error(`Expected regular file for swarm host config: ${targetPath}`);
+    }
+  } catch (err) {
+    if (isEnoent(err)) return null;
+    throw err;
+  }
+
+  const raw = await readFile(targetPath, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid JSON in ${targetPath}: ${message}`, { cause: err });
+  }
+
+  let config: SwarmHostConfig;
+  try {
+    config = SwarmHostConfigSchema.parse(parsed);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid swarm host config in ${targetPath}: ${message}`, { cause: err });
+  }
+
+  const resolvedRepo = await resolveRepoPath(repoRoot);
+  let bestMatch: { length: number; policy: SwarmHostPolicy } | null = null;
+
+  for (const [rawKey, policy] of Object.entries(config.repos ?? {})) {
+    const expandedKey = expandHome(rawKey);
+    if (!isAbsolute(expandedKey)) {
+      throw new Error(
+        `Invalid swarm host config in ${targetPath}: repo policy key "${rawKey}" must be an absolute path (or start with "~/").`,
+      );
+    }
+    const resolvedKey = await resolveRepoPath(expandedKey);
+    const prefix = resolvedKey.endsWith(sep) ? resolvedKey : `${resolvedKey}${sep}`;
+    if (resolvedRepo === resolvedKey || resolvedRepo.startsWith(prefix)) {
+      if (!bestMatch || resolvedKey.length > bestMatch.length) {
+        bestMatch = { length: resolvedKey.length, policy };
+      }
+    }
+  }
+
+  if (!config.defaults && !bestMatch) {
+    return null;
+  }
+  return {
+    ...config.defaults,
+    ...bestMatch?.policy,
+  };
+}
 
 export interface HarnessProbeStatus {
   readonly harness: SwarmHarness;
@@ -366,6 +539,13 @@ export interface ScopeConflictError {
   readonly message: string;
 }
 
+export interface DependencyError {
+  readonly code:
+    "UNKNOWN_DEPENDENCY" | "SELF_DEPENDENCY" | "DEPENDENCY_CYCLE" | "UNSUPPORTED_DEPENDENCY";
+  readonly lanes: readonly string[];
+  readonly message: string;
+}
+
 export interface SwarmPlan {
   readonly ok: boolean;
   readonly currentHost: CurrentHost;
@@ -374,6 +554,98 @@ export interface SwarmPlan {
   readonly spread: boolean;
   readonly decisions: readonly LaneDecision[];
   readonly scopeErrors: readonly ScopeConflictError[];
+  readonly waves: readonly (readonly string[])[];
+  readonly dependencyErrors: readonly DependencyError[];
+}
+
+/** Validate `dependsOn` edges and partition lanes into topological execution waves.
+ *  Manifest order is preserved within each wave. Pure: no I/O. */
+export function planExecutionWaves(lanes: readonly SwarmLaneSpec[]): {
+  waves: readonly (readonly string[])[];
+  errors: readonly DependencyError[];
+} {
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < lanes.length; i++) {
+    const lane = lanes[i];
+    if (lane) indexById.set(lane.id, i);
+  }
+
+  const errors: DependencyError[] = [];
+  const uniqueDepsByLane = new Map<string, readonly string[]>();
+
+  for (const lane of lanes) {
+    const uniqueDeps = [...new Set(lane.dependsOn ?? [])];
+    uniqueDepsByLane.set(lane.id, uniqueDeps);
+    for (const dep of uniqueDeps) {
+      if (dep === lane.id) {
+        errors.push({
+          code: "SELF_DEPENDENCY",
+          lanes: [lane.id],
+          message: `Lane "${lane.id}" cannot depend on itself.`,
+        });
+      } else if (!indexById.has(dep)) {
+        errors.push({
+          code: "UNKNOWN_DEPENDENCY",
+          lanes: [lane.id],
+          message: `Lane "${lane.id}" depends on unknown lane "${dep}".`,
+        });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { waves: [], errors };
+  }
+
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const lane of lanes) {
+    inDegree.set(lane.id, 0);
+    dependents.set(lane.id, []);
+  }
+
+  for (const lane of lanes) {
+    const deps = uniqueDepsByLane.get(lane.id) ?? [];
+    inDegree.set(lane.id, deps.length);
+    for (const dep of deps) {
+      dependents.get(dep)?.push(lane.id);
+    }
+  }
+
+  const waves: string[][] = [];
+  let currentWave = lanes.filter((lane) => (inDegree.get(lane.id) ?? 0) === 0).map((l) => l.id);
+  let visitedCount = 0;
+
+  while (currentWave.length > 0) {
+    waves.push(currentWave);
+    visitedCount += currentWave.length;
+    const nextCandidates: string[] = [];
+    for (const id of currentWave) {
+      for (const dependentId of dependents.get(id) ?? []) {
+        const remaining = (inDegree.get(dependentId) ?? 0) - 1;
+        inDegree.set(dependentId, remaining);
+        if (remaining === 0) {
+          nextCandidates.push(dependentId);
+        }
+      }
+    }
+    nextCandidates.sort((a, b) => (indexById.get(a) ?? 0) - (indexById.get(b) ?? 0));
+    currentWave = nextCandidates;
+  }
+
+  if (visitedCount < lanes.length) {
+    const remaining = lanes
+      .filter((lane) => (inDegree.get(lane.id) ?? 0) > 0)
+      .map((lane) => lane.id);
+    errors.push({
+      code: "DEPENDENCY_CYCLE",
+      lanes: remaining,
+      message: `Dependency cycle detected involving lanes: ${remaining.join(", ")}.`,
+    });
+    return { waves: [], errors };
+  }
+
+  return { waves, errors: [] };
 }
 
 const INDEPENDENT_ROLES: ReadonlySet<SwarmRole> = new Set(["review", "security"]);
@@ -500,6 +772,7 @@ export function planSwarmBatch(
   const spread = batch.spread ?? true;
   const maxConcurrency = batch.maxConcurrency ?? 4;
   const scopeErrors = validateWriteScopes(batch.lanes, repoContext);
+  const { waves: rawWaves, errors: waveDependencyErrors } = planExecutionWaves(batch.lanes);
 
   const assignedCount = new Map<SwarmHarness, number>([
     ["claude", 0],
@@ -780,14 +1053,69 @@ export function planSwarmBatch(
     };
   });
 
+  const dependencyErrors: DependencyError[] = [...waveDependencyErrors];
+  const decisionById = new Map<string, LaneDecision>(decisions.map((d) => [d.laneId, d]));
+  const modeById = new Map<string, SwarmMode>(
+    batch.lanes.map((lane) => [lane.id, lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role]]),
+  );
+
+  const depsById = new Map<string, readonly string[]>(
+    batch.lanes.map((lane) => [lane.id, [...new Set(lane.dependsOn ?? [])]]),
+  );
+  const collectAncestors = (startId: string): string[] => {
+    const visited = new Set<string>();
+    const queue = [...(depsById.get(startId) ?? [])];
+    const order: string[] = [];
+    while (queue.length > 0) {
+      const depId = queue.shift() as string;
+      if (depId === startId || visited.has(depId) || !modeById.has(depId)) continue;
+      visited.add(depId);
+      order.push(depId);
+      for (const parentId of depsById.get(depId) ?? []) {
+        if (!visited.has(parentId)) queue.push(parentId);
+      }
+    }
+    return order;
+  };
+
+  for (const lane of batch.lanes) {
+    const laneMode = modeById.get(lane.id) ?? DEFAULT_MODE_BY_ROLE[lane.role];
+    const uniqueDeps = depsById.get(lane.id) ?? [];
+    for (const depId of uniqueDeps) {
+      if (depId === lane.id || !modeById.has(depId)) continue;
+      const depDecision = decisionById.get(depId);
+      if (depDecision?.kind === "native-subagent") {
+        dependencyErrors.push({
+          code: "UNSUPPORTED_DEPENDENCY",
+          lanes: [lane.id, depId],
+          message: `Lane "${lane.id}" cannot depend on native-subagent lane "${depId}" because headless swarm execution does not run host-native subagent lanes.`,
+        });
+      }
+    }
+    if (laneMode === "write") {
+      for (const ancestorId of collectAncestors(lane.id)) {
+        if (modeById.get(ancestorId) === "write") {
+          dependencyErrors.push({
+            code: "UNSUPPORTED_DEPENDENCY",
+            lanes: [lane.id, ancestorId],
+            message: `Write lane "${lane.id}" cannot depend on unlanded write lane "${ancestorId}" because worktrees branch from the same base HEAD; land wave 1 first or make "${lane.id}" read-only.`,
+          });
+        }
+      }
+    }
+  }
+
+  const waves = dependencyErrors.length === 0 ? rawWaves : [];
   const hasBlocked = decisions.some((d) => d.kind === "blocked");
   return {
-    ok: !hasBlocked && scopeErrors.length === 0,
+    ok: !hasBlocked && scopeErrors.length === 0 && dependencyErrors.length === 0,
     currentHost: env.currentHost,
     allowedHarnesses: allowed,
     maxConcurrency,
     spread,
     decisions,
     scopeErrors,
+    waves,
+    dependencyErrors,
   };
 }

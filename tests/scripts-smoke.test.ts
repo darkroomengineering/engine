@@ -1186,6 +1186,16 @@ describe("handoff.ts clean", () => {
 });
 
 describe("swarm-log.ts", () => {
+  const ISO_TS_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z /;
+  const ISO_TS_EXACT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+  const CLEAN_SWARM_ENV = {
+    AGENT_TYPE: "",
+    AGENT_ID: "",
+    TASK_SUBJECT: "",
+    TASK_ID: "",
+    SESSION_ID: "",
+  };
+
   test("complete arg writes '[Swarm] Task completed' line to swarm.log", async () => {
     const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
@@ -1193,13 +1203,201 @@ describe("swarm-log.ts", () => {
     const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-test-"));
     try {
       const r = await run("swarm-log.ts", {
-        env: { HOME: sandbox, TASK_SUBJECT: "implement feature X" },
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox, TASK_SUBJECT: "implement feature X" },
         args: ["complete"],
       });
       expect(r.exit).toBe(0);
       const logPath = join(sandbox, ".claude", "swarm.log");
-      const content = readFileSync(logPath, "utf8");
+      const content = readFileSync(logPath, "utf8").trim();
+      expect(content).toMatch(ISO_TS_PREFIX);
       expect(content).toContain("[Swarm] Task completed: implement feature X");
+
+      const eventsPath = join(sandbox, ".claude", "logs", "swarm-events.jsonl");
+      const lines = readFileSync(eventsPath, "utf8").trim().split("\n");
+      expect(lines).toHaveLength(1);
+      const rec = JSON.parse(lines[0] ?? "") as Record<string, unknown>;
+      expect(rec.ts).toMatch(ISO_TS_EXACT);
+      expect(rec.event).toBe("complete");
+      expect(rec.task_subject).toBe("implement feature X");
+      expect(Object.keys(rec).sort()).toEqual(["event", "task_subject", "ts"]);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("start reads stdin JSON (agent_type, agent_id, session_id) into swarm.log and jsonl", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-start-"));
+    try {
+      const r = await run("swarm-log.ts", {
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox },
+        args: ["start"],
+        stdin: JSON.stringify({
+          agent_type: "implementer",
+          agent_id: "agent-42",
+          session_id: "sess-1",
+        }),
+      });
+      expect(r.exit).toBe(0);
+
+      const content = readFileSync(join(sandbox, ".claude", "swarm.log"), "utf8").trim();
+      expect(content).toMatch(ISO_TS_PREFIX);
+      expect(content).toContain("[Swarm] Agent started: implementer (agent-42)");
+      expect(content).not.toContain("? (?)");
+
+      const lines = readFileSync(join(sandbox, ".claude", "logs", "swarm-events.jsonl"), "utf8")
+        .trim()
+        .split("\n");
+      expect(lines).toHaveLength(1);
+      const rec = JSON.parse(lines[0] ?? "") as Record<string, unknown>;
+      expect(rec.ts).toMatch(ISO_TS_EXACT);
+      expect(rec.event).toBe("start");
+      expect(rec.session_id).toBe("sess-1");
+      expect(rec.agent_type).toBe("implementer");
+      expect(rec.agent_id).toBe("agent-42");
+      expect(Object.keys(rec).sort()).toEqual([
+        "agent_id",
+        "agent_type",
+        "event",
+        "session_id",
+        "ts",
+      ]);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("stop reads stdin JSON (subagent_type, agent_id) into swarm.log and jsonl", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-stop-"));
+    try {
+      const r = await run("swarm-log.ts", {
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox },
+        args: ["stop"],
+        stdin: JSON.stringify({
+          subagent_type: "reviewer",
+          agent_id: "agent-99",
+        }),
+      });
+      expect(r.exit).toBe(0);
+
+      const content = readFileSync(join(sandbox, ".claude", "swarm.log"), "utf8").trim();
+      expect(content).toMatch(ISO_TS_PREFIX);
+      expect(content).toContain("[Swarm] Agent stopped: reviewer (agent-99)");
+      expect(content).not.toContain("? (?)");
+
+      const lines = readFileSync(join(sandbox, ".claude", "logs", "swarm-events.jsonl"), "utf8")
+        .trim()
+        .split("\n");
+      expect(lines).toHaveLength(1);
+      const rec = JSON.parse(lines[0] ?? "") as Record<string, unknown>;
+      expect(rec.ts).toMatch(ISO_TS_EXACT);
+      expect(rec.event).toBe("stop");
+      expect(rec.agent_type).toBe("reviewer");
+      expect(rec.agent_id).toBe("agent-99");
+      expect(Object.keys(rec).sort()).toEqual(["agent_id", "agent_type", "event", "ts"]);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("complete reads stdin JSON (task_subject, task_id) into swarm.log and jsonl", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-complete-"));
+    try {
+      const r = await run("swarm-log.ts", {
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox },
+        args: ["complete"],
+        stdin: JSON.stringify({
+          task_subject: "wire CoW worktrees",
+          task_id: "t-7",
+        }),
+      });
+      expect(r.exit).toBe(0);
+
+      const content = readFileSync(join(sandbox, ".claude", "swarm.log"), "utf8").trim();
+      expect(content).toMatch(ISO_TS_PREFIX);
+      expect(content).toContain("[Swarm] Task completed: wire CoW worktrees");
+      expect(content).not.toContain("? (?)");
+
+      const lines = readFileSync(join(sandbox, ".claude", "logs", "swarm-events.jsonl"), "utf8")
+        .trim()
+        .split("\n");
+      expect(lines).toHaveLength(1);
+      const rec = JSON.parse(lines[0] ?? "") as Record<string, unknown>;
+      expect(rec.ts).toMatch(ISO_TS_EXACT);
+      expect(rec.event).toBe("complete");
+      expect(rec.task_id).toBe("t-7");
+      expect(rec.task_subject).toBe("wire CoW worktrees");
+      expect(Object.keys(rec).sort()).toEqual(["event", "task_id", "task_subject", "ts"]);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("task supports subject alias and ignores last_assistant_message", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-task-"));
+    try {
+      const r = await run("swarm-log.ts", {
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox },
+        args: ["task"],
+        stdin: JSON.stringify({
+          subject: "draft telemetry spec",
+          task_id: "t-8",
+          last_assistant_message: "all done",
+        }),
+      });
+      expect(r.exit).toBe(0);
+
+      const content = readFileSync(join(sandbox, ".claude", "swarm.log"), "utf8").trim();
+      expect(content).toMatch(ISO_TS_PREFIX);
+      expect(content).toContain("[Swarm] Task created: draft telemetry spec");
+
+      const lines = readFileSync(join(sandbox, ".claude", "logs", "swarm-events.jsonl"), "utf8")
+        .trim()
+        .split("\n");
+      expect(lines).toHaveLength(1);
+      const rec = JSON.parse(lines[0] ?? "") as Record<string, unknown>;
+      expect(rec.ts).toMatch(ISO_TS_EXACT);
+      expect(rec.event).toBe("task");
+      expect(rec.task_id).toBe("t-8");
+      expect(rec.task_subject).toBe("draft telemetry spec");
+      expect("last_assistant_message" in rec).toBe(false);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("sanitizes embedded newlines and control characters in swarm.log", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const sandbox = mkdtempSync(join(tmpdir(), "cc-swarmlog-sanitize-"));
+    try {
+      const r = await run("swarm-log.ts", {
+        env: { ...CLEAN_SWARM_ENV, HOME: sandbox },
+        args: ["complete"],
+        stdin: JSON.stringify({
+          task_subject: "fix auth\n2099-01-01T00:00:00Z [Swarm] forged\r\tline",
+          task_id: "t-9",
+        }),
+      });
+      expect(r.exit).toBe(0);
+
+      const rawLog = readFileSync(join(sandbox, ".claude", "swarm.log"), "utf8").trim();
+      expect(rawLog.split("\n")).toHaveLength(1);
+      expect(rawLog).toContain(
+        "[Swarm] Task completed: fix auth 2099-01-01T00:00:00Z [Swarm] forged line",
+      );
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
@@ -1217,6 +1415,7 @@ describe("swarm-log.ts", () => {
       });
       expect(r.exit).toBe(0);
       expect(existsSync(join(sandbox, ".claude", "swarm.log"))).toBe(false);
+      expect(existsSync(join(sandbox, ".claude", "logs", "swarm-events.jsonl"))).toBe(false);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

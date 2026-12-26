@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,9 @@ import {
 } from "../src/lib/swarm-probe.ts";
 import {
   HEADLESS_CAPABILITIES,
+  loadSwarmHostPolicy,
+  loadSwarmRepoConfig,
+  planExecutionWaves,
   planSwarmBatch,
   type SwarmEnvironment,
   type SwarmHarness,
@@ -774,4 +777,459 @@ describe("probeAgy — verified quota measurement and unknown fallback", () => {
       }
     },
   );
+});
+
+describe("planExecutionWaves & planSwarmBatch — DAG dependency waves", () => {
+  test("flat batch with no dependsOn produces a single wave in manifest order", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "alpha", role: "explore", prompt: "Explore alpha" },
+          { id: "beta", role: "plan", prompt: "Plan beta" },
+          { id: "gamma", role: "perf", prompt: "Profile gamma" },
+        ],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(true);
+    expect(plan.dependencyErrors).toEqual([]);
+    expect(plan.waves).toEqual([["alpha", "beta", "gamma"]]);
+  });
+
+  test("multi-stage DAG partitions into topological waves preserving manifest order", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "explore", role: "explore", prompt: "Map repo" },
+          {
+            id: "implement-a",
+            role: "implement",
+            paths: ["src/a"],
+            dependsOn: ["explore"],
+            prompt: "Implement A",
+          },
+          {
+            id: "implement-b",
+            role: "implement",
+            paths: ["src/b"],
+            dependsOn: ["explore"],
+            prompt: "Implement B",
+          },
+          {
+            id: "review",
+            role: "review",
+            dependsOn: ["implement-a", "implement-b"],
+            prompt: "Review A and B",
+          },
+        ],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(true);
+    expect(plan.dependencyErrors).toEqual([]);
+    expect(plan.waves).toEqual([["explore"], ["implement-a", "implement-b"], ["review"]]);
+  });
+
+  test("preserves manifest order inside waves even when lanes are listed out of topological order and deduplicates dependsOn", () => {
+    const result = planExecutionWaves([
+      { id: "review", role: "review", dependsOn: ["b", "a", "a"], prompt: "Review" },
+      { id: "b", role: "implement", dependsOn: ["explore"], prompt: "Build B" },
+      { id: "a", role: "implement", dependsOn: ["explore", "explore"], prompt: "Build A" },
+      { id: "explore", role: "explore", prompt: "Explore" },
+    ]);
+
+    expect(result.errors).toEqual([]);
+    expect(result.waves).toEqual([["explore"], ["b", "a"], ["review"]]);
+  });
+
+  test("places lane with transitive dependencies after its latest upstream wave", () => {
+    const result = planExecutionWaves([
+      { id: "a", role: "explore", prompt: "A" },
+      { id: "b", role: "plan", dependsOn: ["a"], prompt: "B" },
+      { id: "c", role: "review", dependsOn: ["a", "b"], prompt: "C" },
+    ]);
+
+    expect(result.errors).toEqual([]);
+    expect(result.waves).toEqual([["a"], ["b"], ["c"]]);
+  });
+
+  test("rejects self-dependency with SELF_DEPENDENCY and sets plan.ok = false", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [{ id: "self", role: "explore", dependsOn: ["self"], prompt: "Loop on self" }],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.waves).toEqual([]);
+    expect(plan.dependencyErrors).toHaveLength(1);
+    expect(plan.dependencyErrors[0]?.code).toBe("SELF_DEPENDENCY");
+    expect(plan.dependencyErrors[0]?.lanes).toEqual(["self"]);
+  });
+
+  test("rejects unknown dependency with UNKNOWN_DEPENDENCY and sets plan.ok = false", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "child", role: "explore", dependsOn: ["ghost"], prompt: "Depends on missing lane" },
+        ],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.waves).toEqual([]);
+    expect(plan.dependencyErrors).toHaveLength(1);
+    expect(plan.dependencyErrors[0]?.code).toBe("UNKNOWN_DEPENDENCY");
+    expect(plan.dependencyErrors[0]?.lanes).toEqual(["child"]);
+    expect(plan.dependencyErrors[0]?.message).toContain("ghost");
+  });
+
+  test("rejects 2-node and 3-node cycles with DEPENDENCY_CYCLE and sets plan.ok = false", () => {
+    const twoNodePlan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "a", role: "explore", dependsOn: ["b"], prompt: "A" },
+          { id: "b", role: "explore", dependsOn: ["a"], prompt: "B" },
+        ],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(twoNodePlan.ok).toBe(false);
+    expect(twoNodePlan.waves).toEqual([]);
+    expect(twoNodePlan.dependencyErrors).toHaveLength(1);
+    expect(twoNodePlan.dependencyErrors[0]?.code).toBe("DEPENDENCY_CYCLE");
+    expect(twoNodePlan.dependencyErrors[0]?.lanes).toEqual(["a", "b"]);
+
+    const threeNodePlan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "root", role: "explore", prompt: "Root" },
+          { id: "x", role: "explore", dependsOn: ["root", "z"], prompt: "X" },
+          { id: "y", role: "explore", dependsOn: ["x"], prompt: "Y" },
+          { id: "z", role: "explore", dependsOn: ["y"], prompt: "Z" },
+        ],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(threeNodePlan.ok).toBe(false);
+    expect(threeNodePlan.waves).toEqual([]);
+    expect(threeNodePlan.dependencyErrors).toHaveLength(1);
+    expect(threeNodePlan.dependencyErrors[0]?.code).toBe("DEPENDENCY_CYCLE");
+    expect(threeNodePlan.dependencyErrors[0]?.lanes).toEqual(["x", "y", "z"]);
+  });
+
+  test("rejects write-after-write dependsOn with UNSUPPORTED_DEPENDENCY", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "impl-a", role: "implement", paths: ["src/a"], prompt: "Implement A" },
+          {
+            id: "impl-b",
+            role: "implement",
+            paths: ["src/b"],
+            dependsOn: ["impl-a"],
+            prompt: "Implement B using A",
+          },
+        ],
+      },
+      makeEnv(),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.waves).toEqual([]);
+    expect(plan.dependencyErrors).toHaveLength(1);
+    expect(plan.dependencyErrors[0]?.code).toBe("UNSUPPORTED_DEPENDENCY");
+    expect(plan.dependencyErrors[0]?.lanes).toEqual(["impl-b", "impl-a"]);
+    expect(plan.dependencyErrors[0]?.message).toContain("unlanded write lane");
+  });
+
+  test("rejects CLI lane depending on a native-subagent lane with UNSUPPORTED_DEPENDENCY", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          {
+            id: "qa-mcp",
+            role: "explore",
+            capabilities: ["mcp:browsee"],
+            prompt: "Inspect browser state",
+          },
+          {
+            id: "fix-ui",
+            role: "implement",
+            paths: ["src/ui"],
+            dependsOn: ["qa-mcp"],
+            prompt: "Fix UI based on QA findings",
+          },
+        ],
+      },
+      makeEnv({ currentHost: "agy" }),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.decisions[0]?.kind).toBe("native-subagent");
+    expect(plan.decisions[1]?.kind).toBe("cli");
+    expect(plan.ok).toBe(false);
+    expect(plan.waves).toEqual([]);
+    expect(plan.dependencyErrors).toHaveLength(1);
+    expect(plan.dependencyErrors[0]?.code).toBe("UNSUPPORTED_DEPENDENCY");
+    expect(plan.dependencyErrors[0]?.lanes).toEqual(["fix-ui", "qa-mcp"]);
+    expect(plan.dependencyErrors[0]?.message).toContain("native-subagent");
+  });
+
+  test("rejects transitive write -> read -> write dependencies with UNSUPPORTED_DEPENDENCY", () => {
+    const plan = planSwarmBatch(
+      {
+        lanes: [
+          { id: "api", role: "implement", paths: ["src/api"], prompt: "Implement API" },
+          {
+            id: "review-api",
+            role: "explore",
+            dependsOn: ["api"],
+            prompt: "Summarize API diff",
+          },
+          {
+            id: "ui",
+            role: "implement",
+            paths: ["src/ui"],
+            dependsOn: ["review-api"],
+            prompt: "Build UI",
+          },
+        ],
+      },
+      makeEnv({ currentHost: "claude" }),
+      undefined,
+      { allowProviders: "all" },
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.waves).toEqual([]);
+    expect(plan.dependencyErrors).toHaveLength(1);
+    expect(plan.dependencyErrors[0]?.code).toBe("UNSUPPORTED_DEPENDENCY");
+    expect(plan.dependencyErrors[0]?.lanes).toEqual(["ui", "api"]);
+  });
+});
+
+describe("loadSwarmRepoConfig", () => {
+  test("returns null when .engine/swarm.json does not exist", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "swarm-repo-cfg-missing-"));
+    try {
+      expect(await loadSwarmRepoConfig(dir)).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("parses valid safe-only .engine/swarm.json fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "swarm-repo-cfg-valid-"));
+    try {
+      await mkdir(join(dir, ".engine"), { recursive: true });
+      await writeFile(
+        join(dir, ".engine", "swarm.json"),
+        JSON.stringify({
+          maxConcurrency: 6,
+          spread: false,
+        }),
+      );
+      expect(await loadSwarmRepoConfig(dir)).toEqual({
+        maxConcurrency: 6,
+        spread: false,
+      });
+
+      await writeFile(join(dir, ".engine", "swarm.json"), JSON.stringify({}));
+      expect(await loadSwarmRepoConfig(dir)).toEqual({});
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects privileged policy keys, invalid JSON, unknown keys, and invalid bounds", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "swarm-repo-cfg-invalid-"));
+    try {
+      await mkdir(join(dir, ".engine"), { recursive: true });
+      const configPath = join(dir, ".engine", "swarm.json");
+
+      await writeFile(configPath, "{ not valid json");
+      await expect(loadSwarmRepoConfig(dir)).rejects.toThrow("Invalid JSON");
+
+      await writeFile(configPath, JSON.stringify({ allowProviders: "all" }));
+      await expect(loadSwarmRepoConfig(dir)).rejects.toThrow("Invalid swarm repo config");
+
+      await writeFile(configPath, JSON.stringify({ allowVerify: true }));
+      await expect(loadSwarmRepoConfig(dir)).rejects.toThrow("Invalid swarm repo config");
+
+      await writeFile(configPath, JSON.stringify({ maxConcurrency: 4, unknownFlag: true }));
+      await expect(loadSwarmRepoConfig(dir)).rejects.toThrow("Invalid swarm repo config");
+
+      await writeFile(configPath, JSON.stringify({ maxConcurrency: 12 }));
+      await expect(loadSwarmRepoConfig(dir)).rejects.toThrow("Invalid swarm repo config");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!POSIX)(
+    "rejects symlinks for both .engine directory and swarm.json file",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "swarm-repo-cfg-symlink-"));
+      try {
+        const outsideDir = join(root, "outside");
+        await mkdir(outsideDir, { recursive: true });
+        const outsideFile = join(outsideDir, "swarm.json");
+        await writeFile(outsideFile, JSON.stringify({ maxConcurrency: 2 }));
+
+        // 1. .engine is a symlink to an outside directory
+        const repoWithDirLink = join(root, "repo-dir-link");
+        await mkdir(repoWithDirLink, { recursive: true });
+        await symlink(outsideDir, join(repoWithDirLink, ".engine"));
+        await expect(loadSwarmRepoConfig(repoWithDirLink)).rejects.toThrow("symlink");
+
+        // 2. .engine/swarm.json is a symlink to an outside file
+        const repoWithFileLink = join(root, "repo-file-link");
+        await mkdir(join(repoWithFileLink, ".engine"), { recursive: true });
+        await symlink(outsideFile, join(repoWithFileLink, ".engine", "swarm.json"));
+        await expect(loadSwarmRepoConfig(repoWithFileLink)).rejects.toThrow("symlink");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe("loadSwarmHostPolicy", () => {
+  test("returns null when host config file does not exist or nothing matches", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "swarm-host-cfg-missing-"));
+    try {
+      const missingConfig = join(dir, "swarm.json");
+      expect(await loadSwarmHostPolicy(dir, missingConfig)).toBeNull();
+
+      const emptyConfig = join(dir, "empty.json");
+      await writeFile(
+        emptyConfig,
+        JSON.stringify({ repos: { "/unrelated/path": { spread: false } } }),
+      );
+      expect(await loadSwarmHostPolicy(dir, emptyConfig)).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("matches exact repo, longest parent prefix, ignores sibling prefix, and merges over defaults", async () => {
+    const root = await mkdtemp(join(tmpdir(), "swarm-host-cfg-match-"));
+    try {
+      const orgDir = join(root, "org");
+      const teamDir = join(orgDir, "team");
+      const repoDir = join(teamDir, "service");
+      const siblingDir = join(root, "org-other");
+      await mkdir(repoDir, { recursive: true });
+      await mkdir(siblingDir, { recursive: true });
+
+      const configPath = join(root, "host-swarm.json");
+      await writeFile(
+        configPath,
+        JSON.stringify({
+          defaults: {
+            allowProviders: ["claude"],
+            maxConcurrency: 3,
+            spread: true,
+          },
+          repos: {
+            [orgDir]: {
+              allowProviders: ["claude", "codex"],
+              allowVerify: false,
+            },
+            [teamDir]: {
+              allowProviders: "all",
+              allowVerify: true,
+            },
+          },
+        }),
+      );
+
+      // Longest matching prefix (teamDir) wins over orgDir and merges over defaults
+      expect(await loadSwarmHostPolicy(repoDir, configPath)).toEqual({
+        allowProviders: "all",
+        allowVerify: true,
+        maxConcurrency: 3,
+        spread: true,
+      });
+
+      // Exact repo match on orgDir
+      expect(await loadSwarmHostPolicy(orgDir, configPath)).toEqual({
+        allowProviders: ["claude", "codex"],
+        allowVerify: false,
+        maxConcurrency: 3,
+        spread: true,
+      });
+
+      // Sibling path `/org-other` must NOT match `/org`; falls back to defaults only
+      expect(await loadSwarmHostPolicy(siblingDir, configPath)).toEqual({
+        allowProviders: ["claude"],
+        maxConcurrency: 3,
+        spread: true,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("throws on invalid JSON, invalid schema, or symlink host config", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "swarm-host-cfg-invalid-"));
+    try {
+      const badJsonPath = join(dir, "bad.json");
+      await writeFile(badJsonPath, "{ broken");
+      await expect(loadSwarmHostPolicy(dir, badJsonPath)).rejects.toThrow("Invalid JSON");
+
+      const badSchemaPath = join(dir, "bad-schema.json");
+      await writeFile(badSchemaPath, JSON.stringify({ defaults: { allowProviders: [] } }));
+      await expect(loadSwarmHostPolicy(dir, badSchemaPath)).rejects.toThrow(
+        "Invalid swarm host config",
+      );
+
+      const unknownKeyPath = join(dir, "unknown.json");
+      await writeFile(unknownKeyPath, JSON.stringify({ extra: true }));
+      await expect(loadSwarmHostPolicy(dir, unknownKeyPath)).rejects.toThrow(
+        "Invalid swarm host config",
+      );
+
+      if (POSIX) {
+        const realFile = join(dir, "real.json");
+        const linkFile = join(dir, "link.json");
+        await writeFile(realFile, JSON.stringify({ defaults: { allowProviders: "all" } }));
+        await symlink(realFile, linkFile);
+        await expect(loadSwarmHostPolicy(dir, linkFile)).rejects.toThrow("symlink");
+      }
+
+      const relKeyPath = join(dir, "relative-key.json");
+      await writeFile(
+        relKeyPath,
+        JSON.stringify({ repos: { ".": { allowProviders: "all", allowVerify: true } } }),
+      );
+      await expect(loadSwarmHostPolicy(dir, relKeyPath)).rejects.toThrow(
+        "must be an absolute path",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
