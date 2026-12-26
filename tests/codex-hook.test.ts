@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -348,6 +348,142 @@ describe("Codex hook adapter", () => {
 
     test("an allowed command passes without output", async () => {
       expect(await check("git status --short")).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    });
+  });
+
+  // With no extra args, codex-hook runs src/hooks/safety-net.ts in-process without
+  // spawning a nested Bun subprocess.
+  describe("Safety Net in-process fast path", () => {
+    const runFastPath = async (
+      command: string,
+      opts: {
+        dataDir: string;
+        env?: Record<string, string | undefined>;
+      },
+    ): Promise<AdapterResult> => {
+      const child = Bun.spawn([process.execPath, ADAPTER, "src/hooks/safety-net.ts"], {
+        env: (opts.env ?? {
+          ...process.env,
+          PLUGIN_ROOT: REPO,
+          PLUGIN_DATA: opts.dataDir,
+        }) as Record<string, string>,
+        stdin: new Blob([
+          JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: opts.dataDir }),
+        ]),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      return { exitCode, stdout, stderr };
+    };
+
+    test("allows safe commands without output", async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-fast-allow-"));
+      try {
+        expect(await runFastPath("git status --short", { dataDir })).toEqual({
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+        });
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("blocks dangerous commands with stderr reason and routes safety-net.log to PLUGIN_DATA", async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-fast-block-"));
+      try {
+        const result = await runFastPath("git checkout -- .", { dataDir });
+        expect(result.exitCode).toBe(2);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain(
+          "[Safety Net] git checkout -- discards uncommitted changes",
+        );
+        expect(result.stderr).not.toContain("their own terminal");
+
+        const logPath = join(dataDir, "safety-net.log");
+        expect(existsSync(logPath)).toBe(true);
+        const lines = (await readFile(logPath, "utf8")).trim().split("\n");
+        expect(lines).toHaveLength(1);
+        const entry = JSON.parse(lines[0] as string) as { command: string; reason: string };
+        expect(entry.command).toBe("git checkout -- .");
+        expect(entry.reason).toContain("git checkout -- discards uncommitted changes");
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("turns ask decisions into exit 2 stderr blocks with manual-run guidance", async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-fast-ask-"));
+      try {
+        const result = await runFastPath("git checkout -- note.txt", { dataDir });
+        expect(result.exitCode).toBe(2);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain(
+          "[Safety Net] git checkout -- discards uncommitted changes to the named files",
+        );
+        expect(result.stderr).toContain("they can run it in their own terminal");
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    test("routes safety-net.log under CODEX_HOME when PLUGIN_ROOT and PLUGIN_DATA are unset", async () => {
+      const codexHome = await mkdtemp(join(tmpdir(), "cc-codex-hook-fast-codex-home-"));
+      try {
+        const env: Record<string, string | undefined> = { ...process.env, CODEX_HOME: codexHome };
+        delete env.PLUGIN_ROOT;
+        delete env.CLAUDE_PLUGIN_ROOT;
+        delete env.PLUGIN_DATA;
+        delete env.CC_SETTINGS_HOME;
+
+        const result = await runFastPath("git checkout -- .", { dataDir: codexHome, env });
+        expect(result.exitCode).toBe(2);
+        expect(result.stdout).toBe("");
+
+        const logPath = join(
+          codexHome,
+          "plugins",
+          "data",
+          "darkroom-cc-settings",
+          "safety-net.log",
+        );
+        expect(existsSync(logPath)).toBe(true);
+        const entry = JSON.parse((await readFile(logPath, "utf8")).trim()) as {
+          command: string;
+          reason: string;
+        };
+        expect(entry.command).toBe("git checkout -- .");
+        expect(entry.reason).toContain("git checkout -- discards uncommitted changes");
+      } finally {
+        await rm(codexHome, { recursive: true, force: true });
+      }
+    });
+
+    test("fails closed with exit 2 on an internal safety-net error", async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-fast-crash-"));
+      try {
+        const result = await runFastPath("git status", {
+          dataDir,
+          env: {
+            ...process.env,
+            PLUGIN_ROOT: REPO,
+            PLUGIN_DATA: dataDir,
+            CC_SAFETY_TEST_CRASH: "1",
+          },
+        });
+        expect(result.exitCode).toBe(2);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain(
+          "[Safety Net] internal error, failing closed: induced crash",
+        );
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
     });
   });
 });
