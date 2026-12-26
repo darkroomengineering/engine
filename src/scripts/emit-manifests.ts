@@ -93,7 +93,6 @@ const CLAUDE_ONLY_SOURCES = [
   "src/hooks/visual-proof.ts",
   "src/hooks/worktree-cow.ts",
   "src/lib/cache-cold.ts",
-  "src/lib/cow-worktree.ts",
   "src/scripts/browser-signin.ts",
   "src/scripts/grade-findings.ts",
 ];

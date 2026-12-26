@@ -2,9 +2,17 @@
 
 import { readFile } from "node:fs/promises";
 import { Harness } from "../lib/audit-routing.ts";
-import { cleanupSwarmWorktrees, executeSwarmBatch } from "../lib/swarm-exec.ts";
+import {
+  appendSwarmRunTelemetry,
+  cleanupSwarmWorktrees,
+  executeSwarmBatch,
+  landSwarmWorktrees,
+  type SwarmProgressEvent,
+} from "../lib/swarm-exec.ts";
 import { probeSwarmEnvironment } from "../lib/swarm-probe.ts";
 import {
+  loadSwarmHostPolicy,
+  loadSwarmRepoConfig,
   planSwarmBatch,
   type SwarmBatchSpec,
   SwarmBatchSpecSchema,
@@ -12,11 +20,13 @@ import {
   type SwarmFamily,
   SwarmFamilySchema,
   type SwarmHarness,
+  type SwarmHostPolicy,
   type SwarmPlan,
+  type SwarmRepoConfig,
 } from "../lib/swarm-routing.ts";
 import { resolveRepoContext } from "../lib/writer-scope.ts";
 
-const USAGE = `Usage: swarm-run.ts <probe|plan|run|cleanup> [options]
+const USAGE = `Usage: swarm-run.ts <probe|plan|run|land|cleanup> [options]
 
 Subcommands:
   probe [--verify-auth] [--json]
@@ -26,17 +36,24 @@ Subcommands:
   plan [--file <path>] [--allow-providers <all|claude,codex,agy>] [--author <claude|codex|gemini>]
        [--no-spread] [--verify-auth] [--json]
       Route a JSON batch of lanes (from --file or stdin) across installed CLIs and validate
-      disjoint write scopes without spawning any workers. Exits 0 if runnable, 2 if blocked.
-      Without --allow-providers, routing stays on the current host; manifest provider fields
-      can only narrow what --allow-providers allows and can never widen it.
+      disjoint write scopes and DAG waves without spawning any workers. Exits 0 if runnable, 2 if blocked.
+      Without --allow-providers (or operator policy in ~/.claude/swarm.json), routing stays on the
+      current host; manifest provider fields can only narrow what is allowed and can never widen it.
+      Repo-level .engine/swarm.json may only set non-privileged defaults (maxConcurrency, spread).
 
   run [--file <path>] [--allow-providers <all|claude,codex,agy>] [--author <claude|codex|gemini>]
-      [--max-concurrency <1-8>] [--worktree-root <dir>] [--allow-verify] [--no-spread]
-      [--no-fallback] [--keep-clean-worktrees] [--verify-auth] [--json]
-      Execute the planned batch in parallel (read-only lanes on repo, write lanes in isolated
+      [--max-concurrency <1-8>] [--worktree-root <dir>] [--allow-verify | --no-allow-verify]
+      [--no-verify-retry] [--no-spread] [--no-fallback] [--keep-clean-worktrees] [--quiet]
+      [--verify-auth] [--json]
+      Execute the planned batch wave by wave (read-only lanes on repo, write lanes in isolated
       git worktrees). Native-MCP lanes return status "delegate-native" for the host lead.
-      Without --allow-providers, routing stays on the current host.
-      Pass --allow-verify to authorize executing manifest "verify" shell commands on the host.
+      Without --allow-providers (or operator policy in ~/.claude/swarm.json), routing stays on the
+      current host. Pass --allow-verify (or configure ~/.claude/swarm.json) to authorize manifest
+      "verify" commands, or --no-allow-verify to override operator policy and block verify.
+
+  land <worktree-root> [--keep-worktrees]
+      Verify and apply disjoint diffs from <worktree-root> onto the repository working tree,
+      then remove the worktrees unless --keep-worktrees is passed.
 
   cleanup <worktree-root>
       Remove swarm worktrees created under <worktree-root> and prune git worktree refs.
@@ -51,7 +68,10 @@ interface CliFlags {
   readonly spread?: boolean;
   readonly allowFallback?: boolean;
   readonly allowVerify?: boolean;
+  readonly allowVerifyRetry?: boolean;
   readonly keepCleanWorktrees?: boolean;
+  readonly keepWorktrees?: boolean;
+  readonly quiet?: boolean;
   readonly verifyAuth?: boolean;
   readonly json?: boolean;
   readonly positionals: string[];
@@ -65,8 +85,11 @@ function parseFlags(args: string[]): CliFlags {
   let worktreeRoot: string | undefined;
   let spread: boolean | undefined;
   let allowFallback: boolean | undefined;
-  let allowVerify = false;
+  let allowVerify: boolean | undefined;
+  let allowVerifyRetry: boolean | undefined;
   let keepCleanWorktrees = false;
+  let keepWorktrees = false;
+  let quiet = false;
   let verifyAuth = false;
   let json = false;
   const positionals: string[] = [];
@@ -111,8 +134,16 @@ function parseFlags(args: string[]): CliFlags {
       allowFallback = false;
     } else if (arg === "--allow-verify") {
       allowVerify = true;
+    } else if (arg === "--no-allow-verify") {
+      allowVerify = false;
+    } else if (arg === "--no-verify-retry") {
+      allowVerifyRetry = false;
     } else if (arg === "--keep-clean-worktrees") {
       keepCleanWorktrees = true;
+    } else if (arg === "--keep-worktrees") {
+      keepWorktrees = true;
+    } else if (arg === "--quiet") {
+      quiet = true;
     } else if (arg === "--verify-auth") {
       verifyAuth = true;
     } else if (arg === "--json") {
@@ -133,18 +164,30 @@ function parseFlags(args: string[]): CliFlags {
     spread,
     allowFallback,
     allowVerify,
+    allowVerifyRetry,
     keepCleanWorktrees,
+    keepWorktrees,
+    quiet,
     verifyAuth,
     json,
     positionals,
   };
 }
 
-async function readBatchSpec(flags: CliFlags): Promise<SwarmBatchSpec> {
+async function readRawManifestText(flags: CliFlags): Promise<string> {
   const rawText = flags.file
     ? await readFile(flags.file, "utf8")
     : await new Response(Bun.stdin.stream()).text();
   if (!rawText.trim()) throw new Error("Provide a batch JSON manifest via stdin or --file <path>.");
+  return rawText;
+}
+
+function parseBatchSpec(
+  rawText: string,
+  flags: CliFlags,
+  repoConfig: SwarmRepoConfig | null,
+  hostPolicy: SwarmHostPolicy | null,
+): SwarmBatchSpec {
   const raw = JSON.parse(rawText) as Record<string, unknown>;
   const merged: Record<string, unknown> = { ...raw };
   if (flags.author) {
@@ -155,8 +198,18 @@ async function readBatchSpec(flags: CliFlags): Promise<SwarmBatchSpec> {
     }
     merged.author = flags.author;
   }
-  if (flags.maxConcurrency !== undefined) merged.maxConcurrency = flags.maxConcurrency;
-  if (flags.spread !== undefined) merged.spread = flags.spread;
+  if (flags.maxConcurrency !== undefined) {
+    merged.maxConcurrency = flags.maxConcurrency;
+  } else if (merged.maxConcurrency === undefined) {
+    const fallbackConcurrency = repoConfig?.maxConcurrency ?? hostPolicy?.maxConcurrency;
+    if (fallbackConcurrency !== undefined) merged.maxConcurrency = fallbackConcurrency;
+  }
+  if (flags.spread !== undefined) {
+    merged.spread = flags.spread;
+  } else if (merged.spread === undefined) {
+    const fallbackSpread = repoConfig?.spread ?? hostPolicy?.spread;
+    if (fallbackSpread !== undefined) merged.spread = fallbackSpread;
+  }
   return SwarmBatchSpecSchema.parse(merged);
 }
 
@@ -178,6 +231,9 @@ function formatPlan(plan: SwarmPlan): string {
   const lines = [
     `Swarm plan: ${plan.ok ? "READY" : "BLOCKED"} (host=${plan.currentHost}, allowed=${plan.allowedHarnesses.join(",") || "none"}, concurrency=${plan.maxConcurrency})`,
   ];
+  if (plan.waves.length > 0) {
+    lines.push(`Waves: ${plan.waves.map((wave) => `[${wave.join(", ")}]`).join(" -> ")}`);
+  }
   for (const d of plan.decisions) {
     if (d.kind === "cli") {
       lines.push(
@@ -194,7 +250,28 @@ function formatPlan(plan: SwarmPlan): string {
   for (const err of plan.scopeErrors) {
     lines.push(`  [scope]   ${err.code}: ${err.message}`);
   }
+  for (const err of plan.dependencyErrors) {
+    lines.push(`  [deps]    ${err.code}: ${err.message}`);
+  }
   return lines.join("\n");
+}
+
+function formatProgressEvent(event: SwarmProgressEvent): string {
+  switch (event.type) {
+    case "wave-start":
+      return `[swarm] wave ${event.waveIndex + 1}/${event.totalWaves}: [${event.lanes.join(", ")}]`;
+    case "lane-start":
+      return `[swarm] start ${event.laneId} (${event.role}/${event.mode}) -> ${event.harness}:${event.model}`;
+    case "lane-verify-retry":
+      return `[swarm] retry ${event.laneId} verify failed (exit ${event.exitCode}): ${event.command}`;
+    case "lane-done": {
+      const secs =
+        event.durationMs !== undefined ? ` ${(event.durationMs / 1000).toFixed(1)}s` : "";
+      const retries = event.verifyRetries ? ` retries=${event.verifyRetries}` : "";
+      const target = event.harness ? ` (${event.harness}:${event.model})` : "";
+      return `[swarm] done  ${event.laneId} ${event.status}${target}${secs}${retries}`;
+    }
+  }
 }
 
 async function main(): Promise<number> {
@@ -211,32 +288,63 @@ async function main(): Promise<number> {
       return 0;
     }
     if (subcommand === "plan") {
-      const [env, batch, repoContext] = await Promise.all([
+      const [env, rawText, repoContext] = await Promise.all([
         probeSwarmEnvironment({ verifyAuth: flags.verifyAuth }),
-        readBatchSpec(flags),
+        readRawManifestText(flags),
         resolveRepoContext(process.cwd()),
       ]);
+      const [repoConfig, hostPolicy] = await Promise.all([
+        loadSwarmRepoConfig(repoContext.worktreeRoot),
+        loadSwarmHostPolicy(repoContext.worktreeRoot),
+      ]);
+      const batch = parseBatchSpec(rawText, flags, repoConfig, hostPolicy);
+      const effectiveAllowProviders = flags.allowProviders ?? hostPolicy?.allowProviders;
       const plan = planSwarmBatch(batch, env, repoContext, {
-        allowProviders: flags.allowProviders,
+        allowProviders: effectiveAllowProviders,
       });
       console.log(flags.json ? JSON.stringify(plan, null, 2) : formatPlan(plan));
       return plan.ok ? 0 : 2;
     }
     if (subcommand === "run") {
-      const [env, batch] = await Promise.all([
+      const [env, rawText, repoContext] = await Promise.all([
         probeSwarmEnvironment({ verifyAuth: flags.verifyAuth }),
-        readBatchSpec(flags),
+        readRawManifestText(flags),
+        resolveRepoContext(process.cwd()),
       ]);
+      const [repoConfig, hostPolicy] = await Promise.all([
+        loadSwarmRepoConfig(repoContext.worktreeRoot),
+        loadSwarmHostPolicy(repoContext.worktreeRoot),
+      ]);
+      const batch = parseBatchSpec(rawText, flags, repoConfig, hostPolicy);
+      const effectiveAllowProviders = flags.allowProviders ?? hostPolicy?.allowProviders;
+      const effectiveAllowVerify = flags.allowVerify ?? hostPolicy?.allowVerify ?? false;
       const receipt = await executeSwarmBatch(batch, env, {
-        repoRoot: process.cwd(),
+        repoRoot: repoContext.worktreeRoot,
         worktreeRoot: flags.worktreeRoot,
-        allowProviders: flags.allowProviders,
+        allowProviders: effectiveAllowProviders,
         allowFallback: flags.allowFallback,
-        allowVerify: flags.allowVerify,
+        allowVerify: effectiveAllowVerify,
+        allowVerifyRetry: flags.allowVerifyRetry,
         cleanupCleanWorktrees: !flags.keepCleanWorktrees,
+        onProgress: flags.quiet
+          ? undefined
+          : (event) => {
+              process.stderr.write(`${formatProgressEvent(event)}\n`);
+            },
       });
+      await appendSwarmRunTelemetry(receipt);
       console.log(JSON.stringify(receipt, null, 2));
       return receipt.ok ? 0 : 2;
+    }
+    if (subcommand === "land") {
+      const target = flags.positionals[0];
+      if (!target) throw new Error("land requires <worktree-root>.");
+      const repoContext = await resolveRepoContext(process.cwd());
+      const res = await landSwarmWorktrees(repoContext.worktreeRoot, target, {
+        keepWorktrees: flags.keepWorktrees,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
     }
     if (subcommand === "cleanup") {
       const target = flags.positionals[0];

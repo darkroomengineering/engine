@@ -13,9 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
+  appendSwarmRunTelemetry,
   cleanupSwarmWorktrees,
   executeSwarmBatch,
+  landSwarmWorktrees,
   SWARM_DEPTH_ENV,
+  type SwarmProgressEvent,
   truncateUtf8,
 } from "../src/lib/swarm-exec.ts";
 import { HEADLESS_CAPABILITIES, type SwarmEnvironment } from "../src/lib/swarm-routing.ts";
@@ -773,6 +776,923 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
       await rm(repo, { recursive: true, force: true });
       await rm(binDir, { recursive: true, force: true });
       await rm(manifestDir, { recursive: true, force: true });
+    }
+  });
+
+  test("executes multi-wave DAGs in topological order, forwards upstream output, and skips downstream lanes on failure", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-dag-"));
+    const captureDir = await mkdtemp(join(tmpdir(), "swarm-capture-dag-"));
+    let worktreeRoot: string | null = null;
+    try {
+      const promptLog = join(captureDir, "wave2-prompt.txt");
+      const orderLog = join(captureDir, "order.log");
+      await writeStub(
+        binDir,
+        "agy",
+        [
+          "cat >/dev/null",
+          `echo "explore" >> "${orderLog}"`,
+          'printf \'{"event":"result","result":{"status":"SUCCESS","response":"EXPLORE_FINDING_42"}}\\n\'',
+        ].join("\n"),
+      );
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          `cat > "${promptLog}"`,
+          `echo "impl" >> "${orderLog}"`,
+          'printf "export const api = 42;\\n" > src/api/index.ts',
+          'echo "impl done"',
+        ].join("\n"),
+      );
+
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const events: SwarmProgressEvent[] = [];
+      // Declare Wave 2 lane BEFORE Wave 1 lane to verify manifest order in results and wave order in execution.
+      const receipt = await executeSwarmBatch(
+        {
+          allowAllInstalled: true,
+          lanes: [
+            {
+              id: "impl",
+              role: "implement",
+              paths: ["src/api"],
+              dependsOn: ["explore"],
+              prompt: "Implement using findings",
+            },
+            {
+              id: "explore",
+              role: "explore",
+              prompt: "Gather context",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        {
+          repoRoot: repo,
+          env,
+          allowProviders: "all",
+          onProgress: (ev) => events.push(ev),
+        },
+      );
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok, JSON.stringify(receipt, null, 2)).toBe(true);
+      expect(receipt.plan.waves).toEqual([["explore"], ["impl"]]);
+      // Results preserve manifest order.
+      expect(receipt.results.map((r) => r.laneId)).toEqual(["impl", "explore"]);
+      // Execution ran explore before impl.
+      const order = (await readFile(orderLog, "utf8")).trim().split("\n");
+      expect(order).toEqual(["explore", "impl"]);
+      // Wave 2 prompt received Wave 1 output under [Upstream Lane Outputs].
+      const wave2Prompt = await readFile(promptLog, "utf8");
+      expect(wave2Prompt).toContain("[Upstream Lane Outputs]");
+      expect(wave2Prompt).toContain("--- explore ---");
+      expect(wave2Prompt).toContain("EXPLORE_FINDING_42");
+      // Progress events fired in wave order.
+      const waveStarts = events.filter((e) => e.type === "wave-start");
+      expect(waveStarts).toHaveLength(2);
+      expect(waveStarts[0]).toMatchObject({ waveIndex: 0, totalWaves: 2, lanes: ["explore"] });
+      expect(waveStarts[1]).toMatchObject({ waveIndex: 1, totalWaves: 2, lanes: ["impl"] });
+
+      // Now test upstream failure skipping downstream lane without spawning its provider.
+      const skippedMarker = join(captureDir, "should-not-run");
+      await writeStub(binDir, "agy", "echo 'upstream boom' >&2; exit 1");
+      await writeStub(
+        binDir,
+        "codex",
+        `touch "${skippedMarker}"; echo "should not run" >&2; exit 0`,
+      );
+      const failReceipt = await executeSwarmBatch(
+        {
+          allowAllInstalled: true,
+          lanes: [
+            { id: "explore", role: "explore", pin: { harness: "agy" }, prompt: "Fail here" },
+            {
+              id: "impl",
+              role: "implement",
+              paths: ["src/api"],
+              dependsOn: ["explore"],
+              prompt: "Must be skipped",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: "all", allowFallback: false },
+      );
+      if (failReceipt.worktreeRoot && existsSync(failReceipt.worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, failReceipt.worktreeRoot);
+      }
+      expect(failReceipt.ok).toBe(false);
+      expect(existsSync(skippedMarker)).toBe(false);
+      expect(failReceipt.results[1]).toMatchObject({
+        laneId: "impl",
+        status: "failed",
+      });
+      const implRes = failReceipt.results[1];
+      expect(implRes && "error" in implRes ? implRes.error : "").toContain(
+        "Skipped because upstream dependency failed: explore",
+      );
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+      await rm(captureDir, { recursive: true, force: true });
+    }
+  });
+
+  test("automatically retries a write lane once when verify fails and succeeds on self-heal", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-retry-"));
+    const stateDir = await mkdtemp(join(tmpdir(), "swarm-state-retry-"));
+    let worktreeRoot: string | null = null;
+    try {
+      const attemptFile = join(stateDir, "attempts.txt");
+      const retryPromptFile = join(stateDir, "retry-prompt.txt");
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          `if [ ! -f "${attemptFile}" ]; then`,
+          "  cat >/dev/null",
+          `  echo "1" > "${attemptFile}"`,
+          '  printf "export const api = 999;\\n" > src/api/index.ts',
+          '  echo "attempt 1 wrote wrong value"',
+          "else",
+          `  cat > "${retryPromptFile}"`,
+          `  echo "2" >> "${attemptFile}"`,
+          '  printf "export const api = 2;\\n" > src/api/index.ts',
+          '  echo "attempt 2 fixed api"',
+          "fi",
+        ].join("\n"),
+      );
+
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const events: SwarmProgressEvent[] = [];
+      const receipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [
+            {
+              id: "api",
+              role: "implement",
+              paths: ["src/api"],
+              prompt: "Set api = 2",
+              verify:
+                "grep -q 'api = 2' src/api/index.ts || (echo 'EXPECTED_API_2_ERR' >&2; exit 1)",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        {
+          repoRoot: repo,
+          env,
+          allowProviders: ["codex"],
+          allowVerify: true,
+          onProgress: (ev) => events.push(ev),
+        },
+      );
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok, JSON.stringify(receipt, null, 2)).toBe(true);
+      expect(receipt.results[0]).toMatchObject({
+        status: "succeeded",
+        verifyRetries: 1,
+        verify: { passed: true, exitCode: 0 },
+      });
+      const retryPrompt = await readFile(retryPromptFile, "utf8");
+      expect(retryPrompt).toContain("EXPECTED_API_2_ERR");
+      expect(retryPrompt).toContain(
+        "Fix the verification failure without touching files outside your owned paths.",
+      );
+      expect(events.some((e) => e.type === "lane-verify-retry" && e.laneId === "api")).toBe(true);
+
+      // Verify allowVerifyRetry: false disables retry.
+      await rm(attemptFile, { force: true });
+      const noRetryReceipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [
+            {
+              id: "api",
+              role: "implement",
+              paths: ["src/api"],
+              prompt: "Set api = 2",
+              verify: "grep -q 'api = 2' src/api/index.ts",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        {
+          repoRoot: repo,
+          env,
+          allowProviders: ["codex"],
+          allowVerify: true,
+          allowVerifyRetry: false,
+        },
+      );
+      if (noRetryReceipt.worktreeRoot && existsSync(noRetryReceipt.worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, noRetryReceipt.worktreeRoot);
+      }
+      expect(noRetryReceipt.ok).toBe(false);
+      expect(noRetryReceipt.results[0]).toMatchObject({
+        status: "failed",
+        verify: { passed: false, exitCode: 1 },
+      });
+      const attempts = (await readFile(attemptFile, "utf8")).trim().split("\n");
+      expect(attempts).toEqual(["1"]);
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("landSwarmWorktrees applies disjoint lanes cleanly, refuses dirty repos, and cleans up worktrees", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-land-"));
+    let worktreeRoot: string | null = null;
+    try {
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 100;\\n" > src/api/index.ts',
+          'printf "export const helper = true;\\n" > src/api/helper.ts',
+          'echo "api updated"',
+        ].join("\n"),
+      );
+      await writeStub(
+        binDir,
+        "claude",
+        [
+          "cat >/dev/null",
+          'printf "export const ui = 200;\\n" > src/ui/index.ts',
+          'echo "ui updated"',
+        ].join("\n"),
+      );
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const receipt = await executeSwarmBatch(
+        {
+          allowAllInstalled: true,
+          spread: true,
+          lanes: [
+            { id: "api", role: "implement", paths: ["src/api"], prompt: "Update api" },
+            { id: "ui", role: "implement", paths: ["src/ui"], prompt: "Update ui" },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: "all" },
+      );
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok).toBe(true);
+      expect(worktreeRoot).not.toBeNull();
+
+      // Dirty repo refusal must leave worktrees and repo files intact.
+      await writeFile(join(repo, "README.md"), "# Dirty local change\n");
+      await expect(landSwarmWorktrees(repo, worktreeRoot as string)).rejects.toThrow(
+        "uncommitted changes",
+      );
+      expect(existsSync(worktreeRoot as string)).toBe(true);
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 1;\n",
+      );
+
+      // Restore clean repo, then land cleanly.
+      await runGit(["checkout", "--", "README.md"], repo);
+      const landed = await landSwarmWorktrees(repo, worktreeRoot as string);
+      expect(landed.ok).toBe(true);
+      expect(landed.landedLanes).toEqual(["api", "ui"]);
+      expect(landed.skippedCleanLanes).toEqual([]);
+      expect(landed.filesApplied).toEqual([
+        "src/api/helper.ts",
+        "src/api/index.ts",
+        "src/ui/index.ts",
+      ]);
+      expect(landed.cleanedWorktrees).toHaveLength(2);
+      expect(existsSync(worktreeRoot as string)).toBe(false);
+      worktreeRoot = null;
+
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 100;\n",
+      );
+      expect(await readFile(join(repo, "src", "api", "helper.ts"), "utf8")).toBe(
+        "export const helper = true;\n",
+      );
+      expect(await readFile(join(repo, "src", "ui", "index.ts"), "utf8")).toBe(
+        "export const ui = 200;\n",
+      );
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test("cleans up clean CoW worktrees even when repo node_modules is cloned as gitignored", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-cow-nm-"));
+    let worktreeRoot: string | null = null;
+    try {
+      await writeFile(join(repo, ".gitignore"), "node_modules/\n");
+      await writeFile(join(repo, "bun.lock"), "{}\n");
+      await runGit(["add", ".gitignore", "bun.lock"], repo);
+      await runGit(["commit", "-q", "-m", "add lockfile and gitignore"], repo);
+      await mkdir(join(repo, "node_modules", "demo-pkg"), { recursive: true });
+      await writeFile(join(repo, "node_modules", "demo-pkg", "index.js"), "module.exports = 1;\n");
+
+      // Stub makes no edits at all.
+      await writeStub(binDir, "codex", 'cat >/dev/null; echo "no-op"');
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const receipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "No edits needed" }],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: ["codex"], cleanupCleanWorktrees: true },
+      );
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok).toBe(true);
+      const laneResult = receipt.results[0];
+      expect(
+        laneResult && "worktreePath" in laneResult ? laneResult.worktreePath : undefined,
+      ).toBeUndefined();
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test("swarm-run.ts CLI honors host policy (~/.claude/swarm.json), repo defaults (.engine/swarm.json), --no-allow-verify, stderr progress, telemetry, and land", async () => {
+    const repo = await createTempRepo();
+    const plainRepo = await createTempRepo();
+    const badCfgRepo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-cli-cfg-bin-"));
+    const manifestDir = await mkdtemp(join(tmpdir(), "swarm-cli-cfg-manifest-"));
+    const settingsHome = await mkdtemp(join(tmpdir(), "swarm-cli-settings-"));
+    const scriptPath = join(import.meta.dir, "..", "src", "scripts", "swarm-run.ts");
+    const bunfigPath = join(import.meta.dir, "..", "src", "bunfig.toml");
+    let worktreeRoot: string | null = null;
+    try {
+      await writeStub(binDir, "claude", 'cat >/dev/null; echo "claude ok"');
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 7;\\n" > src/api/index.ts',
+          'echo "codex ok"',
+        ].join("\n"),
+      );
+      await writeStub(
+        binDir,
+        "agy",
+        'if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then printf \'{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.95}]}]}}}\\n\'; exit 0; fi\nexit 1',
+      );
+
+      // Operator-owned host policy in CC_SETTINGS_HOME/swarm.json authorizes repo for all providers + verify.
+      const realRepo = await realpath(repo);
+      await writeFile(
+        join(settingsHome, "swarm.json"),
+        JSON.stringify({
+          repos: {
+            [realRepo]: {
+              allowProviders: "all",
+              allowVerify: true,
+              maxConcurrency: 3,
+              spread: true,
+            },
+          },
+        }),
+      );
+
+      // Repo-level .engine/swarm.json sets safe non-privileged defaults (overrides hostPolicy maxConcurrency/spread).
+      await mkdir(join(repo, ".engine"), { recursive: true });
+      await writeFile(
+        join(repo, ".engine", "swarm.json"),
+        JSON.stringify({ maxConcurrency: 2, spread: false }),
+      );
+      await runGit(["add", ".engine/swarm.json"], repo);
+      await runGit(["commit", "-q", "-m", "add swarm repo defaults"], repo);
+
+      // Untrusted repo attempting privileged allowVerify in .engine/swarm.json must be rejected.
+      await mkdir(join(badCfgRepo, ".engine"), { recursive: true });
+      await writeFile(
+        join(badCfgRepo, ".engine", "swarm.json"),
+        JSON.stringify({ allowVerify: true }),
+      );
+
+      const manifestPath = join(manifestDir, "batch.json");
+      await writeFile(
+        manifestPath,
+        JSON.stringify({
+          lanes: [
+            {
+              id: "api",
+              role: "implement",
+              paths: ["src/api"],
+              prompt: "Update api",
+              verify: "grep -q 'api = 7' src/api/index.ts",
+            },
+          ],
+        }),
+      );
+
+      const baseEnv: Record<string, string | undefined> = {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        CC_SETTINGS_HOME: settingsHome,
+        CLAUDECODE: "1",
+      };
+      delete baseEnv.ANTIGRAVITY_AGENT;
+      delete baseEnv.ANTIGRAVITY_CONVERSATION_ID;
+      delete baseEnv.CODEX_THREAD_ID;
+      delete baseEnv.CODEX_SANDBOX_NETWORK_DISABLED;
+
+      async function runCli(cwd: string, args: string[]) {
+        const proc = Bun.spawn(
+          [process.execPath, "--no-env-file", `--config=${bunfigPath}`, scriptPath, ...args],
+          { cwd, env: baseEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { exitCode, stdout, stderr };
+      }
+
+      // 1. Repo authorized by host policy runs cross-provider (codex) + verify without CLI flags,
+      //    while inheriting safe maxConcurrency/spread from .engine/swarm.json.
+      const configuredRun = await runCli(repo, ["run", "--file", manifestPath]);
+      expect(configuredRun.exitCode, configuredRun.stderr).toBe(0);
+      const receipt = JSON.parse(configuredRun.stdout) as {
+        ok: boolean;
+        worktreeRoot: string | null;
+        plan: { maxConcurrency: number; spread: boolean; allowedHarnesses: string[] };
+        results: Array<{ status: string; harness?: string; verify?: { passed: boolean } }>;
+      };
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok).toBe(true);
+      expect(receipt.plan.maxConcurrency).toBe(2);
+      expect(receipt.plan.spread).toBe(false);
+      expect(receipt.plan.allowedHarnesses).toEqual(["claude", "codex", "agy"]);
+      expect(receipt.results[0]).toMatchObject({
+        status: "succeeded",
+        harness: "codex",
+        verify: { passed: true },
+      });
+      // Progress output went to stderr while stdout stayed clean JSON.
+      expect(configuredRun.stderr).toContain("[swarm] wave 1/1: [api]");
+      expect(configuredRun.stderr).toContain("[swarm] done  api succeeded");
+
+      // Telemetry JSONL was written to CC_SETTINGS_HOME/logs/swarm-runs.jsonl.
+      const telemetryPath = join(settingsHome, "logs", "swarm-runs.jsonl");
+      expect(existsSync(telemetryPath)).toBe(true);
+      const telemetryLine = (await readFile(telemetryPath, "utf8")).trim().split("\n").at(-1) ?? "";
+      const telemetryRecord = JSON.parse(telemetryLine) as {
+        ok: boolean;
+        waveCount: number;
+        lanes: Array<{ id: string; verifyPassed?: boolean }>;
+      };
+      expect(telemetryRecord).toMatchObject({
+        ok: true,
+        waveCount: 1,
+        lanes: [{ id: "api", verifyPassed: true }],
+      });
+
+      // Land via CLI `swarm-run.ts land <worktreeRoot>`.
+      const landRun = await runCli(repo, ["land", worktreeRoot as string]);
+      expect(landRun.exitCode, landRun.stderr).toBe(0);
+      const landReceipt = JSON.parse(landRun.stdout) as {
+        ok: boolean;
+        landedLanes: string[];
+        filesApplied: string[];
+      };
+      expect(landReceipt).toMatchObject({
+        ok: true,
+        landedLanes: ["api"],
+        filesApplied: ["src/api/index.ts"],
+      });
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 7;\n",
+      );
+      worktreeRoot = null;
+
+      // 2. --no-allow-verify overrides hostPolicy.allowVerify: true.
+      const blockedVerifyRun = await runCli(repo, [
+        "run",
+        "--file",
+        manifestPath,
+        "--no-allow-verify",
+        "--quiet",
+      ]);
+      expect(blockedVerifyRun.exitCode).toBe(2);
+      const blockedVerifyReceipt = JSON.parse(blockedVerifyRun.stdout) as {
+        ok: boolean;
+        error?: string;
+      };
+      expect(blockedVerifyReceipt.ok).toBe(false);
+      expect(blockedVerifyReceipt.error).toContain("--allow-verify");
+
+      // 3. Repo whose .engine/swarm.json tries to set allowVerify is rejected cleanly.
+      const badCfgRun = await runCli(badCfgRepo, ["plan", "--file", manifestPath, "--json"]);
+      expect(badCfgRun.exitCode).toBe(1);
+      expect(badCfgRun.stderr).toContain("Invalid swarm repo config");
+
+      // 4. Plain repo without host policy stays host-only and blocks verify without CLI flags.
+      const plainPlan = await runCli(plainRepo, ["plan", "--file", manifestPath, "--json"]);
+      expect(plainPlan.exitCode, plainPlan.stderr).toBe(0);
+      const plainPlanJson = JSON.parse(plainPlan.stdout) as {
+        allowedHarnesses: string[];
+        decisions: Array<{ harness?: string }>;
+      };
+      expect(plainPlanJson.allowedHarnesses).toEqual(["claude"]);
+      expect(plainPlanJson.decisions[0]).toMatchObject({ harness: "claude" });
+
+      const plainRun = await runCli(plainRepo, ["run", "--file", manifestPath, "--quiet"]);
+      expect(plainRun.exitCode).toBe(2);
+      const plainReceipt = JSON.parse(plainRun.stdout) as { ok: boolean; error?: string };
+      expect(plainReceipt.ok).toBe(false);
+      expect(plainReceipt.error).toContain("--allow-verify");
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(plainRepo, { recursive: true, force: true });
+      await rm(badCfgRepo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+      await rm(manifestDir, { recursive: true, force: true });
+      await rm(settingsHome, { recursive: true, force: true });
+    }
+  });
+
+  test("landSwarmWorktrees refuses failed and scope-violation worktrees without mutating repo", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-land-refuse-"));
+    let scopeWorktreeRoot: string | null = null;
+    let verifyFailWorktreeRoot: string | null = null;
+    try {
+      // 1. Scope-violation lane must be refused by landSwarmWorktrees.
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 9;\\n" > src/api/index.ts',
+          'printf "unowned edit\\n" >> README.md',
+          'echo "edited out of scope"',
+        ].join("\n"),
+      );
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const scopeReceipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Edit api" }],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: ["codex"] },
+      );
+      scopeWorktreeRoot = scopeReceipt.worktreeRoot;
+      expect(scopeReceipt.ok).toBe(false);
+      expect(scopeReceipt.results[0]).toMatchObject({ status: "scope-violation" });
+      expect(scopeWorktreeRoot).not.toBeNull();
+
+      await expect(landSwarmWorktrees(repo, scopeWorktreeRoot as string)).rejects.toThrow(
+        'status "scope-violation"',
+      );
+      expect(existsSync(scopeWorktreeRoot as string)).toBe(true);
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 1;\n",
+      );
+      expect(await readFile(join(repo, "README.md"), "utf8")).toBe("# Demo\n");
+
+      // 2. Verify-failed lane must also be refused by landSwarmWorktrees.
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 10;\\n" > src/api/index.ts',
+          'echo "wrote failing code"',
+        ].join("\n"),
+      );
+      const failReceipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [
+            {
+              id: "api",
+              role: "implement",
+              paths: ["src/api"],
+              prompt: "Edit api",
+              verify: "exit 1",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        {
+          repoRoot: repo,
+          env,
+          allowProviders: ["codex"],
+          allowVerify: true,
+          allowVerifyRetry: false,
+        },
+      );
+      verifyFailWorktreeRoot = failReceipt.worktreeRoot;
+      expect(failReceipt.ok).toBe(false);
+      expect(failReceipt.results[0]).toMatchObject({ status: "failed" });
+      await expect(landSwarmWorktrees(repo, verifyFailWorktreeRoot as string)).rejects.toThrow(
+        'status "failed"',
+      );
+      expect(existsSync(verifyFailWorktreeRoot as string)).toBe(true);
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 1;\n",
+      );
+    } finally {
+      if (scopeWorktreeRoot && existsSync(scopeWorktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, scopeWorktreeRoot).catch(() => {});
+      }
+      if (verifyFailWorktreeRoot && existsSync(verifyFailWorktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, verifyFailWorktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test("landSwarmWorktrees refuses moved repo HEAD, refuses file-vs-directory collisions, and succeeds with diff.noprefix=true", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-land-safety-"));
+    const collisionRoot = await mkdtemp(join(tmpdir(), "swarm-collision-root-"));
+    let worktreeRoot: string | null = null;
+    let noprefixWorktreeRoot: string | null = null;
+    try {
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 55;\\n" > src/api/index.ts',
+          'echo "done"',
+        ].join("\n"),
+      );
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+
+      // 1. Refuse when repo HEAD moves after swarm run.
+      const receipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Edit api" }],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: ["codex"] },
+      );
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok).toBe(true);
+
+      await writeFile(join(repo, "README.md"), "# Moved HEAD\n");
+      await runGit(["add", "README.md"], repo);
+      await runGit(["commit", "-q", "-m", "advance head"], repo);
+
+      await expect(landSwarmWorktrees(repo, worktreeRoot as string)).rejects.toThrow("baseHead");
+      expect(existsSync(worktreeRoot as string)).toBe(true);
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 1;\n",
+      );
+
+      // 2. Refuse file-vs-directory collision across two succeeded worktrees.
+      const headProc = Bun.spawn(["git", "rev-parse", "HEAD"], {
+        cwd: repo,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const currentHead = (await new Response(headProc.stdout).text()).trim();
+      const wtA = join(collisionRoot, "lane-a");
+      const wtB = join(collisionRoot, "lane-b");
+      await runGit(["worktree", "add", "--detach", wtA, currentHead], repo);
+      await runGit(["worktree", "add", "--detach", wtB, currentHead], repo);
+      await writeFile(join(wtA, "src", "clash"), "file content\n");
+      await mkdir(join(wtB, "src", "clash"), { recursive: true });
+      await writeFile(join(wtB, "src", "clash", "nested.ts"), "export const x = 1;\n");
+      await writeFile(
+        join(collisionRoot, ".engine-swarm-root.json"),
+        JSON.stringify({
+          marker: "engine-swarm-v1",
+          runId: "collision-test",
+          repoRoot: await realpath(repo),
+          baseHead: currentHead,
+          lanes: ["lane-a", "lane-b"],
+          laneStates: {
+            "lane-a": { status: "succeeded" },
+            "lane-b": { status: "succeeded" },
+          },
+        }),
+      );
+      await expect(landSwarmWorktrees(repo, collisionRoot)).rejects.toThrow(
+        "overlapping modified paths",
+      );
+      await cleanupSwarmWorktrees(repo, collisionRoot);
+
+      // 3. Succeed even when diff.noprefix = true is configured in repo git config.
+      await runGit(["config", "diff.noprefix", "true"], repo);
+      const noprefixReceipt = await executeSwarmBatch(
+        {
+          allowedHarnesses: ["codex"],
+          lanes: [{ id: "api", role: "implement", paths: ["src/api"], prompt: "Edit api" }],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: ["codex"] },
+      );
+      noprefixWorktreeRoot = noprefixReceipt.worktreeRoot;
+      expect(noprefixReceipt.ok).toBe(true);
+
+      const landed = await landSwarmWorktrees(repo, noprefixWorktreeRoot as string);
+      expect(landed.ok).toBe(true);
+      expect(landed.landedLanes).toEqual(["api"]);
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 55;\n",
+      );
+      noprefixWorktreeRoot = null;
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      if (noprefixWorktreeRoot && existsSync(noprefixWorktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, noprefixWorktreeRoot).catch(() => {});
+      }
+      if (existsSync(collisionRoot)) {
+        await cleanupSwarmWorktrees(repo, collisionRoot).catch(() => {});
+        await rm(collisionRoot, { recursive: true, force: true });
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test("downstream review lane receives upstream write lane changedFiles and diff in prompt", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-review-dag-"));
+    const captureDir = await mkdtemp(join(tmpdir(), "swarm-capture-review-dag-"));
+    let worktreeRoot: string | null = null;
+    try {
+      const reviewPromptFile = join(captureDir, "review-prompt.txt");
+      await writeStub(
+        binDir,
+        "codex",
+        [
+          "cat >/dev/null",
+          'printf "export const api = 777;\\n" > src/api/index.ts',
+          'echo "updated api to 777"',
+        ].join("\n"),
+      );
+      await writeStub(
+        binDir,
+        "claude",
+        [`cat > "${reviewPromptFile}"`, 'echo "LGTM: reviewed diff"'].join("\n"),
+      );
+
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const receipt = await executeSwarmBatch(
+        {
+          allowAllInstalled: true,
+          lanes: [
+            {
+              id: "impl",
+              role: "implement",
+              paths: ["src/api"],
+              pin: { harness: "codex" },
+              prompt: "Update api export to 777",
+            },
+            {
+              id: "review",
+              role: "review",
+              author: "codex",
+              pin: { harness: "claude" },
+              dependsOn: ["impl"],
+              prompt: "Review upstream api changes",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, allowProviders: "all" },
+      );
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok, JSON.stringify(receipt, null, 2)).toBe(true);
+      expect(receipt.plan.waves).toEqual([["impl"], ["review"]]);
+      const reviewPrompt = await readFile(reviewPromptFile, "utf8");
+      expect(reviewPrompt).toContain("[Upstream Lane Outputs]");
+      expect(reviewPrompt).toContain("--- impl ---");
+      expect(reviewPrompt).toContain("Changed files: src/api/index.ts");
+      expect(reviewPrompt).toContain("updated api to 777");
+      expect(reviewPrompt).toContain("Diff:");
+      expect(reviewPrompt).toContain("+export const api = 777;");
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+      await rm(captureDir, { recursive: true, force: true });
+    }
+  });
+
+  test("appendSwarmRunTelemetry writes valid compact JSONL records to a custom path", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "swarm-telemetry-"));
+    const logPath = join(tempDir, "nested", "swarm-runs.jsonl");
+    try {
+      await appendSwarmRunTelemetry(
+        {
+          ok: true,
+          runId: "swarm-test-1",
+          repoRoot: "/tmp/repo",
+          worktreeRoot: null,
+          plan: {
+            ok: true,
+            currentHost: "claude",
+            allowedHarnesses: ["claude", "codex"],
+            maxConcurrency: 4,
+            spread: true,
+            decisions: [],
+            scopeErrors: [],
+            waves: [["explore"], ["api", "qa"]],
+            dependencyErrors: [],
+          },
+          results: [
+            {
+              status: "succeeded",
+              laneId: "api",
+              role: "implement",
+              mode: "write",
+              harness: "codex",
+              model: "gpt-6.3-astra",
+              durationMs: 1234,
+              output: "done",
+              verify: { command: "bun test", exitCode: 0, passed: true, output: "ok" },
+              verifyRetries: 1,
+            },
+            {
+              status: "delegate-native",
+              laneId: "qa",
+              role: "test",
+              mode: "read",
+              host: "claude",
+              nativeAgent: "tester",
+              model: "claude-sonnet-5-6",
+              reason: "mcp",
+              prompt: "check",
+            },
+          ],
+        },
+        logPath,
+      );
+
+      const raw = await readFile(logPath, "utf8");
+      const lines = raw.trim().split("\n");
+      expect(lines).toHaveLength(1);
+      const parsed = JSON.parse(lines[0] ?? "") as Record<string, unknown>;
+      expect(parsed).toMatchObject({
+        runId: "swarm-test-1",
+        ok: true,
+        repoRoot: "/tmp/repo",
+        host: "claude",
+        waveCount: 2,
+        lanes: [
+          {
+            id: "api",
+            role: "implement",
+            mode: "write",
+            harness: "codex",
+            model: "gpt-6.3-astra",
+            status: "succeeded",
+            durationMs: 1234,
+            verifyPassed: true,
+            verifyRetries: 1,
+          },
+          {
+            id: "qa",
+            role: "test",
+            mode: "read",
+            model: "claude-sonnet-5-6",
+            status: "delegate-native",
+          },
+        ],
+      });
+      expect(typeof parsed.ts).toBe("string");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

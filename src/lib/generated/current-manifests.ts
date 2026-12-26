@@ -875,4 +875,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 80, added: ["skills/research-sources/references/rednote.md"], removed: [] },
   { version: 81, added: ["src/lib/schema.ts"], removed: [] },
   { version: 82, added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
+  { version: 83, added: ["src/lib/cow-worktree.ts"], removed: [] },
 ];

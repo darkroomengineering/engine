@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import {
+  appendFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,8 +15,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { CLAUDE_BRIDGE_ALLOWED_TOOLS, CLAUDE_BRIDGE_TOOLS } from "./claude-bridge.ts";
 import { sanitizeOutput } from "./codex.ts";
+import { createCowWorktree } from "./cow-worktree.ts";
 import { isPlainObject } from "./merge-keyed.ts";
-import { isWindows } from "./platform.ts";
+import { claudePath, isoNow, isWindows } from "./platform.ts";
 import {
   collectText,
   measurementEnv,
@@ -36,6 +38,7 @@ import {
   type SwarmPlan,
 } from "./swarm-routing.ts";
 import {
+  findPathOverlaps,
   isPathCovered,
   normalizeRepoPaths,
   type RepoContext,
@@ -47,14 +50,25 @@ const SWARM_ROOT_MARKER_FILE = ".engine-swarm-root.json";
 const DEFAULT_LANE_TIMEOUT_MS = 10 * 60_000;
 const MAX_DIFF_BYTES = 64 * 1024;
 const MAX_OUTPUT_BYTES = 64 * 1024;
+const MAX_UPSTREAM_OUTPUT_BYTES = 8 * 1024;
+const MAX_UPSTREAM_DIFF_BYTES = 16 * 1024;
 const MAX_VERIFY_OUTPUT_BYTES = 16 * 1024;
 const VERIFY_TIMEOUT_MS = 2 * 60_000;
+const MIN_VERIFY_RETRY_REMAINING_MS = 15_000;
+
+const SwarmLaneMarkerStateSchema = z.strictObject({
+  status: z.enum(["pending", "succeeded", "failed", "timed-out", "scope-violation"]),
+  paths: z.array(z.string().min(1)).optional(),
+});
+type SwarmLaneMarkerState = z.infer<typeof SwarmLaneMarkerStateSchema>;
 
 const SwarmRootMarkerSchema = z.strictObject({
   marker: z.literal("engine-swarm-v1"),
   runId: z.string().min(1),
   repoRoot: z.string().min(1),
+  baseHead: z.string().min(1).optional(),
   lanes: z.array(z.string().min(1)),
+  laneStates: z.record(z.string().min(1), SwarmLaneMarkerStateSchema).optional(),
 });
 
 export function currentSwarmDepth(env: Record<string, string | undefined> = process.env): number {
@@ -97,6 +111,7 @@ export type LaneExecutionResult =
       readonly headMoved?: boolean;
       readonly diff?: string;
       readonly verify?: VerifyReceipt;
+      readonly verifyRetries?: number;
     }
   | {
       readonly status: "delegate-native";
@@ -125,6 +140,43 @@ export type LaneExecutionResult =
       readonly headMoved?: boolean;
       readonly diff?: string;
       readonly verify?: VerifyReceipt;
+      readonly verifyRetries?: number;
+    };
+
+export type SwarmProgressEvent =
+  | {
+      readonly type: "wave-start";
+      readonly waveIndex: number;
+      readonly totalWaves: number;
+      readonly lanes: readonly string[];
+    }
+  | {
+      readonly type: "lane-start";
+      readonly laneId: string;
+      readonly role: SwarmLaneSpec["role"];
+      readonly mode: SwarmMode;
+      readonly harness: SwarmHarness;
+      readonly model: string;
+      readonly waveIndex: number;
+    }
+  | {
+      readonly type: "lane-verify-retry";
+      readonly laneId: string;
+      readonly harness: SwarmHarness;
+      readonly model: string;
+      readonly command: string;
+      readonly exitCode: number;
+    }
+  | {
+      readonly type: "lane-done";
+      readonly laneId: string;
+      readonly status: LaneExecutionResult["status"];
+      readonly harness?: SwarmHarness;
+      readonly model: string;
+      readonly durationMs?: number;
+      readonly verifyPassed?: boolean;
+      readonly verifyRetries?: number;
+      readonly error?: string;
     };
 
 export interface SwarmRunReceipt {
@@ -137,6 +189,38 @@ export interface SwarmRunReceipt {
   readonly error?: string;
 }
 
+export interface SwarmRunTelemetryLane {
+  readonly id: string;
+  readonly role: SwarmLaneSpec["role"];
+  readonly mode: SwarmMode;
+  readonly harness?: SwarmHarness;
+  readonly model: string;
+  readonly status: LaneExecutionResult["status"];
+  readonly durationMs?: number;
+  readonly verifyPassed?: boolean;
+  readonly verifyRetries?: number;
+  readonly outOfScopeCount?: number;
+}
+
+export interface SwarmRunTelemetryRecord {
+  readonly ts: string;
+  readonly runId: string;
+  readonly ok: boolean;
+  readonly repoRoot: string;
+  readonly host: SwarmPlan["currentHost"];
+  readonly waveCount: number;
+  readonly lanes: readonly SwarmRunTelemetryLane[];
+}
+
+export interface SwarmLandResult {
+  readonly ok: true;
+  readonly worktreeRoot: string;
+  readonly landedLanes: readonly string[];
+  readonly skippedCleanLanes: readonly string[];
+  readonly filesApplied: readonly string[];
+  readonly cleanedWorktrees: readonly string[];
+}
+
 export interface SwarmExecuteOptions {
   readonly repoRoot: string;
   readonly env?: Record<string, string | undefined>;
@@ -147,7 +231,11 @@ export interface SwarmExecuteOptions {
   readonly allowFallback?: boolean;
   /** Explicit authorization to execute manifest `verify` shell commands on the host. */
   readonly allowVerify?: boolean;
+  /** Automatically retry a write lane once when its `verify` command fails (default true). */
+  readonly allowVerifyRetry?: boolean;
   readonly cleanupCleanWorktrees?: boolean;
+  /** Live lifecycle progress callback (fail-open). */
+  readonly onProgress?: (event: SwarmProgressEvent) => void;
 }
 
 interface ProviderCallResult {
@@ -186,7 +274,18 @@ export function truncateUtf8(text: string, maxBytes: number): string {
   return `${bytes.subarray(0, end).toString("utf8")}${TRUNCATION_SUFFIX}`;
 }
 
-function buildLanePrompt(lane: SwarmLaneSpec, mode: SwarmMode): string {
+interface UpstreamLaneOutput {
+  readonly laneId: string;
+  readonly output: string;
+  readonly changedFiles?: readonly string[];
+  readonly diff?: string;
+}
+
+function buildLanePrompt(
+  lane: SwarmLaneSpec,
+  mode: SwarmMode,
+  upstreamOutputs: readonly UpstreamLaneOutput[] = [],
+): string {
   const lines = [
     `[Engine Swarm Lane: ${lane.id} | role=${lane.role} | mode=${mode}]`,
     mode === "write"
@@ -198,6 +297,20 @@ function buildLanePrompt(lane: SwarmLaneSpec, mode: SwarmMode): string {
   }
   if (lane.verify) {
     lines.push(`Verification command (will also be re-run by the lead): ${lane.verify}`);
+  }
+  if (upstreamOutputs.length > 0) {
+    lines.push("", "[Upstream Lane Outputs]");
+    for (const upstream of upstreamOutputs) {
+      lines.push(`--- ${upstream.laneId} ---`);
+      if (upstream.changedFiles && upstream.changedFiles.length > 0) {
+        lines.push(`Changed files: ${upstream.changedFiles.join(", ")}`);
+      }
+      const excerpt = truncateUtf8(upstream.output, MAX_UPSTREAM_OUTPUT_BYTES);
+      lines.push(excerpt || "(no output)");
+      if (upstream.diff) {
+        lines.push("Diff:", truncateUtf8(upstream.diff, MAX_UPSTREAM_DIFF_BYTES));
+      }
+    }
   }
   lines.push("", lane.prompt);
   return lines.join("\n");
@@ -433,6 +546,7 @@ async function invokeProviderCli(
 async function runGitIn(
   args: string[],
   cwd: string,
+  stdin?: string,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const env = { ...process.env };
   for (const key of [
@@ -445,7 +559,7 @@ async function runGitIn(
   ]) {
     delete env[key];
   }
-  const res = await runBoundedProcess(["git", ...args], { cwd, env, timeoutMs: 30_000 });
+  const res = await runBoundedProcess(["git", ...args], { cwd, env, stdin, timeoutMs: 30_000 });
   return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
 }
 
@@ -453,11 +567,55 @@ async function createLaneWorktree(
   repoRoot: string,
   worktreePath: string,
   baseHead: string,
+  onRegistered?: () => Promise<void>,
 ): Promise<void> {
-  const res = await runGitIn(["worktree", "add", "--detach", worktreePath, baseHead], repoRoot);
-  if (res.exitCode !== 0) {
-    throw new Error(`Failed to create worktree ${worktreePath}: ${res.stderr.trim()}`);
+  let registered = false;
+  const markRegistered = async () => {
+    if (registered) return;
+    registered = true;
+    await onRegistered?.();
+  };
+  try {
+    await createCowWorktree(
+      repoRoot,
+      worktreePath,
+      ["--detach", worktreePath, baseHead],
+      undefined,
+      markRegistered,
+    );
+    return;
+  } catch {
+    if (existsSync(worktreePath)) {
+      await runGitIn(["worktree", "remove", "--force", worktreePath], repoRoot).catch(() => {});
+    }
+    const res = await runGitIn(["worktree", "add", "--detach", worktreePath, baseHead], repoRoot);
+    if (res.exitCode !== 0) {
+      throw new Error(`Failed to create worktree ${worktreePath}: ${res.stderr.trim()}`);
+    }
+    await markRegistered();
   }
+}
+
+async function snapshotIgnoredEntries(worktreePath: string): Promise<ReadonlySet<string>> {
+  const res = await runGitIn(
+    ["status", "--porcelain", "--ignored=matching", "-z", "-uall"],
+    worktreePath,
+  );
+  const ignored = new Set<string>();
+  if (res.exitCode !== 0 || res.stdout.length === 0) return ignored;
+  const tokens = res.stdout.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const path = entry.slice(3);
+    if (xy === "!!" && path) {
+      ignored.add(path);
+    } else if (xy.includes("R") || xy.includes("C")) {
+      i++;
+    }
+  }
+  return ignored;
 }
 
 async function removeRegisteredWorktree(repoRoot: string, worktreePath: string): Promise<void> {
@@ -489,6 +647,7 @@ async function listRegisteredWorktrees(repoRoot: string): Promise<Set<string>> {
 async function inspectWorktreeChanges(
   worktreePath: string,
   baseHead: string,
+  initialIgnored?: ReadonlySet<string>,
 ): Promise<WorktreeInspection> {
   const headRes = await runGitIn(["rev-parse", "HEAD"], worktreePath);
   if (headRes.exitCode !== 0) {
@@ -516,7 +675,9 @@ async function inspectWorktreeChanges(
       const xy = entry.slice(0, 2);
       const path = entry.slice(3);
       if (xy === "!!") {
-        hasIgnoredFiles = true;
+        if (!initialIgnored?.has(path)) {
+          hasIgnoredFiles = true;
+        }
         continue;
       }
       if (path) {
@@ -566,12 +727,12 @@ async function inspectWorktreeChanges(
 }
 
 function findOutOfScopeFiles(
-  lane: SwarmLaneSpec,
+  allowedPaths: readonly string[] | undefined,
   changedFiles: readonly string[],
   repoContext: RepoContext,
 ): string[] {
-  if (!lane.paths || lane.paths.length === 0 || changedFiles.length === 0) return [];
-  const normalizedAllowed = normalizeRepoPaths(lane.paths, repoContext);
+  if (!allowedPaths || allowedPaths.length === 0 || changedFiles.length === 0) return [];
+  const normalizedAllowed = normalizeRepoPaths(allowedPaths, repoContext);
   if (!normalizedAllowed.ok) return [...changedFiles];
   return changedFiles.filter(
     (file) => !isPathCovered(file, normalizedAllowed.paths, repoContext.ignoreCase),
@@ -658,6 +819,7 @@ export async function executeSwarmBatch(
   if (!plan.ok) {
     const reasons = [
       ...plan.scopeErrors.map((e) => e.message),
+      ...plan.dependencyErrors.map((e) => e.message),
       ...plan.decisions
         .filter((d): d is Extract<LaneDecision, { kind: "blocked" }> => d.kind === "blocked")
         .map((d) => `${d.laneId}: ${d.reason}`),
@@ -692,17 +854,24 @@ export async function executeSwarmBatch(
   let worktreeRoot: string | null = null;
   let markerRepoRoot = "";
   const createdWorktreeLanes = new Set<string>();
+  const laneStates = new Map<string, SwarmLaneMarkerState>();
   let markerWriteChain: Promise<void> = Promise.resolve();
-  const persistMarker = (mutate: (lanes: Set<string>) => void): Promise<void> => {
+  const persistMarker = (
+    mutate: (lanes: Set<string>, states: Map<string, SwarmLaneMarkerState>) => void,
+  ): Promise<void> => {
     if (!worktreeRoot) return Promise.resolve();
     const targetPath = join(worktreeRoot, SWARM_ROOT_MARKER_FILE);
     markerWriteChain = markerWriteChain.then(async () => {
-      mutate(createdWorktreeLanes);
+      mutate(createdWorktreeLanes, laneStates);
       const marker = SwarmRootMarkerSchema.parse({
         marker: "engine-swarm-v1",
         runId,
         repoRoot: markerRepoRoot,
+        baseHead,
         lanes: [...createdWorktreeLanes].sort(),
+        laneStates: Object.fromEntries(
+          [...laneStates.entries()].sort(([a], [b]) => a.localeCompare(b)),
+        ),
       });
       await writeFile(targetPath, `${JSON.stringify(marker, null, 2)}\n`);
     });
@@ -763,7 +932,9 @@ export async function executeSwarmBatch(
       marker: "engine-swarm-v1",
       runId,
       repoRoot: markerRepoRoot,
+      baseHead,
       lanes: [],
+      laneStates: {},
     });
     await writeFile(
       join(worktreeRoot, SWARM_ROOT_MARKER_FILE),
@@ -773,103 +944,223 @@ export async function executeSwarmBatch(
   }
 
   const laneById = new Map(batch.lanes.map((lane) => [lane.id, lane]));
+  const decisionById = new Map(plan.decisions.map((decision) => [decision.laneId, decision]));
   const allowFallback = options.allowFallback ?? true;
+  const allowVerifyRetry = options.allowVerifyRetry ?? true;
   const cleanupClean = options.cleanupCleanWorktrees ?? true;
+  const emitProgress = (event: SwarmProgressEvent): void => {
+    try {
+      options.onProgress?.(event);
+    } catch {
+      // Progress callbacks are observational; never fail swarm execution.
+    }
+  };
+  const emitLaneDone = (result: LaneExecutionResult): void => {
+    if (result.status === "delegate-native") {
+      emitProgress({
+        type: "lane-done",
+        laneId: result.laneId,
+        status: result.status,
+        model: result.model,
+      });
+      return;
+    }
+    emitProgress({
+      type: "lane-done",
+      laneId: result.laneId,
+      status: result.status,
+      harness: result.harness,
+      model: result.model,
+      durationMs: result.durationMs,
+      ...(result.verify !== undefined ? { verifyPassed: result.verify.passed } : {}),
+      ...(result.verifyRetries !== undefined ? { verifyRetries: result.verifyRetries } : {}),
+      ...(result.status !== "succeeded" ? { error: result.error } : {}),
+    });
+  };
 
-  const results = await runWithConcurrency(
-    plan.decisions,
-    plan.maxConcurrency,
-    async (decision) => {
-      const lane = laneById.get(decision.laneId) as SwarmLaneSpec;
-      const mode = lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role];
-      const prompt = buildLanePrompt(lane, mode);
+  const completedByLaneId = new Map<string, LaneExecutionResult>();
 
-      if (decision.kind === "native-subagent") {
-        return {
-          status: "delegate-native",
-          laneId: decision.laneId,
-          role: decision.role,
-          mode: decision.mode,
-          host: decision.host,
-          nativeAgent: decision.nativeAgent,
-          model: decision.model,
-          reason: decision.reason,
+  const runLane = async (laneId: string, waveIndex: number): Promise<LaneExecutionResult> => {
+    const decision = decisionById.get(laneId) as LaneDecision;
+    const lane = laneById.get(laneId) as SwarmLaneSpec;
+    const mode = lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role];
+
+    const deps = [...new Set(lane.dependsOn ?? [])];
+    const failedDeps = deps.filter((depId) => {
+      const upstream = completedByLaneId.get(depId);
+      return upstream?.status !== "succeeded";
+    });
+    if (failedDeps.length > 0) {
+      return {
+        status: "failed",
+        laneId: decision.laneId,
+        role: decision.role,
+        mode,
+        harness:
+          decision.kind === "cli"
+            ? decision.harness
+            : decision.kind === "native-subagent"
+              ? decision.host
+              : "claude",
+        model: decision.kind === "blocked" ? "" : decision.model,
+        durationMs: 0,
+        error: `Skipped because upstream dependency failed: ${failedDeps.join(", ")}`,
+        output: "",
+      } satisfies LaneExecutionResult;
+    }
+
+    const upstreamOutputs: UpstreamLaneOutput[] = [];
+    for (const depId of deps) {
+      const upstream = completedByLaneId.get(depId);
+      if (upstream?.status !== "succeeded") continue;
+      upstreamOutputs.push({
+        laneId: depId,
+        output: upstream.output,
+        ...(upstream.changedFiles && upstream.changedFiles.length > 0
+          ? { changedFiles: upstream.changedFiles }
+          : {}),
+        ...(upstream.diff ? { diff: upstream.diff } : {}),
+      });
+    }
+
+    const prompt = buildLanePrompt(lane, mode, upstreamOutputs);
+
+    if (decision.kind === "native-subagent") {
+      return {
+        status: "delegate-native",
+        laneId: decision.laneId,
+        role: decision.role,
+        mode: decision.mode,
+        host: decision.host,
+        nativeAgent: decision.nativeAgent,
+        model: decision.model,
+        reason: decision.reason,
+        prompt,
+      } satisfies LaneExecutionResult;
+    }
+
+    if (decision.kind === "blocked") {
+      return {
+        status: "failed",
+        laneId: decision.laneId,
+        role: decision.role,
+        mode: decision.mode,
+        harness: "claude",
+        model: "",
+        durationMs: 0,
+        error: decision.reason,
+        output: "",
+      } satisfies LaneExecutionResult;
+    }
+
+    const startedAt = Date.now();
+    const timeoutMs = lane.timeoutMs ?? DEFAULT_LANE_TIMEOUT_MS;
+    let worktreePath: string | undefined;
+    let activeHarness = decision.harness;
+    let activeModel = decision.model;
+    let verifyRetries = 0;
+
+    emitProgress({
+      type: "lane-start",
+      laneId: decision.laneId,
+      role: decision.role,
+      mode,
+      harness: activeHarness,
+      model: activeModel,
+      waveIndex,
+    });
+
+    try {
+      let cwd = repoContext.worktreeRoot;
+      let initialIgnored: ReadonlySet<string> | undefined;
+      if (mode === "write" && worktreeRoot) {
+        const candidateWorktree = join(worktreeRoot, decision.laneId);
+        await createLaneWorktree(
+          repoContext.worktreeRoot,
+          candidateWorktree,
+          baseHead,
+          async () => {
+            worktreePath = candidateWorktree;
+            await persistMarker((lanes, states) => {
+              lanes.add(decision.laneId);
+              states.set(decision.laneId, {
+                status: "pending",
+                ...(lane.paths && lane.paths.length > 0 ? { paths: [...lane.paths] } : {}),
+              });
+            });
+          },
+        );
+        worktreePath = candidateWorktree;
+        initialIgnored = await snapshotIgnoredEntries(worktreePath);
+        cwd = worktreePath;
+      }
+
+      const attempts: Array<{ harness: SwarmHarness; model: string }> = [
+        { harness: decision.harness, model: decision.model },
+        ...(allowFallback && mode === "read" ? decision.fallbackChain : []),
+      ];
+
+      const deadline = startedAt + timeoutMs;
+      let callResult: ProviderCallResult = { ok: false, output: "", error: "No attempt ran." };
+      for (const attempt of attempts) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          callResult = {
+            ok: false,
+            timedOut: true,
+            output: callResult.output,
+            error: `Lane exceeded ${Math.round(timeoutMs / 1000)}s total timeout budget.`,
+          };
+          break;
+        }
+        activeHarness = attempt.harness;
+        activeModel = attempt.model;
+        callResult = await invokeProviderCli(
+          attempt.harness,
+          attempt.model,
+          mode,
           prompt,
-        } satisfies LaneExecutionResult;
+          cwd,
+          env,
+          remainingMs,
+        );
+        if (callResult.ok) break;
       }
 
-      if (decision.kind === "blocked") {
-        return {
-          status: "failed",
-          laneId: decision.laneId,
-          role: decision.role,
-          mode: decision.mode,
-          harness: "claude",
-          model: "",
-          durationMs: 0,
-          error: decision.reason,
-          output: "",
-        } satisfies LaneExecutionResult;
-      }
+      let changedFiles: readonly string[] | undefined;
+      let outOfScopeFiles: readonly string[] | undefined;
+      let headMoved = false;
+      let hasIgnoredFiles = false;
+      let diff: string | undefined;
+      let verify: VerifyReceipt | undefined;
 
-      const startedAt = Date.now();
-      const timeoutMs = lane.timeoutMs ?? DEFAULT_LANE_TIMEOUT_MS;
-      let worktreePath: string | undefined;
-      let activeHarness = decision.harness;
-      let activeModel = decision.model;
-
-      try {
-        let cwd = repoContext.worktreeRoot;
-        if (mode === "write" && worktreeRoot) {
-          const candidateWorktree = join(worktreeRoot, decision.laneId);
-          await createLaneWorktree(repoContext.worktreeRoot, candidateWorktree, baseHead);
-          worktreePath = candidateWorktree;
-          await persistMarker((lanes) => lanes.add(decision.laneId));
-          cwd = worktreePath;
-        }
-
-        const attempts: Array<{ harness: SwarmHarness; model: string }> = [
-          { harness: decision.harness, model: decision.model },
-          ...(allowFallback && mode === "read" ? decision.fallbackChain : []),
-        ];
-
-        const deadline = startedAt + timeoutMs;
-        let callResult: ProviderCallResult = { ok: false, output: "", error: "No attempt ran." };
-        for (const attempt of attempts) {
-          const remainingMs = deadline - Date.now();
-          if (remainingMs <= 0) {
-            callResult = {
-              ok: false,
-              timedOut: true,
-              output: callResult.output,
-              error: `Lane exceeded ${Math.round(timeoutMs / 1000)}s total timeout budget.`,
-            };
-            break;
-          }
-          activeHarness = attempt.harness;
-          activeModel = attempt.model;
-          callResult = await invokeProviderCli(
-            attempt.harness,
-            attempt.model,
+      if (worktreePath) {
+        const preInspect = await inspectWorktreeChanges(worktreePath, baseHead, initialIgnored);
+        if (!preInspect.ok) {
+          return {
+            status: "failed",
+            laneId: decision.laneId,
+            role: decision.role,
             mode,
-            prompt,
-            cwd,
-            env,
-            remainingMs,
-          );
-          if (callResult.ok) break;
+            harness: activeHarness,
+            model: activeModel,
+            durationMs: Date.now() - startedAt,
+            error: `Worktree inspection failed (worktree preserved): ${preInspect.error}`,
+            output: callResult.output,
+            worktreePath,
+          } satisfies LaneExecutionResult;
         }
+        changedFiles = preInspect.changedFiles;
+        diff = preInspect.diff;
+        headMoved = preInspect.headMoved;
+        hasIgnoredFiles = preInspect.hasIgnoredFiles;
+        outOfScopeFiles = findOutOfScopeFiles(lane.paths, changedFiles, repoContext);
 
-        let changedFiles: readonly string[] | undefined;
-        let outOfScopeFiles: readonly string[] | undefined;
-        let headMoved = false;
-        let hasIgnoredFiles = false;
-        let diff: string | undefined;
-        let verify: VerifyReceipt | undefined;
-
-        if (worktreePath) {
-          const preInspect = await inspectWorktreeChanges(worktreePath, baseHead);
-          if (!preInspect.ok) {
+        if (callResult.ok && outOfScopeFiles.length === 0 && lane.verify) {
+          verify = await runVerifyCommand(lane.verify, worktreePath, env);
+          // Re-inspect after verify so a verify script that edits files cannot bypass scope enforcement.
+          const postInspect = await inspectWorktreeChanges(worktreePath, baseHead, initialIgnored);
+          if (!postInspect.ok) {
             return {
               status: "failed",
               laneId: decision.laneId,
@@ -878,22 +1169,60 @@ export async function executeSwarmBatch(
               harness: activeHarness,
               model: activeModel,
               durationMs: Date.now() - startedAt,
-              error: `Worktree inspection failed (worktree preserved): ${preInspect.error}`,
+              error: `Post-verify worktree inspection failed (worktree preserved): ${postInspect.error}`,
               output: callResult.output,
               worktreePath,
+              verify,
             } satisfies LaneExecutionResult;
           }
-          changedFiles = preInspect.changedFiles;
-          diff = preInspect.diff;
-          headMoved = preInspect.headMoved;
-          hasIgnoredFiles = preInspect.hasIgnoredFiles;
-          outOfScopeFiles = findOutOfScopeFiles(lane, changedFiles, repoContext);
+          changedFiles = postInspect.changedFiles;
+          diff = postInspect.diff;
+          headMoved = postInspect.headMoved;
+          hasIgnoredFiles = postInspect.hasIgnoredFiles;
+          outOfScopeFiles = findOutOfScopeFiles(lane.paths, changedFiles, repoContext);
 
-          if (callResult.ok && outOfScopeFiles.length === 0 && lane.verify) {
-            verify = await runVerifyCommand(lane.verify, worktreePath, env);
-            // Re-inspect after verify so a verify script that edits files cannot bypass scope enforcement.
-            const postInspect = await inspectWorktreeChanges(worktreePath, baseHead);
-            if (!postInspect.ok) {
+          if (
+            !verify.passed &&
+            outOfScopeFiles.length === 0 &&
+            allowVerifyRetry &&
+            deadline - Date.now() > MIN_VERIFY_RETRY_REMAINING_MS
+          ) {
+            verifyRetries = 1;
+            emitProgress({
+              type: "lane-verify-retry",
+              laneId: decision.laneId,
+              harness: activeHarness,
+              model: activeModel,
+              command: verify.command,
+              exitCode: verify.exitCode,
+            });
+            const retryPrompt = [
+              prompt,
+              "",
+              "[Verification Failure — Retry 1/1]",
+              `Command: ${verify.command}`,
+              `Exit code: ${verify.exitCode}`,
+              "Output:",
+              verify.output || "(no output)",
+              "",
+              "Fix the verification failure without touching files outside your owned paths.",
+            ].join("\n");
+            callResult = await invokeProviderCli(
+              activeHarness,
+              activeModel,
+              mode,
+              retryPrompt,
+              worktreePath,
+              env,
+              deadline - Date.now(),
+            );
+
+            const retryPreInspect = await inspectWorktreeChanges(
+              worktreePath,
+              baseHead,
+              initialIgnored,
+            );
+            if (!retryPreInspect.ok) {
               return {
                 status: "failed",
                 laneId: decision.laneId,
@@ -902,102 +1231,105 @@ export async function executeSwarmBatch(
                 harness: activeHarness,
                 model: activeModel,
                 durationMs: Date.now() - startedAt,
-                error: `Post-verify worktree inspection failed (worktree preserved): ${postInspect.error}`,
+                error: `Worktree inspection failed after verify retry (worktree preserved): ${retryPreInspect.error}`,
                 output: callResult.output,
                 worktreePath,
                 verify,
+                verifyRetries,
               } satisfies LaneExecutionResult;
             }
-            changedFiles = postInspect.changedFiles;
-            diff = postInspect.diff;
-            headMoved = postInspect.headMoved;
-            hasIgnoredFiles = postInspect.hasIgnoredFiles;
-            outOfScopeFiles = findOutOfScopeFiles(lane, changedFiles, repoContext);
+            changedFiles = retryPreInspect.changedFiles;
+            diff = retryPreInspect.diff;
+            headMoved = retryPreInspect.headMoved;
+            hasIgnoredFiles = retryPreInspect.hasIgnoredFiles;
+            outOfScopeFiles = findOutOfScopeFiles(lane.paths, changedFiles, repoContext);
+
+            if (callResult.ok && outOfScopeFiles.length === 0) {
+              verify = await runVerifyCommand(lane.verify, worktreePath, env);
+              const retryPostInspect = await inspectWorktreeChanges(
+                worktreePath,
+                baseHead,
+                initialIgnored,
+              );
+              if (!retryPostInspect.ok) {
+                return {
+                  status: "failed",
+                  laneId: decision.laneId,
+                  role: decision.role,
+                  mode,
+                  harness: activeHarness,
+                  model: activeModel,
+                  durationMs: Date.now() - startedAt,
+                  error: `Post-verify worktree inspection failed after retry (worktree preserved): ${retryPostInspect.error}`,
+                  output: callResult.output,
+                  worktreePath,
+                  verify,
+                  verifyRetries,
+                } satisfies LaneExecutionResult;
+              }
+              changedFiles = retryPostInspect.changedFiles;
+              diff = retryPostInspect.diff;
+              headMoved = retryPostInspect.headMoved;
+              hasIgnoredFiles = retryPostInspect.hasIgnoredFiles;
+              outOfScopeFiles = findOutOfScopeFiles(lane.paths, changedFiles, repoContext);
+            }
           }
-
-          if (cleanupClean && changedFiles.length === 0 && !headMoved && !hasIgnoredFiles) {
-            await removeRegisteredWorktree(repoContext.worktreeRoot, worktreePath);
-            await persistMarker((lanes) => lanes.delete(decision.laneId));
-            worktreePath = undefined;
-          }
         }
 
-        const durationMs = Date.now() - startedAt;
-
-        if (outOfScopeFiles && outOfScopeFiles.length > 0) {
-          return {
-            status: "scope-violation",
-            laneId: decision.laneId,
-            role: decision.role,
-            mode,
-            harness: activeHarness,
-            model: activeModel,
-            durationMs,
-            error: `Modified files outside declared scope: ${outOfScopeFiles.join(", ")}`,
-            output: callResult.output,
-            ...(worktreePath ? { worktreePath } : {}),
-            changedFiles,
-            outOfScopeFiles,
-            ...(headMoved ? { headMoved } : {}),
-            diff,
-            ...(verify ? { verify } : {}),
-          } satisfies LaneExecutionResult;
+        if (cleanupClean && changedFiles.length === 0 && !headMoved && !hasIgnoredFiles) {
+          await removeRegisteredWorktree(repoContext.worktreeRoot, worktreePath);
+          await persistMarker((lanes, states) => {
+            lanes.delete(decision.laneId);
+            states.delete(decision.laneId);
+          });
+          worktreePath = undefined;
         }
+      }
 
-        if (!callResult.ok) {
-          return {
-            status: callResult.timedOut ? "timed-out" : "failed",
-            laneId: decision.laneId,
-            role: decision.role,
-            mode,
-            harness: activeHarness,
-            model: activeModel,
-            durationMs,
-            error: callResult.error ?? "Provider invocation failed.",
-            output: callResult.output,
-            ...(worktreePath ? { worktreePath } : {}),
-            ...(changedFiles ? { changedFiles } : {}),
-            ...(headMoved ? { headMoved } : {}),
-            ...(diff !== undefined ? { diff } : {}),
-          } satisfies LaneExecutionResult;
-        }
+      const durationMs = Date.now() - startedAt;
 
-        if (verify && !verify.passed) {
-          return {
-            status: "failed",
-            laneId: decision.laneId,
-            role: decision.role,
-            mode,
-            harness: activeHarness,
-            model: activeModel,
-            durationMs,
-            error: `Verification failed (exit ${verify.exitCode}): ${verify.command}`,
-            output: callResult.output,
-            ...(worktreePath ? { worktreePath } : {}),
-            ...(changedFiles ? { changedFiles } : {}),
-            ...(headMoved ? { headMoved } : {}),
-            ...(diff !== undefined ? { diff } : {}),
-            verify,
-          } satisfies LaneExecutionResult;
-        }
-
+      if (outOfScopeFiles && outOfScopeFiles.length > 0) {
         return {
-          status: "succeeded",
+          status: "scope-violation",
           laneId: decision.laneId,
           role: decision.role,
           mode,
           harness: activeHarness,
           model: activeModel,
           durationMs,
+          error: `Modified files outside declared scope: ${outOfScopeFiles.join(", ")}`,
+          output: callResult.output,
+          ...(worktreePath ? { worktreePath } : {}),
+          changedFiles,
+          outOfScopeFiles,
+          ...(headMoved ? { headMoved } : {}),
+          diff,
+          ...(verify ? { verify } : {}),
+          ...(verifyRetries > 0 ? { verifyRetries } : {}),
+        } satisfies LaneExecutionResult;
+      }
+
+      if (!callResult.ok) {
+        return {
+          status: callResult.timedOut ? "timed-out" : "failed",
+          laneId: decision.laneId,
+          role: decision.role,
+          mode,
+          harness: activeHarness,
+          model: activeModel,
+          durationMs,
+          error: callResult.error ?? "Provider invocation failed.",
           output: callResult.output,
           ...(worktreePath ? { worktreePath } : {}),
           ...(changedFiles ? { changedFiles } : {}),
-          ...(outOfScopeFiles ? { outOfScopeFiles } : {}),
           ...(headMoved ? { headMoved } : {}),
           ...(diff !== undefined ? { diff } : {}),
           ...(verify ? { verify } : {}),
+          ...(verifyRetries > 0 ? { verifyRetries } : {}),
         } satisfies LaneExecutionResult;
-      } catch (err) {
+      }
+
+      if (verify && !verify.passed) {
         return {
           status: "failed",
           laneId: decision.laneId,
@@ -1005,15 +1337,85 @@ export async function executeSwarmBatch(
           mode,
           harness: activeHarness,
           model: activeModel,
-          durationMs: Date.now() - startedAt,
-          error: err instanceof Error ? err.message : String(err),
-          output: "",
+          durationMs,
+          error: `Verification failed (exit ${verify.exitCode}): ${verify.command}`,
+          output: callResult.output,
           ...(worktreePath ? { worktreePath } : {}),
+          ...(changedFiles ? { changedFiles } : {}),
+          ...(headMoved ? { headMoved } : {}),
+          ...(diff !== undefined ? { diff } : {}),
+          verify,
+          ...(verifyRetries > 0 ? { verifyRetries } : {}),
         } satisfies LaneExecutionResult;
       }
-    },
-  );
 
+      return {
+        status: "succeeded",
+        laneId: decision.laneId,
+        role: decision.role,
+        mode,
+        harness: activeHarness,
+        model: activeModel,
+        durationMs,
+        output: callResult.output,
+        ...(worktreePath ? { worktreePath } : {}),
+        ...(changedFiles ? { changedFiles } : {}),
+        ...(outOfScopeFiles ? { outOfScopeFiles } : {}),
+        ...(headMoved ? { headMoved } : {}),
+        ...(diff !== undefined ? { diff } : {}),
+        ...(verify ? { verify } : {}),
+        ...(verifyRetries > 0 ? { verifyRetries } : {}),
+      } satisfies LaneExecutionResult;
+    } catch (err) {
+      return {
+        status: "failed",
+        laneId: decision.laneId,
+        role: decision.role,
+        mode,
+        harness: activeHarness,
+        model: activeModel,
+        durationMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : String(err),
+        output: "",
+        ...(worktreePath ? { worktreePath } : {}),
+        ...(verifyRetries > 0 ? { verifyRetries } : {}),
+      } satisfies LaneExecutionResult;
+    }
+  };
+
+  for (let waveIndex = 0; waveIndex < plan.waves.length; waveIndex++) {
+    const wave = plan.waves[waveIndex] as readonly string[];
+    emitProgress({
+      type: "wave-start",
+      waveIndex,
+      totalWaves: plan.waves.length,
+      lanes: wave,
+    });
+    const waveResults = await runWithConcurrency(wave, plan.maxConcurrency, async (laneId) => {
+      const result = await runLane(laneId, waveIndex);
+      if (result.status !== "delegate-native") {
+        const terminalStatus = result.status;
+        await persistMarker((_lanes, states) => {
+          const existing = states.get(result.laneId);
+          if (existing) {
+            states.set(result.laneId, {
+              ...existing,
+              status: terminalStatus,
+            });
+          }
+        });
+      }
+      emitLaneDone(result);
+      return result;
+    });
+    for (const res of waveResults) {
+      completedByLaneId.set(res.laneId, res);
+    }
+  }
+
+  const results: LaneExecutionResult[] = batch.lanes.map(
+    (lane) => completedByLaneId.get(lane.id) as LaneExecutionResult,
+  );
   const ok = results.every((r) => r.status === "succeeded" || r.status === "delegate-native");
   return {
     ok,
@@ -1025,16 +1427,75 @@ export async function executeSwarmBatch(
   };
 }
 
-/** Safely remove registered git worktrees created under a marker-owned swarm root. */
-export async function cleanupSwarmWorktrees(
+/** Append one compact JSONL telemetry record for a completed swarm run. Fail-open on error. */
+export async function appendSwarmRunTelemetry(
+  receipt: SwarmRunReceipt,
+  logPath: string = claudePath("logs", "swarm-runs.jsonl"),
+): Promise<void> {
+  try {
+    const record: SwarmRunTelemetryRecord = {
+      ts: isoNow(),
+      runId: receipt.runId,
+      ok: receipt.ok,
+      repoRoot: receipt.repoRoot,
+      host: receipt.plan.currentHost,
+      waveCount: receipt.plan.waves.length,
+      lanes: receipt.results.map((r) => {
+        if (r.status === "delegate-native") {
+          return {
+            id: r.laneId,
+            role: r.role,
+            mode: r.mode,
+            model: r.model,
+            status: r.status,
+          };
+        }
+        return {
+          id: r.laneId,
+          role: r.role,
+          mode: r.mode,
+          harness: r.harness,
+          model: r.model,
+          status: r.status,
+          durationMs: r.durationMs,
+          ...(r.verify !== undefined ? { verifyPassed: r.verify.passed } : {}),
+          ...(r.verifyRetries !== undefined ? { verifyRetries: r.verifyRetries } : {}),
+          ...(r.outOfScopeFiles && r.outOfScopeFiles.length > 0
+            ? { outOfScopeCount: r.outOfScopeFiles.length }
+            : {}),
+        };
+      }),
+    };
+    await mkdir(dirname(logPath), { recursive: true });
+    await appendFile(logPath, `${JSON.stringify(record)}\n`);
+  } catch {
+    // Telemetry is fail-open: never disturb swarm execution or CLI exit codes.
+  }
+}
+
+interface ValidatedSwarmWorktreeRoot {
+  readonly resolvedRoot: string;
+  readonly resolvedRepo: string;
+  readonly repoCtx: RepoContext;
+  readonly markerPath: string;
+  readonly marker: z.infer<typeof SwarmRootMarkerSchema>;
+  readonly worktrees: ReadonlyArray<{
+    readonly laneId: string;
+    readonly wtPath: string;
+    readonly resolvedWt: string;
+  }>;
+}
+
+async function validateSwarmWorktreeRoot(
   repoRoot: string,
   worktreeRoot: string,
-): Promise<{ removed: string[] }> {
+  action: "clean up" | "land",
+): Promise<ValidatedSwarmWorktreeRoot> {
   const targetRoot = resolve(worktreeRoot);
   const rootStat = await lstat(targetRoot);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new Error(
-      `Refusing to clean up "${targetRoot}": worktree root must be a real directory, not a symlink.`,
+      `Refusing to ${action} "${targetRoot}": worktree root must be a real directory, not a symlink.`,
     );
   }
   const resolvedRoot = await realpath(targetRoot);
@@ -1043,19 +1504,19 @@ export async function cleanupSwarmWorktrees(
   const markerPath = join(resolvedRoot, SWARM_ROOT_MARKER_FILE);
   if (!existsSync(markerPath)) {
     throw new Error(
-      `Refusing to clean up "${resolvedRoot}": missing ${SWARM_ROOT_MARKER_FILE} ownership marker.`,
+      `Refusing to ${action} "${resolvedRoot}": missing ${SWARM_ROOT_MARKER_FILE} ownership marker.`,
     );
   }
   const markerStat = await lstat(markerPath);
   if (markerStat.isSymbolicLink() || !markerStat.isFile()) {
     throw new Error(
-      `Refusing to clean up "${resolvedRoot}": ${SWARM_ROOT_MARKER_FILE} must be a regular file.`,
+      `Refusing to ${action} "${resolvedRoot}": ${SWARM_ROOT_MARKER_FILE} must be a regular file.`,
     );
   }
   const marker = SwarmRootMarkerSchema.parse(JSON.parse(await readFile(markerPath, "utf8")));
   if (marker.repoRoot !== resolvedRepo) {
     throw new Error(
-      `Refusing to clean up "${resolvedRoot}": marker belongs to repository "${marker.repoRoot}", not "${resolvedRepo}".`,
+      `Refusing to ${action} "${resolvedRoot}": marker belongs to repository "${marker.repoRoot}", not "${resolvedRepo}".`,
     );
   }
 
@@ -1063,37 +1524,50 @@ export async function cleanupSwarmWorktrees(
   const registered = await listRegisteredWorktrees(resolvedRepo);
   const entries = await readdir(resolvedRoot, { withFileTypes: true });
 
-  // Validate every entry before deleting any worktree.
-  const toRemove: Array<{ wtPath: string; resolvedWt: string }> = [];
+  const worktrees: Array<{ laneId: string; wtPath: string; resolvedWt: string }> = [];
   for (const entry of entries) {
     if (entry.name === SWARM_ROOT_MARKER_FILE) continue;
     if (!allowedLanes.has(entry.name)) {
       throw new Error(
-        `Refusing to clean up "${resolvedRoot}": unexpected entry present (${entry.name}).`,
+        `Refusing to ${action} "${resolvedRoot}": unexpected entry present (${entry.name}).`,
       );
     }
     if (entry.isSymbolicLink() || !entry.isDirectory()) {
       throw new Error(
-        `Refusing to clean up "${resolvedRoot}": lane entry "${entry.name}" must be a real directory, not a symlink or file.`,
+        `Refusing to ${action} "${resolvedRoot}": lane entry "${entry.name}" must be a real directory, not a symlink or file.`,
       );
     }
     const wtPath = join(resolvedRoot, entry.name);
     const resolvedWt = await realpath(wtPath);
     if (dirname(resolvedWt) !== resolvedRoot || resolvedWt !== wtPath) {
       throw new Error(
-        `Refusing to delete "${wtPath}": resolved path "${resolvedWt}" is outside "${resolvedRoot}".`,
+        `Refusing to ${action} "${wtPath}": resolved path "${resolvedWt}" is outside "${resolvedRoot}".`,
       );
     }
     if (!registered.has(resolvedWt)) {
       throw new Error(
-        `Refusing to delete "${resolvedWt}": directory is not a registered worktree of "${resolvedRepo}".`,
+        `Refusing to ${action} "${resolvedWt}": directory is not a registered worktree of "${resolvedRepo}".`,
       );
     }
-    toRemove.push({ wtPath, resolvedWt });
+    worktrees.push({ laneId: entry.name, wtPath, resolvedWt });
   }
+  worktrees.sort((a, b) => a.laneId.localeCompare(b.laneId));
+  return { resolvedRoot, resolvedRepo, repoCtx, markerPath, marker, worktrees };
+}
+
+/** Safely remove registered git worktrees created under a marker-owned swarm root. */
+export async function cleanupSwarmWorktrees(
+  repoRoot: string,
+  worktreeRoot: string,
+): Promise<{ removed: string[] }> {
+  const { resolvedRoot, resolvedRepo, markerPath, worktrees } = await validateSwarmWorktreeRoot(
+    repoRoot,
+    worktreeRoot,
+    "clean up",
+  );
 
   const removed: string[] = [];
-  for (const { wtPath, resolvedWt } of toRemove) {
+  for (const { wtPath, resolvedWt } of worktrees) {
     await removeRegisteredWorktree(resolvedRepo, resolvedWt);
     removed.push(wtPath);
   }
@@ -1102,4 +1576,179 @@ export async function cleanupSwarmWorktrees(
   // Non-recursive rmdir fails if anything unexpected remained inside resolvedRoot.
   await rmdir(resolvedRoot);
   return { removed };
+}
+
+/** Atomically verify and apply disjoint diffs from a swarm worktree root onto `repoRoot`. */
+export async function landSwarmWorktrees(
+  repoRoot: string,
+  worktreeRoot: string,
+  opts?: { keepWorktrees?: boolean },
+): Promise<SwarmLandResult> {
+  const { resolvedRoot, resolvedRepo, repoCtx, marker, worktrees } =
+    await validateSwarmWorktreeRoot(repoRoot, worktreeRoot, "land");
+
+  if (!marker.baseHead) {
+    throw new Error(
+      `Refusing to land "${resolvedRoot}": ${SWARM_ROOT_MARKER_FILE} is missing baseHead.`,
+    );
+  }
+  const baseHead = marker.baseHead;
+
+  if (!marker.laneStates) {
+    throw new Error(
+      `Refusing to land "${resolvedRoot}": ${SWARM_ROOT_MARKER_FILE} is missing laneStates.`,
+    );
+  }
+  const recordedStates = marker.laneStates;
+
+  for (const { laneId } of worktrees) {
+    const laneState = recordedStates[laneId];
+    if (laneState?.status !== "succeeded") {
+      throw new Error(
+        `Refusing to land "${resolvedRoot}": lane "${laneId}" has status "${laneState?.status ?? "missing"}" (only succeeded lanes may be landed).`,
+      );
+    }
+  }
+
+  const headRes = await runGitIn(["rev-parse", "HEAD"], resolvedRepo);
+  if (headRes.exitCode !== 0 || !headRes.stdout.trim()) {
+    throw new Error(`git rev-parse HEAD failed in "${resolvedRepo}": ${headRes.stderr.trim()}`);
+  }
+  const currentRepoHead = headRes.stdout.trim();
+  if (currentRepoHead !== baseHead) {
+    throw new Error(
+      `Refusing to land "${resolvedRoot}": repository HEAD (${currentRepoHead}) does not match swarm baseHead (${baseHead}).`,
+    );
+  }
+
+  const repoStatus = await runGitIn(["status", "--porcelain", "-uall"], resolvedRepo);
+  if (repoStatus.exitCode !== 0) {
+    throw new Error(`git status failed in "${resolvedRepo}": ${repoStatus.stderr.trim()}`);
+  }
+  if (repoStatus.stdout.trim().length > 0) {
+    throw new Error(
+      `Refusing to land "${resolvedRoot}": repository "${resolvedRepo}" has uncommitted changes. Commit or stash local work before landing.`,
+    );
+  }
+
+  const skippedCleanLanes: string[] = [];
+  const patches: Array<{
+    readonly laneId: string;
+    readonly changedFiles: readonly string[];
+    readonly diff: string;
+  }> = [];
+
+  for (const { laneId, resolvedWt } of worktrees) {
+    const laneState = recordedStates[laneId];
+    const inspection = await inspectWorktreeChanges(resolvedWt, baseHead);
+    if (!inspection.ok) {
+      throw new Error(`Failed to inspect worktree for lane "${laneId}": ${inspection.error}`);
+    }
+    if (inspection.headMoved) {
+      throw new Error(
+        `Refusing to land lane "${laneId}": worktree HEAD moved from ${baseHead} (unexpected commit in worktree).`,
+      );
+    }
+    if (inspection.changedFiles.length === 0) {
+      skippedCleanLanes.push(laneId);
+      continue;
+    }
+
+    const outOfScope = findOutOfScopeFiles(laneState?.paths, inspection.changedFiles, repoCtx);
+    if (outOfScope.length > 0) {
+      throw new Error(
+        `Refusing to land lane "${laneId}": modified files outside declared scope (${outOfScope.join(", ")}).`,
+      );
+    }
+
+    const diffRes = await runGitIn(
+      [
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-color",
+        "--binary",
+        baseHead,
+      ],
+      resolvedWt,
+    );
+    if (diffRes.exitCode !== 0) {
+      throw new Error(`git diff failed for lane "${laneId}": ${diffRes.stderr.trim()}`);
+    }
+    if (diffRes.stdout.length === 0) {
+      skippedCleanLanes.push(laneId);
+      continue;
+    }
+    patches.push({
+      laneId,
+      changedFiles: inspection.changedFiles,
+      diff: diffRes.stdout,
+    });
+  }
+
+  const conflicts: string[] = [];
+  for (let i = 0; i < patches.length; i++) {
+    const left = patches[i];
+    if (!left) continue;
+    for (let j = i + 1; j < patches.length; j++) {
+      const right = patches[j];
+      if (!right) continue;
+      const overlaps = findPathOverlaps(left.changedFiles, right.changedFiles, repoCtx.ignoreCase);
+      if (overlaps.length > 0) {
+        conflicts.push(`${overlaps.join(", ")} (${left.laneId}, ${right.laneId})`);
+      }
+    }
+  }
+  if (conflicts.length > 0) {
+    throw new Error(
+      `Refusing to land "${resolvedRoot}": overlapping modified paths across lanes: ${conflicts.join("; ")}.`,
+    );
+  }
+
+  const landedLanes: string[] = [];
+  const allFilesApplied = new Set<string>();
+  if (patches.length > 0) {
+    const combinedPatch = patches
+      .map((p) => (p.diff.endsWith("\n") ? p.diff : `${p.diff}\n`))
+      .join("");
+    const checkRes = await runGitIn(["apply", "--check", "-"], resolvedRepo, combinedPatch);
+    if (checkRes.exitCode !== 0) {
+      throw new Error(
+        `Refusing to land "${resolvedRoot}": combined patch failed git apply --check: ${checkRes.stderr.trim()}`,
+      );
+    }
+
+    const applyRes = await runGitIn(["apply", "-"], resolvedRepo, combinedPatch);
+    if (applyRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to apply combined patch onto "${resolvedRepo}": ${applyRes.stderr.trim()}`,
+      );
+    }
+    for (const patch of patches) {
+      landedLanes.push(patch.laneId);
+      for (const file of patch.changedFiles) {
+        allFilesApplied.add(file);
+      }
+    }
+  }
+
+  let cleanedWorktrees: string[] = [];
+  if (!opts?.keepWorktrees) {
+    const cleaned = await cleanupSwarmWorktrees(resolvedRepo, resolvedRoot);
+    cleanedWorktrees = cleaned.removed;
+  }
+
+  return {
+    ok: true,
+    worktreeRoot: resolvedRoot,
+    landedLanes,
+    skippedCleanLanes,
+    filesApplied: [...allFilesApplied].sort(),
+    cleanedWorktrees,
+  };
 }
