@@ -44,6 +44,11 @@ function parseJson(raw: string): unknown {
   }
 }
 
+/** Parse a raw stdin JSON string once; returns `undefined` on parse failure. */
+export function parseHookPayload(raw: string): unknown {
+  return parseJson(raw);
+}
+
 /** Parse a hook payload; on parse failure OR a non-object payload, fall back to
  *  env.
  *
@@ -53,7 +58,7 @@ function parseJson(raw: string): unknown {
  *  from destructuring a non-object. A valid-but-empty payload (`{}`) parses fine
  *  and intentionally skips the env fallbacks — well-formed input with missing
  *  fields means "the event really had no fields", not "look elsewhere". */
-function hookInputFromParsed<T extends Record<string, unknown>>(
+export function hookInputFromParsed<T extends Record<string, unknown>>(
   parsed: unknown,
   envFallbacks?: Partial<Record<keyof T & string, string>>,
 ): Partial<T> {
@@ -301,18 +306,8 @@ export interface CapturedIO extends HookIO {
   close(): void;
 }
 
-/** A HookIO over an already-read payload that collects output instead of printing it. */
-export function captureIO(raw: string): CapturedIO {
+function buildCapturedIO(getParsed: () => unknown): CapturedIO {
   let closed = false;
-  let hasParsed = false;
-  let parsed: unknown;
-  const getParsed = () => {
-    if (!hasParsed) {
-      hasParsed = true;
-      parsed = parseJson(raw);
-    }
-    return parsed;
-  };
   const contexts: string[] = [];
   const asks: string[] = [];
   const notices: string[] = [];
@@ -338,4 +333,22 @@ export function captureIO(raw: string): CapturedIO {
       throw new HookBlocked(reason);
     },
   };
+}
+
+/** A HookIO over an already-parsed payload that collects output instead of printing it. */
+export function captureParsedIO(parsed: unknown): CapturedIO {
+  return buildCapturedIO(() => parsed);
+}
+
+/** A HookIO over an already-read payload that collects output instead of printing it. */
+export function captureIO(raw: string): CapturedIO {
+  let hasParsed = false;
+  let parsed: unknown;
+  return buildCapturedIO(() => {
+    if (!hasParsed) {
+      hasParsed = true;
+      parsed = parseJson(raw);
+    }
+    return parsed;
+  });
 }

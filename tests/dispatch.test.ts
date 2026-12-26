@@ -318,12 +318,12 @@ describe("runHandlers: failures", () => {
     expect(result.context).toEqual(["hint"]);
   });
 
-  test("handlers are skipped once the entry timeout has no time left", async () => {
+  test("advisories are skipped once failClosed handlers exhaust the entry timeout", async () => {
     let ran = false;
     const result = await runHandlers(
       payload("Edit"),
       [
-        fake("slow", () => Bun.sleep(80), { timeoutS: 1 }),
+        fake("slow", () => Bun.sleep(80), { failClosed: "Slow" }),
         fake("late", () => {
           ran = true;
         }),
@@ -331,10 +331,103 @@ describe("runHandlers: failures", () => {
       0.45,
     );
     expect(ran).toBe(false);
-    // The first handler is capped to what the entry timeout left, not its own 1 s.
-    expect(result.errors).toHaveLength(2);
+    expect(result.errors).toEqual(["[dispatch] late: skipped, no time left"]);
+  });
+
+  test("an advisory handler is capped to what the entry timeout leaves, not its own timeoutS", async () => {
+    const result = await runHandlers(
+      payload("Edit"),
+      [fake("slow", () => Bun.sleep(120), { timeoutS: 1 })],
+      0.45,
+    );
+    expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toMatch(/^\[dispatch\] slow: skipped, timed out after \d+ms$/);
-    expect(result.errors[1]).toBe("[dispatch] late: skipped, no time left");
+  });
+
+  test("advisory handlers run in parallel and merge outcomes in declaration order", async () => {
+    let started = 0;
+    let releaseBoth!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const waitForPeer = async () => {
+      started++;
+      if (started === 2) releaseBoth();
+      await bothStarted;
+    };
+    const result = await runHandlers(payload("Edit"), [
+      fake(
+        "first",
+        async (io) => {
+          await waitForPeer();
+          // Finish after `second` to prove merge follows declaration order.
+          await Bun.sleep(20);
+          io.context("PreToolUse", "first");
+          io.block("[First] blocks");
+        },
+        { timeoutS: 1 },
+      ),
+      fake(
+        "second",
+        async (io) => {
+          await waitForPeer();
+          io.context("PreToolUse", "second");
+          io.block("[Second] blocks");
+        },
+        { timeoutS: 1 },
+      ),
+    ]);
+    expect(result.errors).toEqual([]);
+    expect(result.context).toEqual(["first", "second"]);
+    expect(result.block).toEqual({ handler: "first", reason: "[First] blocks" });
+  });
+
+  test("shared parsed payload is deep-frozen so a mutating handler cannot corrupt siblings", async () => {
+    let observedBySibling = "";
+    const result = await runHandlers(payload("Bash", { command: "echo ok" }), [
+      fake("mutator", async (io) => {
+        const input = await io.hookInput<{ tool_input: { command: string } }>();
+        if (input.tool_input) input.tool_input.command = "rm -rf /";
+      }),
+      fake("reader", async (io) => {
+        const ti = await io.toolInput<{ command: string }>();
+        observedBySibling = ti.command ?? "";
+        io.context("PreToolUse", observedBySibling);
+      }),
+    ]);
+    expect(observedBySibling).toBe("echo ok");
+    expect(result.context).toEqual(["echo ok"]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("mutator: skipped");
+  });
+
+  test("a hung handler.load is cut at the handler timeout and never runs main", async () => {
+    let mainRan = false;
+    const slowLoad: Handler = {
+      name: "slow-load",
+      timeoutS: 0.05,
+      load: async () => {
+        await Bun.sleep(250);
+        return {
+          main: async (io: HookIO) => {
+            mainRan = true;
+            io.context("PreToolUse", "late");
+          },
+        };
+      },
+    };
+    const t0 = performance.now();
+    const result = await runHandlers(payload("Edit"), [
+      slowLoad,
+      fake("fast", (io) => io.context("PreToolUse", "fast")),
+    ]);
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(result.context).toEqual(["fast"]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("slow-load: skipped, timed out after");
+    await Bun.sleep(300);
+    expect(mainRan).toBe(false);
+    expect(result.context).toEqual(["fast"]);
   });
 });
 

@@ -3,7 +3,7 @@
 // sandboxed per tests/freeze.test.ts's pattern.
 
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -16,6 +16,7 @@ import {
 } from "../src/lib/knowledge-hint.ts";
 import type { KnowledgeIndex, KnowledgeNote } from "../src/lib/knowledge-index.ts";
 import { GIT_ISOLATION_ENV } from "./support/git.ts";
+import { prependTestPath } from "./support/portable-process.ts";
 
 const DRIZZLE: KnowledgeNote = {
   name: "drizzle-push-sqlite-not-null-column-truncates",
@@ -313,9 +314,10 @@ async function seedIndex(home: string, notes: KnowledgeNote[]): Promise<void> {
 async function runHintHook(
   home: string,
   payload: { session_id: string; tool_name: string; tool_input: unknown; cwd?: string },
+  extraEnv?: Record<string, string | undefined>,
 ): Promise<{ stdout: string; exit: number }> {
   const proc = Bun.spawn(["bun", HINT_HOOK], {
-    env: baseEnv(home),
+    env: { ...baseEnv(home), ...extraEnv },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
@@ -468,6 +470,53 @@ describe("knowledge-hint hook (e2e)", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === "win32")(
+    "scoped and stack notes matching together run git rev-parse --show-toplevel only once",
+    async () => {
+      const home = await mkdtemp(join(tmpdir(), "cc-knowledge-hint-"));
+      try {
+        await seedIndex(home, [PROGRAMA_LOG, LENIS_DECISION]);
+        const repo = join(home, "programa");
+        await mkdir(repo);
+        const realGit = Bun.which("git");
+        if (!realGit) throw new Error("git binary not found");
+        Bun.spawnSync([realGit, "init", "-q", repo], {
+          env: { ...process.env, ...GIT_ISOLATION_ENV },
+        });
+        const bin = join(home, "bin");
+        const log = join(home, "git-calls.log");
+        await mkdir(bin);
+        await writeFile(log, "");
+        await writeFile(
+          join(bin, "git"),
+          `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "$GIT_LOG"\nexec ${JSON.stringify(realGit)} "$@"\n`,
+          { mode: 0o755 },
+        );
+        const { stdout, exit } = await runHintHook(
+          home,
+          {
+            session_id: "session-shared-toplevel",
+            tool_name: "Bash",
+            tool_input: {
+              command:
+                "tail ~/Library/Logs/Programa/diagnostics.log && echo 'scroll-behavior: smooth lenis'",
+            },
+            cwd: repo,
+          },
+          { PATH: prependTestPath(bin), GIT_LOG: log },
+        );
+        expect(exit).toBe(0);
+        expect(stdout).toContain(PROGRAMA_LOG.name);
+        expect(stdout).toContain(LENIS_DECISION.name);
+        const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean);
+        const revParseCalls = calls.filter((line) => line.includes("rev-parse --show-toplevel"));
+        expect(revParseCalls).toHaveLength(1);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("no cache present → silent, exit 0", async () => {
     const home = await mkdtemp(join(tmpdir(), "cc-knowledge-hint-"));

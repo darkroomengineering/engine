@@ -6,9 +6,10 @@
 //
 // Each handler exports `main(io: HookIO)` (lib/hook-runtime.ts) and still runs
 // as its own script (`if (import.meta.main)`) for tests, hook-bench and Codex.
-// Here a handler gets a captureIO over the payload read once from stdin, so
-// nothing is printed or exited from inside a handler; the dispatcher combines
-// what they collected into the single response the event expects:
+// Here a handler gets a captureParsedIO over the payload read and parsed once
+// from stdin, so nothing is printed or exited from inside a handler; the
+// dispatcher combines what they collected into the single response the event
+// expects:
 //
 //   block      first handler to block wins; stdout `{"decision":"block","reason":…}`
 //              and exit 2, byte for byte what that handler prints when run alone
@@ -25,12 +26,13 @@
 //     to load blocks, as a crashed safety-net process does when run alone.
 //   - Any other handler that fails is skipped; the error goes to stderr and the
 //     rest still run.
-//   - A failClosed handler is first in its list, gets no inner timeout, and
-//     ends the run when it blocks, so advisory handlers never delay or lose its
-//     verdict; the entry timeout (with `onFailure: "block"` on the Bash
+//   - failClosed handlers run sequentially first, get no inner timeout, and
+//     end the run when one blocks, so advisory handlers never delay or lose
+//     its verdict; the entry timeout (with `onFailure: "block"` on the Bash
 //     PreToolUse entry) covers it exactly as it did alone.
-//   - Every other handler gets the timeout it had as its own entry, capped by
-//     what is left of the event's entry timeout (the max of its members').
+//   - Remaining non-failClosed handlers run in parallel, each bounded by its
+//     own timeout capped to what is left of the event's entry timeout (loading
+//     and execution both inside the bound), and merge in declaration order.
 //
 // Handlers marked `async: true` in the config (post-edit-tsc, log-bash,
 // codex-verify) and the ones gated by an `if` filter (check-docs-before-install)
@@ -40,7 +42,13 @@
 
 import { writeSync } from "node:fs";
 import { isDarkroomHookHandler, isDarkroomLayerEnabled } from "../lib/darkroom-layer.ts";
-import { captureIO, HookBlocked, type HookIO, parseHookInput } from "../lib/hook-runtime.ts";
+import {
+  captureParsedIO,
+  HookBlocked,
+  hookInputFromParsed,
+  type HookIO,
+  parseHookPayload,
+} from "../lib/hook-runtime.ts";
 import {
   type DispatchEvent,
   HANDLER_META,
@@ -48,14 +56,21 @@ import {
   type HandlerName,
 } from "./dispatch-handlers.ts";
 
+const MATCHER_CACHE = new Map<string, RegExp | null>();
+
 /** Claude Code matchers are regexes tested against the whole tool name. */
 function matchesTool(matcher: string | null, tool: string): boolean {
   if (matcher === null || matcher === "" || matcher === "*") return true;
-  try {
-    return new RegExp(`^(?:${matcher})$`).test(tool);
-  } catch {
-    return false;
+  let re = MATCHER_CACHE.get(matcher);
+  if (re === undefined) {
+    try {
+      re = new RegExp(`^(?:${matcher})$`);
+    } catch {
+      re = null;
+    }
+    MATCHER_CACHE.set(matcher, re);
   }
+  return re?.test(tool) ?? false;
 }
 
 export type { DispatchEvent } from "./dispatch-handlers.ts";
@@ -140,7 +155,83 @@ async function within(work: Promise<void>, ms: number): Promise<void> {
   }
 }
 
-/** Run the handlers that match the payload's tool, in order, and combine them. */
+async function runOne(
+  handler: Handler,
+  parsed: unknown,
+  deadlineAt: number,
+  safetyNetAllow?: string,
+): Promise<DispatchResult> {
+  const outcome: DispatchResult = { context: [], asks: [], notices: [], errors: [] };
+  const limitMs = handler.failClosed
+    ? Infinity
+    : Math.min((handler.timeoutS ?? Infinity) * 1000, deadlineAt - Date.now());
+  if (limitMs <= 0) {
+    outcome.errors.push(`[dispatch] ${handler.name}: skipped, no time left`);
+    return outcome;
+  }
+  const io = captureParsedIO(parsed);
+  let cancelled = false;
+  try {
+    await within(
+      (async () => {
+        const { main } = await handler.load(
+          handler.name === "safety-net" ? safetyNetAllow : undefined,
+        );
+        if (cancelled) return;
+        await main(io);
+      })(),
+      limitMs,
+    );
+    outcome.context.push(...io.contexts);
+    outcome.asks.push(...io.asks);
+    outcome.notices.push(...io.notices);
+  } catch (err) {
+    // Keep guidance emitted before the failure (quota-steer and
+    // escalate-model emit before writing state); drop anything emitted later.
+    cancelled = true;
+    io.close();
+    outcome.context.push(...io.contexts);
+    outcome.asks.push(...io.asks);
+    outcome.notices.push(...io.notices);
+    if (err instanceof HookBlocked) {
+      outcome.block = { handler: handler.name, reason: err.reason };
+    } else if (handler.failClosed) {
+      const message = `[${handler.failClosed}] internal error, failing closed: ${detail(err)}`;
+      outcome.errors.push(message);
+      outcome.block = { handler: handler.name, reason: message };
+    } else {
+      outcome.errors.push(`[dispatch] ${handler.name}: skipped, ${detail(err)}`);
+    }
+  }
+  return outcome;
+}
+
+function mergeOutcomes(outcomes: readonly (DispatchResult | undefined)[]): DispatchResult {
+  const result: DispatchResult = { context: [], asks: [], notices: [], errors: [] };
+  for (const outcome of outcomes) {
+    if (!outcome) continue;
+    result.context.push(...outcome.context);
+    result.asks.push(...outcome.asks);
+    result.notices.push(...outcome.notices);
+    result.errors.push(...outcome.errors);
+    if (outcome.block && !result.block) result.block = outcome.block;
+  }
+  return result;
+}
+
+function deepFreeze(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item);
+  } else {
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
+}
+
+/** Run matching failClosed handlers sequentially first, then remaining matching
+ *  handlers in parallel, and combine outcomes in declaration order. */
 export async function runHandlers(
   raw: string,
   handlers: readonly Handler[],
@@ -150,53 +241,42 @@ export async function runHandlers(
   const startedAt = Date.now();
   const deadlineAt =
     entryTimeout === undefined ? Infinity : startedAt + entryTimeout * 1000 - ENTRY_MARGIN_MS;
-  const { tool_name: toolName = "" } = parseHookInput<{ tool_name: string }>(raw, {
+  const parsed = deepFreeze(parseHookPayload(raw));
+  const { tool_name: toolName = "" } = hookInputFromParsed<{ tool_name: string }>(parsed, {
     tool_name: "TOOL_NAME",
   });
   const darkroomEnabled = isDarkroomLayerEnabled();
-  const result: DispatchResult = { context: [], asks: [], notices: [], errors: [] };
+  const matching = handlers.filter(
+    (handler) =>
+      (darkroomEnabled || !isDarkroomHookHandler(handler.name)) &&
+      matchesTool(handler.matcher ?? null, toolName),
+  );
+  const outcomes: (DispatchResult | undefined)[] = new Array(matching.length);
 
-  for (const handler of handlers) {
-    if (!darkroomEnabled && isDarkroomHookHandler(handler.name)) continue;
-    if (!matchesTool(handler.matcher ?? null, toolName)) continue;
-    const io = captureIO(raw);
-    try {
-      const limitMs = handler.failClosed
-        ? Infinity
-        : Math.min((handler.timeoutS ?? Infinity) * 1000, deadlineAt - Date.now());
-      if (limitMs <= 0) {
-        result.errors.push(`[dispatch] ${handler.name}: skipped, no time left`);
-        continue;
-      }
-      const { main } = await handler.load(
-        handler.name === "safety-net" ? safetyNetAllow : undefined,
-      );
-      await within(main(io), limitMs);
-      result.context.push(...io.contexts);
-      result.asks.push(...io.asks);
-      result.notices.push(...io.notices);
-    } catch (err) {
-      // Keep guidance emitted before the failure (quota-steer and
-      // escalate-model emit before writing state); drop anything emitted later.
-      io.close();
-      result.context.push(...io.contexts);
-      result.asks.push(...io.asks);
-      result.notices.push(...io.notices);
-      if (err instanceof HookBlocked) {
-        result.block ??= { handler: handler.name, reason: err.reason };
-      } else if (handler.failClosed) {
-        const message = `[${handler.failClosed}] internal error, failing closed: ${detail(err)}`;
-        result.errors.push(message);
-        result.block ??= { handler: handler.name, reason: message };
-      } else {
-        result.errors.push(`[dispatch] ${handler.name}: skipped, ${detail(err)}`);
-      }
-      // A failClosed handler only gets here by blocking. Answer at once: the
-      // handlers after it are advisory and must not delay the verdict.
-      if (handler.failClosed) break;
-    }
+  // Phase 1: failClosed handlers run sequentially first so a block ends the
+  // run before any advisory handler starts.
+  for (let i = 0; i < matching.length; i++) {
+    const handler = matching[i];
+    if (!handler?.failClosed) continue;
+    const outcome = await runOne(handler, parsed, deadlineAt, safetyNetAllow);
+    outcomes[i] = outcome;
+    if (outcome.block) return mergeOutcomes(outcomes);
   }
-  return result;
+
+  // Phase 2: non-failClosed handlers run concurrently and merge in declaration order.
+  const advisoryWork: Promise<void>[] = [];
+  for (let i = 0; i < matching.length; i++) {
+    const handler = matching[i];
+    if (!handler || handler.failClosed) continue;
+    advisoryWork.push(
+      runOne(handler, parsed, deadlineAt, safetyNetAllow).then((outcome) => {
+        outcomes[i] = outcome;
+      }),
+    );
+  }
+  await Promise.all(advisoryWork);
+
+  return mergeOutcomes(outcomes);
 }
 
 function isDispatchEvent(value: string | undefined): value is DispatchEvent {
