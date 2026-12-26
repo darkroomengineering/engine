@@ -14,12 +14,17 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { type HookIO, processIO, readState, runHook, writeState } from "../lib/hook-runtime.ts";
-import { followsNullaFrom, rankNotes, repoNamesFrom } from "../lib/knowledge-hint.ts";
+import { followsNullaFrom, rankNotes, repoNamesFrom, scoreNote } from "../lib/knowledge-hint.ts";
 import { type KnowledgeNote, readKnowledgeIndex } from "../lib/knowledge-index.ts";
 import { isSafeSessionId } from "../lib/session-ledger.ts";
 
 const HINT_STATE_FILE = "knowledge-hints.json";
 const MAX_TRACKED_SESSIONS = 30;
+const GIT_TIMEOUT_MS = 500;
+// Must stay aligned with src/lib/knowledge-hint.ts so async pre-resolution only
+// spawns git for notes that actually qualify.
+const MAX_HAYSTACK_CHARS = 20_000;
+const QUALIFY_THRESHOLD = 3;
 
 interface HintState {
   sessions: Record<string, string[]>;
@@ -39,34 +44,34 @@ type Payload = {
   tool_input: ToolInput;
 };
 
-/** Trimmed stdout of `git -C <cwd> <args>`, or "" on any failure. Sync
- *  because it runs inside a filter. Bounded tightly: the dispatcher cannot
- *  interrupt a sync spawn, and an overrun on the Bash entry blocks the call. */
-function gitOut(cwd: string, args: string[]): string {
+/** Trimmed stdout of `git -C <cwd> <args>`, or "" on any failure. Async so a
+ *  slow git call never blocks the event loop for sibling parallel handlers in
+ *  dispatch.ts; bounded tightly with SIGKILL on timeout. */
+async function gitOut(cwd: string, args: string[]): Promise<string> {
   try {
-    const proc = Bun.spawnSync(["git", "-C", cwd, ...args], {
+    const proc = Bun.spawn(["git", "-C", cwd, ...args], {
       stdout: "pipe",
       stderr: "ignore",
       stdin: "ignore",
-      timeout: 500,
+      timeout: GIT_TIMEOUT_MS,
+      killSignal: "SIGKILL",
     });
-    return proc.exitCode === 0 ? proc.stdout.toString().trim() : "";
+    const stdout = await new Response(proc.stdout).text();
+    const exit = await proc.exited;
+    return exit === 0 ? stdout.trim() : "";
   } catch {
     return "";
   }
 }
 
-/** Lazily resolve and memoize the current repo's names. Outside a git repo
- *  the set is empty, so every scoped note stays hidden: a missed hint is the
- *  hook's accepted failure mode, a hint from another project is not. */
-function repoNamesResolver(cwd: string): () => ReadonlySet<string> {
-  let names: Set<string> | undefined;
+/** Lazily resolve and memoize the git toplevel for `cwd`, or "" outside a repo.
+ *  Shared by repo-name and Nulla checks so `rev-parse` runs at most once per
+ *  invocation. */
+function toplevelResolver(cwd: string): () => Promise<string> {
+  let pending: Promise<string> | undefined;
   return () => {
-    names ??= repoNamesFrom(
-      gitOut(cwd, ["remote", "get-url", "origin"]),
-      gitOut(cwd, ["rev-parse", "--show-toplevel"]),
-    );
-    return names;
+    pending ??= gitOut(cwd, ["rev-parse", "--show-toplevel"]);
+    return pending;
   };
 }
 
@@ -88,20 +93,6 @@ function readHead(path: string): string {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-}
-
-/** Lazily check whether the checkout's root AGENTS.md says it follows Nulla.
- *  Outside a git repo, cwd stands in for the root. A missing or unreadable
- *  file means no, so stack-bound notes keep surfacing as before. */
-function followsNullaResolver(cwd: string): () => boolean {
-  let result: boolean | undefined;
-  return () => {
-    if (result === undefined) {
-      const root = gitOut(cwd, ["rev-parse", "--show-toplevel"]) || cwd;
-      result = followsNullaFrom(readHead(join(root, "AGENTS.md")));
-    }
-    return result;
-  };
 }
 
 /** Build the lowercase haystack for a tool call — the fields the hint should
@@ -186,13 +177,43 @@ export async function main(io: HookIO = processIO): Promise<void> {
   const safeState: HintState = parseHintState(state);
   const shown = new Set(safeState.sessions[sessionId] ?? []);
 
+  const capped = haystack.slice(0, MAX_HAYSTACK_CHARS);
+  const qualifying = index.notes.filter(
+    (n) => !shown.has(n.name) && scoreNote(n, capped) >= QUALIFY_THRESHOLD,
+  );
+  if (qualifying.length === 0) return;
+
   const cwd = input.cwd ?? process.cwd();
+  const getToplevel = toplevelResolver(cwd);
+
+  // Resolve repo scope and Nulla status asynchronously and lazily — only when
+  // a qualifying note actually needs them — so git spawns never block the
+  // event loop for sibling parallel handlers in dispatch.ts.
+  let repoNames: ReadonlySet<string> = new Set();
+  if (qualifying.some((n) => (n.scope?.length ?? 0) > 0)) {
+    const [originUrl, toplevel] = await Promise.all([
+      gitOut(cwd, ["remote", "get-url", "origin"]),
+      getToplevel(),
+    ]);
+    repoNames = repoNamesFrom(originUrl, toplevel);
+  }
+  const afterScope = qualifying.filter(
+    (n) => !n.scope?.length || n.scope.some((repo) => repoNames.has(repo)),
+  );
+  if (afterScope.length === 0) return;
+
+  let isNulla = false;
+  if (afterScope.some((n) => (n.stack?.length ?? 0) > 0)) {
+    const root = (await getToplevel()) || cwd;
+    isNulla = followsNullaFrom(readHead(join(root, "AGENTS.md")));
+  }
+
   const matched = rankNotes(
-    index.notes,
-    haystack,
+    afterScope,
+    capped,
     shown,
-    repoNamesResolver(cwd),
-    followsNullaResolver(cwd),
+    () => repoNames,
+    () => isNulla,
   );
   if (matched.length === 0) return;
 
