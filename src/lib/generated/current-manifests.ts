@@ -565,6 +565,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
     light: { added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
   },
+  {
+    version: 99,
+    full: { added: ["docs/agents.md", "src/lib/diagnostics.ts"], removed: [] },
+    light: { added: ["src/lib/diagnostics.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -876,4 +881,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 81, added: ["src/lib/schema.ts"], removed: [] },
   { version: 82, added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
   { version: 83, added: ["src/lib/cow-worktree.ts"], removed: [] },
+  { version: 84, added: ["src/lib/diagnostics.ts"], removed: [] },
 ];
