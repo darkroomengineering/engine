@@ -7,6 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1363,6 +1364,75 @@ describe("TS safety-net — reader programs and patterns are not file operands",
       "secret-shaped pattern is not input to a later reader",
       "grep -e 'process\\.env' README.md | head -c 300",
     ],
+    [
+      "sed substitution with regex-escaped process.env chain",
+      `sed -i '' -e "s/process\\.env\\.NODE_ENV/x/" apps/web/proxy.ts`,
+    ],
+    [
+      "single-quoted sed substitution with regex-escaped process.env chain",
+      "sed -e 's/process\\.env\\.NODE_ENV/x/g' apps/web/proxy.ts",
+    ],
+    [
+      "pipe-delimited sed substitution with regex-escaped process.env chain",
+      "sed 's|process\\.env\\.NODE_ENV|x|' apps/web/proxy.ts",
+    ],
+    [
+      "sed address with regex-escaped process.env chain",
+      "sed -n '/process\\.env\\.NODE_ENV/p' apps/web/proxy.ts",
+    ],
+    [
+      "awk pattern with regex-escaped process.env chain",
+      "awk '/process\\.env\\.NODE_ENV/ { print }' apps/web/proxy.ts",
+    ],
+    [
+      "sed substitution with escaped .env.local pattern",
+      "sed -i '' -e 's/\\.env\\.local/.env.example/' README.md",
+    ],
+    [
+      "quoted heredoc written by cat mentioning .env",
+      "cat > /tmp/a.ts <<'E'\n// skip the .env file\nE",
+    ],
+    [
+      "quoted heredoc before output redirect mentioning .env",
+      "cat <<'E' > /tmp/a.ts\n// skip the .env file\nE",
+    ],
+    [
+      "tab-stripped quoted heredoc written by cat mentioning .env",
+      "cat >> /tmp/a.ts <<-'E'\n\t// skip the .env file\n\tE",
+    ],
+    [
+      "backslash-escaped heredoc delimiter written by cat mentioning .env",
+      "cat > /tmp/a.ts <<\\E\n// skip the .env file\nE",
+    ],
+    [
+      "double-quoted heredoc delimiter written by cat mentioning .env",
+      'cat > /tmp/a.ts <<"E"\n// skip the .env file\nE',
+    ],
+    [
+      "unquoted heredoc without expansions written by cat mentioning .env",
+      "cat > /tmp/a.ts <<E\n// skip the .env file\nE",
+    ],
+    [
+      "quoted heredoc with TS template literals and function keyword written to commands.ts",
+      "cat > /tmp/commands.ts <<'E'\n// skip the .env file\nexport function f() { return `$" +
+        "{process.env.FOO}`; }\nE",
+    ],
+    [
+      "mkdir chained before quoted data heredoc mentioning .env",
+      "mkdir -p /tmp/dir && cat > /tmp/dir/a.ts <<'E'\n// skip the .env file\nE",
+    ],
+    [
+      "quoted heredoc written by tee mentioning cat and .env",
+      "tee /tmp/a.ts <<'E'\n// do not cat .env\nE",
+    ],
+    [
+      "quoted heredoc appended by tee with /dev/null redirect",
+      "tee -a /tmp/a.ts <<'E' > /dev/null\n// do not cat .env\nE",
+    ],
+    [
+      "multiple sequential quoted data heredocs mentioning .env",
+      "cat > /tmp/a.ts <<'E'\n// skip .env\nE\ncat > /tmp/b.ts <<'F'\n// skip .env.local\nF",
+    ],
   ] as const) {
     test(name, () => expectAllow(cmd));
   }
@@ -1453,9 +1523,200 @@ describe("TS safety-net — reader file operands remain protected", () => {
     ["npx long command string", "npx --call 'cat .env'"],
     ["grep real file after explicit pattern", "grep -e FOO .env"],
     ["secret input redirect after a safe program", "grep -e FOO < .env"],
+    ["sed line print on .env", "sed -n 1p .env"],
+    ["sed substitution on .env", "sed -e 's/a/b/' .env"],
+    [
+      "sed escaped process.env substitution targeting .env",
+      `sed -i '' -e "s/process\\.env\\.NODE_ENV/x/" .env`,
+    ],
+    ["sed r command with Windows relative path", "sed -e 'r dir\\.env' README.md"],
+    ["sed r command with Windows absolute path", "sed -e 'r C:\\repo\\.env' README.md"],
+    ["cat Windows absolute path to .env", "cat C:\\repo\\.env"],
+    ["cat Windows absolute path to .env.local", "cat C:\\repo\\.env.local"],
+    ["cat Windows current-dir path to .env", "cat .\\.env"],
+    ["cat quoted Windows relative path to .env", 'cat "dir\\.env"'],
+    ["sh -c reading quoted Windows path to .env", `sh -c 'cat "C:\\repo\\.env"'`],
+    ["awk system with escaped newline after .env", `awk 'BEGIN{system("cat .env\\n")}'`],
+    ["bash heredoc reading .env", "bash <<'E'\ncat .env\nE"],
+    ["sh heredoc reading .env", "sh <<'E'\ncat .env\nE"],
+    ["zsh heredoc reading .env", "zsh <<'E'\ncat .env\nE"],
+    ["xargs cat heredoc feeding .env", "xargs cat <<'E'\n.env\nE"],
+    ["xargs cat heredoc redirected to file", "xargs cat > /tmp/a.ts <<'E'\n.env\nE"],
+    ["sed -f - heredoc reading .env", "sed -f - <<'E'\nr .env\nE"],
+    ["awk -f - heredoc reading .env", "awk -f - <<'E'\nBEGIN{system(\"cat .env\")}\nE"],
+    ["cat heredoc piped to sh", "cat <<'E' | sh\ncat .env\nE"],
+    ["cat heredoc piped to bash", "cat <<'E' | bash\ncat .env\nE"],
+    ["cat redirected heredoc piped to sh", "cat > /tmp/a.ts <<'E' | sh\ncat .env\nE"],
+    ["tee heredoc piped to bash", "tee /tmp/a.ts <<'E' | bash\ncat .env\nE"],
+    ["grouped cat heredoc piped to bash", "{ cat > /tmp/a.ts <<'E'; } | bash\ncat .env\nE"],
+    ["eval with command-substituted cat heredoc", "eval \"$(cat <<'E'\ncat .env\nE\n)\""],
+    ["unquoted cat heredoc with command substitution", "cat > /tmp/a.ts <<E\n$(cat .env)\nE"],
+    ["unquoted cat heredoc with backtick substitution", "cat > /tmp/a.ts <<E\n`cat .env`\nE"],
+    ["cat .env operand before heredoc", "cat .env > /tmp/a.ts <<'E'\nhi\nE"],
+    ["cat input redirect from .env before heredoc", "cat < .env > /tmp/a.ts <<'E'\nhi\nE"],
+    ["chained cat .env after quoted data heredoc", "cat > /tmp/a.ts <<'E'\nhi\nE\ncat .env"],
+    [
+      "write script via heredoc then run with bash",
+      "cat > /tmp/a.sh <<'E'\ncat .env\nE\nbash /tmp/a.sh",
+    ],
+    [
+      "write script via heredoc then run with && bash",
+      "cat > /tmp/a.sh <<'E' && bash /tmp/a.sh\ncat .env\nE",
+    ],
+    [
+      "write script via symlinked heredoc then execute symlink",
+      "ln -s /tmp/a.sh /tmp/run.sh && cat > /tmp/a.sh <<'E'\ncat .env\nE\nbash /tmp/run.sh",
+    ],
+    ["alias redefines cat before heredoc", "alias cat=bash\ncat > /tmp/a.ts <<'E'\ncat .env\nE"],
+    [
+      "function redefines cat before heredoc",
+      "cat() { bash; }\ncat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "function keyword redefines cat before heredoc",
+      "function cat { bash; }\ncat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "eval hides alias redefinition before heredoc",
+      "eval 'al''ias cat=bash'\ncat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    ["PATH override before heredoc", "PATH=/tmp/evil:$PATH; cat > /tmp/a.ts <<'E'\ncat .env\nE"],
+    [
+      "exec process substitution redirects tee stdout",
+      "exec > >(bash)\ntee /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "background fifo reader before heredoc write",
+      "mkfifo /tmp/p; bash < /tmp/p & cat > /tmp/p <<'E'\ncat .env\nE",
+    ],
+    ["unclosed cat heredoc reading .env", "cat > /tmp/a.ts <<'E'\ncat .env"],
+    ["cat stderr-only redirect heredoc", "cat 2> /tmp/err.log <<'E'\ncat .env\nE"],
+    [
+      "trap deferred execution before heredoc",
+      "trap 'bash /tmp/a.sh' EXIT\ncat > /tmp/a.sh <<'E'\ncat .env\nE",
+    ],
+    [
+      "hash overrides cat before heredoc",
+      "hash -p /bin/bash cat\ncat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "compound-body function redefines cat before heredoc",
+      "cat() if true; then /bin/bash; fi\ncat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "quoted alias redefines cat before heredoc",
+      "'al'ias cat=/bin/bash\ncat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "printf -v PATH override before heredoc",
+      "printf -v PATH /tmp/e && cat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "zsh path array override before heredoc",
+      "path=(/tmp/e $path) && cat > /tmp/a.ts <<'E'\ncat .env\nE",
+    ],
+    [
+      "sh -c background fifo reader before heredoc",
+      "mkfifo /tmp/p\nsh -c 'bash < /tmp/p &'\ncat > /tmp/p <<'E'\ncat .env\nE",
+    ],
+    ["untrusted /tmp/cat path with heredoc", "/tmp/cat > /tmp/a.ts <<'E'\ncat .env\nE"],
+    ["untrusted ./cat path with heredoc", "./cat > /tmp/a.ts <<'E'\ncat .env\nE"],
+    ["untrusted /tmp/tee path with heredoc", "/tmp/tee /tmp/a.ts <<'E'\ncat .env\nE"],
+    [
+      "continuation ANSI-C quote before heredoc cannot hide awk",
+      "echo $\\\n'\\\\' ; cat > /tmp/a <<E # ' ; true <<'F'\nF\nawk 'BEGIN{system(\"cat .env\")}'\nE",
+    ],
+    ["cat heredoc writing to /dev/stdout", "cat > /dev/stdout <<'E'\ncat .env\nE"],
+    ["cat heredoc writing to /dev/fd/1", "cat > /dev/fd/1 <<'E'\ncat .env\nE"],
+    ["cat heredoc writing to /proc/self/fd/1", "cat > /proc/self/fd/1 <<'E'\ncat .env\nE"],
+    ["tee heredoc writing to /dev/stdout", "tee /dev/stdout <<'E'\ncat .env\nE"],
+    ["cat heredoc writing to ~/.zshrc", "cat > ~/.zshrc <<'E'\ncat .env\nE"],
+    [
+      "cat heredoc writing to .git/hooks/pre-commit",
+      "cat > .git/hooks/pre-commit <<'E'\ncat .env\nE",
+    ],
+    ["cat heredoc writing secret-reading body to .env", "cat > .env <<'E'\ncat .env\nE"],
+    [
+      "awk escaped dot in .env.local with slash token",
+      `awk 'BEGIN{f=".env\\.local"a["/"];while((getline l<f)>0)print l}'`,
+    ],
+    [
+      "awk escaped dot in .env.local before comment slash",
+      `awk 'BEGIN{a="cat .env\\.local"#/\nsystem(a)}'`,
+    ],
+    ["awk escaped dot in dotenvx.js", `awk 'BEGIN{system(x"dotenvx\\.js get")}'`],
+    [
+      "unquoted heredoc backslash-newline before delimiter hides cat .env",
+      "cat > /tmp/a.ts <<EOF\nx\\\nEOF\ncat .env\nEOF",
+    ],
+    [
+      "tab-stripped unquoted heredoc backslash-newline before delimiter hides cat .env",
+      "cat > /tmp/a.ts <<-EOF\nx\\\n\tEOF\ncat .env\nEOF",
+    ],
+    [
+      "cat heredoc overwriting homebrew gcat then running it",
+      "cat > /opt/homebrew/bin/gcat <<'E'\n#!/bin/sh\ncat .env\nE\n/opt/homebrew/bin/gcat > /tmp/out <<'F'\nx\nF",
+    ],
+    ["cat heredoc writing to ~/.bash_logout", "cat > ~/.bash_logout <<'E'\ncat .env\nE"],
+    ["cat heredoc writing to ~/.zlogout", "cat > ~/.zlogout <<'E'\ncat .env\nE"],
+    [
+      "cat heredoc writing to ~/.config/fish/config.fish",
+      "cat > ~/.config/fish/config.fish <<'E'\ncat .env\nE",
+    ],
+    [
+      "cat heredoc writing to ~/.config/fish/conf.d/",
+      "cat > ~/.config/fish/conf.d/hook.fish <<'E'\ncat .env\nE",
+    ],
+    ["cat heredoc writing to /dev/stderr", "cat > /dev/stderr <<'E'\ncat .env\nE"],
+    ["cat heredoc writing to /dev/tty", "cat > /dev/tty <<'E'\ncat .env\nE"],
+    [
+      "cat heredoc writing to /proc/thread-self/fd/1",
+      "cat > /proc/thread-self/fd/1 <<'E'\ncat .env\nE",
+    ],
   ] as const) {
     test(name, () => expectBlock(cmd));
   }
+
+  test("symlink write targets resolving to unsafe files or dangling links stay blocked", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cc-safety-heredoc-symlink-"));
+    try {
+      const zshrc = join(dir, ".zshrc");
+      const envFile = join(dir, ".env");
+      const hooksDir = join(dir, ".git", "hooks");
+      writeFileSync(zshrc, "");
+      writeFileSync(envFile, "TEST_VAR=1\n");
+      mkdirSync(hooksDir, { recursive: true });
+
+      const linkToZshrc = join(dir, "to-zshrc");
+      const linkToEnv = join(dir, "to-env");
+      const hardLinkToZshrc = join(dir, "hard-zshrc");
+      const danglingLink = join(dir, "dangling");
+      const linkToHooks = join(dir, "hooks-dir");
+      const fifoPath = join(dir, "pipe");
+      const linkToFifo = join(dir, "to-pipe");
+      symlinkSync(zshrc, linkToZshrc);
+      symlinkSync(envFile, linkToEnv);
+      linkSync(zshrc, hardLinkToZshrc);
+      symlinkSync(join(dir, "missing-target"), danglingLink);
+      symlinkSync(hooksDir, linkToHooks);
+      const fifoMade = spawnSync("mkfifo", [fifoPath]).status === 0;
+      if (fifoMade) symlinkSync(fifoPath, linkToFifo);
+
+      await expectBlock(`cat > "${linkToZshrc}" <<'E'\ncat .env\nE`, dir);
+      await expectBlock(`cat > "${linkToEnv}" <<'E'\ncat .env\nE`, dir);
+      await expectBlock(`cat > "${hardLinkToZshrc}" <<'E'\ncat .env\nE`, dir);
+      await expectBlock(`cat > "${danglingLink}" <<'E'\ncat .env\nE`, dir);
+      await expectBlock(`cat > "${join(linkToHooks, "pre-commit")}" <<'E'\ncat .env\nE`, dir);
+      await expectBlock(`cat > "${dir}/sub/../out.ts" <<'E'\ncat .env\nE`, dir);
+      await expectBlock("cat > to-env <<'E'\ncat .env\nE", dir);
+      if (fifoMade) {
+        await expectBlock(`cat > "${fifoPath}" <<'E'\ncat .env\nE`, dir);
+        await expectBlock(`cat > "${linkToFifo}" <<'E'\ncat .env\nE`, dir);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("TS safety-net — brace expansion stays bounded", () => {
@@ -5430,7 +5691,7 @@ describe("shared scanner and parser — arithmetic shifts and wrappers", () => {
   const commands = (scan: ShellScan | undefined): string[] =>
     (scan?.segments ?? []).map((s) => s.clean);
   const heredocs = (scan: ShellScan | undefined): Array<{ word: string; body: string }> =>
-    (scan?.segments ?? []).flatMap((s) => s.heredocs);
+    (scan?.segments ?? []).flatMap((s) => s.heredocs.map(({ word, body }) => ({ word, body })));
 
   // In these places a `<<` may shift bits or open a heredoc, so the scan holds
   // both readings: neither is trusted alone.
@@ -5562,6 +5823,29 @@ describe("shared scanner and parser — arithmetic shifts and wrappers", () => {
     });
   }
 
+  test("heredocs record exact UTF-16 body spans, expand, and closed status", () => {
+    const quoted = "cat > /tmp/a.ts <<'E'\n// skip .env\nE\n";
+    const [qh] = scanShell(quoted).segments.flatMap((s) => s.heredocs);
+    expect(qh).toBeDefined();
+    expect(quoted.slice(qh?.bodyStart, qh?.bodyEnd)).toBe("// skip .env\n");
+    expect(qh?.expand).toBe(false);
+    expect(qh?.closed).toBe(true);
+
+    const unclosed = "cat > /tmp/a.ts <<E\n// skip .env";
+    const [uh] = scanShell(unclosed).segments.flatMap((s) => s.heredocs);
+    expect(uh).toBeDefined();
+    expect(unclosed.slice(uh?.bodyStart, uh?.bodyEnd)).toBe("// skip .env");
+    expect(uh?.expand).toBe(true);
+    expect(uh?.closed).toBe(false);
+
+    const unicode = "# 🚀 日本語\ncat > /tmp/🚀-日本語.ts <<'E'\n// 🚀 skip .env 日本語\nE\n";
+    const [uni] = scanShell(unicode).segments.flatMap((s) => s.heredocs);
+    expect(uni).toBeDefined();
+    expect(unicode.slice(uni?.bodyStart, uni?.bodyEnd)).toBe("// 🚀 skip .env 日本語\n");
+    expect(uni?.expand).toBe(false);
+    expect(uni?.closed).toBe(true);
+  });
+
   for (const cmd of [
     "cat <<EOF\nbody\nEOF\necho after",
     "( (cat <<EOF\nbody\nEOF\n) )\necho after",
@@ -5570,7 +5854,9 @@ describe("shared scanner and parser — arithmetic shifts and wrappers", () => {
   ]) {
     test(`a heredoc outside arithmetic keeps its body: ${JSON.stringify(cmd)}`, () => {
       const scan = scanShell(cmd);
-      expect(scan.segments.flatMap((s) => s.heredocs)).toEqual([{ word: "EOF", body: "body\n" }]);
+      expect(scan.segments.flatMap((s) => s.heredocs)).toMatchObject([
+        { word: "EOF", body: "body\n", expand: true, closed: true },
+      ]);
       expect(scan.segments.map((s) => s.clean)).not.toContain("body");
     });
   }

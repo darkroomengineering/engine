@@ -143,6 +143,20 @@ const COMMAND_LOOKUP_RE =
  *  into the segment's `subs`. */
 export const PROCESS_SUBSTITUTION_RE = /^\$\(PSUB(\d+)\)$/;
 
+export interface ShellHeredoc {
+  word: string;
+  body: string;
+  /** UTF-16 code-unit offsets (JavaScript string indices) of the heredoc body
+   *  in the scanned text, excluding the closing delimiter line. Valid for
+   *  top-level (`scope === 0`) segments. */
+  bodyStart: number;
+  bodyEnd: number;
+  /** Whether the delimiter was unquoted (shell expands `$` / backticks). */
+  expand: boolean;
+  /** Whether a matching closing delimiter line was found. */
+  closed: boolean;
+}
+
 export interface ShellSegment {
   /** The simple command text: quotes kept, substitutions replaced by
    *  SUBSTITUTION, heredoc bodies removed. */
@@ -151,7 +165,7 @@ export interface ShellSegment {
    *  segment, in the order their placeholders appear. */
   subs: string[];
   /** Heredocs whose `<<WORD` marker is in this segment, with their bodies. */
-  heredocs: Array<{ word: string; body: string }>;
+  heredocs: ShellHeredoc[];
   /** Subshell scope the segment runs in; 0 is the top level. */
   scope: number;
   /** Operator following this segment; null at a scope boundary or end of input. */
@@ -681,9 +695,10 @@ function run(text: string, shared: Shared, startScope: number, heredocBody = fal
   }
 
   // The body of an unquoted-delimiter heredoc is expanded by the shell, so a
-  // `$(...)` in it runs. Scan it as the inside of a double-quoted string.
+  // `$(...)` in it runs (including across `\<newline>` continuations). Scan it
+  // as the inside of a double-quoted string.
   function expansionsIn(body: string): void {
-    if (!body.includes("$(") && !body.includes("`")) return;
+    if (!body.includes("$") && !body.includes("`")) return;
     run(body, shared, curScope, true);
   }
 
@@ -722,17 +737,26 @@ function run(text: string, shared: Shared, startScope: number, heredocBody = fal
 
   function readHeredocBodies(pending: Heredoc[]): void {
     for (const { word, strip, expand, owner } of pending) {
+      const bodyStart = i;
+      let bodyEnd = i;
+      let closed = false;
       let body = "";
       while (i < n) {
+        const lineStart = i;
         const { line, next, joined } = heredocLine(cmd, i, expand);
         for (const start of joined) join(start);
         i = next;
-        if (isHeredocEnd(line, word, strip)) break;
+        if (isHeredocEnd(line, word, strip)) {
+          bodyEnd = lineStart;
+          closed = true;
+          break;
+        }
         shared.ambiguousForm ||=
           line.includes("\r") && isHeredocEnd(line.replaceAll("\r", ""), word, strip);
         body += `${line}\n`;
       }
-      owner?.heredocs.push({ word, body });
+      if (!closed) bodyEnd = i;
+      owner?.heredocs.push({ word, body, bodyStart, bodyEnd, expand, closed });
       if (expand) expansionsIn(body);
     }
   }
