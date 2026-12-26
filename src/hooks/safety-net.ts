@@ -62,6 +62,7 @@ import {
   scanShell,
   type SegmentRange,
   shellCommandString,
+  type ShellHeredoc,
   SHELLS,
   type ShellScan,
   type ShellSegment,
@@ -4324,6 +4325,258 @@ const DOTENVX_TOKEN_RE =
 // Output redirections write the file named after them; they do not read it.
 const OUTPUT_REDIRECT_RE = /\d*>>?[|&]?[ \t]*[^ \t\n;|&()<>]+/g;
 
+const TRUSTED_CAT_RE =
+  /^(?:(?:\/(?:usr\/)?bin\/)?cat|(?:\/(?:usr\/local|opt\/homebrew)\/bin\/)?g?cat)(?:\.exe)?$/i;
+const TRUSTED_TEE_RE =
+  /^(?:(?:\/(?:usr\/)?bin\/)?tee|(?:\/(?:usr\/local|opt\/homebrew)\/bin\/)?g?tee)(?:\.exe)?$/i;
+const TRUSTED_MKDIR_RE = /^(?:\/(?:usr\/)?bin\/)?mkdir(?:\.exe)?$/i;
+const DEVICE_TARGET_RE = /^\/dev\/(?!null$)|^\/proc\/(?:self|thread-self|\d+)\/fd\/\d+/i;
+const TRUSTED_BIN_DIR_RE = /^\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin(?:\/|$)/i;
+const STARTUP_OR_HOOK_TARGET_RE =
+  /(?:^|\/)(?:\.(?:bashrc|bash_profile|bash_login|bash_logout|zshrc|zshenv|zprofile|zlogin|zlogout|profile)|\.git\/hooks\/.+|\.config\/fish\/(?:config\.fish|conf\.d(?:\/.*)?))$/i;
+
+function isLexicallySafeDataWriteTarget(raw: string): boolean {
+  if (!raw) return false;
+  const normalized = normalizePath(raw.replaceAll("\\", "/"));
+  if (DEVICE_TARGET_RE.test(normalized)) return false;
+  if (TRUSTED_BIN_DIR_RE.test(normalized)) return false;
+  if (STARTUP_OR_HOOK_TARGET_RE.test(normalized)) return false;
+  if (isSecretPath(normalized) || isSecretEnvWord(raw)) return false;
+  return true;
+}
+
+function isSafeDataWriteTarget(raw: string): boolean {
+  if (!isLexicallySafeDataWriteTarget(raw)) return false;
+  if (/^~[^/]/.test(raw)) return false;
+  // Reject `..` traversal before resolve() so `symlink/../target` cannot bypass path checks.
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) return false;
+  const expanded = raw === "~" || raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw;
+  let candidate: string;
+  if (isAbsolute(expanded)) {
+    candidate = resolve(expanded);
+  } else {
+    const cwd = hookCwd();
+    if (cwd === null) return false;
+    candidate = resolve(cwd, expanded);
+  }
+  const checkResolved = (resolved: string): boolean =>
+    isLexicallySafeDataWriteTarget(resolved) &&
+    isLexicallySafeDataWriteTarget(homeRelative(resolved));
+  const checkResolvedFile = (
+    resolved: string,
+    st: NonNullable<ReturnType<typeof lstatSync>>,
+  ): boolean => {
+    if (resolved !== "/dev/null") {
+      if (st.isFIFO() || st.isCharacterDevice() || st.isBlockDevice() || st.isSocket()) {
+        return false;
+      }
+      // Existing hard-linked regular files could alias a protected target under another name.
+      if (st.isFile() && st.nlink > 1) return false;
+    }
+    return checkResolved(resolved);
+  };
+
+  try {
+    const st = lstatSync(candidate);
+    if (st.isSymbolicLink()) {
+      // Dangling symlinks fail closed instead of falling through to the ancestor walk.
+      try {
+        const resolved = realpathSync(candidate);
+        return checkResolvedFile(resolved, statSync(resolved));
+      } catch {
+        return false;
+      }
+    }
+    try {
+      return checkResolvedFile(realpathSync(candidate), st);
+    } catch {
+      return false;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") return false;
+  }
+
+  // Target does not exist yet: resolve the deepest existing ancestor to catch
+  // symlinked parent directories (while allowing macOS `/tmp` -> `/private/tmp`).
+  const tail: string[] = [basename(candidate)];
+  let cur = dirname(candidate);
+  for (;;) {
+    try {
+      const realAncestor = realpathSync(cur);
+      return checkResolved(join(realAncestor, ...tail.reverse()));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return false;
+      // If `cur` itself is a dangling symlink, lstatSync succeeds and we fail closed.
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return false;
+      } catch {
+        // Not present; keep walking upward.
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return false;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isSafeMkdirSegment(clean: string): boolean {
+  const rawQuoted: boolean[] = [];
+  const rawExpanded: boolean[] = [];
+  const raw = shellWords(clean, rawQuoted, rawExpanded);
+  if (raw.length === 0) return false;
+  const words: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const w = raw[i] as string;
+    if (w.startsWith(OP)) return false;
+    if (rawExpanded[i] || (!rawQuoted[i] && /[*?[\]{]/.test(w))) return false;
+    words.push(w);
+  }
+  const [name = "", ...args] = words;
+  if (!TRUSTED_MKDIR_RE.test(name)) return false;
+  let optionsEnded = false;
+  let dirs = 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (!optionsEnded && arg === "--") {
+      optionsEnded = true;
+    } else if (!optionsEnded && arg.startsWith("-")) {
+      if (arg === "-p" || arg === "--parents") continue;
+      if (arg === "-m" || arg === "--mode") {
+        const mode = args[++i];
+        if (
+          mode === undefined ||
+          !/^[0-7]{3,4}$|^[ugoa]*[+-=][rwxXst]+(?:,[ugoa]*[+-=][rwxXst]+)*$/.test(mode)
+        ) {
+          return false;
+        }
+        continue;
+      }
+      if (/^--mode=(?:[0-7]{3,4}|[ugoa]*[+-=][rwxXst]+(?:,[ugoa]*[+-=][rwxXst]+)*)$/.test(arg))
+        continue;
+      if (/^-p?m(?:[0-7]{3,4}|[ugoa]*[+-=][rwxXst]+)$/.test(arg)) continue;
+      return false;
+    } else {
+      dirs++;
+    }
+  }
+  return dirs > 0;
+}
+
+function isPureDataHeredocOwner(clean: string, heredocs: ShellHeredoc[]): boolean {
+  const rawQuoted: boolean[] = [];
+  const rawExpanded: boolean[] = [];
+  const raw = shellWords(clean, rawQuoted, rawExpanded);
+  const words: string[] = [];
+  let hasStdoutWrite = false;
+  let heredocIdx = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const w = raw[i] as string;
+    if (!w.startsWith(OP)) {
+      if (rawExpanded[i] || (!rawQuoted[i] && /[*?[\]{]/.test(w))) return false;
+      words.push(w);
+      continue;
+    }
+    const rawOp = w.slice(1);
+    const operand = raw[++i];
+    if (operand === undefined || operand.startsWith(OP)) return false;
+    if (rawOp === "<<" || rawOp === "<<-" || rawOp === "0<<" || rawOp === "0<<-") {
+      if (heredocs[heredocIdx]?.word !== operand) return false;
+      heredocIdx++;
+    } else if (/^(?:1?>>?|1?>\||&>>?)$/.test(rawOp)) {
+      if (rawExpanded[i] || (!rawQuoted[i] && /[*?[\]{]/.test(operand))) return false;
+      if (!isSafeDataWriteTarget(operand)) return false;
+      hasStdoutWrite = true;
+    } else if (/^2>>?$|^2>\|$/.test(rawOp)) {
+      if (rawExpanded[i] || (!rawQuoted[i] && /[*?[\]{]/.test(operand))) return false;
+      if (!isSafeDataWriteTarget(operand)) return false;
+    } else if (rawOp === "2>&" && /^(?:1|-)$/.test(operand)) {
+      // Stderr fd duplication does not read a file or redirect stdout.
+    } else {
+      return false;
+    }
+  }
+  if (heredocIdx === 0 || heredocIdx !== heredocs.length || words.length === 0) return false;
+  const name = words[0] as string;
+  const args = words.slice(1);
+  if (TRUSTED_CAT_RE.test(name)) {
+    return hasStdoutWrite && (args.length === 0 || (args.length === 1 && args[0] === "-"));
+  }
+  if (TRUSTED_TEE_RE.test(name)) {
+    let optionsEnded = false;
+    let files = 0;
+    for (const arg of args) {
+      if (!optionsEnded && arg === "--") {
+        optionsEnded = true;
+      } else if (!optionsEnded && arg.startsWith("-") && arg !== "-") {
+        if (!/^(?:-[aip]+|--append|--ignore-interrupts)$/.test(arg)) return false;
+      } else {
+        if (arg === "-" || !isSafeDataWriteTarget(arg)) return false;
+        files++;
+      }
+    }
+    return files > 0;
+  }
+  return false;
+}
+
+// Masks only the body of top-level pure data-writing heredocs (`cat > file <<'E'`,
+// `tee file <<'E'`) from the flat .env scan using canonical scanShell spans.
+// Uses a strict allowlist over every segment in the command: only pure data-heredoc
+// writers and inert `mkdir` setup commands are permitted anywhere in the command.
+function maskDataHeredocs(
+  cmd: string,
+  scan: ShellScan = boundedShellScan(cmd, SHELL_TABLE_OPTIONS),
+): string {
+  if (!/<</.test(cmd)) return cmd;
+  if (
+    scan.unterminated ||
+    scan.ambiguousForm ||
+    scan.readings !== undefined ||
+    scan.subshellBoundaries.length > 0 ||
+    scan.segments.length === 0
+  ) {
+    return cmd;
+  }
+  const spans: Array<{ bodyStart: number; bodyEnd: number }> = [];
+  for (const seg of scan.segments) {
+    if (
+      seg.scope !== 0 ||
+      seg.captured ||
+      seg.pipedIn ||
+      seg.feed !== undefined ||
+      seg.arrays !== undefined ||
+      seg.subs.length > 0 ||
+      (seg.joiner !== null && seg.joiner !== "\n" && seg.joiner !== "&&" && seg.joiner !== ";")
+    ) {
+      return cmd;
+    }
+    if (seg.heredocs.length === 0) {
+      if (!isSafeMkdirSegment(seg.clean)) return cmd;
+      continue;
+    }
+    if (!isPureDataHeredocOwner(seg.clean, seg.heredocs)) return cmd;
+    for (const h of seg.heredocs) {
+      if (!h.closed) return cmd;
+      if (h.bodyStart < 0 || h.bodyEnd < h.bodyStart || h.bodyEnd > cmd.length) return cmd;
+      if (h.expand && /[$`]|\\\r?\n/.test(cmd.slice(h.bodyStart, h.bodyEnd))) return cmd;
+      spans.push({ bodyStart: h.bodyStart, bodyEnd: h.bodyEnd });
+    }
+  }
+  if (spans.length === 0) return cmd;
+  spans.sort((a, b) => a.bodyStart - b.bodyStart);
+  let out = "";
+  let cursor = 0;
+  for (const { bodyStart, bodyEnd } of spans) {
+    if (bodyStart < cursor) return cmd;
+    out += cmd.slice(cursor, bodyStart);
+    cursor = bodyEnd;
+  }
+  return out + cmd.slice(cursor);
+}
+
 function maskInlineReaderOperands(cmd: string): string {
   // Keep unfamiliar shell syntax in the conservative flat scan.
   if (
@@ -4567,17 +4820,19 @@ function braceView(text: string): { words: string[]; unread: boolean } {
   return { words, unread };
 }
 
-// Three views of the string: quotes and backslashes as word breaks (so quoted strings are
-// split again); quotes removed (so `dot"env"x` and `g$'et'` are one word); and the shell's
-// own word decoding. Every `\_` becomes a space (`env -S 'cat\_.env'`), and a backslash
-// before a newline joins the word. Operators, parentheses, backticks, `=` and `,` always
-// break words. braceView is the fourth.
+// Three views of the string: quotes and non-dot backslashes as word breaks (so quoted
+// strings and escape sequences split, while regex dot-escapes like `process\.env\.NODE_ENV`
+// stay whole and Windows paths like `C:\repo\.env` are checked by basename in
+// isSecretEnvWord); quotes and backslashes removed (so `dot"env"x` and `g$'et'` are one
+// word); and the shell's own word decoding. Every `\_` becomes a space
+// (`env -S 'cat\_.env'`), and a backslash before a newline joins the word. Operators,
+// parentheses, backticks, `=` and `,` always break words. braceView is the fourth.
 function flatWordLists(text: string): string[][] {
   // A backslash followed by a newline is a continuation, so it joins the word.
   const spaced = joinContinuations(text).replace(/\\_/g, " ");
   const breaks = /[\s;|&()<>`=,]+/;
   return [
-    spaced.split(/[\s;|&()<>`"'\\=,]+/).filter(Boolean),
+    spaced.split(/[\s;|&()<>`"'=,]+|\\(?!\.)/).filter(Boolean),
     // `$'et'` and `$"et"` are quoted words with a `$` in front.
     spaced
       .replace(/\$(?=["'])/g, "")
@@ -4591,15 +4846,21 @@ function flatWordLists(text: string): string[][] {
   ];
 }
 
-function isSecretEnvWord(word: string): boolean {
-  const base = word.slice(word.lastIndexOf("/") + 1);
+function isSecretEnvBase(base: string): boolean {
   return SECRET_ENV_FILE_RE.test(base) && !ENV_TEMPLATE_RE.test(base);
 }
 
-function checkFlatWords(cmd: string): void {
+function isSecretEnvWord(word: string): boolean {
+  const winBase = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1);
+  const unescapedBase = word.slice(word.lastIndexOf("/") + 1).replace(/\\\./g, ".");
+  return isSecretEnvBase(winBase) || isSecretEnvBase(unescapedBase);
+}
+
+function checkFlatWords(cmd: string, scan?: ShellScan): void {
   for (const words of [...flatWordLists(cmd), braceView(cmd).words]) {
     for (const [i, word] of words.entries()) {
-      if (!DOTENVX_TOKEN_RE.test(word)) continue;
+      if (!DOTENVX_TOKEN_RE.test(word) && !DOTENVX_TOKEN_RE.test(word.replace(/\\\./g, ".")))
+        continue;
       let sawRun = false;
       for (const [j, next] of words.slice(i + 1).entries()) {
         const w = next.toLowerCase();
@@ -4619,7 +4880,10 @@ function checkFlatWords(cmd: string): void {
       }
     }
   }
-  const masked = maskInlineReaderOperands(cmd).replace(OUTPUT_REDIRECT_RE, " ");
+  const masked = maskInlineReaderOperands(maskDataHeredocs(cmd, scan)).replace(
+    OUTPUT_REDIRECT_RE,
+    " ",
+  );
   const braced = braceView(masked);
   for (const words of [...flatWordLists(masked), braced.words]) {
     const reader = words.find((w) => SECRET_READERS.has(commandName(w)));
@@ -6287,7 +6551,7 @@ function analyzeReading(
 function splitCommands(cmd: string): void {
   const scan = checkedShellScan(cmd);
   analyzeFullString(cmd);
-  checkFlatWords(cmd);
+  checkFlatWords(cmd, scan);
   analyzeShell(cmd, 0, rootCtx(), scan);
 }
 
