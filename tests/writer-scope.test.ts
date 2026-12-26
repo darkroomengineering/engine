@@ -1043,11 +1043,44 @@ describe("process-lease optional writer scope and fenced release integration", (
     await withTempDir(async (dir) => {
       const { wt1, wt2 } = await createSyntheticRepoWithTwoWorktrees(dir);
       const leaseDir = await mkdtemp(join("/tmp", "cc-pl-scope-"));
-      try {
-        const scopesFile = join(await realpath(dir), "scopes.json");
+      const scopesFile = join(await realpath(dir), "scopes.json");
+      const leaseId = "11111111-1111-4111-8111-111111111111";
+      const lease2Id = "33333333-3333-4333-8333-333333333333";
+      let s1Token: string | undefined;
+      let sOtherToken: string | undefined;
+      let r1Token: string | undefined;
+      let reassignedToken: string | undefined;
 
+      async function listLeases(): Promise<unknown[]> {
+        const listed = await runProcessLeaseCli(["list"], wt1, leaseDir);
+        if (listed.exitCode !== 0) {
+          throw new Error(`process-lease list failed (${listed.exitCode}): ${listed.stderr}`);
+        }
+        const parsed: unknown = JSON.parse(listed.stdout);
+        if (!Array.isArray(parsed)) {
+          throw new Error(`Unexpected process-lease list output: ${listed.stdout}`);
+        }
+        return parsed;
+      }
+
+      async function waitForLeaseListDrain(timeoutMs = 5_000): Promise<boolean> {
+        const deadline = performance.now() + timeoutMs;
+        while (performance.now() < deadline) {
+          try {
+            const leases = await listLeases();
+            if (leases.length === 0) return true;
+          } catch {
+            // Retry until list succeeds and returns valid JSON.
+          }
+          await Bun.sleep(25);
+        }
+        return false;
+      }
+
+      let testError: unknown;
+      let teardownError: Error | undefined;
+      try {
         // Worker 1 starts a leased process with an explicit --id claiming src/a.ts.
-        const leaseId = "11111111-1111-4111-8111-111111111111";
         const start1 = await runProcessLeaseCli(
           [
             "start",
@@ -1074,6 +1107,7 @@ describe("process-lease optional writer scope and fenced release integration", (
         );
         expect(start1.exitCode, start1.stderr).toBe(0);
         const s1 = JSON.parse(start1.stdout);
+        s1Token = s1.scopeClaim.claimToken;
         expect(s1.scopeClaim.owner).toBe("worker-1");
         expect(s1.scopeClaim.scope).toEqual({ kind: "declared", paths: ["src/a.ts"] });
 
@@ -1106,7 +1140,6 @@ describe("process-lease optional writer scope and fenced release integration", (
         expect(JSON.parse(start1Retry.stdout).scopeClaim).toEqual(s1.scopeClaim);
 
         // A second process lease held by the SAME owner cannot release lease 1's scope using lease 1's token.
-        const lease2Id = "33333333-3333-4333-8333-333333333333";
         const startOther = await runProcessLeaseCli(
           [
             "start",
@@ -1133,6 +1166,7 @@ describe("process-lease optional writer scope and fenced release integration", (
         );
         expect(startOther.exitCode, startOther.stderr).toBe(0);
         const sOther = JSON.parse(startOther.stdout);
+        sOtherToken = sOther.scopeClaim.claimToken;
 
         const crossLeaseRelease = await runProcessLeaseCli(
           [
@@ -1165,6 +1199,7 @@ describe("process-lease optional writer scope and fenced release integration", (
           leaseDir,
         );
         expect(releaseOther.exitCode, releaseOther.stderr).toBe(0);
+        sOtherToken = undefined;
 
         // Failed process-control renewal against a missing lease ID must NOT extend the scope TTL.
         const missingLeaseId = "22222222-2222-4222-8222-222222222222";
@@ -1276,6 +1311,7 @@ describe("process-lease optional writer scope and fenced release integration", (
         );
         expect(claimReader.exitCode, claimReader.stderr).toBe(0);
         const r1 = JSON.parse(claimReader.stdout);
+        r1Token = r1.scopeClaim.claimToken;
         expect(r1.scopeClaim.role).toBe("read-only");
         expect(r1.scopeClaim.worktreePath).toBe(await realpath(wt1));
 
@@ -1287,6 +1323,7 @@ describe("process-lease optional writer scope and fenced release integration", (
           claimId: s1.scopeClaim.id,
         });
         expect(reassigned.ok).toBe(true);
+        if (reassigned.ok) reassignedToken = reassigned.claim.claimToken;
 
         const staleRelease = await runProcessLeaseCli(
           [
@@ -1320,8 +1357,174 @@ describe("process-lease optional writer scope and fenced release integration", (
           leaseDir,
         );
         expect(relReviewer.exitCode, relReviewer.stderr).toBe(0);
+        r1Token = undefined;
+
+        // Release worker-2's reassigned scope, recover and release worker-1's lease claim,
+        // and verify all supervisors drain before teardown removes leaseDir.
+        if (reassignedToken) {
+          const relReassigned = await releaseWriterScope({
+            repoRoot: wt2,
+            storePath: scopesFile,
+            owner: "worker-2",
+            claimToken: reassignedToken,
+          });
+          expect(relReassigned.ok).toBe(true);
+          reassignedToken = undefined;
+        }
+
+        const recoverWorker1 = await runProcessLeaseCli(
+          [
+            "claim",
+            s1.id,
+            "worker-1",
+            "--ttl-ms",
+            "1000",
+            "--role",
+            "read-only",
+            "--path",
+            "src/a.ts",
+            "--scopes",
+            scopesFile,
+          ],
+          wt1,
+          leaseDir,
+        );
+        expect(recoverWorker1.exitCode, recoverWorker1.stderr).toBe(0);
+        const recoveredToken = JSON.parse(recoverWorker1.stdout).scopeClaim.claimToken as string;
+
+        const relWorker1 = await runProcessLeaseCli(
+          ["release", s1.id, "worker-1", "--scopes", scopesFile, "--scope-token", recoveredToken],
+          wt1,
+          leaseDir,
+        );
+        expect(relWorker1.exitCode, relWorker1.stderr).toBe(0);
+        s1Token = undefined;
+
+        expect(await waitForLeaseListDrain()).toBe(true);
+      } catch (error) {
+        testError = error;
       } finally {
-        await rm(leaseDir, { recursive: true, force: true });
+        const cleanupErrors: string[] = [];
+        if (sOtherToken) {
+          const res = await runProcessLeaseCli(
+            ["release", lease2Id, "worker-1", "--scopes", scopesFile, "--scope-token", sOtherToken],
+            wt2,
+            leaseDir,
+          );
+          if (res.exitCode !== 0 && !res.stderr.includes("ENOENT")) {
+            cleanupErrors.push(`release ${lease2Id}: ${res.stderr.trim()}`);
+          }
+        }
+        if (r1Token) {
+          const res = await runProcessLeaseCli(
+            ["release", leaseId, "reviewer-1", "--scopes", scopesFile, "--scope-token", r1Token],
+            wt2,
+            leaseDir,
+          );
+          if (res.exitCode !== 0 && !res.stderr.includes("ENOENT")) {
+            cleanupErrors.push(`release ${leaseId} reviewer-1: ${res.stderr.trim()}`);
+          }
+        }
+        if (reassignedToken) {
+          const res = await releaseWriterScope({
+            repoRoot: wt2,
+            storePath: scopesFile,
+            owner: "worker-2",
+            claimToken: reassignedToken,
+          });
+          if (!res.ok && res.code !== "CLAIM_NOT_FOUND") {
+            cleanupErrors.push(`release reassigned scope: ${res.code}: ${res.message}`);
+          }
+        }
+        if (s1Token) {
+          const direct = await runProcessLeaseCli(
+            ["release", leaseId, "worker-1", "--scopes", scopesFile, "--scope-token", s1Token],
+            wt1,
+            leaseDir,
+          );
+          if (direct.exitCode !== 0 && !direct.stderr.includes("ENOENT")) {
+            const recovered = await runProcessLeaseCli(
+              [
+                "claim",
+                leaseId,
+                "worker-1",
+                "--ttl-ms",
+                "1000",
+                "--role",
+                "read-only",
+                "--path",
+                "src/a.ts",
+                "--scopes",
+                scopesFile,
+              ],
+              wt1,
+              leaseDir,
+            );
+            if (recovered.exitCode === 0) {
+              const token = JSON.parse(recovered.stdout).scopeClaim?.claimToken;
+              if (typeof token === "string") {
+                const relRecovered = await runProcessLeaseCli(
+                  ["release", leaseId, "worker-1", "--scopes", scopesFile, "--scope-token", token],
+                  wt1,
+                  leaseDir,
+                );
+                if (relRecovered.exitCode !== 0 && !relRecovered.stderr.includes("ENOENT")) {
+                  cleanupErrors.push(`release recovered ${leaseId}: ${relRecovered.stderr.trim()}`);
+                }
+              }
+            } else if (!recovered.stderr.includes("ENOENT")) {
+              cleanupErrors.push(`recover ${leaseId}: ${recovered.stderr.trim()}`);
+            }
+          }
+        }
+
+        const remainingBeforeStop = await listLeases().catch((error: unknown) => {
+          cleanupErrors.push(
+            `list before stop: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return [] as unknown[];
+        });
+        for (const entry of remainingBeforeStop) {
+          if (
+            typeof entry === "object" &&
+            entry !== null &&
+            "id" in entry &&
+            typeof entry.id === "string"
+          ) {
+            const stopped = await runProcessLeaseCli(["stop", entry.id], wt1, leaseDir);
+            if (stopped.exitCode !== 0 && !stopped.stderr.includes("ENOENT")) {
+              cleanupErrors.push(`stop ${entry.id}: ${stopped.stderr.trim()}`);
+            }
+          }
+        }
+
+        const drained = await waitForLeaseListDrain();
+        if (!drained) {
+          const remaining = await listLeases().catch(() => []);
+          teardownError = new Error(
+            `Process lease list failed to drain before removing ${leaseDir}: remaining=${JSON.stringify(remaining)}` +
+              (cleanupErrors.length > 0 ? `; errors=${cleanupErrors.join(" | ")}` : ""),
+          );
+        } else {
+          await rm(leaseDir, { recursive: true, force: true });
+          if (cleanupErrors.length > 0) {
+            teardownError = new Error(
+              `Process lease teardown errors: ${cleanupErrors.join(" | ")}`,
+            );
+          }
+        }
+      }
+      if (testError !== undefined) {
+        if (teardownError) {
+          throw new AggregateError(
+            [testError, teardownError],
+            `Test failed and process lease teardown failed: ${teardownError.message}`,
+          );
+        }
+        throw testError;
+      }
+      if (teardownError) {
+        throw teardownError;
       }
     });
   }, 20000);

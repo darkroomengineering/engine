@@ -39,6 +39,9 @@ const GRACE_MS = 60_000;
 const MAX_DURATION_MS = 7 * 24 * 60 * 60_000;
 const SOCKET_LIMIT = 103;
 const LOG_LIMIT = 1024 * 1024;
+const MAX_UNVERIFIED_OBSERVATIONS = 3;
+const UNVERIFIED_POLL_MS = 1_500;
+const DESCENDANT_POLL_MS = 1_000;
 const ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
 const OWNER = /^[a-z\d][a-z\d_.:@/-]{0,127}$/i;
 const USAGE = `Usage: process-lease start <owner> [--id <uuid>] [--ttl-ms <ms>] [--grace-ms <ms>] [--apply] [--role <writer|read-only>] [--path <path> ...] [--scopes <path>] -- <command> [args...]
@@ -357,7 +360,53 @@ function disconnect(): void {
   if (process.connected) process.disconnect?.();
 }
 
-async function observeOwnGroup(): Promise<"empty" | "descendants" | "unverified"> {
+function socketMissing(endpoint: string): boolean {
+  try {
+    return !lstatSync(endpoint).isSocket();
+  } catch (error) {
+    return hasCode(error, "ENOENT") || hasCode(error, "ENOTDIR");
+  }
+}
+
+export type GroupObservation = "empty" | "descendants" | "unverified";
+export type GroupExitReason = "empty" | "stopping" | "unverified_limit" | "socket_missing";
+
+export interface WaitForGroupExitOptions {
+  observe: () => Promise<GroupObservation>;
+  isStopping: () => boolean;
+  isSocketMissing: () => boolean;
+  sleep: (ms: number) => Promise<void>;
+  onGroup?: (group: "descendants" | "unverified") => void;
+  maxUnverified?: number;
+  unverifiedPollMs?: number;
+  descendantPollMs?: number;
+}
+
+export async function waitForGroupExit(options: WaitForGroupExitOptions): Promise<GroupExitReason> {
+  const maxUnverified = options.maxUnverified ?? MAX_UNVERIFIED_OBSERVATIONS;
+  const unverifiedPollMs = options.unverifiedPollMs ?? UNVERIFIED_POLL_MS;
+  const descendantPollMs = options.descendantPollMs ?? DESCENDANT_POLL_MS;
+  let consecutiveUnverified = 0;
+
+  for (;;) {
+    if (options.isSocketMissing()) return "socket_missing";
+    const observation = await options.observe();
+    if (observation === "empty") return "empty";
+    options.onGroup?.(observation);
+    if (observation === "unverified") {
+      consecutiveUnverified += 1;
+      if (options.isSocketMissing()) return "socket_missing";
+      if (options.isStopping()) return "stopping";
+      if (consecutiveUnverified >= maxUnverified) return "unverified_limit";
+      await options.sleep(unverifiedPollMs);
+    } else {
+      consecutiveUnverified = 0;
+      await options.sleep(descendantPollMs);
+    }
+  }
+}
+
+async function observeOwnGroup(): Promise<GroupObservation> {
   try {
     const observer = Bun.spawn(["/bin/ps", "-A", "-o", "pid=,pgid=,stat="], {
       stdout: "pipe",
@@ -368,7 +417,7 @@ async function observeOwnGroup(): Promise<"empty" | "descendants" | "unverified"
       new Response(observer.stdout).text(),
       observer.exited,
     ]);
-    if (exitCode !== 0) return "unverified";
+    if (exitCode !== 0 || observer.signalCode !== null) return "unverified";
     const self = String(process.pid);
     const observerPid = String(observer.pid);
     const members = output
@@ -436,6 +485,26 @@ async function runSupervisor(
   let launch: Launch = { kind: "starting", id };
   let group: Group = "command";
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollWake: (() => void) | undefined;
+
+  function wakePoll(): void {
+    const wake = pollWake;
+    pollWake = undefined;
+    wake?.();
+  }
+
+  function sleepPoll(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        pollWake = undefined;
+        resolve();
+      }, ms);
+      pollWake = () => {
+        clearTimeout(timeout);
+        resolve();
+      };
+    });
+  }
 
   function snapshot(): Status {
     const now = performance.now();
@@ -459,6 +528,7 @@ async function runSupervisor(
   function stop(): void {
     state = { kind: "stopping" };
     process.kill(-process.pid, "SIGTERM");
+    wakePoll();
   }
 
   function abandon(): void {
@@ -607,17 +677,28 @@ async function runSupervisor(
     }
     commandExited();
     group = "unverified";
+    const isStopping = (): boolean => state.kind === "stopping";
     // The child may be a shell whose background descendants redirected the
-    // inherited pipes. Keep their claims and control socket until they exit.
-    for (;;) {
-      const observation = await observeOwnGroup();
-      if (observation === "empty") break;
-      group = observation;
-      await Bun.sleep(observation === "unverified" ? 5000 : 1000);
+    // inherited pipes. Keep their claims and control socket until they exit,
+    // while capping consecutive unverified polls when /bin/ps is unavailable.
+    const exitReason = await waitForGroupExit({
+      observe: observeOwnGroup,
+      isStopping,
+      isSocketMissing: () => socketMissing(endpoint),
+      sleep: sleepPoll,
+      onGroup: (observed) => {
+        group = observed;
+      },
+    });
+    // Terminate any remaining descendants before relinquishing supervision on
+    // fallback exits; the supervisor ignores SIGTERM so cleanup still completes.
+    if (exitReason !== "empty" && !isStopping()) {
+      stop();
     }
   } finally {
     clearTimeout(timer);
     clearTimeout(startupTimer);
+    wakePoll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
