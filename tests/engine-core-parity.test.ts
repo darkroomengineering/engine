@@ -145,4 +145,225 @@ describe.skipIf(!existsSync(NATIVE))("native dispatch gives the Bun dispatcher's
       await rm(state);
     }
   });
+
+  test("knowledge-index pre-filter keeps non-matching calls native and delegates matching calls with identical hints", async () => {
+    const tmpDir = join(home, ".claude", "tmp");
+    const indexPath = join(tmpDir, "knowledge-index.json");
+    const hintsPath = join(tmpDir, "knowledge-hints.json");
+    const knowledgeRepo = "darkroomengineering/team-knowledge";
+    await mkdir(tmpDir, { recursive: true });
+
+    const writeIndex = (checkedAt: string) =>
+      writeFile(
+        indexPath,
+        JSON.stringify({
+          source: `github.com/${knowledgeRepo}`,
+          checkedAt,
+          notes: [
+            {
+              name: "nextjs-cache-revalidation",
+              kind: "gotcha",
+              tags: ["nextjs", "revalidation", "isr"],
+              hook: "Always pass revalidateTag with profile",
+            },
+            {
+              name: "react-hooks-rules",
+              kind: "pattern",
+              tags: ["react", "hooks"],
+              hook: "Follow rules of hooks",
+            },
+          ],
+        }),
+      );
+
+    const baseEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      CC_SETTINGS_HOME: join(home, ".claude"),
+      CC_BUN_BIN: process.execPath,
+      CC_DARKROOM: "1",
+      GH_REPO: "darkroomengineering/engine",
+      KNOWLEDGE_REPO: knowledgeRepo,
+    };
+
+    const runParityWithKnowledge = async (tool: string, input: Record<string, string>) => {
+      const stdin = JSON.stringify({
+        session_id: "parity-knowledge",
+        cwd: repo,
+        tool_name: tool,
+        tool_input: input,
+      });
+      await rm(hintsPath, { force: true });
+      const bun = await spawnCapture([process.execPath, "--no-env-file", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin,
+        env: baseEnv,
+      });
+      await rm(hintsPath, { force: true });
+      const native = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin,
+        env: baseEnv,
+      });
+      expect(native).toEqual(bun);
+      return native;
+    };
+
+    try {
+      await writeIndex(new Date().toISOString());
+
+      // (a) Non-matching fast-safe Bash/Edit/Write stay native even when knowledge-index.json exists.
+      const nonMatchingCases: Array<[string, Record<string, string>]> = [
+        ["Bash", { command: "git status -sb" }],
+        [
+          "Edit",
+          {
+            file_path: join(repo, "src", "a.ts"),
+            old_string: "const a = 1;",
+            new_string: "const a = 2;",
+          },
+        ],
+        ["Write", { file_path: join(repo, "src", "plain.ts"), content: "export const x = 1;\n" }],
+      ];
+      for (const [tool, input] of nonMatchingCases) {
+        const res = await runParityWithKnowledge(tool, input);
+        expect(res).toEqual({ exit: 0, stdout: "" });
+
+        // Point CC_BUN_BIN at a nonexistent path: staying native succeeds with exit 0.
+        const nativeOnly = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+          cwd: repo,
+          stdin: JSON.stringify({
+            session_id: "parity-native-only",
+            cwd: repo,
+            tool_name: tool,
+            tool_input: input,
+          }),
+          env: { ...baseEnv, CC_BUN_BIN: "/nonexistent/bun-must-not-run" },
+        });
+        expect(nativeOnly).toEqual({ exit: 0, stdout: "" });
+      }
+
+      // (b) Matching fast-safe Bash/Edit/Write delegate and emit the exact same hint as JS.
+      const matchingCases: Array<[string, Record<string, string>]> = [
+        ["Bash", { command: "bun test isr" }],
+        [
+          "Edit",
+          {
+            file_path: join(repo, "src", "a.ts"),
+            old_string: "const a = 1;",
+            new_string: "const a = 2; // revalidation",
+          },
+        ],
+        [
+          "Write",
+          {
+            file_path: join(repo, "src", "cache.ts"),
+            content: "export const framework = 'nextjs';\n",
+          },
+        ],
+      ];
+      for (const [tool, input] of matchingCases) {
+        const res = await runParityWithKnowledge(tool, input);
+        expect(res.exit).toBe(0);
+        const parsed = JSON.parse(res.stdout) as {
+          hookSpecificOutput?: { additionalContext?: string };
+        };
+        expect(parsed.hookSpecificOutput?.additionalContext).toContain("[team-knowledge]");
+        expect(parsed.hookSpecificOutput?.additionalContext).toContain("nextjs-cache-revalidation");
+      }
+
+      // Stale (> 6h) index stays on the native fast path even for a matching command.
+      await writeIndex(new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString());
+      const stale = await runParityWithKnowledge("Bash", { command: "bun test isr" });
+      expect(stale).toEqual({ exit: 0, stdout: "" });
+      const staleNativeOnly = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "parity-stale",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command: "bun test isr" },
+        }),
+        env: { ...baseEnv, CC_BUN_BIN: "/nonexistent/bun-must-not-run" },
+      });
+      expect(staleNativeOnly).toEqual({ exit: 0, stdout: "" });
+    } finally {
+      await rm(indexPath, { force: true });
+      await rm(hintsPath, { force: true });
+    }
+  });
+
+  test("Edit: oversized (> 4 MiB) file delegates safely for non-empty old_string and stays native for empty old_string", async () => {
+    const largePath = join(repo, "src", "large.ts");
+    const header = "const uniqueMarker = 1;\nconst dup = 1;\nconst dup2 = 1;\n";
+    const filler = "x".repeat(4 * 1024 * 1024 + 128);
+    await writeFile(largePath, `${header}${filler}\n`);
+    try {
+      await expectSameAnswer("Edit", {
+        file_path: largePath,
+        old_string: "const uniqueMarker = 1;",
+        new_string: "const uniqueMarker = 2;",
+      });
+      await expectSameAnswer("Edit", {
+        file_path: largePath,
+        old_string: "= 1;",
+        new_string: "= 2;",
+      });
+      await expectSameAnswer("Edit", {
+        file_path: largePath,
+        old_string: "does not exist",
+        new_string: "still missing",
+      });
+      await expectSameAnswer("Edit", {
+        file_path: largePath,
+        old_string: "",
+        new_string: "",
+      });
+
+      const noBunEnv = {
+        HOME: home,
+        USERPROFILE: home,
+        CC_SETTINGS_HOME: join(home, ".claude"),
+        CC_BUN_BIN: "/nonexistent/bun-must-not-run",
+        GH_REPO: "darkroomengineering/engine",
+      };
+
+      // Non-empty old_string on a > 4 MiB file must delegate to Bun rather than reading unbounded bytes.
+      const delegated = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "parity-oversized",
+          cwd: repo,
+          tool_name: "Edit",
+          tool_input: {
+            file_path: largePath,
+            old_string: "const uniqueMarker = 1;",
+            new_string: "const uniqueMarker = 2;",
+          },
+        }),
+        env: noBunEnv,
+      });
+      expect(delegated.exit).toBe(2);
+      expect(delegated.stdout).toContain("failed to delegate");
+
+      // Empty old_string on an existing regular > 4 MiB file stays native without reading disk.
+      const emptyOld = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "parity-oversized-empty",
+          cwd: repo,
+          tool_name: "Edit",
+          tool_input: {
+            file_path: largePath,
+            old_string: "",
+            new_string: "",
+          },
+        }),
+        env: noBunEnv,
+      });
+      expect(emptyOld).toEqual({ exit: 0, stdout: "" });
+    } finally {
+      await rm(largePath, { force: true });
+    }
+  });
 });
