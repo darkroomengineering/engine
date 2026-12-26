@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { type GroupObservation, waitForGroupExit } from "../src/scripts/process-lease.ts";
 
 const CLI = resolve(import.meta.dir, "../src/scripts/process-lease.ts");
 const supported = process.platform === "darwin" || process.platform === "linux";
@@ -27,7 +28,87 @@ async function until(predicate: () => boolean | Promise<boolean>, reason: string
   throw new Error(`Timed out waiting for ${reason}`);
 }
 
-function listenerCommand(script: string, marker: string, quit: string): string[] {
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ESRCH") return false;
+    return true;
+  }
+}
+
+async function isLeaseSupervisorPid(pid: number): Promise<boolean> {
+  try {
+    const proc = Bun.spawn(["/bin/ps", "-p", String(pid), "-o", "command="], {
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 1_000,
+    });
+    const [output, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    if (exitCode !== 0 || proc.signalCode !== null) return false;
+    return output.includes("process-lease.ts") && output.includes("_supervise");
+  } catch {
+    return false;
+  }
+}
+
+async function terminateSupervisorPids(pids: readonly number[]): Promise<void> {
+  const unique = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 1))];
+  const verified: number[] = [];
+  for (const pid of unique) {
+    if (isProcessAlive(pid) && (await isLeaseSupervisorPid(pid))) {
+      verified.push(pid);
+    }
+  }
+  if (verified.length === 0) return;
+
+  for (const pid of verified) {
+    try {
+      // Only signal verified supervisor process groups; never fall back to an unverified PID.
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // Process group already exited.
+    }
+  }
+
+  const deadline = performance.now() + 2_000;
+  while (performance.now() < deadline && verified.some(isProcessAlive)) {
+    await Bun.sleep(20);
+  }
+}
+
+async function terminateRecordedSupervisors(pidFile: string): Promise<void> {
+  const text = await Bun.file(pidFile)
+    .text()
+    .catch(() => "");
+  if (!text) return;
+  const pids = text
+    .split(/\s+/)
+    .map((token) => Number(token))
+    .filter((pid) => Number.isSafeInteger(pid) && pid > 1);
+  await terminateSupervisorPids(pids);
+}
+
+function listenerCommand(
+  script: string,
+  marker: string,
+  quit: string,
+  supervisorPid?: string,
+): string[] {
+  if (supervisorPid) {
+    return [
+      "/bin/sh",
+      "-c",
+      'printf "%s\\n" "$PPID" >> "$1"; shift; "$@" & wait',
+      "listener-fixture",
+      supervisorPid,
+      process.execPath,
+      script,
+      marker,
+      quit,
+    ];
+  }
   return [
     "/bin/sh",
     "-c",
@@ -70,6 +151,7 @@ async function withListener(
   const marker = join(root, "port");
   const quit = join(root, "quit");
   const script = join(root, "listener.ts");
+  const supervisorPid = join(root, "supervisor.pid");
   const shellPid = join(root, "shell.pid");
   const shellExit = join(root, "shell-exit");
   const command =
@@ -77,8 +159,9 @@ async function withListener(
       ? [
           "/bin/sh",
           "-c",
-          'printf "%s" "$$" > "$1"; request=$2; shift 2; "$@" </dev/null >/dev/null 2>&1 & while [ ! -e "$request" ]; do sleep 0.02; done',
+          'printf "%s\\n" "$PPID" >> "$1"; printf "%s" "$$" > "$2"; request=$3; shift 3; "$@" </dev/null >/dev/null 2>&1 & while [ ! -e "$request" ]; do sleep 0.02; done',
           "listener-fixture",
+          supervisorPid,
           shellPid,
           shellExit,
           process.execPath,
@@ -86,7 +169,7 @@ async function withListener(
           marker,
           quit,
         ]
-      : listenerCommand(script, marker, quit);
+      : listenerCommand(script, marker, quit, supervisorPid);
   async function cli(cwd: string, ...args: string[]): Promise<unknown> {
     const processUnderTest = Bun.spawn([process.execPath, "--no-env-file", CLI, ...args], {
       cwd,
@@ -155,6 +238,7 @@ async function withListener(
         }, "fixture supervisor to exit");
       }
     } finally {
+      await terminateRecordedSupervisors(supervisorPid);
       await rm(root, { recursive: true, force: true });
     }
   }
@@ -275,13 +359,15 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
     const root = await mkdtemp("/tmp/ccpl-");
     const quit = join(root, "quit");
     const starts = join(root, "starts");
+    const supervisorPid = join(root, "supervisor.pid");
     const exitBeforeReporting = join(root, "exit-before-reporting.ts");
     const command = [
       "--",
       "/bin/sh",
       "-c",
-      'printf "started\\n" >> "$1"; while [ ! -e "$2" ]; do sleep 0.02; done',
+      'printf "%s\\n" "$PPID" >> "$1"; printf "started\\n" >> "$2"; while [ ! -e "$3" ]; do sleep 0.02; done',
       "lease-fixture",
+      supervisorPid,
       starts,
       quit,
     ];
@@ -336,6 +422,7 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
         await writeFile(quit, "");
         await waitForSupervisorExit();
       } finally {
+        await terminateRecordedSupervisors(supervisorPid);
         await rm(root, { recursive: true, force: true });
       }
     }
@@ -347,14 +434,16 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
       const root = await mkdtemp("/tmp/ccpl-");
       const id = randomUUID();
       const quit = join(root, "quit");
+      const supervisorPid = join(root, "supervisor.pid");
       const preload = join(root, "preload.ts");
       const env = { ...process.env, CC_PROCESS_LEASE_DIR: root };
       const command = [
         "--",
         "/bin/sh",
         "-c",
-        'printf "running\\n"; while [ ! -e "$1" ] && [ -d "$2" ]; do sleep 0.02; done',
+        'printf "%s\\n" "$PPID" >> "$1"; printf "running\\n"; while [ ! -e "$2" ] && [ -d "$3" ]; do sleep 0.02; done',
         "lease-fixture",
+        supervisorPid,
         quit,
         root,
       ];
@@ -439,6 +528,7 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
             "the supervisor to exit",
           );
         } finally {
+          await terminateRecordedSupervisors(supervisorPid);
           await rm(root, { recursive: true, force: true });
         }
       }
@@ -508,9 +598,370 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
         if (supervisor.connected) supervisor.disconnect();
         await writeFile(quit, "");
         await exited.catch(() => {});
+        await terminateSupervisorPids(supervisor.pid ? [supervisor.pid] : []);
       }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("caps consecutive unverified observations and terminates live descendants when ps fails", async () => {
+    const root = await mkdtemp("/tmp/ccpl-");
+    const script = join(root, "listener.ts");
+    const marker = join(root, "port");
+    const quit = join(root, "quit");
+    const shellExit = join(root, "shell-exit");
+    const descendantPidFile = join(root, "descendant.pid");
+    const psAttempts = join(root, "ps-attempts");
+    const preload = join(root, "mock-ps-eperm.ts");
+    const id = randomUUID();
+    const env = { ...process.env, CC_PROCESS_LEASE_DIR: root };
+    try {
+      await Promise.all([
+        writeFile(script, LISTENER),
+        writeFile(
+          preload,
+          `
+            import { appendFileSync } from "node:fs";
+            const originalSpawn = Bun.spawn;
+            Bun.spawn = ((cmd, options) => {
+              if (Array.isArray(cmd) && cmd[0] === "/bin/ps") {
+                appendFileSync(${JSON.stringify(psAttempts)}, "1\\n");
+                throw Object.assign(new Error("EPERM: mock ps denied"), { code: "EPERM" });
+              }
+              return originalSpawn(cmd, options);
+            });
+          `,
+        ),
+      ]);
+      const supervisor = spawn(
+        process.execPath,
+        [
+          "--no-env-file",
+          "--preload",
+          preload,
+          CLI,
+          "_supervise",
+          id,
+          "agent-a",
+          "--ttl-ms",
+          "60000",
+          "--grace-ms",
+          "0",
+          "--",
+          "/bin/sh",
+          "-c",
+          'pidfile=$1; request=$2; shift 2; "$@" </dev/null >/dev/null 2>&1 & printf "%s" "$!" > "$pidfile"; while [ ! -e "$request" ]; do sleep 0.02; done',
+          "unverified-fixture",
+          descendantPidFile,
+          shellExit,
+          process.execPath,
+          script,
+          marker,
+          quit,
+        ],
+        {
+          detached: true,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          env,
+        },
+      );
+      const exited = once(supervisor, "close", { signal: AbortSignal.timeout(10_000) });
+      try {
+        const [prepared] = await once(supervisor, "message", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        expect(prepared).toMatchObject({ kind: "prepared" });
+        supervisor.send("commit");
+        const [committed] = await once(supervisor, "message", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        expect(committed).toMatchObject({ kind: "committed" });
+
+        const url = await listenerUrl(marker);
+        expect(await fetchText(url)).toBe("leased");
+        const descendantPid = Number(await Bun.file(descendantPidFile).text());
+        expect(Number.isSafeInteger(descendantPid) && descendantPid > 1).toBe(true);
+
+        // Exit the shell while leaving the background listener alive; when /bin/ps fails
+        // repeatedly, the supervisor must terminate the leased group before exiting.
+        await writeFile(shellExit, "");
+        const [code, signal] = await exited;
+        expect(code).toBe(0);
+        expect(signal).toBeNull();
+        const files = await readdir(root);
+        expect(files).not.toContain(`${id}.sock`);
+        expect(files).not.toContain(`${id}.log`);
+        const attempts = (await Bun.file(psAttempts).text()).trim().split("\n").filter(Boolean);
+        expect(attempts).toHaveLength(3);
+        await until(() => !isProcessAlive(descendantPid), "descendant listener to exit");
+        await expectRebind(url);
+      } finally {
+        if (supervisor.connected) supervisor.disconnect();
+        await Promise.all([writeFile(quit, ""), writeFile(shellExit, "")]);
+        await exited.catch(() => {});
+        await terminateSupervisorPids(supervisor.pid ? [supervisor.pid] : []);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("terminates live descendants before exiting when the lease socket disappears", async () => {
+    const root = await mkdtemp("/tmp/ccpl-");
+    const script = join(root, "listener.ts");
+    const marker = join(root, "port");
+    const quit = join(root, "quit");
+    const shellExit = join(root, "shell-exit");
+    const descendantPidFile = join(root, "descendant.pid");
+    const id = randomUUID();
+    const env = { ...process.env, CC_PROCESS_LEASE_DIR: root };
+    try {
+      await writeFile(script, LISTENER);
+      const supervisor = spawn(
+        process.execPath,
+        [
+          "--no-env-file",
+          CLI,
+          "_supervise",
+          id,
+          "agent-a",
+          "--ttl-ms",
+          "60000",
+          "--grace-ms",
+          "0",
+          "--",
+          "/bin/sh",
+          "-c",
+          'pidfile=$1; request=$2; shift 2; "$@" </dev/null >/dev/null 2>&1 & printf "%s" "$!" > "$pidfile"; while [ ! -e "$request" ]; do sleep 0.02; done',
+          "missing-socket-fixture",
+          descendantPidFile,
+          shellExit,
+          process.execPath,
+          script,
+          marker,
+          quit,
+        ],
+        {
+          detached: true,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          env,
+        },
+      );
+      const exited = once(supervisor, "close", { signal: AbortSignal.timeout(10_000) });
+      try {
+        const [prepared] = await once(supervisor, "message", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        expect(prepared).toMatchObject({ kind: "prepared" });
+        supervisor.send("commit");
+        const [committed] = await once(supervisor, "message", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        expect(committed).toMatchObject({ kind: "committed" });
+
+        const url = await listenerUrl(marker);
+        expect(await fetchText(url)).toBe("leased");
+        const descendantPid = Number(await Bun.file(descendantPidFile).text());
+        expect(Number.isSafeInteger(descendantPid) && descendantPid > 1).toBe(true);
+
+        await writeFile(shellExit, "");
+        await Bun.sleep(100);
+        await unlink(join(root, `${id}.sock`));
+
+        const [code, signal] = await exited;
+        expect(code).toBe(0);
+        expect(signal).toBeNull();
+        await until(() => !isProcessAlive(descendantPid), "descendant listener to exit");
+        await expectRebind(url);
+      } finally {
+        if (supervisor.connected) supervisor.disconnect();
+        await Promise.all([writeFile(quit, ""), writeFile(shellExit, "")]);
+        await exited.catch(() => {});
+        await terminateSupervisorPids(supervisor.pid ? [supervisor.pid] : []);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("exits immediately on unverified observation when the lease is stopping", async () => {
+    const root = await mkdtemp("/tmp/ccpl-");
+    const quit = join(root, "quit");
+    const psAttempts = join(root, "ps-attempts");
+    const preload = join(root, "mock-ps-eperm.ts");
+    const id = randomUUID();
+    const env = { ...process.env, CC_PROCESS_LEASE_DIR: root };
+    try {
+      await writeFile(
+        preload,
+        `
+          import { appendFileSync } from "node:fs";
+          const originalSpawn = Bun.spawn;
+          Bun.spawn = ((cmd, options) => {
+            if (Array.isArray(cmd) && cmd[0] === "/bin/ps") {
+              appendFileSync(${JSON.stringify(psAttempts)}, "1\\n");
+              throw Object.assign(new Error("EPERM: mock ps denied"), { code: "EPERM" });
+            }
+            return originalSpawn(cmd, options);
+          });
+        `,
+      );
+      const supervisor = spawn(
+        process.execPath,
+        [
+          "--no-env-file",
+          "--preload",
+          preload,
+          CLI,
+          "_supervise",
+          id,
+          "agent-a",
+          "--ttl-ms",
+          "60000",
+          "--grace-ms",
+          "0",
+          "--apply",
+          "--",
+          "/bin/sh",
+          "-c",
+          'while [ ! -e "$1" ]; do sleep 0.02; done',
+          "unverified-stopping-fixture",
+          quit,
+        ],
+        {
+          detached: true,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          env,
+        },
+      );
+      const exited = once(supervisor, "close", { signal: AbortSignal.timeout(5_000) });
+      try {
+        const [prepared] = await once(supervisor, "message", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        expect(prepared).toMatchObject({ kind: "prepared" });
+        supervisor.send("commit");
+        const [committed] = await once(supervisor, "message", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        expect(committed).toMatchObject({ kind: "committed" });
+
+        const release = Bun.spawn(
+          [process.execPath, "--no-env-file", CLI, "release", id, "agent-a"],
+          { env, stdout: "pipe", stderr: "pipe", timeout: 5_000 },
+        );
+        const [stderr, releaseCode] = await Promise.all([
+          new Response(release.stderr).text(),
+          release.exited,
+        ]);
+        expect(releaseCode, stderr).toBe(0);
+
+        const [code, signal] = await exited;
+        expect(code).toBe(0);
+        expect(signal).toBeNull();
+        const files = await readdir(root);
+        expect(files).not.toContain(`${id}.sock`);
+        const attempts = (await Bun.file(psAttempts).text()).trim().split("\n").filter(Boolean);
+        expect(attempts).toHaveLength(1);
+      } finally {
+        if (supervisor.connected) supervisor.disconnect();
+        await writeFile(quit, "");
+        await exited.catch(() => {});
+        await terminateSupervisorPids(supervisor.pid ? [supervisor.pid] : []);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+});
+
+describe("waitForGroupExit", () => {
+  test("stops after reaching the consecutive unverified ceiling", async () => {
+    let polls = 0;
+    const sleeps: number[] = [];
+    const groups: string[] = [];
+    const reason = await waitForGroupExit({
+      observe: async () => {
+        polls += 1;
+        return "unverified";
+      },
+      isStopping: () => false,
+      isSocketMissing: () => false,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      onGroup: (group) => groups.push(group),
+      maxUnverified: 3,
+      unverifiedPollMs: 1500,
+      descendantPollMs: 1000,
+    });
+    expect(reason).toBe("unverified_limit");
+    expect(polls).toBe(3);
+    expect(sleeps).toEqual([1500, 1500]);
+    expect(groups).toEqual(["unverified", "unverified", "unverified"]);
+  });
+
+  test("exits immediately on unverified when stopping or when the socket disappeared", async () => {
+    let stoppingPolls = 0;
+    const stoppingSleeps: number[] = [];
+    const stoppingReason = await waitForGroupExit({
+      observe: async () => {
+        stoppingPolls += 1;
+        return "unverified";
+      },
+      isStopping: () => true,
+      isSocketMissing: () => false,
+      sleep: async (ms) => {
+        stoppingSleeps.push(ms);
+      },
+      maxUnverified: 3,
+    });
+    expect(stoppingReason).toBe("stopping");
+    expect(stoppingPolls).toBe(1);
+    expect(stoppingSleeps).toEqual([]);
+
+    let missingSocketPolls = 0;
+    const missingSocketReason = await waitForGroupExit({
+      observe: async () => {
+        missingSocketPolls += 1;
+        return "unverified";
+      },
+      isStopping: () => false,
+      isSocketMissing: () => true,
+      sleep: async () => {},
+      maxUnverified: 3,
+    });
+    expect(missingSocketReason).toBe("socket_missing");
+    expect(missingSocketPolls).toBe(0);
+  });
+
+  test("keeps polling descendants and resets consecutive unverified count on descendants", async () => {
+    const sequence: GroupObservation[] = [
+      "unverified",
+      "unverified",
+      "descendants",
+      "unverified",
+      "unverified",
+      "descendants",
+      "descendants",
+      "empty",
+    ];
+    let index = 0;
+    const sleeps: number[] = [];
+    const reason = await waitForGroupExit({
+      observe: async () => sequence[index++] ?? "empty",
+      isStopping: () => false,
+      isSocketMissing: () => false,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      maxUnverified: 3,
+      unverifiedPollMs: 1500,
+      descendantPollMs: 1000,
+    });
+    expect(reason).toBe("empty");
+    expect(index).toBe(sequence.length);
+    expect(sleeps).toEqual([1500, 1500, 1000, 1500, 1500, 1000, 1000]);
+  });
 });
