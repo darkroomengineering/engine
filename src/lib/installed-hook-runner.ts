@@ -27,7 +27,7 @@ export function parseHookObject(raw: string): Record<string, unknown> {
   return parsed;
 }
 
-function resolveTarget(pluginRoot: string, relativeScript: string): string {
+export function resolveTarget(pluginRoot: string, relativeScript: string): string {
   if (
     !relativeScript ||
     isAbsolute(relativeScript) ||
