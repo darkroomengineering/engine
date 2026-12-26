@@ -75,9 +75,13 @@ jobs:
         SECURITY.md
 
   test:
-    name: test (macos-latest)
+    name: test (macos-latest, shard ${{ matrix.shard }}/2)
     if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,7 +93,16 @@ jobs:
       # The engine-core tests skip themselves when the program is not built. The
       # Linux and Windows jobs leave it out and cover the paths without it.
       - run: cargo build --release --locked
-      - run: bun run test
+      - run: bun test --parallel --shard=${{ matrix.shard }}/2 --path-ignore-patterns '**/*.acceptance.test.ts'
+      - if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: bun run test:acceptance
+      - name: bash setup.sh --dry-run
+        if: ${{ !cancelled() && matrix.shard == 2 }}
+        run: bash setup.sh --dry-run
+        env:
+          # Use the runner's HOME so we don't accidentally pollute it with
+          # cc-settings artifacts (--dry-run wouldn't, but defense-in-depth).
+          CC_SKIP_DEPS: "1"
 
   windows:
     # Process-heavy fixtures share the runner's process table and wall-clock
@@ -112,12 +125,23 @@ jobs:
       - run: bun test --timeout 60000 --parallel=1 --shard=${{ matrix.shard }}/4 --path-ignore-patterns '**/*.acceptance.test.ts'
       - if: ${{ !cancelled() && matrix.shard == 1 }}
         run: bun run test:acceptance
+      - name: setup.ps1 --dry-run (pwsh)
+        if: ${{ !cancelled() && matrix.shard == 4 }}
+        run: .\setup.ps1 --dry-run
+        env:
+          CC_SKIP_DEPS: "1"
+      - name: setup.ps1 --dry-run (Windows PowerShell 5.1)
+        # The default shell on most Windows boxes is still powershell.exe —
+        # run the bootstrap there too so PS-5.1-only breakage gets caught.
+        if: ${{ !cancelled() && matrix.shard == 4 }}
+        run: powershell -ExecutionPolicy Bypass -File setup.ps1 --dry-run
+        shell: cmd
+        env:
+          CC_SKIP_DEPS: "1"
 
-  schemas:
-    # Fails if `bun run schemas:emit` or `bun run manifests:emit` would produce a
-    # diff — enforces that the committed JSON Schemas match the zod sources and
-    # the install manifest records match the tracked source tree — or if the
-    # records do not extend main's unchanged, so a shipped version never changes.
+  checks:
+    # Committed schemas and install manifests, Linux bash bootstrap smoke test,
+    # and the dry-run upstream drift scan in one Ubuntu runner.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,28 +149,40 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - run: bun run schemas:emit
-      - run: git diff --exit-code schemas/
-      - run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
-      - run: bun run manifests:emit --base origin/main
-      - run: git diff --exit-code src/lib/generated/
+      # Fails if `bun run schemas:emit` or `bun run manifests:emit` would produce a
+      # diff — enforces that the committed JSON Schemas match the zod sources and
+      # the install manifest records match the tracked source tree — or if the
+      # records do not extend main's unchanged, so a shipped version never changes.
+      - name: Verify committed schemas
+        run: |
+          bun run schemas:emit
+          git diff --exit-code schemas/
+      - name: Verify install manifests
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+          bun run manifests:emit --base origin/main
+          git diff --exit-code src/lib/generated/
+      - name: bash setup.sh --dry-run
+        if: ${{ !cancelled() }}
+        run: bash setup.sh --dry-run
+        env:
+          # Use the runner's HOME so we don't accidentally pollute it with
+          # cc-settings artifacts (--dry-run wouldn't, but defense-in-depth).
+          CC_SKIP_DEPS: "1"
+      # Dry-run in CI so any drift surfaces in the PR logs. Not a gate, and not
+      # automated beyond this — run `/cc sync` by hand to triage the changelog
+      # and land a bump.
+      - name: Upstream drift scan
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bun run upstream:scan
 
-  upstream-scan:
-    # Dry-run in CI so any drift surfaces in the PR logs. Not a gate, and not
-    # automated beyond this — run `/cc sync` by hand to triage the changelog
-    # and land a bump.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - run: bun run upstream:scan
-
-  install-e2e:
-    # Windows install tests on PRs, where the full Windows `test` run is
-    # skipped. On main the full suite covers these files. Draft PRs skip it too.
+  install-e2e-core:
+    # Windows install tests on PRs, split across three parallel jobs so PR
+    # checks do not wait on a single serial Windows run. On main the full
+    # Windows suite covers these files. Draft PRs skip them too.
+    name: install-e2e (core)
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: windows-latest
     steps:
@@ -158,11 +194,58 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - name: Run install E2E tests (HOME=tmpdir, CC_SKIP_DEPS=1)
+      - name: Run ownership and upgrade E2E tests (HOME=tmpdir, CC_SKIP_DEPS=1)
         run: >-
-          bun test --timeout 60000 tests/install-e2e-bootstrap.test.ts tests/install-e2e-ownership.test.ts
-          tests/install-e2e-upgrades.test.ts tests/golden-migrations.test.ts tests/plugin-install-guard.test.ts
+          bun test --timeout 60000 tests/install-e2e-ownership.test.ts
+          tests/install-e2e-upgrades.test.ts
+
+  install-e2e-historical:
+    name: install-e2e (historical)
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/windows-maintenance-off
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Run historical upgrade and guard E2E tests (HOME=tmpdir, CC_SKIP_DEPS=1)
+        run: >-
+          bun test --timeout 60000 tests/install-e2e-upgrades-historical.test.ts
+          tests/golden-migrations.test.ts tests/plugin-install-guard.test.ts
           tests/antigravity-hook-command.test.ts
+      - name: setup.ps1 --dry-run (pwsh)
+        if: ${{ !cancelled() }}
+        run: .\setup.ps1 --dry-run
+        env:
+          CC_SKIP_DEPS: "1"
+      - name: setup.ps1 --dry-run (Windows PowerShell 5.1)
+        # The default shell on most Windows boxes is still powershell.exe —
+        # run the bootstrap there too so PS-5.1-only breakage gets caught.
+        if: ${{ !cancelled() }}
+        run: powershell -ExecutionPolicy Bypass -File setup.ps1 --dry-run
+        shell: cmd
+        env:
+          CC_SKIP_DEPS: "1"
+
+  install-e2e-windows:
+    name: install-e2e (windows)
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/windows-maintenance-off
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Run bootstrap E2E tests (HOME=tmpdir, CC_SKIP_DEPS=1)
+        run: bun test --timeout 60000 tests/install-e2e-bootstrap.test.ts
       - name: Check Windows device paths, provider arguments and queue ordering
         run: >-
           bun test --timeout 60000 tests/drive.test.ts tests/independent-review.test.ts
@@ -208,52 +291,3 @@ jobs:
           HOME: ${{ runner.temp }}/blueprint-checks-home
           USERPROFILE: ${{ runner.temp }}/blueprint-checks-home
         run: bun test --timeout 60000 tests/writer-scope.test.ts -t 'requires --scope-token|preserves explicit conflict reconciliation'
-
-  install-bash-bootstrap:
-    # Smoke test setup.sh's bootstrap path (the bash wrapper that ensures
-    # Bun is installed before exec'ing bun src/setup.ts). --dry-run prints
-    # the planned actions without writing — enough to validate setup.sh
-    # parses and dispatches correctly.
-    #
-    # Linux + macOS only. Windows goes through setup.ps1, smoke-tested by
-    # the install-ps1-bootstrap job below.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - name: bash setup.sh --dry-run
-        run: bash setup.sh --dry-run
-        env:
-          # Use the runner's HOME so we don't accidentally pollute it with
-          # cc-settings artifacts (--dry-run wouldn't, but defense-in-depth).
-          CC_SKIP_DEPS: "1"
-
-  install-ps1-bootstrap:
-    # Smoke test setup.ps1's bootstrap path (PowerShell mirror of setup.sh):
-    # validates it resolves the repo dir, finds Bun, installs deps, and
-    # dispatches to src/setup.ts. --dry-run prints planned actions only.
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - name: setup.ps1 --dry-run (pwsh)
-        run: .\setup.ps1 --dry-run
-        env:
-          CC_SKIP_DEPS: "1"
-      - name: setup.ps1 --dry-run (Windows PowerShell 5.1)
-        # The default shell on most Windows boxes is still powershell.exe —
-        # run the bootstrap there too so PS-5.1-only breakage gets caught.
-        run: powershell -ExecutionPolicy Bypass -File setup.ps1 --dry-run
-        shell: cmd
-        env:
-          CC_SKIP_DEPS: "1"
