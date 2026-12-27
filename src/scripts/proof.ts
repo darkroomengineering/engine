@@ -17,6 +17,8 @@
 //   --ledger-dir <dir>        override Run Ledger storage directory
 //   --trigger <kind>          trigger kind (issue|pr|manual|schedule)
 //   --trigger-ref <ref>       trigger reference (e.g. OSS-397 or PR URL)
+//   --repro <cmd>             command that must fail on --base and pass on current tree
+//   --base <ref>              git ref for --repro red-before-green verification
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -40,9 +42,11 @@ import {
   extractFailurePackets,
   formatReport,
   type GateResult,
+  type ReproResult,
   runDeslop,
   runGates,
   runReactDoctor,
+  runReproGate,
 } from "../lib/proof-of-work.ts";
 import { appendRun, createRunId, getRun, proofReceiptsFromGateResults } from "../lib/run-ledger.ts";
 import {
@@ -63,6 +67,11 @@ export interface ProofLedgerConfig {
   attemptId?: string;
 }
 
+export interface ProofReproConfig {
+  command: string;
+  baseRef: string;
+}
+
 export interface ProofCliOptions {
   json: boolean;
   failurePacket: boolean;
@@ -71,10 +80,11 @@ export interface ProofCliOptions {
   statePath?: string;
   outPath?: string;
   ledger?: ProofLedgerConfig;
+  repro?: ProofReproConfig;
 }
 
 const USAGE =
-  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>] [--ledger] [--run-id <id>] [--ledger-dir <dir>] [--trigger <kind>] [--trigger-ref <ref>] [--attempt-id <id>]";
+  "Usage: proof [--failure-packet] [--json] [--attempt N] [--max-attempts N] [--state <path>] [--out <path>] [--repro <cmd> --base <ref>] [--ledger] [--run-id <id>] [--ledger-dir <dir>] [--trigger <kind>] [--trigger-ref <ref>] [--attempt-id <id>]";
 
 function parsePositiveInt(raw: string | undefined, flag: string): number {
   if (!raw || !/^\d+$/.test(raw)) {
@@ -101,8 +111,10 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
   let triggerFlag: string | undefined;
   let triggerRefFlag: string | undefined;
   let attemptIdFlag: string | undefined;
+  let reproCommand: string | undefined;
+  let baseRef: string | undefined;
 
-  const options: Omit<ProofCliOptions, "ledger"> = {
+  const options: Omit<ProofCliOptions, "ledger" | "repro"> = {
     json: false,
     failurePacket: false,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
@@ -129,6 +141,10 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
       if (!value || value.startsWith("--")) throw new Error("--out requires a file path");
       options.outPath = value;
       options.failurePacket = true;
+    } else if (arg === "--repro") {
+      reproCommand = parseFlagValue(argv[++i], "--repro");
+    } else if (arg === "--base") {
+      baseRef = parseFlagValue(argv[++i], "--base");
     } else if (arg === "--ledger") {
       ledgerFlag = true;
     } else if (arg === "--run-id") {
@@ -144,6 +160,13 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
+  }
+
+  if (reproCommand !== undefined && baseRef === undefined) {
+    throw new Error("--repro requires --base <ref>");
+  }
+  if (baseRef !== undefined && reproCommand === undefined) {
+    throw new Error("--base requires --repro <cmd>");
   }
 
   const envRunId = process.env.ENGINE_RUN_LEDGER_RUN_ID?.trim() || undefined;
@@ -172,6 +195,9 @@ export function parseProofArgs(argv: readonly string[]): ProofCliOptions {
 
   return {
     ...options,
+    ...(reproCommand !== undefined && baseRef !== undefined
+      ? { repro: { command: reproCommand, baseRef } }
+      : {}),
     ...(enabled
       ? {
           ledger: {
@@ -204,6 +230,7 @@ async function emitProofToLedger(
   endedAt: string,
   durationMs: number,
   green: boolean,
+  repro?: ReproResult,
 ): Promise<void> {
   try {
     const runId = config.runId ?? createRunId("proof");
@@ -238,6 +265,17 @@ async function emitProofToLedger(
           },
         ],
         proofReceipts: proofReceiptsFromGateResults(results, endedAt),
+        ...(repro
+          ? {
+              metadata: {
+                reproBaseRevision: repro.baseRevision,
+                reproHeadRevision: repro.headRevision,
+                reproBaseExitCode: repro.baseExitCode,
+                reproHeadExitCode: repro.headExitCode,
+                reproPassed: repro.passed,
+              },
+            }
+          : {}),
         usage: {
           inputTokens: 0,
           outputTokens: 0,
@@ -287,7 +325,7 @@ async function runMain(): Promise<number> {
   }
   const effectiveAttempt = options.attempt ?? (loopState ? loopState.packets.length + 1 : 1);
 
-  if (gates.length === 0 && advisoryLabels.length === 0) {
+  if (gates.length === 0 && advisoryLabels.length === 0 && !options.repro) {
     if (loopState && options.statePath) {
       loopState = transitionVerificationLoop(loopState, { type: "pass" });
       await saveLoopState(options.statePath, loopState);
@@ -317,7 +355,8 @@ async function runMain(): Promise<number> {
   }
 
   if (!options.json) {
-    console.log(`Running proof-of-work gates: ${[...gates, ...advisoryLabels].join(", ")} …\n`);
+    const labels = [...gates, ...(options.repro ? ["repro"] : []), ...advisoryLabels];
+    console.log(`Running proof-of-work gates: ${labels.join(", ")} …\n`);
   }
 
   const cwd = process.cwd();
@@ -328,6 +367,25 @@ async function runMain(): Promise<number> {
     attempt: effectiveAttempt,
     maxAttempts: options.maxAttempts,
   });
+  let reproResult: ReproResult | undefined;
+  if (options.repro) {
+    try {
+      const outcome = await runReproGate({
+        command: options.repro.command,
+        baseRef: options.repro.baseRef,
+        cwd,
+        collectFailurePacket: options.failurePacket,
+        attempt: effectiveAttempt,
+        maxAttempts: options.maxAttempts,
+      });
+      reproResult = outcome.repro;
+      results.push(outcome.gate);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`proof: ${message}`);
+      return 1;
+    }
+  }
   if (hasReactDoctor) results.push(await runReactDoctor(cwd));
   if (hasDeslop) results.push(await runDeslop(cwd));
   const endedAt = isoNow();
@@ -356,6 +414,7 @@ async function runMain(): Promise<number> {
     reviewReady,
     gates: results,
     failurePackets,
+    ...(reproResult ? { repro: reproResult } : {}),
     ...(loopState ? { loopState } : {}),
   };
 
@@ -392,6 +451,7 @@ async function runMain(): Promise<number> {
       endedAt,
       durationMs,
       reviewReady,
+      reproResult,
     );
   }
 

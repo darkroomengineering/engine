@@ -52,7 +52,7 @@ https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/bluepr
 | `name` | Yes | Unique kebab-case blueprint identifier (`a-z`, `0-9`, single hyphens). |
 | `description` | Yes | Plain-English summary of when to use the blueprint. |
 | `skills` | No | Non-empty subset of `build`, `land`, `fleet`, `orchestrate`. |
-| `defaults` | No | Default `maxRetries` (`0..20`) and `timeoutSeconds` (`1..7200`) for automated stages. |
+| `defaults` | No | Default `maxRetries` (`0..20`), `timeoutSeconds` (`1..7200`), and `sameFailureLimit` (`1..20`, default `2`) for automated stages. |
 | `stages` | Yes | Non-empty ordered list of stage definitions forming a directed acyclic graph (DAG). |
 
 ### Stage kinds
@@ -64,12 +64,12 @@ Every stage uses a strict schema (unknown fields fail validation) with a unique 
 
 | `kind` | Purpose | Required fields | Structural guarantees |
 |---|---|---|---|
-| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
-| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
-| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. Accepts optional `role` and `paths`. |
-| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `plan` | Scope, design, or reproduction step | `id`, `kind` | Optional `checks`, `maxRetries`, `sameFailureLimit`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `implement` | Code or artifact production step | `id`, `kind` | Optional `checks`, `maxRetries`, `sameFailureLimit`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `verify` | Hard automated verification gate | `id`, `kind`, `checks` (min 1) | Cannot complete unless every declared check command exits `0` without timing out. Accepts optional `maxRetries`, `sameFailureLimit`, `role`, and `paths`. |
+| `review` | Automated or peer diff review step | `id`, `kind` | Optional `checks`, `maxRetries`, `sameFailureLimit`, `skill`, `requiredOutputs`, `role`, `paths`. |
 | `approve` | Mandatory human-in-the-loop gate | `id`, `kind`, `prompt` | Accepts optional `approvers` and `requireReason`. Structurally forbids `checks`, `maxRetries`, and any skip or auto-approve fields. |
-| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `skill`, `requiredOutputs`, `role`, `paths`. |
+| `land` | Commit, PR, merge, or release step | `id`, `kind` | Optional `checks`, `maxRetries`, `sameFailureLimit`, `skill`, `requiredOutputs`, `role`, `paths`. |
 
 ## Deterministic state machine
 
@@ -98,13 +98,14 @@ On macOS and Linux the check runs under `sh -c` in the Bun process's own group. 
 
 1. **Preconditions:** a stage cannot start until every stage in its resolved `needs` is satisfied (`completed` for work/check stages, `approved` for `approve` stages).
 2. **Hard verification gates:** a stage with `checks` cannot be marked `completed` unless every declared check ID has a passing result (`exitCode === 0`, `timedOut === false`).
-3. **Bounded retries:** each work/verify stage has `maxAttempts = (stage.maxRetries ?? defaults.maxRetries ?? 0) + 1`. Failing below the cap transitions to `retry_waiting`; hitting the cap transitions to `exhausted`, blocks the run, and refuses further retries.
+3. **Bounded retries and same-failure early halt:** each work/verify stage has `maxAttempts = (stage.maxRetries ?? defaults.maxRetries ?? 0) + 1` and `sameFailureLimit = stage.sameFailureLimit ?? defaults.sameFailureLimit ?? 2`. When `run-checks` records a failing check, Engine constructs a redacted `FailurePacket` per failed check and appends a compact entry (`attempt`, `checkId`, `signatureKey`, `command`, `summary`, `recordedAt`) to the stage's persisted `deadEnds` list (capped at 20 entries). Failing with distinct signatures below the cap transitions to `retry_waiting`; repeating the exact same failure signature `sameFailureLimit` consecutive times transitions immediately to `exhausted` with `haltReason: "same_failure_twice"` (`SAME_FAILURE_TWICE`), blocking the run without burning remaining retries. Human output prints a concise `FAILED / SAW / DEAD ENDS` summary; `--json` output includes `failurePackets`, `deadEnds`, and `haltReason`.
 4. **Non-bypassable human approval gates:**
    - Starting an `approve` stage transitions it to `awaiting_approval`, generates a run-bound `approvalToken`, and exits with code `2`.
    - `skip`, `complete`, and automated bypass flags (`--skip-approval`, `--skip-gate`, `--auto-approve`, `--bypass`, `--force`, `--yes`, `-y`) are unconditionally refused.
    - Recording an approval requires `--decision approved|rejected`, a non-empty human `--approver` (automated identifiers such as `auto`, `bot`, `agent`, `ci`, `system` are rejected, and `approvers` allow-lists are enforced when declared), the matching `--token`, and `--reason` when `requireReason: true`.
 5. **Blueprint drift protection:** the run state records a SHA-256 hash of the blueprint. Editing the blueprint mid-run fails subsequent evaluations with `BLUEPRINT_DRIFT`.
 6. **Revision-bound `requiredOutputs` evidence:** `requiredOutputs` accepts legacy descriptive strings (non-gating) and structured `proof_receipt` entries (`{ id, kind: "proof_receipt", gate, artifactKind?, path?, maxAgeSeconds?, description? }`). Before completing a stage with structured entries, Engine binds each proof receipt to the active `(runId, stageId, attempt, revision)` (and optional `claimId`), checks expiry, verifies every referenced artifact stays inside the authorized project root with a matching SHA-256 content digest, and stores a canonical `StageEvidenceManifest` with a `replayDigest`. Missing, changed, expired, inaccessible, out-of-project, or wrong-revision/wrong-attempt evidence fails completion with specific `unmetRequirements`. A successful shell exit on another revision never satisfies completion. Use `bun run blueprints replay --state <path> [--verify-disk]` to re-verify recorded manifests deterministically without rerunning external commands.
+7. **Red-before-green reproducer checks (`requireRedOnBase`):** a check definition with `requireRedOnBase: true` enforces that the command fails on a base revision before passing on the current working tree. `run-checks` requires an explicit `--base <ref>` (resolving to a 40-character git commit SHA) and refuses the run before claiming an attempt if `--base` is missing or invalid. Engine checks out `<base>` in an isolated detached temporary worktree, runs the command there, always removes the temporary worktree afterward, fails the check if the command exits `0` or times out on `<base>`, and then runs the check on the current working tree.
 
 ## CLI workflow
 
@@ -121,7 +122,7 @@ bun run blueprints start --state .engine/runs/feat-123.json --stage plan
 bun run blueprints complete --state .engine/runs/feat-123.json --stage plan --note "Plan approved"
 bun run blueprints start --state .engine/runs/feat-123.json --stage implement
 bun run blueprints complete --state .engine/runs/feat-123.json --stage implement
-bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify --evidence .engine/evidence/verify.json
+bun run blueprints run-checks --state .engine/runs/feat-123.json --stage verify --base origin/main --evidence .engine/evidence/verify.json
 bun run blueprints replay --state .engine/runs/feat-123.json --stage verify --verify-disk
 
 # 4. Enter a mandatory human approval gate (exits 2 and prints approval token)

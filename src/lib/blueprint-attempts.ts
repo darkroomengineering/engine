@@ -16,8 +16,10 @@ import {
   type Blueprint,
   type BlueprintRunState,
   type CheckRunResult,
+  type DeadEndEntry,
   GitRevisionSchema,
   type StageEvidenceManifest,
+  type StageHaltReason,
   type StageState,
   type UnmetEvidenceRequirement,
 } from "../schemas/blueprint.ts";
@@ -30,7 +32,9 @@ import {
   verifyStageEvidence,
 } from "./blueprint-evidence.ts";
 import {
+  buildCheckFailurePackets,
   classifyEvidenceErrorCode,
+  effectiveMaxAttempts,
   evaluateBlueprintRun,
   formatUnmetRequirements,
   loadRunState,
@@ -40,8 +44,10 @@ import {
   type TransitionErrorCode,
   withStageUpdate,
 } from "./blueprints.ts";
+import type { FailurePacket } from "./failure-packet.ts";
 import { withStateLock } from "./hook-runtime.ts";
 import { posixCheckGone } from "./process-tree.ts";
+import { resolveGitCommitSha } from "./proof-of-work.ts";
 
 type RunningStage = Extract<StageState, { status: "running" }>;
 
@@ -65,7 +71,13 @@ export interface SettleAttemptOptions {
 }
 
 export type SettleOutcome =
-  | { readonly kind: "settled"; readonly state: BlueprintRunState }
+  | {
+      readonly kind: "settled";
+      readonly state: BlueprintRunState;
+      readonly failurePackets: readonly FailurePacket[];
+      readonly deadEnds: readonly DeadEndEntry[];
+      readonly haltReason?: StageHaltReason;
+    }
   | {
       readonly kind: "evidence_failed";
       readonly code: "REVISION_MISMATCH" | "EVIDENCE_UNMET";
@@ -226,6 +238,13 @@ export function settleStageAttempt(
 
   const failed = checkResults.filter(checkFailed);
   if (failed.length > 0) {
+    const stageDef = blueprint.stages.find((item) => item.id === stageId);
+    const maxAttempts = stageDef ? effectiveMaxAttempts(blueprint, stageDef) : 1;
+    const failurePackets = buildCheckFailurePackets(checkResults, {
+      attempt: stageState.attempt,
+      maxAttempts,
+      now,
+    });
     const result = transitionBlueprintRun(
       blueprint,
       current,
@@ -236,6 +255,7 @@ export function settleStageAttempt(
           .map((res) => `${res.id} exited ${res.exitCode}${res.timedOut ? " (timeout)" : ""}`)
           .join("; "),
         checkResults,
+        failurePackets,
       },
       now,
     );
@@ -247,7 +267,19 @@ export function settleStageAttempt(
         ...(result.unmetRequirements ? { unmetRequirements: result.unmetRequirements } : {}),
       };
     }
-    return { kind: "settled", state: result.state };
+    const settledStage = result.state.stages[stageId];
+    const deadEnds =
+      settledStage && "deadEnds" in settledStage && settledStage.deadEnds
+        ? settledStage.deadEnds
+        : [];
+    const haltReason = settledStage?.status === "exhausted" ? settledStage.haltReason : undefined;
+    return {
+      kind: "settled",
+      state: result.state,
+      failurePackets,
+      deadEnds,
+      ...(haltReason ? { haltReason } : {}),
+    };
   }
 
   if (options.evidenceFailure) {
@@ -327,7 +359,17 @@ export function settleStageAttempt(
       ...(completed.unmetRequirements ? { unmetRequirements: completed.unmetRequirements } : {}),
     };
   }
-  return { kind: "settled", state: completed.state };
+  const completedStage = completed.state.stages[stageId];
+  const completedDeadEnds =
+    completedStage && "deadEnds" in completedStage && completedStage.deadEnds
+      ? completedStage.deadEnds
+      : [];
+  return {
+    kind: "settled",
+    state: completed.state,
+    failurePackets: [],
+    deadEnds: completedDeadEnds,
+  };
 }
 
 function checkFailed(res: CheckRunResult): boolean {
@@ -458,6 +500,7 @@ export interface RunClaimedStageChecksOptions {
   readonly evidenceReceipts?: readonly unknown[];
   readonly evidencePaths?: readonly string[];
   readonly expectedRevision?: string;
+  readonly baseRef?: string;
   readonly now?: () => string;
   readonly defaultMaxAgeSeconds?: number;
   readonly artifactMaxAgeDays?: number;
@@ -531,6 +574,9 @@ export type AttemptRunResult =
       readonly kind: "settled";
       readonly state: BlueprintRunState;
       readonly checkResults: readonly CheckRunResult[];
+      readonly failurePackets: readonly FailurePacket[];
+      readonly deadEnds: readonly DeadEndEntry[];
+      readonly haltReason?: StageHaltReason;
       readonly evidenceManifest?: StageEvidenceManifest;
     };
 
@@ -658,6 +704,31 @@ export async function runClaimedStageChecks(
     }
   }
 
+  let resolvedBaseRevision: string | undefined;
+  if (stage && stage.kind !== "approve" && stage.checks) {
+    const redChecks = stage.checks.filter((check) => check.requireRedOnBase);
+    if (redChecks.length > 0) {
+      const ids = redChecks.map((check) => check.id).join(", ");
+      if (!options.baseRef || options.baseRef.trim().length === 0) {
+        return {
+          kind: "refused",
+          code: "PRECONDITION_UNMET",
+          message: `stage "${stageId}" check(s) [${ids}] declare requireRedOnBase: true and require --base <ref>`,
+        };
+      }
+      try {
+        resolvedBaseRevision = await resolveGitCommitSha(baseCwd, options.baseRef);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          kind: "refused",
+          code: "PRECONDITION_UNMET",
+          message: `stage "${stageId}" cannot run requireRedOnBase check(s) [${ids}]: ${detail}`,
+        };
+      }
+    }
+  }
+
   const claim: AttemptClaim = {
     id: randomUUID(),
     owner: { pid: process.pid, host: hostname() },
@@ -742,6 +813,11 @@ export async function runClaimedStageChecks(
   const checkResults = await runStageChecks(blueprint, stage, {
     cwd: repoRoot,
     ...(headBefore ? { revision: headBefore } : {}),
+    ...(resolvedBaseRevision
+      ? { baseRef: resolvedBaseRevision }
+      : options.baseRef
+        ? { baseRef: options.baseRef }
+        : {}),
     env: attemptEnv(stageId, acquired.attempt, claim.id),
     // The check is held until its pid is saved; a failure here stops it unrun.
     onSpawn: async (pid) => {
@@ -984,6 +1060,9 @@ export async function runClaimedStageChecks(
         kind: "settled",
         state: settled.state,
         checkResults,
+        failurePackets: settled.failurePackets,
+        deadEnds: settled.deadEnds,
+        ...(settled.haltReason ? { haltReason: settled.haltReason } : {}),
         ...(settleOptions.evidenceManifest
           ? { evidenceManifest: settleOptions.evidenceManifest }
           : {}),
