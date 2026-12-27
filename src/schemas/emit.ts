@@ -21,6 +21,7 @@ import { RunLedgerEntrySchema } from "./run-ledger.ts";
 import { Settings } from "./settings.ts";
 import { SkillFrontmatter } from "./skill.ts";
 import { SyncTargetsSchema } from "./sync-targets.ts";
+import { UndoPolicySchema } from "./undo-policy.ts";
 
 const ROOT = resolve(import.meta.dir, "..", "..");
 export const OUT = resolve(ROOT, "schemas");
@@ -98,6 +99,12 @@ export const targets: Target[] = [
     schema: RunLedgerEntrySchema,
     id: `${SCHEMA_BASE}/run-ledger.schema.json`,
     title: "Engine per-run telemetry ledger entry",
+  },
+  {
+    file: "undo-policy.schema.json",
+    schema: UndoPolicySchema,
+    id: `${SCHEMA_BASE}/undo-policy.schema.json`,
+    title: "Engine undo-cost risk policy",
   },
 ];
 

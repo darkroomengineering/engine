@@ -13,6 +13,7 @@
 //   bun run blueprints replay --blueprint <name|path> --state <path> [--stage <id>] [--verify-disk] [--revision <sha>] [--repo <dir>] [--json]
 //   bun run blueprints fail --blueprint <name|path> --state <path> --stage <id> --error <text> [--repo <dir>] [--json]
 //   bun run blueprints approve --blueprint <name|path> --state <path> --stage <id> --decision <approved|rejected> --approver <name> --token <token> [--reason <text>] [--repo <dir>] [--json]
+//   bun run blueprints gate --base <ref> [--policy <path>] [--state <path>] [--working-tree] [--repo <dir>] [--json]
 //
 // Exit codes:
 //   0 — valid / transitioned / ready / completed
@@ -49,6 +50,7 @@ import {
   transitionBlueprintRun,
   type TransitionResult,
 } from "../lib/blueprints.ts";
+import { evaluateUndoPolicyGate } from "../lib/undo-policy.ts";
 import {
   bindWriterScopeAttempt,
   claimWriterScope,
@@ -100,6 +102,7 @@ const VALUE_FLAGS = new Set([
   "--attempt-claim",
   "--scope-token",
   "--base",
+  "--policy",
   "--worktree",
   "--evidence",
   "--revision",
@@ -107,7 +110,7 @@ const VALUE_FLAGS = new Set([
 
 const MULTI_VALUE_FLAGS = new Set(["--path"]);
 
-const BOOLEAN_FLAGS = new Set(["--json", "--verify-disk", "--help", "-h"]);
+const BOOLEAN_FLAGS = new Set(["--json", "--verify-disk", "--working-tree", "--help", "-h"]);
 
 function parseArgs(
   argv: readonly string[],
@@ -178,6 +181,7 @@ function usage(): string {
     "  replay      Deterministically replay recorded stage evidence without running checks",
     "  fail        Record a stage failure and consume one retry attempt",
     "  approve     Record an explicit human decision (approved|rejected) with its approval token",
+    "  gate        Evaluate diff undo-cost tier (one-click|cleanup|no-undo) and exit 2 on unapproved no-undo",
   ].join("\n");
 }
 
@@ -837,6 +841,71 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
         'unknown scope action (expected "claim", "renew", "release", "reassign", "status", or "reconcile")';
       printError(jsonMode, { ok: false, error }, error);
       return 1;
+    }
+
+    case "gate": {
+      const baseRef = flags.get("--base");
+      if (!baseRef) {
+        printError(
+          jsonMode,
+          { ok: false, code: "MISSING_BASE", error: "missing --base <ref>" },
+          "missing --base <ref>",
+        );
+        return 1;
+      }
+
+      const evalRes = await evaluateUndoPolicyGate({
+        repoRoot,
+        baseRef,
+        policyPath: flags.get("--policy"),
+        statePath: flags.get("--state"),
+        blueprintName: flags.get("--blueprint"),
+        workingTree: booleans.has("--working-tree"),
+      });
+      if (!evalRes.ok) {
+        printError(
+          jsonMode,
+          {
+            ok: false,
+            code: evalRes.code,
+            error: evalRes.error,
+            ...(evalRes.errors ? { errors: evalRes.errors } : {}),
+          },
+          `${evalRes.code}: ${evalRes.error}`,
+        );
+        return 1;
+      }
+
+      const { result } = evalRes;
+      const lines = [
+        `Undo-cost tier: ${result.tier} (${result.approved ? "cleared" : "human approval required"})`,
+        `Revisions: ${result.baseRevision.slice(0, 12)}...${result.headRevision.slice(0, 12)}`,
+        `Policy: ${result.policySource}`,
+        `Requirements: ${result.requirements.join(", ")}`,
+      ];
+      if (result.matchedRules.length > 0) {
+        lines.push("Matched rules:");
+        for (const rule of result.matchedRules) {
+          lines.push(
+            `  - [${rule.tier}] ${rule.id} (${rule.source}): ${rule.reason} (${rule.matchedPaths.join(", ")})`,
+          );
+        }
+      }
+      if (result.files.length > 0) {
+        lines.push(`Changed files (${result.files.length}):`);
+        for (const file of result.files) {
+          const pathLabel = file.previousPath ? `${file.previousPath} -> ${file.path}` : file.path;
+          lines.push(`  - [${file.tier}] ${file.action} ${pathLabel}`);
+        }
+      } else {
+        lines.push("Changed files: none");
+      }
+      if (result.tier === "no-undo") {
+        lines.push(`Approval: ${result.approval.status} — ${result.approval.detail}`);
+      }
+
+      printOutput(jsonMode, { ok: result.approved, ...result }, lines);
+      return result.approved ? 0 : 2;
     }
 
     case "replay": {
@@ -1603,6 +1672,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           );
           return 1;
         }
+        const approvalRevision = await resolveGitHead(effectiveProjectRoot);
         transition = transitionBlueprintRun(selected.blueprint, loadedState.state, {
           type: "record_approval",
           stageId,
@@ -1611,6 +1681,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           token,
           reason: flags.get("--reason"),
           source: "human",
+          ...(approvalRevision ? { revision: approvalRevision } : {}),
         });
       }
 

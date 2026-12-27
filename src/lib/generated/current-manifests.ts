@@ -570,6 +570,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["docs/agents.md", "src/lib/diagnostics.ts"], removed: [] },
     light: { added: ["src/lib/diagnostics.ts"], removed: [] },
   },
+  {
+    version: 100,
+    full: { added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
+    light: { added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -882,4 +887,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 82, added: ["src/codemap/fallback.ts", "src/lib/engine-core-bin.ts"], removed: [] },
   { version: 83, added: ["src/lib/cow-worktree.ts"], removed: [] },
   { version: 84, added: ["src/lib/diagnostics.ts"], removed: [] },
+  { version: 85, added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
 ];

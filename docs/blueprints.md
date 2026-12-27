@@ -143,9 +143,70 @@ bun run blueprints complete --state .engine/runs/feat-123.json --stage land
 
 CLI exit codes:
 
-- `0` — valid blueprint, successful transition, ready to proceed, or run completed.
-- `2` — paused at a mandatory human approval gate (`awaiting_approval`).
-- `1` — invalid blueprint, failed check, blocked run (`exhausted`/`rejected`), or refused transition/bypass.
+- `0` — valid blueprint, successful transition, ready to proceed, cleared risk gate, or run completed.
+- `2` — paused at a mandatory human approval gate (`awaiting_approval`) or an unapproved `no-undo` policy gate.
+- `1` — invalid blueprint or policy, failed check, blocked run (`exhausted`/`rejected`), or refused transition/bypass.
+
+## Undo-cost risk gate (`blueprints gate`)
+
+Engine enforces deterministic undo-cost risk gating through `blueprints gate` and an optional repository policy file at `.engine/policy.{json,yaml,yml}` (JSON Schema: `https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/undo-policy.schema.json`). When no repository policy file exists, Engine evaluates against its built-in defaults.
+
+```bash
+# Evaluate committed diff against base branch
+bun run blueprints gate --base origin/main --json
+
+# Include uncommitted working-tree changes
+bun run blueprints gate --base origin/main --working-tree --json
+
+# Verify human approval in a blueprint run state for a `no-undo` diff
+bun run blueprints gate --base origin/main --state .engine/runs/feat-123.json --json
+```
+
+### Monotonic risk tiers
+
+Tiers escalate monotonically across every changed file (`one-click` < `cleanup` < `no-undo`). Renames inspect both old and new paths so renaming out of a protected path cannot downgrade a diff.
+
+| Tier | Requirements | Exit code |
+|---|---|---|
+| `one-click` | `ci_green`, `independent_review` | `0` |
+| `cleanup` | `ci_green`, `proof_receipt`, `independent_review` | `0` |
+| `no-undo` | `ci_green`, `proof_receipt`, `independent_review`, `human_approval` | `2` until an approved human gate in `--state` covers `HEAD`, then `0` |
+
+### Built-in `no-undo` safety floor
+
+These built-in rules always apply and cannot be weakened or removed by `.engine/policy.json`:
+
+- Environment files (`.env*`, `**/.env*`)
+- Secret material (`*secret*`, `**/*secret*`)
+- Database/schema migrations (`**/migrations/**`, `**/*migration*`)
+- Release, publish, and deploy workflows (`.github/workflows/*release*`, `.github/workflows/*publish*`, `.github/workflows/*deploy*`)
+- Destructive deletions of 5 or more tracked files
+
+Repository policies use strict schema validation (`version: 1`, optional `defaultTier: "one-click" | "cleanup"` defaulting to `"cleanup"`, and `rules`) to add stricter `cleanup`/`no-undo` rules or explicitly narrow safe `one-click` paths:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/undo-policy.schema.json",
+  "version": 1,
+  "defaultTier": "cleanup",
+  "rules": [
+    {
+      "id": "release-metadata",
+      "tier": "no-undo",
+      "paths": ["version.json", "scripts/release/**"],
+      "reason": "Release metadata changes trigger external publication."
+    },
+    {
+      "id": "docs-only",
+      "tier": "one-click",
+      "paths": ["docs/**"],
+      "reason": "Documentation edits revert cleanly."
+    }
+  ]
+}
+```
+
+Bypass flags (`--skip`, `--skip-gate`, `--force`, `--auto-approve`, `--yes`, `-y`) are refused with exit code `1`.
 
 ## Preview a mission
 

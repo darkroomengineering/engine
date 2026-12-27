@@ -1,0 +1,82 @@
+{
+  "$id": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/undo-policy.schema.json",
+  "title": "Engine undo-cost risk policy",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "const": 1
+    },
+    "defaultTier": {
+      "type": "string",
+      "enum": [
+        "one-click",
+        "cleanup"
+      ],
+      "default": "cleanup"
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "one-click",
+              "cleanup",
+              "no-undo"
+            ]
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?:[^A-Za-z.\\r\\n\\0/\\\\\\s][^\\r\\n\\0/\\\\]*|[A-Za-z](?:[^:\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*)?|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)(?:[/\\\\]+(?:[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.))*[/\\\\]*$"
+            },
+            "minItems": 1
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "added",
+                "modified",
+                "deleted",
+                "renamed"
+              ]
+            },
+            "minItems": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "tier",
+          "paths",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "default": []
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "additionalProperties": false
+}

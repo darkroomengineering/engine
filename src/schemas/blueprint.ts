@@ -519,6 +519,7 @@ export const RecordedHumanApprovalSchema = z.strictObject({
   decidedAt: NonEmptyLine,
   source: z.literal("human"),
   reason: NonEmptyText.optional(),
+  revision: GitRevisionSchema.optional(),
 });
 export type RecordedHumanApproval = z.infer<typeof RecordedHumanApprovalSchema>;
 
