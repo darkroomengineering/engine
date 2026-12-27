@@ -27,6 +27,7 @@ number or a hopeful PASS.
 - Quality bar: {observable checks that the output is right — not "high quality"}
 - Trap prompts: {2–3 realistic requests where a no-artifact agent takes the bad path}
 - Required tools / capabilities: {tools, files, and model tier the procedure needs}
+- Owning layer: {harness-tool | harness-memory | loop-check | graph-rule | prompt} (if `prompt`, state why none of the 4 deterministic/structured layers can hold the invariant)
 - Verification result: {PASS | FAIL | INCONCLUSIVE}
 - Promotion decision: {which artifact, at what scope — or "hold / do not promote"}
 ```
@@ -38,8 +39,8 @@ user runs to confirm compliance, and what the trap-prompt judge scores against.
 
 | Verdict | When | Consequence |
 |---|---|---|
-| **PASS** | Multi-witness, OR single-witness with every trap prompt passing; contract fully filled; quality bar observable | Eligible for promotion — including shared standards, after the approval gate |
-| **INCONCLUSIVE** | Evidence missing or unread, single-witness with no passing trap, the behavior rests only on `confounded` changes, or any required field is `null` | May land only as a personal-scope provisional draft — never a shared standard. State what would resolve it |
+| **PASS** | Multi-witness, OR single-witness with every trap prompt passing; contract fully filled (including a classified `Owning layer`, with rationale when `prompt`); quality bar observable | Eligible for promotion — including shared standards, after the approval gate |
+| **INCONCLUSIVE** | Evidence missing or unread, single-witness with no passing trap, the behavior rests only on `confounded` changes, `Owning layer` is unclassified (`null`), `prompt` is chosen without explaining why the 4 deterministic/structured layers cannot hold the invariant, or any required field is `null` | May land only as a personal-scope provisional draft — never a shared standard. State what would resolve it |
 | **FAIL** | A trap prompt reproduces the bad path *with* the artifact loaded | Do not promote. Revise the artifact and re-run, or stop and report the miss |
 
 ## Promotion scope gate
@@ -53,6 +54,13 @@ user runs to confirm compliance, and what the trap-prompt judge scores against.
 Single-witness never reaches a shared standard on its own. One observation is not
 proof of determinism — it is a hypothesis awaiting a second witness or a passing
 trap.
+
+**Owning layer gate:** every harvested artifact must declare one `Owning layer`
+(`harness-tool`, `harness-memory`, `loop-check`, `graph-rule`, or `prompt`). An
+unclassified `Owning layer` is `null` → **INCONCLUSIVE**. `prompt` is last-resort
+only: promoting to `AGENTS.md`, `rules/`, `profiles/`, or skill prose requires
+explicitly explaining why `harness-tool`, `harness-memory`, `loop-check`, and
+`graph-rule` cannot hold the invariant.
 
 ## Deopt / fallback
 

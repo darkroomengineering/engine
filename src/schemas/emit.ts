@@ -15,6 +15,7 @@ import { BlueprintSchema } from "./blueprint.ts";
 import { ClaudeJson } from "./claude-json.ts";
 import { FailurePacketSchema } from "./failure-packet.ts";
 import { KnowledgeFrontmatter } from "./knowledge.ts";
+import { NeverListSchema } from "./never-list.ts";
 import { PersonalOverridesSchema } from "./personal-overrides.ts";
 import { ProfileFrontmatter } from "./profile.ts";
 import { RunLedgerEntrySchema } from "./run-ledger.ts";
@@ -105,6 +106,12 @@ export const targets: Target[] = [
     schema: UndoPolicySchema,
     id: `${SCHEMA_BASE}/undo-policy.schema.json`,
     title: "Engine undo-cost risk policy",
+  },
+  {
+    file: "never-list.schema.json",
+    schema: NeverListSchema,
+    id: `${SCHEMA_BASE}/never-list.schema.json`,
+    title: "Engine repo-local harness memory (never list)",
   },
 ];
 

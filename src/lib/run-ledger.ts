@@ -25,6 +25,7 @@ import {
   type RunArtifact,
   type RunEventIdentity,
   RunEventIdentitySchema,
+  type RunFailure,
   type RunLedgerEntry,
   type RunLedgerEntryInput,
   RunLedgerEntrySchema,
@@ -45,6 +46,7 @@ import { timestampId } from "./artifact-store.ts";
 import { withStateLock } from "./hook-runtime.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { claudePath, isoNow } from "./platform.ts";
+import { computeSignatureKey } from "./problem-signature.ts";
 import type { GateResult, ProbeName } from "./proof-of-work.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
 import { parseAttemptReceipt, RECEIPT_PREFIX } from "./run-attempts.ts";
@@ -176,6 +178,21 @@ function redactArtifact(artifact: RunArtifact): RunArtifact {
   };
 }
 
+function redactFailure(failure: RunFailure): RunFailure {
+  return {
+    signature: failure.signature,
+    ...(failure.checkName !== undefined
+      ? { checkName: redactLedgerString(failure.checkName) }
+      : {}),
+    ...(failure.command !== undefined ? { command: redactLedgerString(failure.command) } : {}),
+    ...(failure.summary !== undefined ? { summary: redactLedgerString(failure.summary) } : {}),
+    ...(failure.affectedFiles !== undefined
+      ? { affectedFiles: failure.affectedFiles.map(redactLedgerString) }
+      : {}),
+    ...(failure.recordedAt !== undefined ? { recordedAt: failure.recordedAt } : {}),
+  };
+}
+
 function redactUsage(usage: RunUsage): RunUsage {
   return {
     inputTokens: usage.inputTokens,
@@ -213,6 +230,7 @@ export function sanitizeRunLedgerEntry(input: RunLedgerEntryInput): RunLedgerEnt
     steps: parsed.steps.map(redactStep),
     proofReceipts: parsed.proofReceipts.map(redactReceipt),
     artifacts: parsed.artifacts.map(redactArtifact),
+    failures: parsed.failures.map(redactFailure),
     ...(parsed.usage !== undefined ? { usage: redactUsage(parsed.usage) } : {}),
     outcome: parsed.outcome,
     ...(parsed.summary !== undefined ? { summary: redactOptional(parsed.summary) } : {}),
@@ -239,6 +257,7 @@ export function sanitizeRunLedgerPatch(input: RunLedgerPatchInput): RunLedgerPat
       ? { proofReceipts: parsed.proofReceipts.map(redactReceipt) }
       : {}),
     ...(parsed.artifacts !== undefined ? { artifacts: parsed.artifacts.map(redactArtifact) } : {}),
+    ...(parsed.failures !== undefined ? { failures: parsed.failures.map(redactFailure) } : {}),
     ...(parsed.usage !== undefined ? { usage: redactUsage(parsed.usage) } : {}),
     ...(parsed.outcome !== undefined ? { outcome: parsed.outcome } : {}),
     ...(parsed.summary !== undefined ? { summary: redactOptional(parsed.summary) } : {}),
@@ -675,6 +694,19 @@ export interface GateSummary {
   cannot_tell: number;
 }
 
+export interface RecurringFailureSummary {
+  signature: string;
+  source: "failure" | "proof_receipt";
+  label: string;
+  runCount: number;
+  totalOccurrences: number;
+  runIds: string[];
+  affectedFiles: string[];
+  latestDetail: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
 export interface RunLedgerSummary {
   totalRuns: number;
   byOutcome: Record<RunOutcome, number>;
@@ -704,6 +736,7 @@ export interface RunLedgerSummary {
     costedRuns: number;
     byProviderModel: Record<string, ProviderModelSummary>;
   };
+  recurringFailures: RecurringFailureSummary[];
   window: {
     earliest: string | null;
     latest: string | null;
@@ -757,6 +790,93 @@ export function summarizeRuns(runs: readonly RunLedgerEntry[]): RunLedgerSummary
   let earliest: string | null = null;
   let latest: string | null = null;
 
+  interface FailureBucket {
+    signature: string;
+    source: "failure" | "proof_receipt";
+    label: string;
+    labelFromFailure: boolean;
+    totalOccurrences: number;
+    runIds: Set<string>;
+    affectedFiles: Set<string>;
+    latestDetail: string | null;
+    latestDetailAt: string | null;
+    latestDetailRunId: string | null;
+    firstSeenAt: string;
+    lastSeenAt: string;
+  }
+  const failureBuckets = new Map<string, FailureBucket>();
+
+  const recordFailureOccurrence = (occurrence: {
+    signature: string;
+    source: "failure" | "proof_receipt";
+    label: string;
+    runId: string;
+    affectedFiles?: readonly string[];
+    detail: string | null;
+    timestamp: string;
+  }): void => {
+    const existing = failureBuckets.get(occurrence.signature);
+    if (!existing) {
+      const affected = new Set<string>(occurrence.affectedFiles ?? []);
+      failureBuckets.set(occurrence.signature, {
+        signature: occurrence.signature,
+        source: occurrence.source,
+        label: occurrence.label,
+        labelFromFailure:
+          occurrence.source === "failure" && occurrence.label !== occurrence.signature,
+        totalOccurrences: 1,
+        runIds: new Set([occurrence.runId]),
+        affectedFiles: affected,
+        latestDetail: occurrence.detail,
+        latestDetailAt: occurrence.detail !== null ? occurrence.timestamp : null,
+        latestDetailRunId: occurrence.detail !== null ? occurrence.runId : null,
+        firstSeenAt: occurrence.timestamp,
+        lastSeenAt: occurrence.timestamp,
+      });
+      return;
+    }
+
+    existing.totalOccurrences++;
+    existing.runIds.add(occurrence.runId);
+    if (occurrence.source === "failure") {
+      existing.source = "failure";
+      if (!existing.labelFromFailure && occurrence.label !== occurrence.signature) {
+        existing.label = occurrence.label;
+        existing.labelFromFailure = true;
+      }
+    }
+    const compareIsoTimestamps = (a: string, b: string): number => {
+      const ta = Date.parse(a);
+      const tb = Date.parse(b);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+        return ta - tb;
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    };
+
+    for (const file of occurrence.affectedFiles ?? []) existing.affectedFiles.add(file);
+    if (compareIsoTimestamps(occurrence.timestamp, existing.firstSeenAt) < 0) {
+      existing.firstSeenAt = occurrence.timestamp;
+    }
+    if (compareIsoTimestamps(occurrence.timestamp, existing.lastSeenAt) > 0) {
+      existing.lastSeenAt = occurrence.timestamp;
+    }
+    const detailCmp =
+      existing.latestDetailAt === null
+        ? 1
+        : compareIsoTimestamps(occurrence.timestamp, existing.latestDetailAt);
+    if (
+      occurrence.detail !== null &&
+      (detailCmp > 0 ||
+        (detailCmp === 0 &&
+          (existing.latestDetailRunId === null || occurrence.runId > existing.latestDetailRunId)))
+    ) {
+      existing.latestDetail = occurrence.detail;
+      existing.latestDetailAt = occurrence.timestamp;
+      existing.latestDetailRunId = occurrence.runId;
+    }
+  };
+
   for (const run of runs) {
     byOutcome[run.outcome]++;
     byTrigger[run.trigger.kind]++;
@@ -770,6 +890,20 @@ export function summarizeRuns(runs: readonly RunLedgerEntry[]): RunLedgerSummary
       else if (step.status === "failed") stepFailed++;
     }
 
+    const explicitSignaturesInRun = new Set<string>();
+    for (const failure of run.failures) {
+      explicitSignaturesInRun.add(failure.signature);
+      recordFailureOccurrence({
+        signature: failure.signature,
+        source: "failure",
+        label: failure.checkName ?? failure.command ?? failure.signature,
+        runId: run.runId,
+        affectedFiles: failure.affectedFiles,
+        detail: failure.summary ?? failure.command ?? null,
+        timestamp: failure.recordedAt ?? run.updatedAt,
+      });
+    }
+
     for (const receipt of run.proofReceipts) {
       receiptTotal++;
       if (receipt.verdict === "pass") receiptPass++;
@@ -779,6 +913,23 @@ export function summarizeRuns(runs: readonly RunLedgerEntry[]): RunLedgerSummary
       const gateStats = byGate[receipt.gate] ?? { pass: 0, fail: 0, cannot_tell: 0 };
       gateStats[receipt.verdict]++;
       byGate[receipt.gate] = gateStats;
+
+      if (receipt.verdict === "fail") {
+        const sig = computeSignatureKey(receipt.gate, receipt.detail ?? receipt.command ?? "fail");
+        const referencesExplicitSig =
+          receipt.detail !== undefined &&
+          [...explicitSignaturesInRun].some((explicitSig) => receipt.detail?.includes(explicitSig));
+        if (!explicitSignaturesInRun.has(sig) && !referencesExplicitSig) {
+          recordFailureOccurrence({
+            signature: sig,
+            source: "proof_receipt",
+            label: receipt.gate,
+            runId: run.runId,
+            detail: receipt.detail ?? receipt.command ?? null,
+            timestamp: receipt.recordedAt ?? run.updatedAt,
+          });
+        }
+      }
     }
 
     for (const artifact of run.artifacts) {
@@ -821,6 +972,26 @@ export function summarizeRuns(runs: readonly RunLedgerEntry[]): RunLedgerSummary
     }
   }
 
+  const recurringFailures: RecurringFailureSummary[] = [...failureBuckets.values()]
+    .filter((bucket) => bucket.runIds.size >= 2)
+    .map((bucket) => ({
+      signature: bucket.signature,
+      source: bucket.source,
+      label: bucket.label,
+      runCount: bucket.runIds.size,
+      totalOccurrences: bucket.totalOccurrences,
+      runIds: [...bucket.runIds].sort(),
+      affectedFiles: [...bucket.affectedFiles].sort(),
+      latestDetail: bucket.latestDetail,
+      firstSeenAt: bucket.firstSeenAt,
+      lastSeenAt: bucket.lastSeenAt,
+    }))
+    .sort((a, b) => {
+      if (b.runCount !== a.runCount) return b.runCount - a.runCount;
+      if (b.totalOccurrences !== a.totalOccurrences) return b.totalOccurrences - a.totalOccurrences;
+      return a.signature.localeCompare(b.signature);
+    });
+
   return {
     totalRuns: runs.length,
     byOutcome,
@@ -850,6 +1021,7 @@ export function summarizeRuns(runs: readonly RunLedgerEntry[]): RunLedgerSummary
       costedRuns,
       byProviderModel,
     },
+    recurringFailures,
     window: { earliest, latest },
   };
 }
@@ -906,6 +1078,19 @@ export function formatRunSummary(summary: RunLedgerSummary, label = "all runs"):
     }
   }
 
+  if (summary.recurringFailures.length > 0) {
+    lines.push("", "Recurring failures (>= 2 runs):");
+    for (const rf of summary.recurringFailures) {
+      const detailPart = rf.latestDetail ? ` — ${rf.latestDetail}` : "";
+      lines.push(
+        `  [${rf.signature}] ${rf.label}: ${rf.runCount} runs (${rf.totalOccurrences} occurrences)${detailPart}`,
+      );
+    }
+    lines.push(
+      "  Next: run /harvest on recurring failure classes and assign an owning_layer (harness-tool, harness-memory, loop-check, graph-rule, or prompt as last resort).",
+    );
+  }
+
   return lines.join("\n");
 }
 
@@ -956,6 +1141,14 @@ export function formatRunDetail(run: RunLedgerEntry): string {
     for (const a of run.artifacts) {
       const loc = a.path ?? a.uri ?? "";
       lines.push(`  - [${a.kind}] ${loc}${a.summary ? ` — ${a.summary}` : ""}`);
+    }
+  }
+  if (run.failures.length > 0) {
+    lines.push("", "Failures:");
+    for (const f of run.failures) {
+      const checkPart = f.checkName ? ` (${f.checkName})` : "";
+      const summaryPart = f.summary ? ` — ${f.summary}` : "";
+      lines.push(`  - [${f.signature}]${checkPart}${summaryPart}`);
     }
   }
   if (run.usage) {

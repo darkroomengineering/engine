@@ -575,6 +575,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
     light: { added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
   },
+  {
+    version: 101,
+    full: { added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
+    light: { added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -888,4 +893,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 83, added: ["src/lib/cow-worktree.ts"], removed: [] },
   { version: 84, added: ["src/lib/diagnostics.ts"], removed: [] },
   { version: 85, added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
+  { version: 86, added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
 ];

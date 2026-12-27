@@ -1,0 +1,82 @@
+{
+  "$id": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/never-list.schema.json",
+  "title": "Engine repo-local harness memory (never list)",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "const": 1
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?:[^A-Za-z.\\r\\n\\0/\\\\\\s][^\\r\\n\\0/\\\\]*|[A-Za-z](?:[^:\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*)?|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.)(?:[/\\\\]+(?:[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.[^.\\r\\n\\0/\\\\][^\\r\\n\\0/\\\\]*|\\.\\.[^\\r\\n\\0/\\\\]+|\\.))*[/\\\\]*$"
+            },
+            "minItems": 1
+          },
+          "signature": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$"
+          },
+          "rule": {
+            "type": "string",
+            "minLength": 1
+          },
+          "instead": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "addedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "string",
+                "format": "date-time"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "paths",
+          "rule",
+          "instead",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "default": []
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "additionalProperties": false
+}

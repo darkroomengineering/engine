@@ -110,24 +110,29 @@ The bar is **a repeatable procedure, not raw intelligence**. Test each candidate
 
 Distill the census into the [harvest contract](./CONTRACT.md) — copy its template
 and fill every field: trigger, observed evidence, procedure, known failure modes,
-quality bar, trap prompts, required tools, verification result, promotion decision.
+quality bar, trap prompts, required tools, **`Owning layer` (`owning_layer`)**,
+verification result, promotion decision.
 
 If you can't fill a row with something concrete, it is `null` / INCONCLUSIVE — that
-is data, not a blank to paper over; an unknown witness count is `null`, never an
-optimistic guess. A missing failure mode usually means the
+is data, not a blank to paper over; an unknown witness count or an unclassified
+`Owning layer` is `null`, never an optimistic guess. Choosing `prompt` requires
+explicitly stating why `harness-tool`, `harness-memory`, `loop-check`, and
+`graph-rule` cannot hold the invariant. A missing failure mode usually means the
 behavior wasn't actually different from the default; go back to Phase 1.
 
 ## Phase 4 — Route to the smallest artifact, then write it
 
-| The behavior is… | Artifact | How |
-|---|---|---|
-| A multi-step workflow a user would invoke | **Skill** | `bun run new-skill` + `docs/skill-authoring.md` |
-| An always-on constraint tied to file types | **Rule** | New/edited file in `rules/` with `paths:` frontmatter |
-| A workflow bundle for one project type | **Profile** | Section in the matching `profiles/*.md` |
-| A universal standard every tool should follow | **AGENTS.md** | Targeted diff to the relevant section |
-| A single gotcha, decision, or convention | **Team learning** | Hand off to `/share-learning` (when the Darkroom layer is enabled) or your team's knowledge base |
-| A deterministic operation agents hand-roll and get wrong | **Script** | A `src/scripts/` or skill-local helper the procedure calls |
-| A recurring tool-call mistake, or an error signature that keeps returning | **Hook** | `PreToolUse` deny whose reason names the fix, or a `PostToolUse` `additionalContext` hint, wired per `docs/hooks-reference.md` "Adding New Hooks", then `bun run audit:hooks` and `setup.sh` (see `SECURITY.md`) |
+Classify every harvested behavior into one explicit **`owning_layer`** before
+writing a single line. Prefer the lowest-cost deterministic/structured layer that
+can hold the invariant; treat `prompt` as last resort only:
+
+| `owning_layer` | The behavior is… | Artifact | How |
+|---|---|---|---|
+| `harness-tool` | A deterministic operation agents hand-roll and get wrong, or a recurring tool-call mistake / error signature | **Script, CLI wrapper, or Hook** | A `src/scripts/` or skill-local helper the procedure calls; or a `PreToolUse` deny (whose reason names the fix) / `PostToolUse` `additionalContext` hint wired per `docs/hooks-reference.md` "Adding New Hooks", then `bun run audit:hooks` and `setup.sh` (see `SECURITY.md`) |
+| `harness-memory` | A repo-scoped gotcha tied to specific paths or failure signatures, a domain doc, or a team convention | **`.engine/never.json`, repo doc, or Team learning** | Path-scoped constraint in `.engine/never.json` (validates against `schemas/never-list.schema.json`), targeted repo doc, or hand off to `/share-learning` (when the Darkroom layer is enabled) or your team's knowledge base |
+| `loop-check` | A code invariant, regression, or quality constraint that can fail deterministically | **Reproducer test, verify gate, or static lint check** | Regression/contract test, `proof` check, or custom lint rule whose error names the replacement |
+| `graph-rule` | A stage ordering, retry cap, same-failure halt, or diff undo-cost / human-approval requirement | **`.engine/blueprints/` stage/retry rule or `.engine/policy.json` undo-cost tier** | Stage/retry rule in `.engine/blueprints/<name>.{json,yaml,yml}` or path tier (`one-click` / `cleanup` / `no-undo`) in `.engine/policy.json` |
+| `prompt` *(last resort only)* | Agent judgment that none of the 4 layers above can hold: a multi-step user workflow, file-type rule, project-type bundle, or universal standard | **Skill, Rule, Profile, or `AGENTS.md`** | `bun run new-skill` + `docs/skill-authoring.md` (Skill); `rules/` with `paths:` frontmatter (Rule); section in `profiles/*.md` (Profile); targeted diff to `AGENTS.md`. Must document in the contract why the 4 deterministic/structured layers cannot enforce it |
 
 Bias toward the smallest artifact that carries the procedure — folding into an
 existing skill beats adding a new one. Weigh
