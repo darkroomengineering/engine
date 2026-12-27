@@ -37,10 +37,12 @@ Read and validate the project manifest (`package.json`, `pyproject.toml`, `Cargo
 
 If the repo defines `.engine/blueprints/` or `engine.blueprints.{json,yaml,yml}`, run
 `bun run blueprints discover --skill land` and verify the run state with
-`bun run blueprints status --state <path>`. Do not commit, push, open a PR, or merge while
-a blueprint is invalid, a required verification stage is incomplete, a retry cap is exhausted,
-or a human approval gate (`exit 2`) lacks an explicit recorded decision; never bypass or skip
-approval gates. See [workflow blueprints](../../docs/blueprints.md).
+`bun run blueprints status --state <path>`. When `.engine/policy.{json,yaml,yml}` or blueprints
+are present, also run `bun run blueprints gate --base <ref>` (passing `--state <path>` when a
+run state exists) before merge or release. Do not commit, push, open a PR, or merge while
+a blueprint or policy is invalid, a required verification stage is incomplete, a retry cap is
+exhausted, or a human approval gate (`exit 2`) lacks an explicit recorded decision; never bypass
+or skip approval gates. See [workflow blueprints](../../docs/blueprints.md).
 
 ### Step 1: Type Check
 

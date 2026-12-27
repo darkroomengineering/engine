@@ -51,13 +51,17 @@ export const BLUEPRINT_ROOT_CANDIDATES = [
 ] as const;
 
 export const FORBIDDEN_BYPASS_FLAGS = new Set([
+  "--skip",
   "--skip-approval",
   "--skip-gate",
+  "--skip-policy",
   "--skip-verify",
   "--auto-approve",
   "--no-approval",
+  "--no-gate",
   "--bypass",
   "--bypass-approval",
+  "--bypass-gate",
   "--force",
   "--yes",
   "-y",
@@ -214,6 +218,7 @@ export type BlueprintEvent =
       readonly token: string;
       readonly reason?: string;
       readonly source?: string;
+      readonly revision?: string;
     }
   | {
       readonly type: "skip_stage";
@@ -1465,6 +1470,13 @@ export function transitionBlueprintRun(
           message: `approval gate "${stage.id}" requires a non-empty reason`,
         };
       }
+      if (event.revision !== undefined && !GitRevisionSchema.safeParse(event.revision).success) {
+        return {
+          ok: false,
+          code: "REVISION_MISMATCH",
+          message: `invalid git revision "${event.revision}" for approval gate "${stage.id}"`,
+        };
+      }
 
       const approval = {
         decision: event.decision,
@@ -1473,6 +1485,7 @@ export function transitionBlueprintRun(
         decidedAt: now,
         source: "human" as const,
         ...(reason ? { reason } : {}),
+        ...(event.revision ? { revision: event.revision } : {}),
       };
       const nextStage: StageState =
         event.decision === "approved"
