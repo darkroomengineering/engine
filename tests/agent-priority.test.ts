@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { resolve } from "node:path";
 import {
   countHeavyProcesses,
   isHeavyCommand,
@@ -6,6 +7,7 @@ import {
   runAgentPriority,
   waitForBuildSlot,
 } from "../src/hooks/agent-priority.ts";
+import { loadHookEntries, matchesFilter } from "../src/lib/hook-frequency.ts";
 
 const busy = `
   10  8 S bun run test
@@ -17,30 +19,53 @@ const busy = `
   50  9 S bun src/hooks/agent-priority.ts cap
 `;
 
+const HEAVY_COMMANDS = [
+  "next build",
+  "vite build",
+  "bun run build",
+  "bun test ./tests",
+  "bun run test",
+  "bun run typecheck",
+  "bun check",
+  "vitest run",
+  "vitest",
+  "jest",
+  "./node_modules/.bin/tsc --noEmit",
+  "cargo build --release",
+  "cargo test",
+  "cargo clippy --all-targets",
+  "cargo check",
+  "cargo run --bin app",
+  "cargo nextest run",
+  "cargo +nightly clippy",
+  "dotnet build",
+  "dotnet test ./Tests",
+  "dotnet run",
+  "dotnet publish -c Release",
+  "./scripts/apps-check.sh",
+  "scripts/apps-check.sh --mac",
+  "bash scripts/apps-check.sh",
+  "sh -e ./scripts/apps-check.sh",
+  "xcodebuild -project Demo.xcodeproj",
+  "swift build",
+  "gradle check",
+  "./gradlew assemble",
+  "playwright test",
+  "bunx --bun playwright test",
+  "/usr/bin/xcodebuild -project Demo.xcodeproj",
+  "/usr/local/bin/cargo build --release",
+  "/Users/me/.cargo/bin/cargo clippy --all-targets",
+  "/usr/local/share/dotnet/dotnet test",
+  "/opt/homebrew/bin/bun run typecheck",
+  "/usr/bin/swift build",
+  "/Users/me/repo/scripts/apps-check.sh",
+  '/usr/bin/env NODE_ENV=production "vite" build',
+  "cd src && CI=1 bun run build | tee build.log",
+  'env NODE_ENV=production "vite" build',
+];
+
 describe("heavy Bash commands", () => {
-  test.each([
-    "next build",
-    "vite build",
-    "bun run build",
-    "bun test ./tests",
-    "bun run test",
-    "bun run typecheck",
-    "bun check",
-    "vitest run",
-    "vitest",
-    "jest",
-    "./node_modules/.bin/tsc --noEmit",
-    "cargo build --release",
-    "cargo test",
-    "xcodebuild -project Demo.xcodeproj",
-    "swift build",
-    "gradle check",
-    "./gradlew assemble",
-    "playwright test",
-    "bunx --bun playwright test",
-    "cd src && CI=1 bun run build | tee build.log",
-    'env NODE_ENV=production "vite" build',
-  ])("matches %s", (command) => {
+  test.each(HEAVY_COMMANDS)("matches %s", (command) => {
     expect(isHeavyCommand(command)).toBe(true);
   });
 
@@ -48,13 +73,17 @@ describe("heavy Bash commands", () => {
     "next dev",
     "vite preview",
     "swift test",
-    "cargo check",
     "bun run build:docs",
     "playwright show-report",
     'echo "next build"; rg tsc',
     "git status # bun test",
     "vitest --version",
     "node -e 'console.log(1)'",
+    "dotnet --version",
+    "dotnet --info",
+    "dotnet watch test",
+    "./scripts/apps-check.sh --help",
+    "bash -c 'echo apps-check.sh'",
   ])("ignores %s", (command) => {
     expect(isHeavyCommand(command)).toBe(false);
   });
@@ -67,6 +96,14 @@ describe("heavy Bash commands", () => {
     ["bun --cwd packages/app run --config=bunfig.toml build", true],
     ["bun run --filter=app build:docs", false],
     ["bun run --filter build docs", false],
+    ["cargo clippy --workspace", true],
+    ["cargo check --all-targets", true],
+    ["cargo run --release", true],
+    ["cargo nextest run", true],
+    ["dotnet build App.sln", true],
+    ["dotnet test", true],
+    ["./scripts/apps-check.sh", true],
+    ["/bin/bash ./scripts/apps-check.sh", true],
     ["tsc --watch", false],
     ["tsc -w", false],
     ["vitest --watch", false],
@@ -82,9 +119,36 @@ describe("heavy Bash commands", () => {
     ["vite build -w", false],
     ["cargo test --watch", false],
     ["cargo watch", false],
+    ["dotnet watch build", false],
   ])("matches %s consistently in Bash and process listings (%s)", (command, heavy) => {
     expect(isHeavyCommand(command)).toBe(heavy);
     expect(countHeavyProcesses(`10 8 R ${command}`)).toBe(heavy ? 1 : 0);
+  });
+
+  test("config/40-hooks.json if filter admits every heavy command and skips trivial Bash calls", async () => {
+    const entries = await loadHookEntries(
+      resolve(import.meta.dir, "..", "config", "40-hooks.json"),
+    );
+    const cap = entries.find((e) => e.event === "PreToolUse" && e.id === "agent-priority cap");
+    expect(cap?.filter).toBeString();
+    const filter = cap?.filter ?? null;
+    for (const command of HEAVY_COMMANDS) {
+      expect([command, matchesFilter(filter, "Bash", command)]).toEqual([command, true]);
+    }
+    for (const trivial of [
+      "git status",
+      "git diff --stat",
+      "ls -la",
+      "pwd",
+      "echo hello",
+      'echo "$HOME"',
+      "rg foo src/",
+      "gh pr view 123",
+      "cat README.md",
+      "python3 -c 'print(1)'",
+    ]) {
+      expect([trivial, matchesFilter(filter, "Bash", trivial)]).toEqual([trivial, false]);
+    }
   });
 });
 

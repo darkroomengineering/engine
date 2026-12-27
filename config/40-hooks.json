@@ -35,6 +35,7 @@
 					},
 					{
 						"type": "command",
+						"if": "Bash(bun *) Bash(*/bun*) Bash(bunx *) Bash(npx *) Bash(*/npx*) Bash(cargo *) Bash(*/cargo*) Bash(dotnet *) Bash(*/dotnet*) Bash(xcodebuild *) Bash(*/xcodebuild*) Bash(swift *) Bash(*/swift*) Bash(gradle *) Bash(*/gradle*) Bash(*gradlew*) Bash(*apps-check.sh*) Bash(*vitest*) Bash(*jest*) Bash(*tsc*) Bash(*playwright*) Bash(next *) Bash(*/next*) Bash(vite *) Bash(*/vite*) Bash(env *) Bash(*/env*)",
 						"command": "bun --no-env-file --config=\"$HOME/.claude/src/bunfig.toml\" \"$HOME/.claude/src/hooks/agent-priority.ts\" cap",
 						"timeout": 3630
 					}

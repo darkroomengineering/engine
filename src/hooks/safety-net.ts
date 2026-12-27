@@ -4083,8 +4083,7 @@ function checkRefUpdate(
 // (`ssh -i ~/.ssh/id_ed25519`, `chmod 600`, `ls`), writes into it
 // (`cp .env.example .env`, `echo X >> .env`), and public keys (`*.pub`). `sed -i` on
 // a .env file is blocked like any other reader.
-// Accepted residual: paths built at runtime (`$(echo ~)/.ssh`), interpreter
-// one-liners (`python -c 'print(open(".env").read())'`), and recursive greps
+// Accepted residual: paths built at runtime (`$(echo ~)/.ssh`) and recursive greps
 // over a directory that happens to contain one.
 
 const SECRET_HOME_RE =
@@ -4191,12 +4190,20 @@ function inlineReaderOperands(reader: string, args: string[], rawArgs = args): S
   const inline = new Set<number>();
   if (!program) return inline;
   const operands: number[] = [];
+  const pendingExempt: Array<{ i: number; value: string }> = [];
   let explicitProgram = false;
+  let fixedStrings = word === "fgrep";
   let optionsEnded = false;
   let positionalValues = -1;
-  const exempt = (i: number, value: string): void => {
-    if (hasUnquotedReaderExpansion(rawArgs[i] ?? value)) return;
-    if (word === "jq" || /[|\\]/.test(value) || !isSecretPath(value)) inline.add(i);
+  const queueExempt = (i: number, value: string): void => {
+    pendingExempt.push({ i, value });
+  };
+  const applyExempt = (): void => {
+    for (const { i, value } of pendingExempt) {
+      if (hasUnquotedReaderExpansion(rawArgs[i] ?? value)) continue;
+      if (word === "jq" || (pattern && fixedStrings) || /[|\\]/.test(value) || !isSecretPath(value))
+        inline.add(i);
+    }
   };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
@@ -4214,7 +4221,7 @@ function inlineReaderOperands(reader: string, args: string[], rawArgs = args): S
       if (word === "jq" && /^(?:--arg|--argjson|--rawfile|--slurpfile)$/.test(flag ?? "")) {
         const count = attached === undefined ? 2 : 1;
         if (flag === "--arg" || flag === "--argjson") {
-          for (let j = i + 1; j <= i + count; j++) exempt(j, args[j] ?? "");
+          for (let j = i + 1; j <= i + count; j++) queueExempt(j, args[j] ?? "");
         }
         i += count;
         continue;
@@ -4226,7 +4233,7 @@ function inlineReaderOperands(reader: string, args: string[], rawArgs = args): S
         explicitProgram = true;
         const value = attached ?? args[++i];
         if (/^(?:--regexp|--expression|--source)$/.test(flag ?? "") && value !== undefined)
-          exempt(i, value);
+          queueExempt(i, value);
         continue;
       }
       if (
@@ -4234,6 +4241,30 @@ function inlineReaderOperands(reader: string, args: string[], rawArgs = args): S
         (word === "awk" && flag === "--include")
       ) {
         if (attached === undefined) i++;
+        continue;
+      }
+      if (pattern && flag === "--fixed-strings" && attached === undefined) {
+        fixedStrings = true;
+        continue;
+      }
+      if (
+        pattern &&
+        attached === undefined &&
+        /^--(?:ignore-case|smart-case|case-sensitive|line-number|no-line-number|no-heading|heading|no-filename|with-filename|files-with-matches|files-without-match|count|count-matches|only-matching|invert-match|word-regexp|line-regexp|multiline|quiet|silent|hidden|no-ignore|follow|vimgrep|json|stats|trim|passthru|extended-regexp|basic-regexp|perl-regexp|recursive|dereference-recursive)$/.test(
+          flag ?? "",
+        )
+      ) {
+        continue;
+      }
+      if (
+        word === "rg" &&
+        /^--(?:glob|iglob|type|type-not|max-depth|max-columns|color|encoding)$/.test(flag ?? "")
+      ) {
+        if (attached === undefined) i++;
+        continue;
+      }
+      // GNU/BSD grep `--color`/`--colour` takes only an optional attached `=WHEN`, never the next arg.
+      if (pattern && word !== "rg" && (flag === "--color" || flag === "--colour")) {
         continue;
       }
       if (
@@ -4249,17 +4280,19 @@ function inlineReaderOperands(reader: string, args: string[], rawArgs = args): S
     if (!optionsEnded && arg.startsWith("-") && arg !== "-") {
       for (let j = 1; j < arg.length; j++) {
         const flag = arg[j] as string;
+        if (pattern && flag === "F") fixedStrings = true;
         const expression = program && word !== "jq" && flag === "e";
         const programFile = (program && flag === "f") || (word === "awk" && flag === "E");
         const includeFile = word === "awk" && flag === "i";
         const valueFlag =
           (pattern && "ABCm".includes(flag)) ||
+          (word === "rg" && "gtTMd".includes(flag)) ||
           (word === "awk" && "Fv".includes(flag)) ||
           (/^(?:g?head|g?tail)$/.test(word) && "nc".includes(flag));
         if (expression || programFile || includeFile || valueFlag) {
           const value = arg.slice(j + 1) || args[++i];
           if (expression || programFile) explicitProgram = true;
-          if (expression && value !== undefined) exempt(i, value);
+          if (expression && value !== undefined) queueExempt(i, value);
           break;
         }
         if (word === "sed" && flag === "i") break;
@@ -4269,10 +4302,11 @@ function inlineReaderOperands(reader: string, args: string[], rawArgs = args): S
     operands.push(i);
   }
   const first = operands[0];
-  if (!explicitProgram && first !== undefined) exempt(first, args[first] as string);
+  if (!explicitProgram && first !== undefined) queueExempt(first, args[first] as string);
   if (word === "jq" && positionalValues !== -1)
     for (const i of operands.slice(explicitProgram ? 0 : 1))
-      if (i > positionalValues) exempt(i, args[i] as string);
+      if (i > positionalValues) queueExempt(i, args[i] as string);
+  applyExempt();
   return inline;
 }
 const COPY_VALUE_FLAGS: Record<string, string[]> = {
@@ -4639,6 +4673,666 @@ function maskInlineReaderOperands(cmd: string): string {
   return masked;
 }
 
+const TRUSTED_INTERPRETER_RE =
+  /^(?:(?:\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/)?(?:python3?(?:\.\d+)?|node|bun|ruby|perl))(?:\.exe)?$/i;
+const INTERPRETER_WORD_RE = /^(?:python3?(?:\.\d+)?|node|bun|ruby|perl)$/;
+const INTERPRETER_DYNAMIC_EXEC_RE =
+  /\b(?:os\.system|os\.popen|subprocess|child_process|execSync|execFileSync|spawnSync|spawn|popen|system|exec|eval|compile|__import__|importlib|getattr|ctypes|syscall)\b|Bun\.(?:spawn|spawnSync|\$)|\bdotenvx\b/i;
+const SAFE_PIPE_FILTER_RE =
+  /^(?:(?:\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/)?g?(?:head|tail|sort|uniq|wc|grep|egrep|fgrep|rg|cut|tr|nl|less|more|cat|jq|tee))(?:\.exe)?$/i;
+const INTERPRETER_FILE_READ_RE =
+  /(?:^|[^\w$])(?:(?:(?:io|codecs|os|fs|promises|fsPromises)\.)?open|(?:(?:fs|promises|fsPromises)\.)?(?:readFileSync|readFile|createReadStream|openSync)|Bun\.file|Deno\.read(?:Text)?File(?:Sync)?|linecache\.getlines?|fileinput\.input|dotenv_values|load_dotenv|dotenv\.config|shutil\.copy(?:file|2)?|(?:File|IO)\.(?:read|readlines|binread|open|foreach|sysopen)|sysopen)\s*\(/g;
+const INTERPRETER_PATH_CHAIN_RE = /(?:^|[^\w$])(?:(?:pathlib\.)?Path|Pathname\.new|path)\s*\(/g;
+const INTERPRETER_RUBY_NOPAREN_READ_RE =
+  /(?:^|[^\w$])(?:File|IO)\.(?:read|readlines|binread|open|foreach)\s+(?:["']([^"'\n]+)["'])/g;
+
+function isInterpreterWord(word: string): boolean {
+  return INTERPRETER_WORD_RE.test(word);
+}
+
+function extractBalancedParens(code: string, openIdx: number): { body: string; end: number } {
+  let depth = 0;
+  let i = openIdx;
+  const limit = Math.min(code.length, openIdx + 4096);
+  while (i < limit) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < limit && code[i] !== q) {
+        if (code[i] === "\\") i++;
+        i++;
+      }
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return { body: code.slice(openIdx + 1, i), end: i + 1 };
+    }
+    i++;
+  }
+  return { body: code.slice(openIdx + 1, limit), end: limit };
+}
+
+function collapseLiteralConcat(code: string): string {
+  let cur = code;
+  for (let pass = 0; pass < 8; pass++) {
+    const next = cur
+      .replace(
+        /(["'])([^"'\n]*)\1[ \t]*\+[ \t]*(["'])([^"'\n]*)\3/g,
+        (_m, q1: string, a: string, _q2: string, b: string) => `${q1}${a}${b}${q1}`,
+      )
+      .replace(
+        /(["'])([^"'\n]*)\1[ \t]+(["'])([^"'\n]*)\3/g,
+        (_m, q1: string, a: string, _q2: string, b: string) => `${q1}${a}${b}${q1}`,
+      );
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function stringLiteralsIn(expr: string): string[] {
+  const out: string[] = [];
+  const re = /(?:[rRbBuUfF])?(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)/g;
+  for (const m of expr.matchAll(re)) {
+    const lit = m[1] ?? m[2] ?? m[3];
+    if (lit !== undefined) out.push(lit);
+  }
+  return out;
+}
+
+function identifiersIn(expr: string): string[] {
+  const stripped = expr.replace(
+    /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`/g,
+    " ",
+  );
+  return [...stripped.matchAll(/\$?[A-Za-z_]\w*/g)].map((m) => m[0]);
+}
+
+function secretLiteralIn(expr: string, ctx: ShellCtx): string | null {
+  for (const lit of stringLiteralsIn(expr)) {
+    if (isSecretIn(lit, ctx) || isSecretEnvWord(lit)) return lit;
+  }
+  return null;
+}
+
+function splitCallArgs(body: string): string[] {
+  const args: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      i++;
+      while (i < body.length && body[i] !== q) {
+        if (body[i] === "\\") i++;
+        i++;
+      }
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+    } else if (ch === "," && depth === 0) {
+      args.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = body.slice(start).trim();
+  if (tail) args.push(tail);
+  return args;
+}
+
+function unquotePlainLiteral(expr: string): string | null {
+  const m = /^(?:[rRbBuUfF])?(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)$/.exec(expr.trim());
+  return m ? (m[1] ?? m[2] ?? m[3] ?? null) : null;
+}
+
+function isWriteOnlyStringMode(mode: string): boolean {
+  // Pure write/append/exclusive modes without `+` or `r` (Python, Node, Ruby).
+  return /^(?:[wax][bt]?|[wa]x)$/.test(mode);
+}
+
+function isWriteOnlyOpenCall(callName: string, callArgs: readonly string[]): boolean {
+  if (callName === "os.open") {
+    const flagArg =
+      callArgs.find((a) => /^flags\s*=/.test(a))?.replace(/^flags\s*=\s*/, "") ?? callArgs[1];
+    if (!flagArg) return false;
+    return /\bO_WRONLY\b/.test(flagArg) && !/\b(?:O_RDONLY|O_RDWR)\b/.test(flagArg);
+  }
+  if (!/(?:^|\.)(?:open|openSync|sysopen)$/.test(callName)) return false;
+
+  // Perl 3-arg `open(my $f, ">", ".env")` / `open($f, ">>", ".env")`.
+  if (callName === "open" && callArgs.length >= 3) {
+    const second = unquotePlainLiteral(callArgs[1] ?? "");
+    if (second !== null && /^(?:>|>>)$/.test(second)) return true;
+  }
+
+  // Python/JS/Ruby `open(path, "w")` or `open(path, mode="w")` or `open(path, flags="w")`.
+  const kwMode = callArgs.find((a) => /^(?:mode|flags)\s*=/.test(a));
+  const modeExpr = kwMode
+    ? kwMode.replace(/^(?:mode|flags)\s*=\s*/, "")
+    : callArgs[1] && !/^[A-Za-z_]\w*\s*=/.test(callArgs[1])
+      ? callArgs[1]
+      : undefined;
+  if (!modeExpr) return false;
+  const lit = unquotePlainLiteral(modeExpr);
+  return lit !== null && isWriteOnlyStringMode(lit);
+}
+
+function secretArgIn(
+  expr: string,
+  ctx: ShellCtx,
+  secretVars: ReadonlyMap<string, string>,
+): string | null {
+  const lit = secretLiteralIn(expr, ctx);
+  if (lit) return lit;
+  for (const id of identifiersIn(expr)) {
+    const mapped = secretVars.get(id);
+    if (mapped) return mapped;
+  }
+  return null;
+}
+
+function secretSourceForCall(
+  callName: string,
+  body: string,
+  ctx: ShellCtx,
+  secretVars: ReadonlyMap<string, string>,
+): string | null {
+  const callArgs = splitCallArgs(body);
+  if (callArgs.length === 0) return null;
+
+  // Copy operations read only their source argument (`src` / arg 0); destination (arg 1) is a write target.
+  if (/^shutil\.copy(?:file|2)?$/.test(callName)) {
+    const srcArg =
+      callArgs.find((a) => /^src\s*=/.test(a))?.replace(/^src\s*=\s*/, "") ?? callArgs[0] ?? "";
+    return secretArgIn(srcArg, ctx, secretVars);
+  }
+
+  if (isWriteOnlyOpenCall(callName, callArgs)) return null;
+
+  // Perl 2-arg/3-arg `open($fh, "<", ".env")` or `open($fh, "<.env")`.
+  if (callName === "open" && /^(?:(?:my|our|local)\s+)?\$/.test(callArgs[0] ?? "")) {
+    const pathArg = callArgs.length >= 3 ? (callArgs[2] ?? "") : (callArgs[1] ?? "");
+    const lit = unquotePlainLiteral(pathArg);
+    if (lit !== null) {
+      const cleaned = lit.replace(/^[+<]+\s*/, "");
+      if (cleaned && (isSecretIn(cleaned, ctx) || isSecretEnvWord(cleaned))) return cleaned;
+    }
+    return secretArgIn(pathArg, ctx, secretVars);
+  }
+
+  // Named path/file keyword arg or first positional arg (plus full body fallback for `dotenv.config({ path: ".env" })`).
+  if (callName === "dotenv.config") return secretArgIn(body, ctx, secretVars);
+  const pathArg =
+    callArgs
+      .find((a) => /^(?:file|path|filename|dotenv_path)\s*=/.test(a))
+      ?.replace(/^(?:file|path|filename|dotenv_path)\s*=\s*/, "") ??
+    callArgs[0] ??
+    "";
+  return secretArgIn(pathArg, ctx, secretVars);
+}
+
+function findInterpreterSecretRead(code: string, ctx: ShellCtx): string | null {
+  const passes = [collapseLiteralConcat(code)];
+  if (/\b(?:eval|exec)\s*\(/.test(code) && /\\["']/.test(code)) {
+    passes.push(collapseLiteralConcat(code.replace(/\\(["'])/g, "$1")));
+  }
+  for (const text of passes) {
+    // 1. Track variables assigned a secret path literal (or Path / join expression).
+    const secretVars = new Map<string, string>();
+    const assignRe =
+      /(?:^|[;\n])[ \t]*(?:(?:const|let|var|my|our|local)[ \t]+)?(\$?[A-Za-z_]\w*)[ \t]*=[ \t]*([^\n;]+)/gm;
+    for (const m of text.matchAll(assignRe)) {
+      const name = m[1];
+      const rhs = m[2]?.trim() ?? "";
+      if (!name || !rhs) continue;
+      // Direct literal assignment (`p = ".env"`), Path construction, or path join.
+      const directLit = /^(?:[rRbBuUfF])?(?:"([^"\n]*)"|'([^'\n]*)'|`([^`\n]*)`)$/.exec(rhs);
+      if (directLit) {
+        const lit = directLit[1] ?? directLit[2] ?? directLit[3] ?? "";
+        if (isSecretIn(lit, ctx) || isSecretEnvWord(lit)) secretVars.set(name, lit);
+        continue;
+      }
+      if (/(?:(?:pathlib\.)?Path|Pathname\.new|(?:os\.)?path\.join|\bjoin)\s*\(/.test(rhs)) {
+        const found = secretLiteralIn(rhs, ctx);
+        if (found) secretVars.set(name, found);
+      }
+    }
+
+    // 2. Direct file-open / file-read calls with a secret literal or tracked variable.
+    for (const m of text.matchAll(INTERPRETER_FILE_READ_RE)) {
+      const callName = m[0].replace(/^[^\w$]*/, "").replace(/\s*\($/, "");
+      const openIdx = m.index + m[0].length - 1;
+      const { body } = extractBalancedParens(text, openIdx);
+      const found = secretSourceForCall(callName, body, ctx, secretVars);
+      if (found) return found;
+    }
+
+    // 3. Path(".env").read_text() / (Path(".") / ".env").read_text() / Pathname.new(".env").read
+    for (const m of text.matchAll(INTERPRETER_PATH_CHAIN_RE)) {
+      const openIdx = m.index + m[0].length - 1;
+      const { body, end } = extractBalancedParens(text, openIdx);
+      const after = text.slice(end, end + 160);
+      const slashTail =
+        /^(?:[ \t]*\/[ \t]*(?:[rRbBuUfF]?(?:"[^"\n]*"|'[^'\n]*')|[A-Za-z_]\w*))+/.exec(after);
+      const chainSource = slashTail ? `${body} ${slashTail[0]}` : body;
+      const chainRest = slashTail ? after.slice(slashTail[0].length) : after;
+      const chainMethod =
+        /^[ \t]*\)?[ \t]*(?:\.(read_text|read_bytes|open|read|readlines)\b|->\s*(slurp)\b)/.exec(
+          chainRest,
+        );
+      if (!chainMethod) continue;
+      if (chainMethod[1] === "open") {
+        const restAfterOpen = chainRest.slice(chainMethod[0].length);
+        const openParenOffset = restAfterOpen.search(/\(/);
+        if (openParenOffset >= 0 && /^[ \t]*$/.test(restAfterOpen.slice(0, openParenOffset))) {
+          const openArgs = splitCallArgs(
+            extractBalancedParens(restAfterOpen, openParenOffset).body,
+          );
+          if (isWriteOnlyOpenCall("open", ["_", ...openArgs])) continue;
+        }
+      }
+      const found = secretArgIn(chainSource, ctx, secretVars);
+      if (found) return found;
+    }
+
+    // 4. Ruby paren-free File.read ".env"
+    for (const m of text.matchAll(INTERPRETER_RUBY_NOPAREN_READ_RE)) {
+      const lit = m[1] ?? "";
+      if (isSecretIn(lit, ctx) || isSecretEnvWord(lit)) return lit;
+    }
+
+    // 5. Method reads on tracked secret Path/file variables (`p.read_text()`, `f.text()`).
+    for (const [name, secretPath] of secretVars) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const methodRe = new RegExp(
+        `(?:^|[^\\w$])${escaped}(?:\\.(read_text|read_bytes|open|read|readlines|text|bytes|arrayBuffer|stream)\\b|->\\s*(slurp)\\b)`,
+        "g",
+      );
+      for (const mm of text.matchAll(methodRe)) {
+        if (mm[1] === "open") {
+          const afterOpen = text.slice(mm.index + mm[0].length, mm.index + mm[0].length + 120);
+          const openParenOffset = afterOpen.search(/\(/);
+          if (openParenOffset >= 0 && /^[ \t]*$/.test(afterOpen.slice(0, openParenOffset))) {
+            const openArgs = splitCallArgs(extractBalancedParens(afterOpen, openParenOffset).body);
+            if (isWriteOnlyOpenCall("open", ["_", ...openArgs])) continue;
+          }
+        }
+        return secretPath;
+      }
+    }
+  }
+  return null;
+}
+
+function interpreterInlineArgIndices(word: string, args: readonly string[]): number[] {
+  const indices: number[] = [];
+  const isPython = word.startsWith("python");
+  const isPerl = word === "perl";
+  const isRuby = word === "ruby";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === "--" || arg === "-") break;
+    if (!arg.startsWith("-")) break;
+    if (isPython) {
+      if (arg === "-c" || /^-[a-zA-Z]*c$/.test(arg)) {
+        if (i + 1 < args.length) indices.push(++i);
+        break;
+      }
+      if (/^-[a-zA-Z]*c.+/.test(arg)) {
+        indices.push(i);
+        break;
+      }
+      if (arg === "-m" || arg === "-W" || arg === "-X") i++;
+      continue;
+    }
+    if (isRuby || isPerl) {
+      if (arg === "-e" || (isPerl && arg === "-E")) {
+        if (i + 1 < args.length) indices.push(++i);
+        continue;
+      }
+      if (/^-e.+/.test(arg) || (isPerl && /^-E.+/.test(arg))) {
+        indices.push(i);
+        continue;
+      }
+      if (arg === "-I" || arg === "-r" || arg === "-M" || arg === "-m") i++;
+      continue;
+    }
+    // node / bun
+    if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
+      if (i + 1 < args.length) indices.push(++i);
+      continue;
+    }
+    if (/^--(?:eval|print)=/.test(arg)) {
+      indices.push(i);
+      continue;
+    }
+    if (
+      arg === "-r" ||
+      arg === "--require" ||
+      arg === "--preload" ||
+      arg === "-c" ||
+      arg === "--config"
+    )
+      i++;
+  }
+  return indices;
+}
+
+function interpreterReadsCodeFromStdin(word: string, args: readonly string[]): boolean {
+  const isPython = word.startsWith("python");
+  const isPerl = word === "perl";
+  const isRuby = word === "ruby";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string;
+    if (arg === "-") return true;
+    if (arg === "--") {
+      const next = args[i + 1];
+      return next === undefined || next === "-";
+    }
+    if (!arg.startsWith("-")) return false;
+    if (isPython) {
+      if (arg === "-c" || /^-[a-zA-Z]*c/.test(arg) || arg === "-m") return false;
+      if (arg === "-W" || arg === "-X") i++;
+      continue;
+    }
+    if (isRuby || isPerl) {
+      if (arg === "-e" || /^-e.+/.test(arg) || (isPerl && (arg === "-E" || /^-E.+/.test(arg)))) {
+        return false;
+      }
+      if (arg === "-I" || arg === "-r" || arg === "-M" || arg === "-m") i++;
+      continue;
+    }
+    if (
+      arg === "-e" ||
+      arg === "--eval" ||
+      arg === "-p" ||
+      arg === "--print" ||
+      /^--(?:eval|print)=/.test(arg)
+    ) {
+      return false;
+    }
+    if (
+      arg === "-r" ||
+      arg === "--require" ||
+      arg === "--preload" ||
+      arg === "-c" ||
+      arg === "--config"
+    ) {
+      i++;
+    }
+  }
+  return true;
+}
+
+function interpreterInlineCodes(word: string, c: ParsedShellCommand, seg?: ShellSegment): string[] {
+  const codes: string[] = [];
+  const idxs = interpreterInlineArgIndices(word, c.args);
+  for (const idx of idxs) {
+    const arg = c.args[idx] ?? "";
+    const stripped = arg.replace(/^(?:--(?:eval|print)=|-[a-zA-Z]*[ceE])/, "");
+    codes.push(
+      stripped !== arg && idx > 0 && !/^-(?:c|e|E|p|--eval|--print)$/.test(c.args[idx - 1] ?? "")
+        ? stripped
+        : arg,
+    );
+  }
+  // Script fed via heredoc or here-string when the interpreter executes stdin (`python3`, `python3 - arg`, etc.).
+  if (interpreterReadsCodeFromStdin(word, c.args)) {
+    if (seg) {
+      for (const h of seg.heredocs) codes.push(h.body);
+    }
+    for (const hs of c.hereStrings) codes.push(hs);
+  }
+  return codes;
+}
+
+function checkInterpreterSecretReads(
+  c: ParsedShellCommand,
+  ctx: ShellCtx,
+  cmd: string,
+  seg?: ShellSegment,
+): void {
+  const word = c.word.toLowerCase();
+  if (!isInterpreterWord(word)) return;
+  for (const code of interpreterInlineCodes(word, c, seg)) {
+    const secret = findInterpreterSecretRead(code, ctx);
+    if (secret) block(`${word} would expose the contents of ${secret}`, cmd);
+  }
+}
+
+function isSafeInterpreterCode(word: string, code: string): boolean {
+  if (INTERPRETER_DYNAMIC_EXEC_RE.test(code)) return false;
+  if ((word === "ruby" || word === "perl") && /`[^`]*`/.test(code)) return false;
+  return findInterpreterSecretRead(code, rootCtx()) === null;
+}
+
+function isSafeInterpreterHeredocOwner(clean: string, heredocs: ShellHeredoc[]): string | null {
+  const stages = splitPipes(clean);
+  const first = stages[0];
+  if (!first) return null;
+  for (const downstream of stages.slice(1)) {
+    const raw = shellWords(downstream);
+    const prog = raw[0] ?? "";
+    if (!SAFE_PIPE_FILTER_RE.test(prog)) return null;
+  }
+  const rawQuoted: boolean[] = [];
+  const rawExpanded: boolean[] = [];
+  const raw = shellWords(first, rawQuoted, rawExpanded);
+  const words: string[] = [];
+  let heredocIdx = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const w = raw[i] as string;
+    if (!w.startsWith(OP)) {
+      if (rawExpanded[i] || (!rawQuoted[i] && /[*?[\]{]/.test(w))) return null;
+      words.push(w);
+      continue;
+    }
+    const rawOp = w.slice(1);
+    const operand = raw[++i];
+    if (operand === undefined || operand.startsWith(OP)) return null;
+    if (rawOp === "<<" || rawOp === "<<-" || rawOp === "0<<" || rawOp === "0<<-") {
+      if (heredocs[heredocIdx]?.word !== operand) return null;
+      heredocIdx++;
+    } else if (/^(?:1?>>?|1?>\||2>>?|2>\||&>>?)$/.test(rawOp)) {
+      if (rawExpanded[i] || (!rawQuoted[i] && /[*?[\]{]/.test(operand))) return null;
+      if (!isSafeDataWriteTarget(operand)) return null;
+    } else if (rawOp === "2>&" && /^(?:1|-)$/.test(operand)) {
+      // Stderr fd duplication does not read a file.
+    } else {
+      return null;
+    }
+  }
+  if (heredocIdx === 0 || heredocIdx !== heredocs.length || words.length === 0) return null;
+  const prog = words[0] ?? "";
+  if (!TRUSTED_INTERPRETER_RE.test(prog)) return null;
+  const word = commandName(prog);
+  const args = words.slice(1);
+  if (!interpreterReadsCodeFromStdin(word, args)) return null;
+  if (args.some((a) => isSecretPath(a) || isSecretEnvWord(a))) return null;
+  return word;
+}
+
+// Masks safe read-only interpreter scripts (`python3 -c '...'`, `python3 - <<'EOF'`,
+// `node -e '...'`, `bun -e '...'`) from the flat SECRET_READERS scan so English/code
+// words like `source`, `more`, `less`, `diff`, `.` inside a search or transcript-mining
+// script do not falsely trigger `.env` exfiltration blocks. Scripts that open a secret
+// file or invoke shell/subprocess/dynamic-exec APIs are never masked.
+function maskSafeInterpreterScripts(
+  cmd: string,
+  scan: ShellScan = boundedShellScan(cmd, SHELL_TABLE_OPTIONS),
+): string {
+  if (
+    scan.unterminated ||
+    scan.ambiguousForm ||
+    scan.readings !== undefined ||
+    scan.subshellBoundaries.length > 0 ||
+    scan.segments.length === 0 ||
+    /\balias[ \t]|\b(?:eval|xargs|exec|ssh|hash|trap)\b|(?:^|[\s;|&])(?:PATH|path)=|\bdotenvx\b/i.test(
+      cmd,
+    ) ||
+    FUNCTION_DEF_RE.test(cmd)
+  ) {
+    return cmd;
+  }
+
+  // Path A: heredoc interpreter scripts (`python3 - <<'EOF' ... EOF`).
+  if (/<</.test(cmd)) {
+    const spans: Array<{ start: number; end: number }> = [];
+    for (const seg of scan.segments) {
+      if (
+        seg.scope !== 0 ||
+        seg.captured ||
+        seg.pipedIn ||
+        seg.feed !== undefined ||
+        seg.arrays !== undefined ||
+        seg.subs.length > 0 ||
+        (seg.joiner !== null && seg.joiner !== "\n" && seg.joiner !== "&&" && seg.joiner !== ";")
+      ) {
+        return cmd;
+      }
+      if (seg.heredocs.length === 0) continue;
+      const word = isSafeInterpreterHeredocOwner(seg.clean, seg.heredocs);
+      if (!word) return cmd;
+      for (const h of seg.heredocs) {
+        if (!h.closed) return cmd;
+        if (h.bodyStart < 0 || h.bodyEnd < h.bodyStart || h.bodyEnd > cmd.length) return cmd;
+        const body = cmd.slice(h.bodyStart, h.bodyEnd);
+        if (h.expand && /[$`]|\\\r?\n/.test(body)) return cmd;
+        if (!isSafeInterpreterCode(word, body)) return cmd;
+        spans.push({ start: h.bodyStart, end: h.bodyEnd });
+      }
+    }
+    if (spans.length === 0) return cmd;
+    spans.sort((a, b) => a.start - b.start);
+    let out = "";
+    let cursor = 0;
+    for (const { start, end } of spans) {
+      if (start < cursor) return cmd;
+      out += `${cmd.slice(cursor, start)} `;
+      cursor = end;
+    }
+    return out + cmd.slice(cursor);
+  }
+
+  // Path B: inline `-c` / `-e` interpreter one-liners without heredocs or shell substitutions.
+  if (/\$\(|\b(?:while|for)\b[\s\S]*\bread\b/.test(cmd)) return cmd;
+  const tokens = [
+    ...cmd.matchAll(
+      /(?:\$'(?:\\[\s\S]|[^'\\])*'|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^ \t\n;&|()<>"'\\])+|\d*(?:&>>?|>>?&|>\||[<>]+)|\|\||&&|[;&|()\n]/g,
+    ),
+  ];
+  // Group tokens into pipelines separated by `;`, `&&`, `||`, `&`, `\n`, `(`, `)`.
+  const pipelines: number[][][] = [];
+  let curPipe: number[][] = [];
+  let curStage: number[] = [];
+  let stageHasInputRedirect = false;
+  const stageMeta = new Map<number[], { hasInputRedirect: boolean }>();
+  let comment = false;
+  let redirect = false;
+  const flushStage = (): void => {
+    if (curStage.length > 0) {
+      stageMeta.set(curStage, { hasInputRedirect: stageHasInputRedirect });
+      curPipe.push(curStage);
+      curStage = [];
+      stageHasInputRedirect = false;
+    }
+  };
+  const flushPipe = (): void => {
+    flushStage();
+    if (curPipe.length > 0) {
+      pipelines.push(curPipe);
+      curPipe = [];
+    }
+  };
+  for (const [i, token] of tokens.entries()) {
+    const raw = token[0];
+    if (raw === "\n") comment = false;
+    if (comment) continue;
+    if (raw.startsWith("#")) {
+      comment = true;
+    } else if (raw === "|") {
+      flushStage();
+      redirect = false;
+    } else if (/^(?:\|\||&&|[;&()\n])$/.test(raw)) {
+      flushPipe();
+      redirect = false;
+    } else if (/^\d*(?:&>>?|>>?&|>\||[<>]+)$/.test(raw)) {
+      if (raw.includes("<")) stageHasInputRedirect = true;
+      redirect = true;
+    } else if (redirect) {
+      redirect = false;
+    } else {
+      curStage.push(i);
+    }
+  }
+  flushPipe();
+
+  const blank = new Set<number>();
+  for (const pipeline of pipelines) {
+    for (let s = 0; s < pipeline.length; s++) {
+      const stage = pipeline[s] as number[];
+      if (stageMeta.get(stage)?.hasInputRedirect) continue;
+      const firstIdx = stage[0];
+      if (firstIdx === undefined) continue;
+      const literal = tokens[firstIdx]?.[0] ?? "";
+      if (!TRUSTED_INTERPRETER_RE.test(literal)) continue;
+      // Downstream pipe stages must be pure data filters (never xargs/sh/eval).
+      const downstreamSafe = pipeline.slice(s + 1).every((nextStage) => {
+        const nextFirst = nextStage[0];
+        const nextProg = nextFirst === undefined ? "" : (tokens[nextFirst]?.[0] ?? "");
+        return SAFE_PIPE_FILTER_RE.test(nextProg);
+      });
+      if (!downstreamSafe) continue;
+      const word = commandName(literal);
+      const argTokenIndices = stage.slice(1);
+      const rawArgs = argTokenIndices.map((idx) => tokens[idx]?.[0] ?? "");
+      // Bail if any raw arg contains backtick command substitution outside single quotes.
+      if (rawArgs.some((a) => !a.startsWith("'") && a.includes("`"))) continue;
+      const values = rawArgs.map((a) => shellWords(a)[0] ?? "");
+      const codeArgIdxs = interpreterInlineArgIndices(word, values);
+      if (codeArgIdxs.length === 0) continue;
+      // Non-code args must not name a secret file or contain unquoted expansions.
+      const otherArgsUnsafe = rawArgs.some(
+        (rawArg, idx) =>
+          !codeArgIdxs.includes(idx) &&
+          (hasUnquotedReaderExpansion(rawArg) ||
+            isSecretPath(values[idx] ?? "") ||
+            isSecretEnvWord(values[idx] ?? "")),
+      );
+      if (otherArgsUnsafe) continue;
+      const allSafe = codeArgIdxs.every((idx) => {
+        const val = values[idx] ?? "";
+        const code = val.replace(/^(?:--(?:eval|print)=|-[a-zA-Z]*[ceE])/, "");
+        const prev = values[idx - 1] ?? "";
+        const actual =
+          code !== val && !/^(?:-[a-zA-Z]*[ceEp]|--eval|--print)$/.test(prev) ? code : val;
+        return isSafeInterpreterCode(word, actual);
+      });
+      if (!allSafe) continue;
+      for (const idx of codeArgIdxs) {
+        const tokIdx = argTokenIndices[idx];
+        if (tokIdx !== undefined) blank.add(tokIdx);
+      }
+    }
+  }
+  if (blank.size === 0) return cmd;
+  let masked = cmd;
+  for (const idx of [...blank].sort((a, b) => b - a)) {
+    const token = tokens[idx];
+    if (token) {
+      masked =
+        masked.slice(0, token.index) +
+        " ".repeat(token[0].length) +
+        masked.slice(token.index + token[0].length);
+    }
+  }
+  return masked;
+}
+
 const RAW_WORD_RE =
   /(?:\$'(?:\\[\s\S]|[^'\\])*'|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^ \t\n;&|()<>"'\\])+/g;
 
@@ -4880,10 +5574,9 @@ function checkFlatWords(cmd: string, scan?: ShellScan): void {
       }
     }
   }
-  const masked = maskInlineReaderOperands(maskDataHeredocs(cmd, scan)).replace(
-    OUTPUT_REDIRECT_RE,
-    " ",
-  );
+  const masked = maskInlineReaderOperands(
+    maskSafeInterpreterScripts(maskDataHeredocs(cmd, scan), scan),
+  ).replace(OUTPUT_REDIRECT_RE, " ");
   const braced = braceView(masked);
   for (const words of [...flatWordLists(masked), braced.words]) {
     const reader = words.find((w) => SECRET_READERS.has(commandName(w)));
@@ -4895,7 +5588,12 @@ function checkFlatWords(cmd: string, scan?: ShellScan): void {
   }
 }
 
-function checkSecretReaders(c: ParsedShellCommand, ctx: ShellCtx, cmd: string): void {
+function checkSecretReaders(
+  c: ParsedShellCommand,
+  ctx: ShellCtx,
+  cmd: string,
+  seg?: ShellSegment,
+): void {
   // Case-insensitive filesystems resolve `CAT` to cat.
   const word = c.word.toLowerCase();
   const { args } = c;
@@ -4904,6 +5602,8 @@ function checkSecretReaders(c: ParsedShellCommand, ctx: ShellCtx, cmd: string): 
   const secret = (path: string): boolean => isSecretIn(path, ctx);
 
   for (const path of c.reads) if (secret(path)) deny(path);
+
+  checkInterpreterSecretReads(c, ctx, cmd, seg);
 
   if (SECRET_READERS.has(word)) {
     const inline = inlineReaderOperands(word, args);
@@ -6347,7 +7047,7 @@ function analyzeSegment(
       checkDownloadedScripts(c, stages.slice(0, i), seg, fed);
       checkSecretPrinters(c, stdoutRoute, text);
       for (const at of dirs) {
-        checkSecretReaders(c, at, text);
+        checkSecretReaders(c, at, text, seg);
         checkGhWrites(c, at, text);
         checkGitHookSkips(c, at, seg, text);
         if (c.word === "git") {
