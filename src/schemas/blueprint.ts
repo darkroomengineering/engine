@@ -1,5 +1,6 @@
 import { KEBAB_CASE_RE } from "../lib/frontmatter.ts";
 import { z } from "../lib/schema.ts";
+import { FailureSignatureSchema } from "./failure-packet.ts";
 import { ArtifactKindSchema, IsoTimestampSchema, ProofVerdictSchema } from "./run-ledger.ts";
 
 // Declarative workflow blueprint schema.
@@ -207,6 +208,7 @@ export const BlueprintCheckSchema = z.strictObject({
   command: NonEmptyText,
   timeoutSeconds: z.number().int().min(1).max(7200).optional(),
   cwd: NonEmptyLine.optional(),
+  requireRedOnBase: z.boolean().optional(),
 });
 export type BlueprintCheck = z.infer<typeof BlueprintCheckSchema>;
 
@@ -220,6 +222,7 @@ const BaseStageFields = {
 const WorkStageBaseFields = {
   ...BaseStageFields,
   maxRetries: z.number().int().min(0).max(20).optional(),
+  sameFailureLimit: z.number().int().min(1).max(20).optional(),
   skill: NonEmptyLine.optional(),
   requiredOutputs: z.array(RequiredOutputSchema).min(1).optional(),
   role: BlueprintStageRole.optional(),
@@ -263,6 +266,7 @@ export type BlueprintStage = z.infer<typeof BlueprintStageSchema>;
 export const BlueprintDefaultsSchema = z.strictObject({
   maxRetries: z.number().int().min(0).max(20).optional(),
   timeoutSeconds: z.number().int().min(1).max(7200).optional(),
+  sameFailureLimit: z.number().int().min(1).max(20).optional(),
 });
 export type BlueprintDefaults = z.infer<typeof BlueprintDefaultsSchema>;
 
@@ -543,6 +547,21 @@ export const AttemptClaimSchema = z.strictObject({
 });
 export type AttemptClaim = z.infer<typeof AttemptClaimSchema>;
 
+export const MAX_DEAD_ENDS = 20 as const;
+
+export const DeadEndEntrySchema = z.strictObject({
+  attempt: z.number().int().min(1),
+  checkId: StageIdSchema,
+  signatureKey: FailureSignatureSchema,
+  command: NonEmptyText,
+  summary: z.string(),
+  recordedAt: IsoTimestampSchema,
+});
+export type DeadEndEntry = z.infer<typeof DeadEndEntrySchema>;
+
+export const StageHaltReasonSchema = z.enum(["same_failure_twice"]);
+export type StageHaltReason = z.infer<typeof StageHaltReasonSchema>;
+
 export const StageStateSchema = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("pending"),
@@ -553,6 +572,9 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     startedAt: NonEmptyLine,
     // Absent when a person started the stage with `start`.
     claim: AttemptClaimSchema.optional(),
+    deadEnds: z.array(DeadEndEntrySchema).max(MAX_DEAD_ENDS).optional(),
+    lastFailureSignature: FailureSignatureSchema.optional(),
+    consecutiveSameFailureCount: z.number().int().min(0).optional(),
   }),
   z.strictObject({
     status: z.literal("retry_waiting"),
@@ -561,6 +583,9 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     failedAt: NonEmptyLine,
     error: NonEmptyText,
     checkResults: z.array(CheckRunResultSchema),
+    deadEnds: z.array(DeadEndEntrySchema).max(MAX_DEAD_ENDS).optional(),
+    lastFailureSignature: FailureSignatureSchema.optional(),
+    consecutiveSameFailureCount: z.number().int().min(0).optional(),
   }),
   z.strictObject({
     status: z.literal("exhausted"),
@@ -569,6 +594,10 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     failedAt: NonEmptyLine,
     error: NonEmptyText,
     checkResults: z.array(CheckRunResultSchema),
+    deadEnds: z.array(DeadEndEntrySchema).max(MAX_DEAD_ENDS).optional(),
+    lastFailureSignature: FailureSignatureSchema.optional(),
+    consecutiveSameFailureCount: z.number().int().min(0).optional(),
+    haltReason: StageHaltReasonSchema.optional(),
   }),
   z.strictObject({
     status: z.literal("awaiting_approval"),
@@ -596,6 +625,7 @@ export const StageStateSchema = z.discriminatedUnion("status", [
     note: NonEmptyText.optional(),
     revision: GitRevisionSchema.optional(),
     evidence: StageEvidenceManifestSchema.optional(),
+    deadEnds: z.array(DeadEndEntrySchema).max(MAX_DEAD_ENDS).optional(),
   }),
 ]);
 export type StageState = z.infer<typeof StageStateSchema>;

@@ -11,7 +11,9 @@ import {
   type BlueprintSkill,
   type BlueprintStage,
   type CheckRunResult,
+  type DeadEndEntry,
   GitRevisionSchema,
+  MAX_DEAD_ENDS,
   resolveStageDependencies,
   type RunLifecycle,
   type StageEvidenceManifest,
@@ -20,8 +22,14 @@ import {
   type UnmetEvidenceRequirement,
 } from "../schemas/blueprint.ts";
 import { getCheckableRequiredOutputs, replayStageEvidence } from "./blueprint-evidence.ts";
+import {
+  buildFailurePacket,
+  DEFAULT_SAME_PREMISE_LIMIT,
+  type FailurePacket,
+} from "./failure-packet.ts";
 import { atomicWriteJson, readJsonOrNull } from "./json-io.ts";
 import { isWindows, sha256 } from "./platform.ts";
+import { computeSignatureKey, sanitizeSample } from "./problem-signature.ts";
 import {
   collectText,
   KILL_DRAIN_GRACE_MS,
@@ -29,6 +37,7 @@ import {
   posixCheckGone,
   settlesWithin,
 } from "./process-tree.ts";
+import { runCommandInBaseWorktree } from "./proof-of-work.ts";
 import type { z } from "./schema.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
@@ -195,6 +204,7 @@ export type BlueprintEvent =
       readonly stageId: string;
       readonly error: string;
       readonly checkResults?: readonly CheckRunResult[];
+      readonly failurePackets?: readonly FailurePacket[];
     }
   | {
       readonly type: "record_approval";
@@ -549,6 +559,105 @@ export function effectiveMaxAttempts(blueprint: Blueprint, stage: BlueprintStage
   return effectiveMaxRetries(blueprint, stage) + 1;
 }
 
+export function effectiveSameFailureLimit(blueprint: Blueprint, stage: BlueprintStage): number {
+  if (stage.kind === "approve") return DEFAULT_SAME_PREMISE_LIMIT;
+  return (
+    stage.sameFailureLimit ?? blueprint.defaults?.sameFailureLimit ?? DEFAULT_SAME_PREMISE_LIMIT
+  );
+}
+
+const PACKET_TRUNCATION_BANNER_RE = /^\[\.\.\. truncated \d+ bytes \.\.\.\]$/;
+
+function toUtcIsoTimestamp(raw: string): string {
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? new Date().toISOString() : new Date(ms).toISOString();
+}
+
+/** Concise single-line redacted observation summary derived from a FailurePacket. */
+export function summarizeFailurePacketSaw(packet: FailurePacket): string {
+  const lines = packet.output
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !PACKET_TRUNCATION_BANNER_RE.test(line));
+  if (lines.length > 0) {
+    return sanitizeSample(lines.slice(-2).join(" | ")).slice(0, 200);
+  }
+  return `exit ${packet.exitCode}`;
+}
+
+/** Build redacted, deterministic FailurePackets for every failed check result. */
+export function buildCheckFailurePackets(
+  checkResults: readonly CheckRunResult[],
+  options: { attempt: number; maxAttempts: number; now: string },
+): FailurePacket[] {
+  const timestamp = toUtcIsoTimestamp(options.now);
+  return checkResults
+    .filter((res) => res.exitCode !== 0 || res.timedOut)
+    .map((res) =>
+      buildFailurePacket({
+        command: res.command,
+        checkName: res.id,
+        source: "command",
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.timedOut ? `${res.stderr}\n[timeout]`.trim() : res.stderr,
+        attempt: options.attempt,
+        maxAttempts: options.maxAttempts,
+        timestamp,
+      }),
+    );
+}
+
+/** Convert FailurePackets into compact persisted DeadEndEntry records. */
+export function deadEndsFromFailurePackets(
+  packets: readonly FailurePacket[],
+  now: string,
+): DeadEndEntry[] {
+  const recordedAt = toUtcIsoTimestamp(now);
+  return packets.map((packet) => ({
+    attempt: packet.attempt,
+    checkId: packet.checkName ?? "check",
+    signatureKey: packet.signature,
+    command: packet.command,
+    summary: summarizeFailurePacketSaw(packet),
+    recordedAt,
+  }));
+}
+
+function attemptCompositeSignature(entries: readonly DeadEndEntry[]): string {
+  if (entries.length === 1 && entries[0]) return entries[0].signatureKey;
+  const joined = [...entries]
+    .map((entry) => `${entry.checkId}:${entry.signatureKey}`)
+    .sort()
+    .join("\n");
+  return computeSignatureKey("blueprint-attempt", joined);
+}
+
+/** Count consecutive attempts ending at `currentAttempt` that failed with the
+ *  exact same failure signature set. */
+export function consecutiveSameFailureCount(
+  deadEnds: readonly DeadEndEntry[],
+  currentAttempt: number,
+): number {
+  const byAttempt = new Map<number, DeadEndEntry[]>();
+  for (const entry of deadEnds) {
+    const list = byAttempt.get(entry.attempt);
+    if (list) list.push(entry);
+    else byAttempt.set(entry.attempt, [entry]);
+  }
+  const currentEntries = byAttempt.get(currentAttempt);
+  if (!currentEntries || currentEntries.length === 0) return 0;
+  const targetSig = attemptCompositeSignature(currentEntries);
+  let count = 0;
+  for (let attempt = currentAttempt; attempt >= 1; attempt--) {
+    const entries = byAttempt.get(attempt);
+    if (!entries || entries.length === 0) break;
+    if (attemptCompositeSignature(entries) !== targetSig) break;
+    count++;
+  }
+  return count;
+}
+
 export function isStageSatisfied(stage: BlueprintStage, state: StageState): boolean {
   if (stage.kind === "approve") return state.status === "approved";
   return state.status === "completed";
@@ -585,7 +694,10 @@ function deriveLifecycle(
       return {
         phase: "blocked",
         stageId: stage.id,
-        reason: `retry cap exhausted (${st.attempts}/${st.maxAttempts}): ${st.error}`,
+        reason:
+          st.haltReason === "same_failure_twice"
+            ? `SAME_FAILURE_TWICE (${st.attempts}/${st.maxAttempts}): ${st.error}`
+            : `retry cap exhausted (${st.attempts}/${st.maxAttempts}): ${st.error}`,
       };
     }
     if (st.status === "rejected") {
@@ -963,6 +1075,15 @@ export function transitionBlueprintRun(
           status: "running",
           attempt: nextAttempt,
           startedAt: now,
+          ...(current.deadEnds && current.deadEnds.length > 0
+            ? { deadEnds: current.deadEnds }
+            : {}),
+          ...(current.lastFailureSignature !== undefined
+            ? { lastFailureSignature: current.lastFailureSignature }
+            : {}),
+          ...(current.consecutiveSameFailureCount !== undefined
+            ? { consecutiveSameFailureCount: current.consecutiveSameFailureCount }
+            : {}),
         };
         return {
           ok: true,
@@ -1185,6 +1306,7 @@ export function transitionBlueprintRun(
         ...(trimmedNote ? { note: trimmedNote } : {}),
         ...(effectiveRevision ? { revision: effectiveRevision } : {}),
         ...(event.evidenceManifest ? { evidence: event.evidenceManifest } : {}),
+        ...(current.deadEnds && current.deadEnds.length > 0 ? { deadEnds: current.deadEnds } : {}),
       };
       return {
         ok: true,
@@ -1217,8 +1339,41 @@ export function transitionBlueprintRun(
       }
       const errorMsg = event.error.trim() || "stage failed";
       const maxAttempts = effectiveMaxAttempts(blueprint, stage);
+      const sameFailureLimit = effectiveSameFailureLimit(blueprint, stage);
       const results = event.checkResults ? [...event.checkResults] : [];
-      const exhausted = current.attempt >= maxAttempts;
+      const packets =
+        event.failurePackets !== undefined
+          ? [...event.failurePackets]
+          : buildCheckFailurePackets(results, {
+              attempt: current.attempt,
+              maxAttempts,
+              now,
+            });
+      const newDeadEnds = deadEndsFromFailurePackets(packets, now);
+      const allDeadEnds = [...(current.deadEnds ?? []), ...newDeadEnds];
+      const deadEnds =
+        allDeadEnds.length > MAX_DEAD_ENDS ? allDeadEnds.slice(-MAX_DEAD_ENDS) : allDeadEnds;
+      let lastFailureSignature: string | undefined;
+      let consecutiveSame = 0;
+      if (newDeadEnds.length > 0) {
+        const currentSig = attemptCompositeSignature(newDeadEnds);
+        lastFailureSignature = currentSig;
+        if (current.lastFailureSignature !== undefined) {
+          consecutiveSame =
+            current.lastFailureSignature === currentSig
+              ? (current.consecutiveSameFailureCount ?? 0) + 1
+              : 1;
+        } else {
+          // Backfill from deadEnds if state predates persisted streak fields.
+          consecutiveSame = consecutiveSameFailureCount(allDeadEnds, current.attempt);
+        }
+      }
+      const haltedOnSameFailure = newDeadEnds.length > 0 && consecutiveSame >= sameFailureLimit;
+      const exhausted = current.attempt >= maxAttempts || haltedOnSameFailure;
+      const streakFields =
+        lastFailureSignature !== undefined
+          ? { lastFailureSignature, consecutiveSameFailureCount: consecutiveSame }
+          : {};
       const nextStage: StageState = exhausted
         ? {
             status: "exhausted",
@@ -1227,6 +1382,9 @@ export function transitionBlueprintRun(
             failedAt: now,
             error: errorMsg,
             checkResults: results,
+            ...(deadEnds.length > 0 ? { deadEnds } : {}),
+            ...streakFields,
+            ...(haltedOnSameFailure ? { haltReason: "same_failure_twice" as const } : {}),
           }
         : {
             status: "retry_waiting",
@@ -1235,7 +1393,12 @@ export function transitionBlueprintRun(
             failedAt: now,
             error: errorMsg,
             checkResults: results,
+            ...(deadEnds.length > 0 ? { deadEnds } : {}),
+            ...streakFields,
           };
+      const detailPrefix = haltedOnSameFailure
+        ? `SAME_FAILURE_TWICE (attempt ${current.attempt}/${maxAttempts}, repeated ${consecutiveSame}x): `
+        : `attempt ${current.attempt}/${maxAttempts}: `;
       return {
         ok: true,
         state: withStageUpdate(
@@ -1245,7 +1408,7 @@ export function transitionBlueprintRun(
           nextStage,
           "fail_stage",
           now,
-          `attempt ${current.attempt}/${maxAttempts}: ${errorMsg}`,
+          `${detailPrefix}${errorMsg}`,
         ),
       };
     }
@@ -1438,6 +1601,7 @@ export async function runStageChecks(
   options: {
     cwd?: string;
     revision?: string;
+    baseRef?: string;
     env?: Readonly<Record<string, string>>;
     onSpawn?: (pid: number) => Promise<void>;
   } = {},
@@ -1457,6 +1621,73 @@ export async function runStageChecks(
     const checkCwd = check.cwd ? resolve(baseCwd, check.cwd) : baseCwd;
     const timeoutSeconds = check.timeoutSeconds ?? defaultTimeout;
     const timeoutMs = timeoutSeconds * 1000;
+
+    if (check.requireRedOnBase) {
+      if (!options.baseRef || options.baseRef.trim().length === 0) {
+        results.push({
+          id: check.id,
+          command: check.command,
+          exitCode: 1,
+          durationMs: 0,
+          timedOut: false,
+          stdout: "",
+          stderr: `requireRedOnBase: check "${check.id}" requires --base <ref>`,
+          ...(stampedRevision ? { revision: stampedRevision } : {}),
+        });
+        continue;
+      }
+      const baseRun = await runCommandInBaseWorktree({
+        repoCwd: baseCwd,
+        checkCwd,
+        baseRef: options.baseRef,
+        command: check.command,
+        timeoutMs,
+        env: options.env,
+      });
+      if (baseRun.baseSetupError) {
+        results.push({
+          id: check.id,
+          command: check.command,
+          exitCode: baseRun.exitCode || 1,
+          durationMs: baseRun.durationMs,
+          timedOut: false,
+          stdout: tailText(baseRun.stdout),
+          stderr: tailText(`${baseRun.baseSetupError}\n${baseRun.stderr}`.trim()),
+          ...(stampedRevision ? { revision: stampedRevision } : {}),
+        });
+        continue;
+      }
+      if (baseRun.timedOut) {
+        results.push({
+          id: check.id,
+          command: check.command,
+          exitCode: baseRun.exitCode || 1,
+          durationMs: baseRun.durationMs,
+          timedOut: true,
+          stdout: tailText(baseRun.stdout),
+          stderr: tailText(
+            `repro timed out on base ${baseRun.baseRevision.slice(0, 12)} — cannot verify defect reproduction\n${baseRun.stderr}`.trim(),
+          ),
+          ...(stampedRevision ? { revision: stampedRevision } : {}),
+        });
+        break;
+      }
+      if (baseRun.exitCode === 0) {
+        results.push({
+          id: check.id,
+          command: check.command,
+          exitCode: 1,
+          durationMs: baseRun.durationMs,
+          timedOut: false,
+          stdout: tailText(baseRun.stdout),
+          stderr: tailText(
+            `repro passed on base (${baseRun.baseRevision.slice(0, 12)}) — test does not reproduce the defect\n${baseRun.stderr}`.trim(),
+          ),
+          ...(stampedRevision ? { revision: stampedRevision } : {}),
+        });
+        continue;
+      }
+    }
     const windows = isWindows();
     const nonce = windows ? crypto.randomUUID() : "";
     // cmd does not parse the escaped quotes Bun writes into an argument,

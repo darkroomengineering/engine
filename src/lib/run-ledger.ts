@@ -271,6 +271,7 @@ const PROBE_COMMANDS: Record<ProbeName, string> = {
   typecheck: "bun run typecheck",
   test: "bun run test",
   lint: "bun run lint",
+  repro: "repro",
   "react-doctor": "npx react-doctor --score --no-telemetry",
   deslop: "npx deslop --json",
 };
@@ -283,7 +284,7 @@ export function proofReceiptsFromGateResults(
   return results.map((r) => ({
     gate: r.gate,
     verdict: r.status === "pass" ? "pass" : r.status === "fail" ? "fail" : "cannot_tell",
-    command: PROBE_COMMANDS[r.gate],
+    command: redactLedgerString(r.command ?? PROBE_COMMANDS[r.gate]),
     ...(r.detail !== undefined ? { detail: redactLedgerString(r.detail) } : {}),
     recordedAt,
   }));

@@ -1340,3 +1340,563 @@ describe("Documented reference templates in docs/blueprints.md", () => {
     expect(approveStage.approvers).toEqual(["release-owner", "tech-lead"]);
   });
 });
+
+describe("FailurePacket, persistent deadEnds, and SAME_FAILURE_TWICE early halt", () => {
+  test("same failure signature repeating twice halts stage early even with maxRetries: 5", async () => {
+    await withTempDir(async (dir) => {
+      const bpPath = join(dir, "loop.json");
+      const statePath = join(dir, "state.json");
+      await writeFile(
+        join(dir, "fail-same.js"),
+        'console.error("assertion failed: Bearer secret_tok_abc123 expected 42");\nprocess.exit(1);\n',
+      );
+      await writeFile(
+        bpPath,
+        JSON.stringify({
+          version: 1,
+          name: "loop-halt",
+          description: "Early halt on repeated identical failure signature.",
+          stages: [
+            {
+              id: "verify",
+              kind: "verify",
+              maxRetries: 5,
+              checks: [{ id: "unit", command: "bun fail-same.js" }],
+            },
+          ],
+        }),
+      );
+
+      expect(
+        (await runCli(["init", "--repo", dir, "--blueprint", bpPath, "--state", statePath], dir))
+          .exitCode,
+      ).toBe(0);
+
+      // Attempt 1 fails -> retry_waiting with 1 redacted deadEnd and FAILED/SAW/DEAD ENDS output
+      const run1 = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          bpPath,
+          "--state",
+          statePath,
+          "--stage",
+          "verify",
+        ],
+        dir,
+      );
+      expect(run1.exitCode).toBe(1);
+      expect(run1.stdout).toContain("FAILED: unit");
+      expect(run1.stdout).toContain("SAW:");
+      expect(run1.stdout).toContain("Bearer [redacted]");
+      expect(run1.stdout).not.toContain("secret_tok_abc123");
+      expect(run1.stdout).toContain("DEAD ENDS (1):");
+
+      const after1 = await loadRunState(statePath);
+      expect(after1.ok).toBe(true);
+      if (!after1.ok) return;
+      const st1 = after1.state.stages.verify;
+      expect(st1?.status).toBe("retry_waiting");
+      if (st1?.status !== "retry_waiting") return;
+      expect(st1.attempts).toBe(1);
+      expect(st1.maxAttempts).toBe(6);
+      expect(st1.deadEnds).toHaveLength(1);
+      expect(st1.deadEnds?.[0]?.checkId).toBe("unit");
+      expect(st1.deadEnds?.[0]?.summary).not.toContain("secret_tok_abc123");
+
+      // Attempt 2 fails with the exact same signature -> immediately exhausted with SAME_FAILURE_TWICE
+      const run2 = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          bpPath,
+          "--state",
+          statePath,
+          "--stage",
+          "verify",
+          "--json",
+        ],
+        dir,
+      );
+      expect(run2.exitCode).toBe(1);
+      const body2 = JSON.parse(run2.stdout) as {
+        ok: boolean;
+        code: string;
+        haltReason: string | null;
+        failurePackets: Array<{ signature: string; output: string; attempt: number }>;
+        deadEnds: Array<{
+          attempt: number;
+          checkId: string;
+          signatureKey: string;
+          summary: string;
+        }>;
+        state: {
+          lifecycle: { phase: string; reason?: string };
+          stages: {
+            verify: { status: string; attempts: number; maxAttempts: number; haltReason?: string };
+          };
+        };
+      };
+      expect(body2.ok).toBe(false);
+      expect(body2.code).toBe("SAME_FAILURE_TWICE");
+      expect(body2.haltReason).toBe("same_failure_twice");
+      expect(body2.failurePackets).toHaveLength(1);
+      expect(body2.failurePackets[0]?.output).not.toContain("secret_tok_abc123");
+      expect(body2.deadEnds).toHaveLength(2);
+      expect(body2.deadEnds[0]?.signatureKey).toBe(body2.deadEnds[1]?.signatureKey);
+      expect(body2.state.stages.verify.status).toBe("exhausted");
+      expect(body2.state.stages.verify.attempts).toBe(2);
+      expect(body2.state.stages.verify.maxAttempts).toBe(6);
+      expect(body2.state.stages.verify.haltReason).toBe("same_failure_twice");
+      expect(body2.state.lifecycle.phase).toBe("blocked");
+      expect(body2.state.lifecycle.reason).toContain("SAME_FAILURE_TWICE");
+
+      // Attempt 3 is refused because the run is blocked
+      const run3 = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          bpPath,
+          "--state",
+          statePath,
+          "--stage",
+          "verify",
+          "--json",
+        ],
+        dir,
+      );
+      expect(run3.exitCode).toBe(1);
+      expect(JSON.parse(run3.stderr).code).toBe("RUN_BLOCKED");
+    });
+  }, 20_000);
+
+  test("distinct failure signatures keep retrying up to maxRetries and persist deadEnds across reloads", async () => {
+    await withTempDir(async (dir) => {
+      const bpPath = join(dir, "distinct.json");
+      const statePath = join(dir, "state.json");
+      const counterPath = join(dir, "attempt.txt");
+      await writeFile(
+        join(dir, "fail-distinct.js"),
+        [
+          'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+          `const p = ${JSON.stringify(counterPath)};`,
+          'const n = existsSync(p) ? Number(readFileSync(p, "utf8")) + 1 : 1;',
+          "writeFileSync(p, String(n));",
+          'const msgs = ["syntax error in alpha", "type mismatch in beta", "missing import in gamma"];',
+          'console.error(msgs[n - 1] ?? "other failure " + n);',
+          "process.exit(1);",
+          "",
+        ].join("\n"),
+      );
+      await writeFile(
+        bpPath,
+        JSON.stringify({
+          version: 1,
+          name: "distinct-retries",
+          description: "Distinct failures continue retrying until maxRetries.",
+          stages: [
+            {
+              id: "verify",
+              kind: "verify",
+              maxRetries: 2,
+              checks: [{ id: "unit", command: "bun fail-distinct.js" }],
+            },
+          ],
+        }),
+      );
+
+      expect(
+        (await runCli(["init", "--repo", dir, "--blueprint", bpPath, "--state", statePath], dir))
+          .exitCode,
+      ).toBe(0);
+
+      const args = [
+        "run-checks",
+        "--repo",
+        dir,
+        "--blueprint",
+        bpPath,
+        "--state",
+        statePath,
+        "--stage",
+        "verify",
+        "--json",
+      ];
+
+      const r1 = JSON.parse((await runCli(args, dir)).stdout) as {
+        haltReason: string | null;
+        deadEnds: Array<{ attempt: number; signatureKey: string }>;
+        state: { stages: { verify: { status: string } } };
+      };
+      expect(r1.state.stages.verify.status).toBe("retry_waiting");
+      expect(r1.haltReason).toBeNull();
+      expect(r1.deadEnds).toHaveLength(1);
+
+      const r2 = JSON.parse((await runCli(args, dir)).stdout) as {
+        haltReason: string | null;
+        deadEnds: Array<{ attempt: number; signatureKey: string }>;
+        state: { stages: { verify: { status: string } } };
+      };
+      expect(r2.state.stages.verify.status).toBe("retry_waiting");
+      expect(r2.haltReason).toBeNull();
+      expect(r2.deadEnds).toHaveLength(2);
+      expect(r2.deadEnds[0]?.signatureKey).not.toBe(r2.deadEnds[1]?.signatureKey);
+
+      const r3 = JSON.parse((await runCli(args, dir)).stdout) as {
+        haltReason: string | null;
+        deadEnds: Array<{ attempt: number; signatureKey: string }>;
+        state: { stages: { verify: { status: string; attempts: number } } };
+      };
+      expect(r3.state.stages.verify.status).toBe("exhausted");
+      expect(r3.state.stages.verify.attempts).toBe(3);
+      expect(r3.haltReason).toBeNull();
+      expect(r3.deadEnds).toHaveLength(3);
+
+      const reloaded = await loadRunState(statePath);
+      expect(reloaded.ok).toBe(true);
+      if (reloaded.ok && reloaded.state.stages.verify?.status === "exhausted") {
+        expect(reloaded.state.stages.verify.deadEnds).toHaveLength(3);
+        expect(reloaded.state.stages.verify.haltReason).toBeUndefined();
+      }
+    });
+  }, 20_000);
+
+  test("caps persisted deadEnds at 20 entries in state machine", () => {
+    const bp = BlueprintSchema.parse({
+      version: 1,
+      name: "cap-dead-ends",
+      description: "Verifies bounded deadEnds list cap.",
+      stages: [
+        {
+          id: "verify",
+          kind: "verify",
+          maxRetries: 20,
+          sameFailureLimit: 20,
+          checks: [
+            { id: "c1", command: "false" },
+            { id: "c2", command: "false" },
+          ],
+        },
+      ],
+    });
+    let state = createBlueprintRun(bp, { runId: "cap-run" });
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      const started = transitionBlueprintRun(bp, state, { type: "start_stage", stageId: "verify" });
+      if (!started.ok) throw new Error(started.message);
+      const failed = transitionBlueprintRun(bp, started.state, {
+        type: "fail_stage",
+        stageId: "verify",
+        error: `attempt ${attempt}`,
+        checkResults: [
+          {
+            id: "c1",
+            command: "false",
+            exitCode: 1,
+            durationMs: 1,
+            timedOut: false,
+            stdout: "",
+            stderr: `distinct failure alpha-${attempt}`,
+          },
+          {
+            id: "c2",
+            command: "false",
+            exitCode: 1,
+            durationMs: 1,
+            timedOut: false,
+            stdout: "",
+            stderr: `distinct failure beta-${attempt}`,
+          },
+        ],
+      });
+      if (!failed.ok) throw new Error(failed.message);
+      state = failed.state;
+    }
+    const st = state.stages.verify;
+    expect(st?.status).toBe("retry_waiting");
+    if (st?.status === "retry_waiting") {
+      expect(st.deadEnds).toHaveLength(20);
+      expect(st.deadEnds?.[0]?.attempt).toBe(3);
+      expect(st.deadEnds?.[19]?.attempt).toBe(12);
+    }
+  });
+
+  test("tracks consecutiveSameFailureCount independently of 20-entry deadEnds cap (2 checks/attempt, sameFailureLimit: 12)", () => {
+    const bp = BlueprintSchema.parse({
+      version: 1,
+      name: "high-limit-multi-check",
+      description:
+        "Verifies sameFailureLimit: 12 halts at attempt 12 even with 2 failing checks per attempt.",
+      stages: [
+        {
+          id: "verify",
+          kind: "verify",
+          maxRetries: 20,
+          sameFailureLimit: 12,
+          checks: [
+            { id: "c1", command: "false" },
+            { id: "c2", command: "false" },
+          ],
+        },
+      ],
+    });
+    let state = createBlueprintRun(bp, { runId: "streak-run" });
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      const started = transitionBlueprintRun(bp, state, { type: "start_stage", stageId: "verify" });
+      if (!started.ok) throw new Error(started.message);
+      const failed = transitionBlueprintRun(bp, started.state, {
+        type: "fail_stage",
+        stageId: "verify",
+        error: `attempt ${attempt}`,
+        checkResults: [
+          {
+            id: "c1",
+            command: "false",
+            exitCode: 1,
+            durationMs: 1,
+            timedOut: false,
+            stdout: "",
+            stderr: "same failure alpha",
+          },
+          {
+            id: "c2",
+            command: "false",
+            exitCode: 1,
+            durationMs: 1,
+            timedOut: false,
+            stdout: "",
+            stderr: "same failure beta",
+          },
+        ],
+      });
+      if (!failed.ok) throw new Error(failed.message);
+      state = failed.state;
+      const st = state.stages.verify;
+      if (attempt < 12) {
+        expect(st?.status).toBe("retry_waiting");
+        if (st?.status === "retry_waiting") {
+          expect(st.consecutiveSameFailureCount).toBe(attempt);
+          expect(st.deadEnds?.length).toBeLessThanOrEqual(20);
+        }
+      } else {
+        expect(st?.status).toBe("exhausted");
+        if (st?.status === "exhausted") {
+          expect(st.attempts).toBe(12);
+          expect(st.haltReason).toBe("same_failure_twice");
+          expect(st.consecutiveSameFailureCount).toBe(12);
+          expect(st.deadEnds).toHaveLength(20);
+        }
+        expect(state.lifecycle.phase).toBe("blocked");
+        if (state.lifecycle.phase === "blocked") {
+          expect(state.lifecycle.reason).toContain("SAME_FAILURE_TWICE");
+        }
+      }
+    }
+  });
+});
+
+describe("Blueprint requireRedOnBase reproducer check enforcement", () => {
+  function gitEnv(): Record<string, string | undefined> {
+    return {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+  }
+
+  function gitSync(cwd: string, args: string[]): string {
+    const proc = Bun.spawnSync(["git", "-C", cwd, "-c", "commit.gpgsign=false", ...args], {
+      env: gitEnv(),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+    }
+    return proc.stdout.toString().trim();
+  }
+
+  function worktreeCount(cwd: string): number {
+    const out = gitSync(cwd, ["worktree", "list", "--porcelain"]);
+    return out.split("\n").filter((line) => line.startsWith("worktree ")).length;
+  }
+
+  test("enforces red-on-base -> green-on-head, refuses missing --base, and fails green-on-base", async () => {
+    await withTempDir(async (dir) => {
+      gitSync(dir, ["init", "-q"]);
+      await writeFile(join(dir, "impl.js"), "export const fixed = false;\n");
+      await writeFile(
+        join(dir, "repro-test.js"),
+        'import { fixed } from "./impl.js";\nif (!fixed) { console.error("bug reproduced"); process.exit(1); }\n',
+      );
+      await writeFile(join(dir, "always-green.js"), "process.exit(0);\n");
+      gitSync(dir, ["add", "."]);
+      gitSync(dir, ["commit", "-q", "-m", "buggy base"]);
+
+      await writeFile(join(dir, "impl.js"), "export const fixed = true;\n");
+      gitSync(dir, ["add", "impl.js"]);
+      gitSync(dir, ["commit", "-q", "-m", "apply fix"]);
+
+      const bpPath = join(dir, "repro-bp.json");
+      const statePath = join(dir, "repro-state.json");
+      await writeFile(
+        bpPath,
+        JSON.stringify({
+          version: 1,
+          name: "bugfix-repro",
+          description: "Requires red-on-base reproducer before green-on-head.",
+          stages: [
+            {
+              id: "verify",
+              kind: "verify",
+              maxRetries: 2,
+              checks: [{ id: "repro", command: "bun repro-test.js", requireRedOnBase: true }],
+            },
+          ],
+        }),
+      );
+
+      expect(
+        (await runCli(["init", "--repo", dir, "--blueprint", bpPath, "--state", statePath], dir))
+          .exitCode,
+      ).toBe(0);
+
+      // Missing --base is refused before claiming an attempt
+      const missingBase = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          bpPath,
+          "--state",
+          statePath,
+          "--stage",
+          "verify",
+          "--json",
+        ],
+        dir,
+      );
+      expect(missingBase.exitCode).toBe(1);
+      expect(JSON.parse(missingBase.stderr).code).toBe("PRECONDITION_UNMET");
+      expect(JSON.parse(missingBase.stderr).message).toContain("--base");
+      const stillPending = await loadRunState(statePath);
+      expect(stillPending.ok && stillPending.state.stages.verify?.status).toBe("pending");
+
+      // Invalid --base ref is refused cleanly before claiming
+      const badBase = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          bpPath,
+          "--state",
+          statePath,
+          "--stage",
+          "verify",
+          "--base",
+          "nonexistent-sha",
+          "--json",
+        ],
+        dir,
+      );
+      expect(badBase.exitCode).toBe(1);
+      expect(JSON.parse(badBase.stderr).code).toBe("PRECONDITION_UNMET");
+
+      // Valid --base HEAD~1: fails on base, passes on HEAD -> completed
+      const passed = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          bpPath,
+          "--state",
+          statePath,
+          "--stage",
+          "verify",
+          "--base",
+          "HEAD~1",
+          "--json",
+        ],
+        dir,
+      );
+      expect(passed.exitCode).toBe(0);
+      const passedBody = JSON.parse(passed.stdout) as {
+        ok: boolean;
+        state: { stages: { verify: { status: string } } };
+      };
+      expect(passedBody.ok).toBe(true);
+      expect(passedBody.state.stages.verify.status).toBe("completed");
+      expect(worktreeCount(dir)).toBe(1);
+
+      // Check that passes on base is treated as a failed check with clear message
+      const greenBpPath = join(dir, "green-on-base.json");
+      const greenStatePath = join(dir, "green-state.json");
+      await writeFile(
+        greenBpPath,
+        JSON.stringify({
+          version: 1,
+          name: "green-on-base",
+          description: "Fails when requireRedOnBase check passes on base.",
+          stages: [
+            {
+              id: "verify",
+              kind: "verify",
+              maxRetries: 1,
+              checks: [{ id: "bad-repro", command: "bun always-green.js", requireRedOnBase: true }],
+            },
+          ],
+        }),
+      );
+      expect(
+        (
+          await runCli(
+            ["init", "--repo", dir, "--blueprint", greenBpPath, "--state", greenStatePath],
+            dir,
+          )
+        ).exitCode,
+      ).toBe(0);
+      const greenFail = await runCli(
+        [
+          "run-checks",
+          "--repo",
+          dir,
+          "--blueprint",
+          greenBpPath,
+          "--state",
+          greenStatePath,
+          "--stage",
+          "verify",
+          "--base",
+          "HEAD~1",
+          "--json",
+        ],
+        dir,
+      );
+      expect(greenFail.exitCode).toBe(1);
+      const greenBody = JSON.parse(greenFail.stdout) as {
+        ok: boolean;
+        checkResults: Array<{ id: string; exitCode: number; stderr: string }>;
+        failurePackets: Array<{ checkName: string; output: string }>;
+        deadEnds: Array<{ checkId: string; summary: string }>;
+      };
+      expect(greenBody.ok).toBe(false);
+      expect(greenBody.checkResults[0]?.exitCode).toBe(1);
+      expect(greenBody.checkResults[0]?.stderr).toContain("repro passed on base");
+      expect(greenBody.failurePackets[0]?.checkName).toBe("bad-repro");
+      expect(greenBody.deadEnds[0]?.summary).toContain("repro passed on base");
+      expect(worktreeCount(dir)).toBe(1);
+    });
+  }, 20_000);
+});

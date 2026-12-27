@@ -3,7 +3,7 @@
 // which would recurse into this suite).
 
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,10 +13,13 @@ import {
   detectReactDoctor,
   extractFailurePackets,
   formatReport,
+  resolveGitCommitSha,
   runGate,
+  runReproGate,
   sumDeslopFindings,
   tailOutput,
 } from "../src/lib/proof-of-work.ts";
+import { getRun } from "../src/lib/run-ledger.ts";
 import { parseProofArgs } from "../src/scripts/proof.ts";
 
 describe("proof-of-work lib", () => {
@@ -230,6 +233,308 @@ describe("runGate (subprocess)", () => {
       };
       expect(body2.loopState.status).toBe("escalate");
       expect(body2.loopState.escalation.reason).toBe("max_attempts_and_repeated_premise");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("red-before-green reproducer gate (--repro + --base)", () => {
+  const proofScript = join(import.meta.dir, "..", "src", "scripts", "proof.ts");
+
+  function gitEnv(): Record<string, string | undefined> {
+    return {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+  }
+
+  function gitSync(cwd: string, args: string[]): string {
+    const proc = Bun.spawnSync(["git", "-C", cwd, "-c", "commit.gpgsign=false", ...args], {
+      env: gitEnv(),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+    }
+    return proc.stdout.toString().trim();
+  }
+
+  function worktreeCount(cwd: string): number {
+    const out = gitSync(cwd, ["worktree", "list", "--porcelain"]);
+    return out.split("\n").filter((line) => line.startsWith("worktree ")).length;
+  }
+
+  async function makeGitRepoFixture(): Promise<{
+    dir: string;
+    baseSha: string;
+    headSha: string;
+  }> {
+    const dir = await mkdtemp(join(tmpdir(), "cc-proof-repro-"));
+    gitSync(dir, ["init", "-q"]);
+    await writeFile(join(dir, "math.js"), "export function add(a, b) { return a - b; }\n");
+    await writeFile(
+      join(dir, "repro.js"),
+      [
+        'import { add } from "./math.js";',
+        "if (add(2, 3) !== 5) {",
+        '  console.error("expected 5, got " + add(2, 3));',
+        "  process.exit(1);",
+        "}",
+        'console.log("ok");',
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({ name: "repro-fixture", type: "module", scripts: { test: "bun repro.js" } }),
+    );
+    gitSync(dir, ["add", "."]);
+    gitSync(dir, ["commit", "-q", "-m", "buggy base"]);
+    const baseSha = gitSync(dir, ["rev-parse", "HEAD"]);
+
+    await writeFile(join(dir, "math.js"), "export function add(a, b) { return a + b; }\n");
+    gitSync(dir, ["add", "math.js"]);
+    gitSync(dir, ["commit", "-q", "-m", "fix add"]);
+    const headSha = gitSync(dir, ["rev-parse", "HEAD"]);
+
+    return { dir, baseSha, headSha };
+  }
+
+  test("parseProofArgs pairs --repro and --base and rejects either alone", () => {
+    expect(parseProofArgs(["--repro", "bun repro.js", "--base", "HEAD~1"])).toEqual({
+      json: false,
+      failurePacket: false,
+      maxAttempts: 2,
+      repro: { command: "bun repro.js", baseRef: "HEAD~1" },
+    });
+    expect(() => parseProofArgs(["--repro", "bun repro.js"])).toThrow("--repro requires --base");
+    expect(() => parseProofArgs(["--base", "HEAD~1"])).toThrow("--base requires --repro");
+  });
+
+  test("passes when repro fails on base and passes on HEAD, records JSON + ledger, and cleans worktrees", async () => {
+    const { dir, baseSha, headSha } = await makeGitRepoFixture();
+    const ledgerDir = join(dir, "ledger");
+    try {
+      expect(await resolveGitCommitSha(dir, "HEAD~1")).toBe(baseSha);
+      await expect(resolveGitCommitSha(dir, "nonexistent-ref")).rejects.toThrow("Invalid --base");
+      await expect(resolveGitCommitSha(dir, "--upload-pack=evil")).rejects.toThrow(
+        "Invalid --base",
+      );
+
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          proofScript,
+          "--repro",
+          "bun repro.js",
+          "--base",
+          "HEAD~1",
+          "--json",
+          "--ledger",
+          "--run-id",
+          "repro-pass-run",
+          "--ledger-dir",
+          ledgerDir,
+        ],
+        { cwd: dir, env: gitEnv(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(run.exitCode).toBe(0);
+      const body = JSON.parse(run.stdout.toString()) as {
+        reviewReady: boolean;
+        repro: {
+          command: string;
+          baseRevision: string;
+          headRevision: string;
+          baseExitCode: number;
+          headExitCode: number;
+          passed: boolean;
+        };
+        gates: Array<{ gate: string; status: string }>;
+      };
+      expect(body.reviewReady).toBe(true);
+      expect(body.repro).toMatchObject({
+        command: "bun repro.js",
+        baseRevision: baseSha,
+        headRevision: headSha,
+        baseExitCode: 1,
+        headExitCode: 0,
+        passed: true,
+      });
+      expect(body.gates.find((g) => g.gate === "repro")?.status).toBe("pass");
+      expect(worktreeCount(dir)).toBe(1);
+
+      const ledgerEntry = await getRun("repro-pass-run", ledgerDir);
+      expect(ledgerEntry).not.toBeNull();
+      const reproReceipt = ledgerEntry?.proofReceipts.find((r) => r.gate === "repro");
+      expect(reproReceipt?.verdict).toBe("pass");
+      expect(reproReceipt?.command).toBe("bun repro.js");
+      expect(ledgerEntry?.metadata?.reproBaseRevision).toBe(baseSha);
+      expect(ledgerEntry?.metadata?.reproHeadRevision).toBe(headSha);
+      expect(ledgerEntry?.metadata?.reproBaseExitCode).toBe(1);
+      expect(ledgerEntry?.metadata?.reproHeadExitCode).toBe(0);
+      expect(ledgerEntry?.metadata?.reproPassed).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("fails loudly when repro already passes on base and cleans up temp worktree", async () => {
+    const { dir, baseSha } = await makeGitRepoFixture();
+    try {
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          proofScript,
+          "--repro",
+          "bun -e 'process.exit(0)'",
+          "--base",
+          "HEAD~1",
+          "--json",
+        ],
+        { cwd: dir, env: gitEnv(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(run.exitCode).toBe(1);
+      const body = JSON.parse(run.stdout.toString()) as {
+        reviewReady: boolean;
+        repro: {
+          baseRevision: string;
+          baseExitCode: number;
+          headExitCode: number | null;
+          passed: boolean;
+          detail: string;
+        };
+        failurePackets: Array<{ checkName: string; output: string }>;
+      };
+      expect(body.reviewReady).toBe(false);
+      expect(body.repro.baseRevision).toBe(baseSha);
+      expect(body.repro.baseExitCode).toBe(0);
+      expect(body.repro.headExitCode).toBeNull();
+      expect(body.repro.passed).toBe(false);
+      expect(body.repro.detail).toContain("repro passed on base");
+      expect(body.failurePackets.some((p) => p.checkName === "repro")).toBe(true);
+      expect(worktreeCount(dir)).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects invalid --base ref and cleans up temp worktree on timeout or head failure", async () => {
+    const { dir } = await makeGitRepoFixture();
+    try {
+      const invalid = Bun.spawnSync(
+        [process.execPath, proofScript, "--repro", "bun repro.js", "--base", "no-such-ref"],
+        { cwd: dir, env: gitEnv(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(invalid.exitCode).toBe(1);
+      expect(invalid.stderr.toString()).toContain("Invalid --base");
+      expect(worktreeCount(dir)).toBe(1);
+
+      const timedOut = await runReproGate({
+        command: `${process.execPath} -e "await Bun.sleep(5000)"`,
+        baseRef: "HEAD~1",
+        cwd: dir,
+        timeoutMs: 150,
+      });
+      expect(timedOut.repro.passed).toBe(false);
+      expect(timedOut.repro.detail).toContain("timed out on base");
+      expect(worktreeCount(dir)).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("treats missing cwd on base and exit code 127/126 on base as infrastructure failures, never valid red-on-base", async () => {
+    const { dir } = await makeGitRepoFixture();
+    try {
+      // Create a subdirectory that only exists on HEAD (absent on HEAD~1)
+      const newSubdir = join(dir, "packages", "new-pkg");
+      await mkdir(newSubdir, { recursive: true });
+      await writeFile(join(newSubdir, "check.js"), "process.exit(0);\n");
+      gitSync(dir, ["add", "."]);
+      gitSync(dir, ["commit", "-q", "-m", "add new-pkg"]);
+
+      const missingCwd = await runReproGate({
+        command: "bun check.js",
+        baseRef: "HEAD~2",
+        cwd: newSubdir,
+      });
+      expect(missingCwd.repro.passed).toBe(false);
+      expect(missingCwd.repro.headExitCode).toBeNull();
+      expect(missingCwd.gate.status).toBe("fail");
+      expect(missingCwd.repro.detail).toContain("does not exist on base");
+      expect(worktreeCount(dir)).toBe(1);
+
+      // Exit code 127 (command not found) on base must fail the repro gate instead of running HEAD
+      const cmdNotFound = await runReproGate({
+        command: "engine_nonexistent_repro_cmd_xyz_12345",
+        baseRef: "HEAD~2",
+        cwd: dir,
+      });
+      expect(cmdNotFound.repro.passed).toBe(false);
+      expect(cmdNotFound.repro.baseExitCode).toBe(127);
+      expect(cmdNotFound.repro.headExitCode).toBeNull();
+      expect(cmdNotFound.gate.status).toBe("fail");
+      expect(cmdNotFound.repro.detail).toContain("exit 127");
+      expect(worktreeCount(dir)).toBe(1);
+
+      // Exit code 126 (not executable / permission denied) on base must also fail the repro gate
+      const notExec = await runReproGate({
+        command: "exit 126",
+        baseRef: "HEAD~2",
+        cwd: dir,
+      });
+      expect(notExec.repro.passed).toBe(false);
+      expect(notExec.repro.baseExitCode).toBe(126);
+      expect(notExec.repro.headExitCode).toBeNull();
+      expect(notExec.gate.status).toBe("fail");
+      expect(notExec.repro.detail).toContain("exit 126");
+      expect(worktreeCount(dir)).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("redacts secret-like tokens in repro command and omits duplicate reproCommand from ledger metadata", async () => {
+    const { dir } = await makeGitRepoFixture();
+    const ledgerDir = join(dir, "ledger-redacted");
+    try {
+      const fakeToken = `${"ghp"}_${"1234567890".repeat(3)}123456`;
+      const secretCmd = `API_TOKEN=${fakeToken} bun repro.js`;
+      const run = Bun.spawnSync(
+        [
+          process.execPath,
+          proofScript,
+          "--repro",
+          secretCmd,
+          "--base",
+          "HEAD~1",
+          "--json",
+          "--ledger",
+          "--run-id",
+          "repro-redact-run",
+          "--ledger-dir",
+          ledgerDir,
+        ],
+        { cwd: dir, env: gitEnv(), stdout: "pipe", stderr: "pipe" },
+      );
+      expect(run.exitCode).toBe(0);
+      const body = JSON.parse(run.stdout.toString()) as {
+        repro: { command: string };
+      };
+      expect(body.repro.command).not.toContain(fakeToken);
+
+      const ledgerEntry = await getRun("repro-redact-run", ledgerDir);
+      expect(ledgerEntry).not.toBeNull();
+      const reproReceipt = ledgerEntry?.proofReceipts.find((r) => r.gate === "repro");
+      expect(reproReceipt?.command).not.toContain(fakeToken);
+      expect(ledgerEntry?.metadata?.reproCommand).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

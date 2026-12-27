@@ -8,7 +8,7 @@
 //   bun run blueprints status --blueprint <name|path> --state <path> [--repo <dir>] [--json]
 //   bun run blueprints mission --state <path> --slots <0..100> [--repo <dir>] [--json]
 //   bun run blueprints start --blueprint <name|path> --state <path> --stage <id> [--repo <dir>] [--json]
-//   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
+//   bun run blueprints run-checks --blueprint <name|path> --state <path> --stage <id> [--base <ref>] [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
 //   bun run blueprints complete --blueprint <name|path> --state <path> --stage <id> [--note <text>] [--evidence <path>] [--revision <sha>] [--repo <dir>] [--json]
 //   bun run blueprints replay --blueprint <name|path> --state <path> [--stage <id>] [--verify-disk] [--revision <sha>] [--repo <dir>] [--json]
 //   bun run blueprints fail --blueprint <name|path> --state <path> --stage <id> --error <text> [--repo <dir>] [--json]
@@ -45,6 +45,7 @@ import {
   loadRunState,
   saveRunState,
   selectBlueprint,
+  summarizeFailurePacketSaw,
   transitionBlueprintRun,
   type TransitionResult,
 } from "../lib/blueprints.ts";
@@ -241,7 +242,7 @@ function summarizeRun(blueprint: Blueprint, state: BlueprintRunState): string[] 
     } else if (st?.status === "retry_waiting")
       extra = ` (attempt ${st.attempts}/${st.maxAttempts}: ${st.error})`;
     else if (st?.status === "exhausted")
-      extra = ` (exhausted ${st.attempts}/${st.maxAttempts}: ${st.error})`;
+      extra = ` (exhausted ${st.attempts}/${st.maxAttempts}${st.haltReason === "same_failure_twice" ? ", SAME_FAILURE_TWICE" : ""}: ${st.error})`;
     else if (st?.status === "awaiting_approval") extra = ` (token=${st.approvalToken})`;
     else if (st?.status === "approved") extra = ` (by ${st.approval.approver})`;
     else if (st?.status === "rejected") extra = ` (by ${st.approval.approver})`;
@@ -1059,6 +1060,7 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
             {
               ...(evidencePaths.length > 0 ? { evidencePaths } : {}),
               ...(flags.get("--revision") ? { expectedRevision: flags.get("--revision") } : {}),
+              ...(flags.get("--base") ? { baseRef: flags.get("--base") } : {}),
               ...(scopeToken !== undefined && verifiedFencingToken !== undefined
                 ? {
                     onAttemptClaimed: async ({ claimId }) => {
@@ -1234,15 +1236,46 @@ export async function runBlueprintsCli(argv: readonly string[]): Promise<number>
           (c) =>
             `  [${c.exitCode === 0 && !c.timedOut ? "PASS" : "FAIL"}] ${c.id}: ${c.command} (${c.durationMs}ms)`,
         );
+        const failureLines: string[] = [];
+        if (!passed) {
+          for (const packet of outcome.failurePackets) {
+            const label = packet.checkName ?? packet.command;
+            failureLines.push(
+              `FAILED: ${label} (exit ${packet.exitCode}, sig ${packet.signature}) — ${packet.command}`,
+            );
+            failureLines.push(`SAW: ${summarizeFailurePacketSaw(packet)}`);
+          }
+          if (outcome.deadEnds.length > 0) {
+            failureLines.push(`DEAD ENDS (${outcome.deadEnds.length}):`);
+            for (const entry of outcome.deadEnds) {
+              failureLines.push(
+                `  - attempt ${entry.attempt} [${entry.checkId}] sig ${entry.signatureKey}: ${entry.summary}`,
+              );
+            }
+          }
+          if (outcome.haltReason === "same_failure_twice") {
+            failureLines.push(
+              `HALT: SAME_FAILURE_TWICE — identical failure signature repeated consecutively; stage halted early.`,
+            );
+          }
+        }
         printOutput(
           jsonMode,
           {
             ok: passed,
+            ...(outcome.haltReason === "same_failure_twice" ? { code: "SAME_FAILURE_TWICE" } : {}),
             state: outcome.state,
             checkResults: outcome.checkResults,
+            failurePackets: outcome.failurePackets,
+            deadEnds: outcome.deadEnds,
+            haltReason: outcome.haltReason ?? null,
             ...(outcome.evidenceManifest ? { evidenceManifest: outcome.evidenceManifest } : {}),
           },
-          [`Stage "${stageId}" -> ${stageState?.status ?? "unknown"}`, ...checkLines],
+          [
+            `Stage "${stageId}" -> ${stageState?.status ?? "unknown"}${outcome.haltReason === "same_failure_twice" ? " [SAME_FAILURE_TWICE]" : ""}`,
+            ...checkLines,
+            ...failureLines,
+          ],
         );
         return passed ? 0 : 1;
       }
