@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/undo-policy.schema.json",
+  "version": 1,
+  "defaultTier": "cleanup",
+  "rules": [
+    {
+      "id": "hooks-and-install-manifests",
+      "tier": "no-undo",
+      "paths": [
+        "config/40-hooks.json",
+        "src/lib/generated/current-manifests.ts",
+        "schemas/**",
+        "setup.sh",
+        "install.sh"
+      ],
+      "reason": "Hook dispatch config, install ownership manifests, emitted schemas, and installer entrypoints affect every managed Claude/Codex installation."
+    },
+    {
+      "id": "ci-workflows",
+      "tier": "no-undo",
+      "paths": [
+        ".github/workflows/**"
+      ],
+      "reason": "CI workflow changes alter merge gates and cross-platform release checks."
+    },
+    {
+      "id": "policy-and-blueprint-protection",
+      "tier": "no-undo",
+      "paths": [
+        ".engine/policy.*",
+        ".engine/blueprints/**"
+      ],
+      "reason": "Adding, modifying, deleting, or renaming repository undo-cost policies or workflow blueprints changes verification and human-approval boundaries."
+    },
+    {
+      "id": "engine-source-and-skills",
+      "tier": "cleanup",
+      "paths": [
+        "src/**",
+        "config/**",
+        "skills/**",
+        "agents/**",
+        "rules/**",
+        "profiles/**",
+        "plugins/**",
+        "darkroom/**"
+      ],
+      "reason": "Source, config, skill, agent, and rule changes require proof receipts and independent review."
+    },
+    {
+      "id": "docs-and-tests",
+      "tier": "one-click",
+      "paths": [
+        "docs/**",
+        "tests/**",
+        "*.md"
+      ],
+      "reason": "Documentation and test-only changes revert cleanly with a single commit."
+    }
+  ]
+}

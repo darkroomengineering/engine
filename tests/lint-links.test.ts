@@ -164,9 +164,10 @@ describe("lintLinksDir", () => {
     expect(
       await rules({
         "docs/a.md":
-          "`.claude/settings.local.json` `.context/notes.md` `docs/YYYY-MM-DD.md` `docs/NAME/a.md`",
+          "`.claude/settings.local.json` `.context/notes.md` `.engine/swarm.json` `docs/YYYY-MM-DD.md` `docs/NAME/a.md`",
         ".claude/AGENTS.md": "# Guidelines",
         ".context/index.md": "# Notes",
+        ".engine/policy.json": '{"version":1}\n',
       }),
     ).toEqual([]);
   });
