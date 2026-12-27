@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { computeSignatureKey } from "../src/lib/problem-signature.ts";
 import { RunLedgerDamagedError } from "../src/lib/run-ledger-replay.ts";
 import {
   appendRun,
@@ -896,5 +897,345 @@ describe("CLI end-to-end: src/scripts/run-ledger.ts and src/scripts/proof.ts", (
     expect(parentEntry?.outcome).toBe("in_progress");
     expect(parentEntry?.proofReceipts).toHaveLength(1);
     expect(parentEntry?.steps[0]?.name).toBe("proof-of-work");
+  });
+});
+
+describe("Level 7 recurring failure tracking, redaction, backward compatibility, and CLI", () => {
+  test("replays legacy ledger entries written without a failures field", async () => {
+    const dir = await makeTempDir("run-ledger-legacy-no-failures-");
+    const legacyEntry = {
+      schemaVersion: 1,
+      runId: "legacy-entry-1",
+      createdAt: "2026-12-01T10:00:00Z",
+      updatedAt: "2026-12-01T10:05:00Z",
+      trigger: { kind: "manual" },
+      steps: [{ name: "test", status: "succeeded" }],
+      proofReceipts: [],
+      artifacts: [],
+      outcome: "succeeded",
+    };
+    await mkdir(runEntriesDir(dir), { recursive: true });
+    await writeFile(ledgerJsonlPath(dir), `${JSON.stringify(legacyEntry)}\n`);
+    await writeFile(runEntryPath("legacy-entry-1", dir), `${JSON.stringify(legacyEntry)}\n`);
+
+    const loaded = await getRun("legacy-entry-1", dir);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.failures).toEqual([]);
+
+    const summary = summarizeRuns(await listRuns(dir));
+    expect(summary.recurringFailures).toEqual([]);
+  });
+
+  test("redacts secrets in failure summaries, commands, check names, and affected files", async () => {
+    const dir = await makeTempDir("run-ledger-failure-redact-");
+    const fakeGh = ["ghp", "1234567890abcdefghijklmnop"].join("_");
+    const fakeOpenAi = ["sk", "proj", "ABCDEFGHIJKLMNOP1234567890"].join("-");
+
+    await recordRun(
+      {
+        runId: "fail-redact-1",
+        trigger: { kind: "manual" },
+        outcome: "failed",
+        failures: [
+          {
+            signature: "112233445566",
+            checkName: `check-${fakeGh}`,
+            command: `OPENAI_API_KEY=${fakeOpenAi} bun test`,
+            summary: `auth failed with ${fakeGh}`,
+            affectedFiles: [`src/${fakeOpenAi}.ts`],
+          },
+        ],
+      },
+      dir,
+    );
+
+    const updated = await appendRun(
+      "fail-redact-1",
+      {
+        failures: [
+          {
+            signature: "aabbccddeeff",
+            command: `curl https://bot:secretPass99@example.com/api`,
+            summary: `token=${fakeGh}`,
+          },
+        ],
+      },
+      dir,
+    );
+
+    const diskJson = await readFile(runEntryPath("fail-redact-1", dir), "utf8");
+    const diskJsonl = await readFile(ledgerJsonlPath(dir), "utf8");
+    const combined = `${JSON.stringify(updated)}\n${diskJson}\n${diskJsonl}`;
+    expect(combined).not.toContain(fakeGh);
+    expect(combined).not.toContain(fakeOpenAi);
+    expect(combined).not.toContain("secretPass99");
+    expect(updated.failures).toHaveLength(2);
+  });
+
+  test("summarizeRuns rolls up recurring failures across >= 2 runs, ignores single-run failures, and deduplicates matching proofReceipts", async () => {
+    const dir = await makeTempDir("run-ledger-recurring-");
+    const receiptDetail = "TS2345 in /tmp/wt1/src/foo.ts:12:4";
+    const receiptDetailRun2 = "TS2345 in /tmp/wt2/src/foo.ts:99:1";
+    const expectedReceiptSig = computeSignatureKey("lint", receiptDetail);
+    expect(computeSignatureKey("lint", receiptDetailRun2)).toBe(expectedReceiptSig);
+
+    // Run 1: explicit failure sig-A (twice), explicit failure sig-only-once, and unbacked lint receipt failure
+    await recordRun(
+      {
+        runId: "run-01",
+        createdAt: "2026-12-20T10:00:00Z",
+        updatedAt: "2026-12-20T10:10:00Z",
+        trigger: { kind: "pr", ref: "#101" },
+        outcome: "failed",
+        failures: [
+          {
+            signature: "aaaaaaaaaaaa",
+            checkName: "typecheck",
+            command: "bun run typecheck",
+            summary: "first failure detail",
+            affectedFiles: ["src/b.ts", "src/a.ts"],
+            recordedAt: "2026-12-20T10:02:00Z",
+          },
+          {
+            signature: "aaaaaaaaaaaa",
+            checkName: "typecheck",
+            summary: "second attempt in run 1",
+            affectedFiles: ["src/a.ts"],
+            recordedAt: "2026-12-20T10:05:00Z",
+          },
+          {
+            signature: "999999999999",
+            checkName: "one-off",
+            summary: "only happened in one run (twice)",
+            recordedAt: "2026-12-20T10:06:00Z",
+          },
+          {
+            signature: "999999999999",
+            checkName: "one-off",
+            summary: "still only one run",
+            recordedAt: "2026-12-20T10:07:00Z",
+          },
+        ],
+        proofReceipts: [
+          // Should NOT be double-counted because detail references explicit failure signature "aaaaaaaaaaaa"
+          {
+            gate: "typecheck",
+            verdict: "fail",
+            detail: "typecheck failed [aaaaaaaaaaaa] in run 1",
+          },
+          // Distinct unbacked failure on the SAME gate MUST NOT be suppressed by checkName alone
+          {
+            gate: "typecheck",
+            verdict: "fail",
+            detail: "distinct typecheck timeout",
+            recordedAt: "2026-12-20T10:07:30Z",
+          },
+          // Should be aggregated because no explicit failure covers "lint"
+          {
+            gate: "lint",
+            verdict: "fail",
+            detail: receiptDetail,
+            recordedAt: "2026-12-20T10:08:00Z",
+          },
+        ],
+      },
+      dir,
+    );
+
+    // Run 2: explicit failure sig-A + unbacked lint receipt failure + same distinct typecheck timeout
+    await recordRun(
+      {
+        runId: "run-02",
+        createdAt: "2026-12-21T10:00:00Z",
+        updatedAt: "2026-12-21T10:15:00Z",
+        trigger: { kind: "pr", ref: "#102" },
+        outcome: "failed",
+        failures: [
+          {
+            signature: "aaaaaaaaaaaa",
+            checkName: "typecheck",
+            summary: "latest typecheck detail",
+            affectedFiles: ["src/c.ts", "src/a.ts"],
+            recordedAt: "2026-12-21T12:12:00+02:00",
+          },
+        ],
+        proofReceipts: [
+          {
+            gate: "typecheck",
+            verdict: "fail",
+            detail: "typecheck failed [aaaaaaaaaaaa] in run 2",
+          },
+          {
+            gate: "typecheck",
+            verdict: "fail",
+            detail: "distinct typecheck timeout",
+            recordedAt: "2026-12-21T10:13:00Z",
+          },
+          {
+            gate: "lint",
+            verdict: "fail",
+            detail: receiptDetailRun2,
+            recordedAt: "2026-12-21T10:14:00Z",
+          },
+        ],
+      },
+      dir,
+    );
+
+    // Run 3: explicit failure sig-A again (so sig-A has 3 runs vs lint's 2 runs)
+    await recordRun(
+      {
+        runId: "run-03",
+        createdAt: "2026-12-22T10:00:00Z",
+        updatedAt: "2026-12-22T10:20:00Z",
+        trigger: { kind: "issue", ref: "OSS-500" },
+        outcome: "escalated",
+        failures: [
+          {
+            signature: "aaaaaaaaaaaa",
+            checkName: "typecheck",
+            summary: "newest failure in run 3",
+            affectedFiles: ["src/a.ts"],
+            recordedAt: "2026-12-22T10:18:00Z",
+          },
+        ],
+      },
+      dir,
+    );
+
+    const expectedTypecheckTimeoutSig = computeSignatureKey(
+      "typecheck",
+      "distinct typecheck timeout",
+    );
+    const twoRunExpected = [
+      {
+        signature: expectedReceiptSig,
+        source: "proof_receipt" as const,
+        label: "lint",
+        runCount: 2,
+        totalOccurrences: 2,
+        runIds: ["run-01", "run-02"],
+        affectedFiles: [],
+        latestDetail: receiptDetailRun2,
+        firstSeenAt: "2026-12-20T10:08:00Z",
+        lastSeenAt: "2026-12-21T10:14:00Z",
+      },
+      {
+        signature: expectedTypecheckTimeoutSig,
+        source: "proof_receipt" as const,
+        label: "typecheck",
+        runCount: 2,
+        totalOccurrences: 2,
+        runIds: ["run-01", "run-02"],
+        affectedFiles: [],
+        latestDetail: "distinct typecheck timeout",
+        firstSeenAt: "2026-12-20T10:07:30Z",
+        lastSeenAt: "2026-12-21T10:13:00Z",
+      },
+    ].sort((a, b) => a.signature.localeCompare(b.signature));
+
+    const summary = summarizeRuns(await listRuns(dir));
+    expect(summary.recurringFailures).toEqual([
+      {
+        signature: "aaaaaaaaaaaa",
+        source: "failure",
+        label: "typecheck",
+        runCount: 3,
+        totalOccurrences: 4,
+        runIds: ["run-01", "run-02", "run-03"],
+        affectedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"],
+        latestDetail: "newest failure in run 3",
+        firstSeenAt: "2026-12-20T10:02:00Z",
+        lastSeenAt: "2026-12-22T10:18:00Z",
+      },
+      ...twoRunExpected,
+    ]);
+
+    const rendered = formatRunSummary(summary, "last 7d");
+    expect(rendered).toContain("Recurring failures (>= 2 runs):");
+    expect(rendered).toContain("[aaaaaaaaaaaa] typecheck: 3 runs (4 occurrences)");
+    expect(rendered).toContain(`[${expectedReceiptSig}] lint: 2 runs (2 occurrences)`);
+    expect(rendered).toContain("/harvest");
+    expect(rendered).toContain("owning_layer");
+  });
+
+  test("CLI supports --failure and shorthand --failure-sig flags on record/append and prints recurringFailures in summary", async () => {
+    const dir = await makeTempDir("run-ledger-cli-failures-");
+
+    const rec = await runScript(RUN_LEDGER_CLI, [
+      "record",
+      "--dir",
+      dir,
+      "--run-id",
+      "cli-fail-1",
+      "--outcome",
+      "failed",
+      "--failure-sig",
+      "deadbeef0001",
+      "--failure-check",
+      "schemas",
+      "--failure-summary",
+      "stale schema json",
+      "--json",
+    ]);
+    expect(rec.exitCode, rec.stderr).toBe(0);
+    expect(JSON.parse(rec.stdout).failures).toEqual([
+      { signature: "deadbeef0001", checkName: "schemas", summary: "stale schema json" },
+    ]);
+
+    const app = await runScript(RUN_LEDGER_CLI, [
+      "append",
+      "--dir",
+      dir,
+      "--run-id",
+      "cli-fail-2",
+      "--outcome",
+      "failed",
+      "--failure",
+      JSON.stringify({
+        signature: "deadbeef0001",
+        checkName: "schemas",
+        summary: "schema drifted again",
+        affectedFiles: ["schemas/never-list.schema.json"],
+      }),
+      "--json",
+    ]);
+    expect(app.exitCode, app.stderr).toBe(0);
+    expect(JSON.parse(app.stdout).failures).toHaveLength(1);
+
+    const badShort = await runScript(RUN_LEDGER_CLI, [
+      "append",
+      "--dir",
+      dir,
+      "--run-id",
+      "cli-fail-2",
+      "--failure-check",
+      "schemas",
+    ]);
+    expect(badShort.exitCode).toBe(1);
+    expect(badShort.stderr).toContain("--failure-sig");
+
+    const emptySig = await runScript(RUN_LEDGER_CLI, [
+      "append",
+      "--dir",
+      dir,
+      "--run-id",
+      "cli-fail-2",
+      "--failure-sig",
+      "",
+    ]);
+    expect(emptySig.exitCode).toBe(1);
+
+    const sumJson = await runScript(RUN_LEDGER_CLI, ["summary", "--dir", dir, "--json"]);
+    expect(sumJson.exitCode, sumJson.stderr).toBe(0);
+    const parsed = JSON.parse(sumJson.stdout);
+    expect(parsed.recurringFailures).toHaveLength(1);
+    expect(parsed.recurringFailures[0].signature).toBe("deadbeef0001");
+    expect(parsed.recurringFailures[0].runCount).toBe(2);
+
+    const sumText = await runScript(RUN_LEDGER_CLI, ["summary", "--dir", dir]);
+    expect(sumText.exitCode, sumText.stderr).toBe(0);
+    expect(sumText.stdout).toContain("Recurring failures (>= 2 runs):");
+    expect(sumText.stdout).toContain("deadbeef0001");
   });
 });

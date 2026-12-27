@@ -1,4 +1,5 @@
 import { z } from "../lib/schema.ts";
+import { FailureSignatureSchema } from "./failure-packet.ts";
 
 export const RUN_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -48,6 +49,15 @@ export const ProofReceiptSchema = z.strictObject({
   verdict: ProofVerdictSchema,
   detail: z.string().optional(),
   command: z.string().optional(),
+  recordedAt: IsoTimestampSchema.optional(),
+});
+
+export const RunFailureSchema = z.strictObject({
+  signature: FailureSignatureSchema,
+  checkName: z.string().min(1).optional(),
+  command: z.string().min(1).optional(),
+  summary: z.string().optional(),
+  affectedFiles: z.array(z.string().min(1)).optional(),
   recordedAt: IsoTimestampSchema.optional(),
 });
 
@@ -112,6 +122,7 @@ export const RunLedgerEntrySchema = z.strictObject({
   steps: z.array(RunStepSchema).default([]),
   proofReceipts: z.array(ProofReceiptSchema).default([]),
   artifacts: z.array(RunArtifactSchema).default([]),
+  failures: z.array(RunFailureSchema).default([]),
   usage: RunUsageSchema.optional(),
   outcome: RunOutcomeSchema,
   summary: z.string().optional(),
@@ -128,6 +139,7 @@ export const RunLedgerPatchSchema = z.strictObject({
   steps: z.array(RunStepSchema).optional(),
   proofReceipts: z.array(ProofReceiptSchema).optional(),
   artifacts: z.array(RunArtifactSchema).optional(),
+  failures: z.array(RunFailureSchema).optional(),
   usage: RunUsageSchema.optional(),
   outcome: RunOutcomeSchema.optional(),
   summary: z.string().optional(),
@@ -180,6 +192,7 @@ export type RunStepStatus = z.infer<typeof RunStepStatusSchema>;
 export type RunStep = z.infer<typeof RunStepSchema>;
 export type ProofVerdict = z.infer<typeof ProofVerdictSchema>;
 export type ProofReceipt = z.infer<typeof ProofReceiptSchema>;
+export type RunFailure = z.infer<typeof RunFailureSchema>;
 export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
 export type RunArtifact = z.infer<typeof RunArtifactSchema>;
 export type ModelUsage = z.infer<typeof ModelUsageSchema>;

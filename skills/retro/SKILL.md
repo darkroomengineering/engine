@@ -87,9 +87,10 @@ CC_SETTINGS_HOME="$CC_STATE_ROOT" bun "$RUN_LEDGER_RUNNER" summary --days 7
 
 Pass `--json` for structured output (or `--dir <path>` / `ENGINE_RUN_LEDGER_DIR`
 for a project-scoped ledger). When it prints entries (not "No run ledger entries
-found"), include outcomes, proof-gate pass/fail counts, artifacts, and token/cost
-totals in Step 13. Workflows can append proof receipts with the installed
-`proof.ts --ledger` or `run-ledger.ts append`.
+found"), include outcomes, proof-gate pass/fail counts, artifacts, token/cost
+totals, and any `recurringFailures` (failure classes seen across ≥ 2 distinct
+runs) in Step 13. Workflows can append proof receipts or failure signatures with
+the installed `proof.ts --ledger` or `run-ledger.ts append`.
 
 ---
 
@@ -300,7 +301,7 @@ Structure:
 10. **3 Habits for Next Week** — small behavioral changes
 11. **Week-over-Week Trends** (if applicable, from Step 9)
 12. **Escalate Advisory Act-Rate** (if the escalate-stats helper printed stats in Step 1 — otherwise omit this section)
-13. **Run Ledger Telemetry** (if `run-ledger summary` returned runs in Step 1: outcomes, proof-receipt gate rates, artifact counts, and token/cost rollup — otherwise omit this section)
+13. **Run Ledger Telemetry** (if `run-ledger summary` returned runs in Step 1: outcomes, proof-receipt gate rates, artifact counts, token/cost rollup, and `recurringFailures` seen across ≥ 2 distinct runs — for each recurring failure class, name its signature, run count, label, and recommend routing it to its `owning_layer` (`harness-tool`, `harness-memory`, `loop-check`, `graph-rule`, or `prompt` as last resort) via `/harvest` — otherwise omit this section)
 
 ---
 

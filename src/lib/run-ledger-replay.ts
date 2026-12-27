@@ -217,6 +217,7 @@ export function applyRunPatch(
     steps: [...(existing?.steps ?? []), ...(patch.steps ?? [])],
     proofReceipts: [...(existing?.proofReceipts ?? []), ...(patch.proofReceipts ?? [])],
     artifacts: [...(existing?.artifacts ?? []), ...(patch.artifacts ?? [])],
+    failures: [...(existing?.failures ?? []), ...(patch.failures ?? [])],
     usage: mergeUsage(existing?.usage, patch.usage),
     outcome: patch.outcome ?? existing?.outcome ?? "in_progress",
     summary: patch.summary ?? existing?.summary,

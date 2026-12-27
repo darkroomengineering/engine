@@ -34,6 +34,7 @@ import {
   RunArtifactSchema,
   type RunEventIdentity,
   RunEventIdentitySchema,
+  RunFailureSchema,
   type RunLedgerEntryInput,
   type RunLedgerPatchInput,
   type RunMetadata,
@@ -76,6 +77,7 @@ Write options (record / append):
   --step <json>         Repeatable RunStep JSON object
   --receipt <json>      Repeatable ProofReceipt JSON object
   --artifact <json>     Repeatable RunArtifact JSON object
+  --failure <json>      Repeatable RunFailure JSON object
   --usage <json>        RunUsage JSON object
   --meta <k=v>          Repeatable metadata key=value pair
 
@@ -89,6 +91,7 @@ Shorthand append flags:
   --step-name <n> --step-status <s> [--step-duration-ms <ms>] [--step-detail <d>]
   --receipt-gate <g> --receipt-verdict <pass|fail|cannot_tell> [--receipt-detail <d>] [--receipt-command <c>]
   --artifact-kind <k> [--artifact-path <p>] [--artifact-uri <u>] [--artifact-summary <s>]
+  --failure-sig <12-hex> [--failure-check <name>] [--failure-summary <text>]
 
 Query filters (list / summary):
   --trigger <kind>      Filter by trigger kind
@@ -153,6 +156,7 @@ const WRITE_OPTIONS = {
   step: { type: "string", multiple: true },
   receipt: { type: "string", multiple: true },
   artifact: { type: "string", multiple: true },
+  failure: { type: "string", multiple: true },
   usage: { type: "string" },
   meta: { type: "string", multiple: true },
   "step-name": { type: "string" },
@@ -167,6 +171,9 @@ const WRITE_OPTIONS = {
   "artifact-path": { type: "string" },
   "artifact-uri": { type: "string" },
   "artifact-summary": { type: "string" },
+  "failure-sig": { type: "string" },
+  "failure-check": { type: "string" },
+  "failure-summary": { type: "string" },
   "event-type": { type: "string" },
   "attempt-id": { type: "string" },
 } as const;
@@ -313,6 +320,31 @@ function collectWritePatch(
   }
   if (artifacts.length > 0) patch.artifacts = artifacts;
 
+  const failures: RunLedgerPatchInput["failures"] = [];
+  if (Array.isArray(base.failures)) {
+    for (const f of base.failures) failures.push(RunFailureSchema.parse(f));
+  }
+  for (const raw of values.failure ?? []) {
+    failures.push(RunFailureSchema.parse(parseJsonArg(raw, "--failure")));
+  }
+  if (
+    values["failure-sig"] !== undefined ||
+    values["failure-check"] !== undefined ||
+    values["failure-summary"] !== undefined
+  ) {
+    if (values["failure-sig"] === undefined) {
+      throw new Error("--failure-sig is required when using failure shorthand flags");
+    }
+    failures.push(
+      RunFailureSchema.parse({
+        signature: values["failure-sig"],
+        ...(values["failure-check"] !== undefined ? { checkName: values["failure-check"] } : {}),
+        ...(values["failure-summary"] !== undefined ? { summary: values["failure-summary"] } : {}),
+      }),
+    );
+  }
+  if (failures.length > 0) patch.failures = failures;
+
   const usageRaw = values.usage ? parseJsonArg(values.usage, "--usage") : base.usage;
   if (usageRaw !== undefined) {
     patch.usage = RunUsageSchema.parse(usageRaw);
@@ -443,7 +475,7 @@ async function runCli(argv: string[]): Promise<number> {
         console.log(JSON.stringify(entry, null, 2));
       } else {
         console.log(
-          `Updated run ${entry.runId} (${entry.outcome}; ${entry.steps.length} step(s), ${entry.proofReceipts.length} receipt(s), ${entry.artifacts.length} artifact(s))`,
+          `Updated run ${entry.runId} (${entry.outcome}; ${entry.steps.length} step(s), ${entry.proofReceipts.length} receipt(s), ${entry.artifacts.length} artifact(s)${entry.failures.length > 0 ? `, ${entry.failures.length} failure(s)` : ""})`,
         );
       }
       return 0;
