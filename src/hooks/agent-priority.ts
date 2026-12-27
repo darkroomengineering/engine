@@ -10,9 +10,22 @@ const SLOT_JITTER_MS = 1500;
 const DEFAULT_WAIT_SECONDS = 600;
 const MAX_WAIT_SECONDS = 3600;
 const VERSIONED_CLAUDE = /(?:^|\/)claude\/versions\/\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/;
-const STANDALONE = new Set(["vitest", "jest", "tsc", "xcodebuild", "gradle", "gradlew"]);
+const STANDALONE = new Set([
+  "vitest",
+  "jest",
+  "tsc",
+  "xcodebuild",
+  "gradle",
+  "gradlew",
+  "apps-check.sh",
+  "cargo-clippy",
+  "cargo-nextest",
+]);
 const WATCH_FLAGS = new Set(["--watch", "-w", "--watchAll"]);
 const WATCH_TOOLS = new Set(["tsc", "vitest", "jest", "next", "vite", "cargo"]);
+const CARGO_HEAVY = new Set(["build", "test", "clippy", "check", "run", "nextest"]);
+const DOTNET_HEAVY = new Set(["build", "test", "run", "publish", "pack", "msbuild", "vstest"]);
+const SHELL_LAUNCHERS = new Set(["bash", "sh", "zsh"]);
 const BUN_VALUE_OPTIONS = new Set(["--filter", "-F", "--cwd", "--config", "-c"]);
 
 function bunOperandIndex(args: readonly string[], start: number): number {
@@ -23,6 +36,24 @@ function bunOperandIndex(args: readonly string[], start: number): number {
     index += BUN_VALUE_OPTIONS.has(arg) ? 2 : 1;
   }
   return index;
+}
+
+function shellScriptIndex(args: readonly string[]): number {
+  let index = 0;
+  for (let arg = args[index]; arg !== undefined; arg = args[index]) {
+    if (arg === "--") return index + 1;
+    if (arg === "-c" || /^-[a-zA-Z]*c/.test(arg)) return -1;
+    if (arg === "-o" || arg === "+o") {
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("-") || arg.startsWith("+")) {
+      index += 1;
+      continue;
+    }
+    return index;
+  }
+  return -1;
 }
 
 function isHeavyInvocation(executable: string, args: readonly string[]): boolean {
@@ -39,8 +70,12 @@ function isHeavyInvocation(executable: string, args: readonly string[]): boolean
       return first === "build";
     case "playwright":
       return first === "test";
-    case "cargo":
-      return first === "build" || first === "test";
+    case "cargo": {
+      const sub = first?.startsWith("+") ? operands[1] : first;
+      return sub !== undefined && CARGO_HEAVY.has(sub);
+    }
+    case "dotnet":
+      return first !== undefined && DOTNET_HEAVY.has(first);
     case "bun":
       if (first === "test" || first === "check") {
         return !operands.some((arg) => WATCH_FLAGS.has(arg));
@@ -54,6 +89,15 @@ function isHeavyInvocation(executable: string, args: readonly string[]): boolean
         );
       }
       break;
+  }
+  if (SHELL_LAUNCHERS.has(word)) {
+    const scriptIdx = shellScriptIndex(args);
+    if (scriptIdx >= 0) {
+      const script = args[scriptIdx];
+      if (script && basename(script) === "apps-check.sh") {
+        return isHeavyInvocation(script, args.slice(scriptIdx + 1));
+      }
+    }
   }
   const launcherArgs = word === "bun" && first === "x" ? operands.slice(1) : operands;
   if (word === "bun" || word === "bunx" || word === "npx" || word === "node") {

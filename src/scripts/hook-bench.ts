@@ -120,7 +120,7 @@ function buildCases(work: string, sample: string, transcript: string): Record<st
       pre("Agent", { subagent_type: "explore", prompt: "map the repo" }),
     ],
     "check-docs-before-install": [pre("Bash", { command: "bun add zod" })],
-    "agent-priority cap": [pre("Bash", { command: "git status" })],
+    "agent-priority cap": [pre("Bash", { command: "bun test --watch" })],
     "dispatch PostToolUse": [
       post("Edit", edit, { cwdWork: true }),
       post("Bash", { command: "git status" }),
