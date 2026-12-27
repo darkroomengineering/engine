@@ -1,0 +1,94 @@
+{
+  "$schema": "https://raw.githubusercontent.com/darkroomengineering/engine/main/schemas/blueprint.schema.json",
+  "version": 1,
+  "name": "bugfix",
+  "description": "Bounded bug-fix workflow for Engine requiring red-on-base reproduction, type/lint/schema/manifest verification, and independent review.",
+  "skills": ["build", "land"],
+  "defaults": {
+    "maxRetries": 2,
+    "sameFailureLimit": 2
+  },
+  "stages": [
+    {
+      "id": "reproduce",
+      "kind": "plan",
+      "role": "read-only",
+      "title": "Reproduce defect and confirm root cause",
+      "skill": "fix"
+    },
+    {
+      "id": "implement",
+      "kind": "implement",
+      "role": "writer",
+      "needs": ["reproduce"],
+      "title": "Apply minimal fix and regression test",
+      "paths": ["src", "config", "skills", "rules", "tests"],
+      "skill": "implementer"
+    },
+    {
+      "id": "verify",
+      "kind": "verify",
+      "role": "read-only",
+      "needs": ["implement"],
+      "title": "Run typecheck, lint, format, schema, and manifest checks",
+      "checks": [
+        {
+          "id": "typecheck",
+          "command": "bun run typecheck",
+          "timeoutSeconds": 180
+        },
+        {
+          "id": "lint",
+          "command": "bun run lint",
+          "timeoutSeconds": 180
+        },
+        {
+          "id": "format-check",
+          "command": "bun run format:check",
+          "timeoutSeconds": 120
+        },
+        {
+          "id": "manifests-check",
+          "command": "bun run manifests:check",
+          "timeoutSeconds": 120
+        },
+        {
+          "id": "schemas-check",
+          "command": "bun run schemas:check",
+          "timeoutSeconds": 120
+        },
+        {
+          "id": "lint-skills",
+          "command": "bun run lint:skills",
+          "timeoutSeconds": 120
+        },
+        {
+          "id": "lint-links",
+          "command": "bun run lint:links",
+          "timeoutSeconds": 120
+        },
+        {
+          "id": "unit-tests",
+          "command": "bun test --parallel --path-ignore-patterns '**/*.acceptance.test.ts'",
+          "timeoutSeconds": 600
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "kind": "review",
+      "role": "read-only",
+      "needs": ["verify"],
+      "title": "Independent cross-model diff review",
+      "skill": "reviewer"
+    },
+    {
+      "id": "land",
+      "kind": "land",
+      "role": "writer",
+      "needs": ["review"],
+      "title": "Run undo-cost gate and land PR",
+      "skill": "land"
+    }
+  ]
+}

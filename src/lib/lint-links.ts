@@ -258,7 +258,7 @@ export async function lintLinksDir(root: string): Promise<LinkResult> {
       if (repoPath === undefined || repoPath.includes("YYYY")) continue;
       const parts = repoPath.split("/");
       const first = parts[0] ?? "";
-      if (first === ".claude" || first === ".context") continue;
+      if (first === ".claude" || first === ".context" || first === ".engine") continue;
       if (parts.some((part) => PLACEHOLDER_SEGMENT.test(part))) continue;
       if (parts.includes(".") || parts.includes("..")) continue;
       if (parts.length > 1 ? !repoDirs.has(first) : !rootFiles.has(first)) continue;
