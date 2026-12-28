@@ -26,6 +26,7 @@ const Observation = z.strictObject({
   gates: z.record(Id, z.enum(["pass", "fail"])),
   reworkTasks: Count.nullable(),
   waitMs: Count.nullable(),
+  humanLinesRewritten: Count.nullable().optional(),
   usage: z.strictObject({
     subscriptionPct: z.number().min(0).max(100).nullable(),
     usd: z.number().finite().nonnegative().nullable(),
@@ -76,6 +77,7 @@ const METRICS = {
   completion: "higher",
   reworkTasks: "lower",
   waitMs: "lower",
+  humanLinesRewritten: "lower",
   subscriptionPct: "lower",
   usd: "lower",
 } as const;
@@ -84,6 +86,9 @@ type Metric = keyof typeof METRICS;
 const REQUIRED: readonly Metric[] = ["completion", "reworkTasks", "waitMs"];
 
 type Range = NonNullable<ReturnType<typeof distribution>>;
+type ArmSummary = Record<Metric, Range | null> & {
+  usdPerVerifiedTask: number | null;
+};
 type Delta = "better" | "worse" | "overlap" | "unknown";
 
 type Verdict = "go" | "no-go" | "inconclusive";
@@ -122,7 +127,7 @@ export type Comparison =
       condition: Scenario["condition"];
       pairs: number;
       routes: Record<Arm, Target & { rankedBy: RouteDecision["rankedBy"] }>;
-      arms: Record<Arm, Record<Metric, Range | null>>;
+      arms: Record<Arm, ArmSummary>;
       deltas: Record<Metric, Delta>;
       verdict: Verdict;
       basis: Basis;
@@ -167,15 +172,28 @@ function hasQualityRegression(trial: Observation, paired: Observation): boolean 
   );
 }
 
-function summarize(trials: Observation[]): Record<Metric, Range | null> {
+function usdPerVerifiedTask(trials: Observation[]): number | null {
+  let totalUsd = 0;
+  let verified = 0;
+  for (const trial of trials) {
+    if (trial.usage.usd === null) return null;
+    totalUsd += trial.usage.usd;
+    if (completed(trial)) verified++;
+  }
+  return verified === 0 ? null : totalUsd / verified;
+}
+
+function summarize(trials: Observation[]): ArmSummary {
   const of = (pick: (t: Observation) => number | null) =>
     distribution(trials.map((t) => pick(t) ?? undefined));
   return {
     completion: of((t) => (completed(t) ? 1 : 0)),
     reworkTasks: of((t) => t.reworkTasks),
     waitMs: of((t) => t.waitMs),
+    humanLinesRewritten: of((t) => t.humanLinesRewritten ?? null),
     subscriptionPct: of((t) => t.usage.subscriptionPct),
     usd: of((t) => t.usage.usd),
+    usdPerVerifiedTask: usdPerVerifiedTask(trials),
   };
 }
 
@@ -250,6 +268,7 @@ export function compareScenario(raw: unknown): Comparison {
     completion: deltaOf("completion"),
     reworkTasks: deltaOf("reworkTasks"),
     waitMs: deltaOf("waitMs"),
+    humanLinesRewritten: deltaOf("humanLinesRewritten"),
     subscriptionPct: deltaOf("subscriptionPct"),
     usd: deltaOf("usd"),
   };

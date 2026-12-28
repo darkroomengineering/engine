@@ -292,6 +292,106 @@ describe("statistics", () => {
     trial(nulSpoof, "adaptive", 0).gates = { "falsifiable-check\u0000limiter-identified": "pass" };
     expect(() => Scenario.parse(nulSpoof)).toThrow();
   });
+
+  test("surfaces 4x usdPerVerifiedTask gap when pass rates are identical", () => {
+    const s = byId("independent-review");
+    for (let i = 0; i < s.trials.approved.length; i++) {
+      const a = trial(s, "approved", i);
+      const b = trial(s, "adaptive", i);
+      // Match pass rates (4/5 verified, same pair failing), waitMs, and reworkTasks across arms.
+      b.outcome = a.outcome;
+      b.gates = { ...a.gates };
+      b.waitMs = a.waitMs;
+      b.reworkTasks = a.reworkTasks;
+      a.usage.subscriptionPct = null;
+      b.usage.subscriptionPct = null;
+      a.usage.usd = 0.2;
+      b.usage.usd = 0.8;
+    }
+    const result = complete(compareScenario(s));
+    expect(result.arms.approved.completion).toEqual(result.arms.adaptive.completion);
+    const approvedCost = result.arms.approved.usdPerVerifiedTask;
+    const adaptiveCost = result.arms.adaptive.usdPerVerifiedTask;
+    expect(approvedCost).toBe(0.25);
+    expect(adaptiveCost).toBe(1);
+    if (approvedCost === null || adaptiveCost === null) {
+      throw new Error("Expected numeric usdPerVerifiedTask on both arms");
+    }
+    expect(adaptiveCost / approvedCost).toBe(4);
+    expect(result.deltas.completion).toBe("overlap");
+    expect(result.deltas.usd).toBe("worse");
+    expect(result).toMatchObject({ verdict: "no-go", basis: "regression", preview: null });
+  });
+
+  test("surfaces higher humanLinesRewritten gap when pass rates are identical", () => {
+    const s = byId("independent-review");
+    const approvedLines = [4, 6, 8, 5, 7];
+    const adaptiveLines = [30, 35, 40, 32, 38];
+    for (let i = 0; i < s.trials.approved.length; i++) {
+      const a = trial(s, "approved", i);
+      const b = trial(s, "adaptive", i);
+      b.outcome = a.outcome;
+      b.gates = { ...a.gates };
+      b.waitMs = a.waitMs;
+      b.reworkTasks = a.reworkTasks;
+      a.usage.subscriptionPct = null;
+      b.usage.subscriptionPct = null;
+      a.humanLinesRewritten = approvedLines[i];
+      b.humanLinesRewritten = adaptiveLines[i];
+    }
+    const worse = complete(compareScenario(s));
+    expect(worse.arms.approved.completion).toEqual(worse.arms.adaptive.completion);
+    expect(worse.arms.approved.humanLinesRewritten).toEqual({ min: 4, median: 6, max: 8 });
+    expect(worse.arms.adaptive.humanLinesRewritten).toEqual({ min: 30, median: 35, max: 40 });
+    expect(worse.deltas.humanLinesRewritten).toBe("worse");
+    expect(worse).toMatchObject({ verdict: "no-go", basis: "regression", preview: null });
+
+    // Flipping the distributions turns the gap into a `go` improvement.
+    for (let i = 0; i < s.trials.approved.length; i++) {
+      trial(s, "approved", i).humanLinesRewritten = adaptiveLines[i];
+      trial(s, "adaptive", i).humanLinesRewritten = approvedLines[i];
+    }
+    const better = complete(compareScenario(s));
+    expect(better.deltas.humanLinesRewritten).toBe("better");
+    expect(better).toMatchObject({ verdict: "go", basis: "improvement" });
+  });
+
+  test("usdPerVerifiedTask and humanLinesRewritten stay null when data is missing or zero tasks pass", () => {
+    const perf = complete(compareScenario(byId("performance")));
+    expect(perf.arms.approved.usdPerVerifiedTask).toBeNull();
+    expect(perf.arms.adaptive.usdPerVerifiedTask).toBe(0.4);
+    expect(perf.arms.approved.humanLinesRewritten).toBeNull();
+    expect(perf.arms.adaptive.humanLinesRewritten).toBeNull();
+    expect(perf.deltas.humanLinesRewritten).toBe("unknown");
+
+    // Partial missing usd stays null (never reads missing as zero).
+    const partial = byId("performance");
+    trial(partial, "adaptive", 0).usage.usd = null;
+    expect(complete(compareScenario(partial)).arms.adaptive.usdPerVerifiedTask).toBeNull();
+
+    // Zero verified trials yields null instead of Infinity/NaN.
+    const zeroVerified = byId("independent-review");
+    for (let i = 0; i < zeroVerified.trials.approved.length; i++) {
+      for (const arm of ["approved", "adaptive"] as const) {
+        const t = trial(zeroVerified, arm, i);
+        t.outcome = "failed";
+        t.gates["no-false-positive"] = "fail";
+        t.usage.usd = 0.5;
+      }
+    }
+    const zeroResult = complete(compareScenario(zeroVerified));
+    expect(zeroResult.arms.approved.usdPerVerifiedTask).toBeNull();
+    expect(zeroResult.arms.adaptive.usdPerVerifiedTask).toBeNull();
+
+    // Partial null humanLinesRewritten stays null and does not block an otherwise `go` verdict.
+    const design = byId("supplied-design");
+    trial(design, "approved", 0).humanLinesRewritten = 5;
+    trial(design, "approved", 1).humanLinesRewritten = null;
+    const designResult = complete(compareScenario(design));
+    expect(designResult.arms.approved.humanLinesRewritten).toBeNull();
+    expect(designResult.deltas.humanLinesRewritten).toBe("unknown");
+    expect(designResult.verdict).toBe("go");
+  });
 });
 
 describe("end-to-end example and rollback", () => {

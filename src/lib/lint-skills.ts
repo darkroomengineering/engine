@@ -90,6 +90,18 @@ export const SKILL_DESCRIPTION_BYTE_BUDGET = 7424;
 export const SKILL_BODY_LINE_LIMIT = 500;
 export const SKILL_BODY_LINE_EXEMPTIONS: Readonly<Record<string, number>> = {};
 
+// The 6 frontmatter keys defined by the shared Agent Skills specification.
+// Keys outside this set (such as `context`, `agent`, `argument-hint`, and
+// `requires`) are host-specific extensions audited under `--check-portability`.
+export const PORTABLE_SKILL_FRONTMATTER_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "description",
+  "license",
+  "compatibility",
+  "metadata",
+  "allowed-tools",
+]);
+
 // Reference A: name kebab-case, no underscores/capitals/spaces. Shared with
 // the schema `name` field regexes (agent/skill/profile/knowledge) — see
 // KEBAB_CASE_RE in frontmatter.ts for why this used to disagree with them.
@@ -115,6 +127,7 @@ async function lintOne(
   skillsDir: string,
   name: string,
   checkManaged: boolean,
+  checkPortability: boolean,
 ): Promise<LintOneResult> {
   const findings: LintFinding[] = [];
   let descriptionBytes = 0;
@@ -285,6 +298,19 @@ async function lintOne(
       });
     }
 
+    if (checkPortability && parsed !== null && typeof parsed === "object") {
+      const hostOnlyKeys = Object.keys(parsed)
+        .filter((key) => !PORTABLE_SKILL_FRONTMATTER_KEYS.has(key))
+        .sort();
+      if (hostOnlyKeys.length > 0) {
+        domainFindings.push({
+          severity: "warning",
+          rule: "host-only-frontmatter",
+          message: `frontmatter uses host-only key(s) outside the portable Agent Skills standard: ${hostOnlyKeys.join(", ")}`,
+        });
+      }
+    }
+
     return domainFindings;
   });
 
@@ -299,6 +325,7 @@ export async function lintSkillsDir(
   skillsDir: string,
   opts: {
     checkManaged?: boolean;
+    checkPortability?: boolean;
     // Test-only override for SKILL_DESCRIPTION_BYTE_BUDGET — the constant itself
     // stays fixed for real runs. checkManaged also gates the count ratchet and
     // ACTIVE_SKILLS parity, so a fixture dir can't cleanly exercise the byte
@@ -340,6 +367,7 @@ export async function lintSkillsDir(
       skillsDir,
       name,
       opts.checkManaged ?? false,
+      opts.checkPortability ?? false,
     );
     findings.push(...skillFindings);
     descriptionBytesBySkill.push({ name, bytes: descriptionBytes });

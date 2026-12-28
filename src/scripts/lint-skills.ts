@@ -4,7 +4,7 @@
 // Usage:
 //   bun run lint:skills                                  # lints skills/ at repo root
 //   bun src/scripts/lint-skills.ts <dir>                 # lints a custom dir
-//   bun src/scripts/lint-skills.ts --diagnostics-format=json [--fix] [<dir>]
+//   bun src/scripts/lint-skills.ts [--check-portability] [--diagnostics-format=json] [--fix] [<dir>]
 
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -65,7 +65,9 @@ async function toDiagnostics(skillsDir: string, result: LintResult): Promise<Dia
 }
 
 async function main(): Promise<number> {
-  const flags = parseDiagnosticFlags(process.argv.slice(2));
+  const flags = parseDiagnosticFlags(process.argv.slice(2), {
+    extraFlags: ["--check-portability"],
+  });
   if (flags.error) {
     console.error(flags.error);
     return 2;
@@ -75,7 +77,10 @@ async function main(): Promise<number> {
   const skillsDir = arg ? resolve(arg) : join(import.meta.dir, "..", "..", "skills");
   // Enable the ACTIVE_SKILLS↔disk invariant only for the canonical repo run
   // (no custom dir arg); a custom dir isn't necessarily the managed skills/.
-  const opts = { checkManaged: !arg };
+  const opts = {
+    checkManaged: !arg,
+    checkPortability: flags.extra.has("--check-portability"),
+  };
   const result = await lintSkillsDir(skillsDir, opts);
 
   if (flags.format === "text" && !flags.fix) {
