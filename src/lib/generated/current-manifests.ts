@@ -585,6 +585,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
     light: { added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
   },
+  {
+    version: 103,
+    full: { added: ["src/lib/swarm-board.ts"], removed: [] },
+    light: { added: ["src/lib/swarm-board.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -901,4 +906,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 86, added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
   { version: 87, added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
   { version: 88, added: ["src/hooks/config-guard.ts", "src/hooks/test-protect.ts"], removed: [] },
+  { version: 89, added: ["src/lib/swarm-board.ts"], removed: [] },
 ];

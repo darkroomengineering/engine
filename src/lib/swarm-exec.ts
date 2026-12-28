@@ -26,6 +26,14 @@ import {
 } from "./process-tree.ts";
 import { z } from "./schema.ts";
 import {
+  buildSwarmBoardProtocol,
+  createSwarmBoardDir,
+  initSwarmBoard,
+  readSwarmBoard,
+  summarizeSwarmBoard,
+  SWARM_BOARD_FILENAME,
+} from "./swarm-board.ts";
+import {
   type AllowedProviders,
   DEFAULT_MODE_BY_ROLE,
   type LaneDecision,
@@ -74,6 +82,7 @@ const SwarmRootMarkerSchema = z.strictObject({
   repoRoot: z.string().min(1),
   baseHead: z.string().min(1).optional(),
   batchStatus: z.enum(["running", "succeeded", "failed"]).optional(),
+  boardFile: z.literal(SWARM_BOARD_FILENAME).optional(),
   lanes: z.array(z.string().min(1)),
   laneStates: z.record(z.string().min(1), SwarmLaneMarkerStateSchema).optional(),
 });
@@ -191,6 +200,10 @@ export interface SwarmRunReceipt {
   readonly runId: string;
   readonly repoRoot: string;
   readonly worktreeRoot: string | null;
+  readonly boardPath?: string;
+  readonly boardEntryCount?: number;
+  readonly boardInvalidLines?: number;
+  readonly boardError?: string;
   readonly plan: SwarmPlan;
   readonly results: readonly LaneExecutionResult[];
   readonly error?: string;
@@ -216,6 +229,8 @@ export interface SwarmRunTelemetryRecord {
   readonly repoRoot: string;
   readonly host: SwarmPlan["currentHost"];
   readonly waveCount: number;
+  readonly boardEntryCount?: number;
+  readonly boardInvalidLines?: number;
   readonly lanes: readonly SwarmRunTelemetryLane[];
 }
 
@@ -241,6 +256,9 @@ export interface SwarmExecuteOptions {
   /** Automatically retry a write lane once when its `verify` command fails (default true). */
   readonly allowVerifyRetry?: boolean;
   readonly cleanupCleanWorktrees?: boolean;
+  /** Enable or disable the shared append-only claim/dead-end board for parallel read waves.
+   *  When omitted, enabled automatically when a wave has >=2 read lanes. Never applied to write lanes. */
+  readonly board?: boolean;
   /** Live lifecycle progress callback (fail-open). */
   readonly onProgress?: (event: SwarmProgressEvent) => void;
 }
@@ -289,10 +307,16 @@ interface UpstreamLaneOutput {
   readonly worktreePath?: string;
 }
 
+interface BoardPromptContext {
+  readonly path?: string;
+  readonly summary?: string;
+}
+
 function buildLanePrompt(
   lane: SwarmLaneSpec,
   mode: SwarmMode,
   upstreamOutputs: readonly UpstreamLaneOutput[] = [],
+  boardContext?: BoardPromptContext,
 ): string {
   const lines = [
     `[Engine Swarm Lane: ${lane.id} | role=${lane.role} | mode=${mode}]`,
@@ -305,6 +329,14 @@ function buildLanePrompt(
   }
   if (lane.verify) {
     lines.push(`Verification command (will also be re-run by the lead): ${lane.verify}`);
+  }
+  if (mode === "read" && boardContext) {
+    if (boardContext.path) {
+      lines.push("", buildSwarmBoardProtocol(boardContext.path, lane.id));
+    }
+    if (boardContext.summary) {
+      lines.push("", boardContext.summary);
+    }
   }
   if (upstreamOutputs.length > 0) {
     lines.push("", "[Upstream Lane Outputs]");
@@ -894,9 +926,32 @@ export async function executeSwarmBatch(
     };
   }
 
+  const laneById = new Map(batch.lanes.map((lane) => [lane.id, lane]));
+  const decisionById = new Map(plan.decisions.map((decision) => [decision.laneId, decision]));
+  const parallelReadWaveIndices = new Set<number>();
+  const readWaveIndices = new Set<number>();
+  for (let w = 0; w < plan.waves.length; w++) {
+    const wave = plan.waves[w] as readonly string[];
+    let readCount = 0;
+    for (const laneId of wave) {
+      const lane = laneById.get(laneId);
+      const mode = lane ? (lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role]) : "read";
+      if (mode === "read") readCount++;
+    }
+    if (readCount >= 1) readWaveIndices.add(w);
+    if (readCount >= 2) parallelReadWaveIndices.add(w);
+  }
+  const boardEnabled =
+    options.board === false
+      ? false
+      : options.board === true
+        ? readWaveIndices.size > 0
+        : parallelReadWaveIndices.size > 0;
+
   let baseHead = "";
   let worktreeRoot: string | null = null;
   let markerRepoRoot = "";
+  let markerBoardFile: typeof SWARM_BOARD_FILENAME | undefined;
   let batchStatus: SwarmBatchStatus = "running";
   const createdWorktreeLanes = new Set<string>();
   const laneStates = new Map<string, SwarmLaneMarkerState>();
@@ -914,6 +969,7 @@ export async function executeSwarmBatch(
         repoRoot: markerRepoRoot,
         baseHead,
         batchStatus,
+        ...(markerBoardFile ? { boardFile: markerBoardFile } : {}),
         lanes: [...createdWorktreeLanes].sort(),
         laneStates: Object.fromEntries(
           [...laneStates.entries()].sort(([a], [b]) => a.localeCompare(b)),
@@ -974,12 +1030,16 @@ export async function executeSwarmBatch(
     } else {
       worktreeRoot = await mkdtemp(join(tmpdir(), `engine-${runId}-`));
     }
+    if (boardEnabled) {
+      markerBoardFile = SWARM_BOARD_FILENAME;
+    }
     const marker = SwarmRootMarkerSchema.parse({
       marker: "engine-swarm-v1",
       runId,
       repoRoot: markerRepoRoot,
       baseHead,
       batchStatus: "running",
+      ...(markerBoardFile ? { boardFile: markerBoardFile } : {}),
       lanes: [],
       laneStates: {},
     });
@@ -990,8 +1050,15 @@ export async function executeSwarmBatch(
     );
   }
 
-  const laneById = new Map(batch.lanes.map((lane) => [lane.id, lane]));
-  const decisionById = new Map(plan.decisions.map((decision) => [decision.laneId, decision]));
+  let boardPath: string | null = null;
+  if (boardEnabled) {
+    if (worktreeRoot) {
+      boardPath = await initSwarmBoard(join(worktreeRoot, SWARM_BOARD_FILENAME));
+    } else {
+      const boardDir = await createSwarmBoardDir(`engine-${runId}-board-`);
+      boardPath = await initSwarmBoard(join(boardDir, SWARM_BOARD_FILENAME));
+    }
+  }
   const allowFallback = options.allowFallback ?? true;
   const allowVerifyRetry = options.allowVerifyRetry ?? true;
   const cleanupClean = options.cleanupCleanWorktrees ?? true;
@@ -1027,7 +1094,43 @@ export async function executeSwarmBatch(
 
   const completedByLaneId = new Map<string, LaneExecutionResult>();
 
-  const runLane = async (laneId: string, waveIndex: number): Promise<LaneExecutionResult> => {
+  const ancestorsByLaneId = new Map<string, Set<string>>();
+  const collectAncestors = (laneId: string): Set<string> => {
+    const cached = ancestorsByLaneId.get(laneId);
+    if (cached) return cached;
+    const set = new Set<string>();
+    const lane = laneById.get(laneId);
+    for (const depId of lane?.dependsOn ?? []) {
+      set.add(depId);
+      for (const grand of collectAncestors(depId)) {
+        set.add(grand);
+      }
+    }
+    ancestorsByLaneId.set(laneId, set);
+    return set;
+  };
+  for (const lane of batch.lanes) {
+    collectAncestors(lane.id);
+  }
+  const boardWriterLanes = new Set<string>();
+  if (boardEnabled) {
+    for (let w = 0; w < plan.waves.length; w++) {
+      const wave = plan.waves[w] as readonly string[];
+      if (options.board !== true && !parallelReadWaveIndices.has(w)) continue;
+      for (const laneId of wave) {
+        const lane = laneById.get(laneId);
+        const mode = lane ? (lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role]) : "read";
+        if (mode === "read") boardWriterLanes.add(laneId);
+      }
+    }
+  }
+
+  let boardReadError: string | undefined;
+  const runLane = async (
+    laneId: string,
+    waveIndex: number,
+    waveLanes: readonly string[],
+  ): Promise<LaneExecutionResult> => {
     const decision = decisionById.get(laneId) as LaneDecision;
     const lane = laneById.get(laneId) as SwarmLaneSpec;
     const mode = lane.mode ?? DEFAULT_MODE_BY_ROLE[lane.role];
@@ -1071,7 +1174,52 @@ export async function executeSwarmBatch(
       });
     }
 
-    const prompt = buildLanePrompt(lane, mode, upstreamOutputs);
+    const canWriteBoard =
+      mode === "read" &&
+      boardPath !== null &&
+      (options.board === true || parallelReadWaveIndices.has(waveIndex));
+    // Scope board summaries to transitive `dependsOn` board-writing ancestors plus same-wave
+    // board-writing peers (so staggered lanes within a wave see prior peer claims while unrelated
+    // review/security lanes stay isolated).
+    // SHORTCUT: cooperative single JSONL board per batch.
+    // ceiling: trusted repo read lanes (N<=6).
+    // upgrade: ingest per-lane runner-owned files if adversarial lane isolation is needed.
+    const allowedBoardLanes = new Set<string>();
+    if (mode === "read" && boardPath !== null) {
+      for (const ancestorId of ancestorsByLaneId.get(lane.id) ?? []) {
+        if (boardWriterLanes.has(ancestorId)) {
+          allowedBoardLanes.add(ancestorId);
+        }
+      }
+      if (canWriteBoard) {
+        for (const peerId of waveLanes) {
+          if (peerId !== lane.id && boardWriterLanes.has(peerId)) {
+            allowedBoardLanes.add(peerId);
+          }
+        }
+      }
+    }
+    let laneBoardSummary = "";
+    if (allowedBoardLanes.size > 0 && boardPath !== null) {
+      try {
+        const boardSnapshot = await readSwarmBoard(boardPath);
+        if (boardSnapshot.entries.length > 0) {
+          laneBoardSummary = summarizeSwarmBoard(boardSnapshot.entries, {
+            allowedLanes: allowedBoardLanes,
+          });
+        }
+      } catch (err) {
+        boardReadError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const boardContext: BoardPromptContext | undefined =
+      mode === "read" && (canWriteBoard || laneBoardSummary.length > 0)
+        ? {
+            ...(canWriteBoard && boardPath ? { path: boardPath } : {}),
+            ...(laneBoardSummary ? { summary: laneBoardSummary } : {}),
+          }
+        : undefined;
+    const prompt = buildLanePrompt(lane, mode, upstreamOutputs, boardContext);
 
     if (decision.kind === "native-subagent") {
       return {
@@ -1440,7 +1588,7 @@ export async function executeSwarmBatch(
       lanes: wave,
     });
     const waveResults = await runWithConcurrency(wave, plan.maxConcurrency, async (laneId) => {
-      const result = await runLane(laneId, waveIndex);
+      const result = await runLane(laneId, waveIndex, wave);
       if (result.status !== "delegate-native") {
         let diffDigest: string | undefined;
         if (result.status === "succeeded" && result.worktreePath && baseHead) {
@@ -1473,11 +1621,32 @@ export async function executeSwarmBatch(
   const ok = results.every((r) => r.status === "succeeded" || r.status === "delegate-native");
   batchStatus = ok ? "succeeded" : "failed";
   await persistMarker(() => {});
+  let boardEntryCount: number | undefined;
+  let boardInvalidLines: number | undefined;
+  let boardError = boardReadError;
+  if (boardPath) {
+    try {
+      const finalBoard = await readSwarmBoard(boardPath);
+      boardEntryCount = finalBoard.totalValidEntries;
+      if (finalBoard.invalidLines > 0) {
+        boardInvalidLines = finalBoard.invalidLines;
+      }
+      if (finalBoard.truncated && !boardError) {
+        boardError = "Swarm board exceeded read byte ceiling and was truncated.";
+      }
+    } catch (err) {
+      boardError = err instanceof Error ? err.message : String(err);
+    }
+  }
   return {
     ok,
     runId,
     repoRoot: repoContext.worktreeRoot,
     worktreeRoot: worktreeRoot && existsSync(worktreeRoot) ? worktreeRoot : null,
+    ...(boardPath ? { boardPath } : {}),
+    ...(boardEntryCount !== undefined ? { boardEntryCount } : {}),
+    ...(boardInvalidLines !== undefined ? { boardInvalidLines } : {}),
+    ...(boardError ? { boardError } : {}),
     plan,
     results,
   };
@@ -1496,6 +1665,12 @@ export async function appendSwarmRunTelemetry(
       repoRoot: receipt.repoRoot,
       host: receipt.plan.currentHost,
       waveCount: receipt.plan.waves.length,
+      ...(receipt.boardEntryCount !== undefined
+        ? { boardEntryCount: receipt.boardEntryCount }
+        : {}),
+      ...(receipt.boardInvalidLines !== undefined
+        ? { boardInvalidLines: receipt.boardInvalidLines }
+        : {}),
       lanes: receipt.results.map((r) => {
         if (r.status === "delegate-native") {
           return {
@@ -1534,6 +1709,7 @@ interface ValidatedSwarmWorktreeRoot {
   readonly resolvedRepo: string;
   readonly repoCtx: RepoContext;
   readonly markerPath: string;
+  readonly boardPath: string | null;
   readonly marker: z.infer<typeof SwarmRootMarkerSchema>;
   readonly worktrees: ReadonlyArray<{
     readonly laneId: string;
@@ -1581,8 +1757,25 @@ async function validateSwarmWorktreeRoot(
   const entries = await readdir(resolvedRoot, { withFileTypes: true });
 
   const worktrees: Array<{ laneId: string; wtPath: string; resolvedWt: string }> = [];
+  let boardPath: string | null = null;
   for (const entry of entries) {
     if (entry.name === SWARM_ROOT_MARKER_FILE) continue;
+    if (entry.name === SWARM_BOARD_FILENAME && marker.boardFile === SWARM_BOARD_FILENAME) {
+      if (entry.isSymbolicLink() || !entry.isFile()) {
+        throw new Error(
+          `Refusing to ${action} "${resolvedRoot}": ${SWARM_BOARD_FILENAME} must be a regular file.`,
+        );
+      }
+      const candidateBoard = join(resolvedRoot, entry.name);
+      const resolvedBoard = await realpath(candidateBoard);
+      if (dirname(resolvedBoard) !== resolvedRoot || resolvedBoard !== candidateBoard) {
+        throw new Error(
+          `Refusing to ${action} "${candidateBoard}": resolved path "${resolvedBoard}" is outside "${resolvedRoot}".`,
+        );
+      }
+      boardPath = resolvedBoard;
+      continue;
+    }
     if (!allowedLanes.has(entry.name)) {
       throw new Error(
         `Refusing to ${action} "${resolvedRoot}": unexpected entry present (${entry.name}).`,
@@ -1608,7 +1801,7 @@ async function validateSwarmWorktreeRoot(
     worktrees.push({ laneId: entry.name, wtPath, resolvedWt });
   }
   worktrees.sort((a, b) => a.laneId.localeCompare(b.laneId));
-  return { resolvedRoot, resolvedRepo, repoCtx, markerPath, marker, worktrees };
+  return { resolvedRoot, resolvedRepo, repoCtx, markerPath, boardPath, marker, worktrees };
 }
 
 /** Safely remove registered git worktrees created under a marker-owned swarm root. */
@@ -1616,11 +1809,8 @@ export async function cleanupSwarmWorktrees(
   repoRoot: string,
   worktreeRoot: string,
 ): Promise<{ removed: string[] }> {
-  const { resolvedRoot, resolvedRepo, markerPath, worktrees } = await validateSwarmWorktreeRoot(
-    repoRoot,
-    worktreeRoot,
-    "clean up",
-  );
+  const { resolvedRoot, resolvedRepo, markerPath, boardPath, worktrees } =
+    await validateSwarmWorktreeRoot(repoRoot, worktreeRoot, "clean up");
 
   const removed: string[] = [];
   for (const { wtPath, resolvedWt } of worktrees) {
@@ -1628,6 +1818,9 @@ export async function cleanupSwarmWorktrees(
     removed.push(wtPath);
   }
 
+  if (boardPath) {
+    await rm(boardPath);
+  }
   await rm(markerPath);
   // Non-recursive rmdir fails if anything unexpected remained inside resolvedRoot.
   await rmdir(resolvedRoot);

@@ -62,14 +62,19 @@ Judge a working agent by its output and diff. Never message it just to ask for s
 
 Pass user requirements and prior stage outputs **verbatim**; summarization at each hop degrades fidelity. Every worker brief states three non-negotiables:
 
-1. **Goal** — the request, constraints, and prior stage outputs or rejected attempts when relevant.
+1. **Goal** — the request, constraints, and prior stage outputs or rejected attempts when relevant. Frame parallel exploration and racing briefs around the shared team outcome (a verified dead-end report that saves a sibling time is a win).
 2. **Owned paths** — files/directories in scope and what not to touch.
 3. **Verification** — the command and expected output that proves done (if you cannot state it, narrow the lane until you can).
+
+Additional briefing rules:
+- **Evidence-backed negative claims:** Require any "ruled out", "clean", "dead end", or "exhausted" report to include `scope_checked` (exact files, symbols, or commands), `coverage` (`exhaustive` | `partial`), and `provenance` (`direct` | `relayed`). Never prune an unsolved search branch on a `partial` or `relayed` negative claim, and never count repeated peer claims as independent verification.
+- **Obviously synthetic examples:** Keep example values in briefs and templates unmistakably synthetic (e.g., `example-lane-alpha`, `src/example/widget.ts`) so workers never copy plausible literals into real runs.
 
 ---
 
 **Scheduling & Patterns**
 
+- **Peer cap (`N <= 6`) and communication hygiene:** Cap flat communicating peer groups at 4–6 agents; shard larger batches into `dependsOn` DAG waves or isolated sub-boards. Instruct peers to share their own claim or finding before querying others and to avoid DM ping-pong and empty inbox polls.
 - Reserve ~30K tokens for system context. If the next batch will not fit, commit finished work and compact before spawning (**Effort and context** in `CLAUDE.md`).
 - Detect parallel waves with Kahn's algorithm over dependencies (`docs/parallel-batch-detection.md`), or declare `dependsOn` directly in a `swarm-run.ts` manifest.
 - Thread selection patterns: `docs/thread-types.md`.

@@ -308,3 +308,168 @@ export function compareScenario(raw: unknown): Comparison {
         : null,
   };
 }
+
+export interface EfficiencyTrialSample {
+  readonly succeeded: boolean;
+  /** Fraction of total token budget consumed by this run (failures included). */
+  readonly tokenFraction: number;
+}
+
+export interface EfficiencyArmInput {
+  readonly trials: readonly EfficiencyTrialSample[];
+  /** Matched budget multiplier N (e.g. N independent Best-of-N draws vs N-agent swarm). */
+  readonly budgetN: number;
+  /** Optional absolute token budget against which `tokenFraction` was normalized; must match if provided. */
+  readonly tokenBudget?: number;
+}
+
+export interface EfficiencyArmMetrics {
+  readonly trialCount: number;
+  readonly budgetN: number;
+  readonly passRate: number;
+  readonly meanTokenFraction: number;
+  readonly meanSuccessOnlyScore: number;
+  readonly tokenEfficiency: number;
+}
+
+export interface BestOfNCompareInput {
+  readonly swarm: EfficiencyArmInput;
+  readonly bestOfN: EfficiencyArmInput;
+  readonly lambda?: number;
+}
+
+export type BestOfNVerdict = "beats-best-of-n" | "mixed" | "below-best-of-n" | "budget-mismatch";
+
+export interface BestOfNComparison {
+  readonly lambda: number;
+  readonly budgetMatched: boolean;
+  readonly swarm: EfficiencyArmMetrics;
+  readonly bestOfN: EfficiencyArmMetrics;
+  readonly passRateDelta: number;
+  readonly tokenEfficiencyDelta: number;
+  readonly successOnlyScoreDelta: number;
+  readonly beatsBestOfN: boolean;
+  readonly verdict: BestOfNVerdict;
+}
+
+/**
+ * Success-only efficiency score: failures pay zero token-cost penalty so optimizers
+ * cannot earn reward by quitting early on hard tasks.
+ */
+export function successOnlyScore(succeeded: boolean, tokenFraction: number, lambda = 0.25): number {
+  if (!Number.isFinite(tokenFraction)) {
+    throw new RangeError("tokenFraction must be a finite number.");
+  }
+  if (!Number.isFinite(lambda) || lambda < 0 || lambda > 1) {
+    throw new RangeError("lambda must be a finite number in [0, 1].");
+  }
+  if (!succeeded) return 0;
+  return 1 - lambda * Math.min(1, Math.max(0, tokenFraction));
+}
+
+/**
+ * Compute pass rate per unit mean token fraction (including failed runs in meanTokenFraction).
+ */
+export function tokenEfficiency(passRate: number, meanTokenFraction: number): number {
+  if (!Number.isFinite(passRate) || passRate < 0 || passRate > 1) {
+    throw new RangeError("passRate must be a finite number in [0, 1].");
+  }
+  if (!Number.isFinite(meanTokenFraction) || meanTokenFraction < 0) {
+    throw new RangeError("meanTokenFraction must be a non-negative finite number.");
+  }
+  if (meanTokenFraction === 0) {
+    if (passRate === 0) return 0;
+    throw new RangeError("meanTokenFraction must be positive when passRate > 0.");
+  }
+  return passRate / meanTokenFraction;
+}
+
+function summarizeEfficiencyArm(arm: EfficiencyArmInput, lambda: number): EfficiencyArmMetrics {
+  if (!Number.isFinite(arm.budgetN) || arm.budgetN <= 0) {
+    throw new RangeError("budgetN must be a positive finite number.");
+  }
+  if (
+    arm.tokenBudget !== undefined &&
+    (!Number.isFinite(arm.tokenBudget) || arm.tokenBudget <= 0)
+  ) {
+    throw new RangeError("tokenBudget must be a positive finite number when provided.");
+  }
+  if (arm.trials.length === 0) {
+    throw new RangeError("trials must contain at least one sample.");
+  }
+  let passed = 0;
+  let totalTokenFraction = 0;
+  let totalScore = 0;
+  for (const trial of arm.trials) {
+    if (!Number.isFinite(trial.tokenFraction) || trial.tokenFraction < 0) {
+      throw new RangeError("trial tokenFraction must be a non-negative finite number.");
+    }
+    if (trial.succeeded) passed++;
+    totalTokenFraction += trial.tokenFraction;
+    totalScore += successOnlyScore(trial.succeeded, trial.tokenFraction, lambda);
+  }
+  const trialCount = arm.trials.length;
+  const passRate = passed / trialCount;
+  const meanTokenFraction = totalTokenFraction / trialCount;
+  const meanSuccessOnlyScore = totalScore / trialCount;
+  return {
+    trialCount,
+    budgetN: arm.budgetN,
+    passRate,
+    meanTokenFraction,
+    meanSuccessOnlyScore,
+    tokenEfficiency: tokenEfficiency(passRate, meanTokenFraction),
+  };
+}
+
+/**
+ * Compare a multi-agent swarm harness against a matched-budget independent Best-of-N baseline
+ * across pass rate, success-only efficiency score, and token efficiency (failures included).
+ */
+export function compareAgainstBestOfN(input: BestOfNCompareInput): BestOfNComparison {
+  const lambda = input.lambda ?? 0.25;
+  if (!Number.isFinite(lambda) || lambda < 0 || lambda > 1) {
+    throw new RangeError("lambda must be a finite number in [0, 1].");
+  }
+  const swarm = summarizeEfficiencyArm(input.swarm, lambda);
+  const bestOfN = summarizeEfficiencyArm(input.bestOfN, lambda);
+  const swarmWithinBudget = input.swarm.trials.every((t) => t.tokenFraction <= 1);
+  const bestOfNWithinBudget = input.bestOfN.trials.every((t) => t.tokenFraction <= 1);
+  const tokenBudgetMatched =
+    input.swarm.tokenBudget === undefined && input.bestOfN.tokenBudget === undefined
+      ? true
+      : input.swarm.tokenBudget !== undefined &&
+        input.swarm.tokenBudget === input.bestOfN.tokenBudget;
+  const budgetMatched =
+    swarm.budgetN === bestOfN.budgetN &&
+    tokenBudgetMatched &&
+    swarmWithinBudget &&
+    bestOfNWithinBudget;
+  const passRateDelta = swarm.passRate - bestOfN.passRate;
+  const tokenEfficiencyDelta = swarm.tokenEfficiency - bestOfN.tokenEfficiency;
+  const successOnlyScoreDelta = swarm.meanSuccessOnlyScore - bestOfN.meanSuccessOnlyScore;
+
+  const EPS = 1e-12;
+  let verdict: BestOfNVerdict;
+  if (!budgetMatched) {
+    verdict = "budget-mismatch";
+  } else if (passRateDelta > EPS && tokenEfficiencyDelta > EPS) {
+    verdict = "beats-best-of-n";
+  } else if (passRateDelta > EPS || tokenEfficiencyDelta > EPS) {
+    verdict = "mixed";
+  } else {
+    verdict = "below-best-of-n";
+  }
+
+  return {
+    lambda,
+    budgetMatched,
+    swarm,
+    bestOfN,
+    passRateDelta,
+    tokenEfficiencyDelta,
+    successOnlyScoreDelta,
+    beatsBestOfN: verdict === "beats-best-of-n",
+    verdict,
+  };
+}

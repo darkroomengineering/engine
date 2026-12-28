@@ -51,6 +51,15 @@ A subagent's "done" is a claim, not proof. Before building on it, committing, or
 4. **Resume, don't respawn.** For a cut-off or incomplete report, resume via `SendMessage` (Claude) or the native workflow above (Codex).
 5. **Review the diff, not the report.** Record `git rev-parse HEAD` before dispatch. When the worker finishes, run `git add -N .`, write `git diff <base>` to a scratch file, and pass `reviewer` that path, the base SHA, and the brief (treating the worker's report only as claims to check). Re-verify if any later commit touches the territory.
 6. **Two fix rounds per task, then stop.** A fix round is one fix dispatch plus a re-review of the new diff. Round 1 resumes the same implementer with the open findings verbatim. Round 2 escalates to a fresh implementer on a stronger reasoning tier carrying the brief, open findings, and what round 1 tried. If findings remain open after round 2, stop that task and report `blocked` because the spec or scope needs rework; other tasks continue. (Crashed or timed-out agents follow `agents/maestro.md`'s retry rule.)
+7. **Require evidence-backed negative claims.** Any peer claim that a branch is "ruled out", "clean", "dead end", or "exhausted" must carry `scope_checked` (exact files, symbols, or commands checked), `coverage` (`exhaustive` vs `partial`), and `provenance` (`direct` observation vs `relayed`). Never prune an unsolved search branch on a `partial` or `relayed` negative claim, and never count repeated peer claims as independent verification.
+
+## Swarm Communication Hygiene
+
+- **Team outcome over individual wins.** Frame parallel exploration and racing briefs around the shared team outcome: a verified dead-end report that saves a sibling time is a win, not a failed lane.
+- **Contribute before querying.** Workers share their own claim or finding before asking peers for theirs.
+- **Cut chatter and polling.** Avoid DM ping-pong and empty inbox polls; coordinate parallel read/explore waves through a shared append-only claim/dead-end board (`swarm-run.ts --board`) or structured one-shot updates.
+- **Cap flat peer groups at 4–6 agents (`N <= 6`).** Flat all-to-all coordination degrades past six communicating peers; shard larger batches into `dependsOn` DAG waves or isolated sub-boards.
+- **Keep prompt examples obviously synthetic.** Use unmistakable placeholders (such as `example-lane-alpha` or `src/example/widget.ts`) in templates and briefs so workers never copy plausible literal values into real runs.
 
 ## Output
 
