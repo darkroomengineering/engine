@@ -149,6 +149,16 @@ function buildCases(work: string, sample: string, transcript: string): Record<st
         },
       },
     ],
+    "stop-gate": [
+      {
+        payload: {
+          ...base,
+          hook_event_name: "Stop",
+          stop_hook_active: false,
+          last_assistant_message: "Done. The change is in place.",
+        },
+      },
+    ],
     "post-compact": [
       {
         payload: {
@@ -270,7 +280,7 @@ function childEnv(sb: Sandbox, repoRoot: string): Record<string, string> {
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
     if (k === "TYPESAFE_API_KEY" || k === "CC_SETTINGS_HOME" || k.startsWith("CLAUDE")) continue;
-    if (k.startsWith("TOOL_") || k === "PROMPT") continue;
+    if (k.startsWith("TOOL_") || k === "PROMPT" || k.startsWith("ENGINE_STOP_GATE")) continue;
     env[k] = v;
   }
   env.HOME = sb.home;

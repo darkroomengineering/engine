@@ -580,6 +580,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
     light: { added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
   },
+  {
+    version: 102,
+    full: { added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
+    light: { added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -894,4 +899,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 84, added: ["src/lib/diagnostics.ts"], removed: [] },
   { version: 85, added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
   { version: 86, added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
+  { version: 87, added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
 ];

@@ -348,10 +348,15 @@ The ledger writes once per `PostToolBatch` so parallel calls do not race to appe
 | Event | Matcher | `if` filter | Async | Timeout | Source and arguments | `onFailure` | Purpose |
 |---|---|---|---|---|---|---|---|
 | `Stop` | None | None | No | 5 s | `src/hooks/ask-gate.ts` | None | Blocks a turn ending in a prose question that should use AskUserQuestion. |
+| `Stop` | None | None | No | 300 s | `src/hooks/stop-gate.ts` | None | Runs an opt-in verification command on dirty worktrees before an autonomous session stops. |
 
 <!-- END AUTOGEN:hooks Stop -->
 
 `Stop` and `SubagentStop` accept `hookSpecificOutput.additionalContext` to feed context back to the model and keep the turn going.
+
+`src/hooks/stop-gate.ts` is strictly operator opt-in so interactive sessions pay zero subprocess cost and an untrusted repository can never self-authorize commands on Stop. It activates only when `ENGINE_STOP_GATE=1` or `ENGINE_STOP_GATE_CMD` is set in the environment (for example by `swarm run`, Fleet, or `/goal`). When `ENGINE_STOP_GATE=1` is set without `ENGINE_STOP_GATE_CMD`, the repository's `.engine/policy.json` (or `.yaml`/`.yml`) can supply `stopGate: { enabled: true, command: [...], maxTries?, timeoutSec? }` (with `timeoutSec <= 270` to preserve 30 s headroom inside the 300 s hook deadline) or opt out with `stopGate: { enabled: false }`; if no `stopGate` block is configured, it falls back to `bun run proof --quick` (when `package.json` defines `proof`) or `bun run test` (when it defines `test`), and fails open if no check command is configured.
+
+Before running any check, the Stop gate inspects `git status --porcelain` and exits `0` silently on a clean worktree so a red `main` never hijacks read-only or unrelated turns. On green it resets the session retry counter and exits `0` with empty stdout and stderr (required by Codex). On failure it tracks attempts under `os.tmpdir()` with `0o700` directories and `0o600` files (keyed by repository hash and sanitized `session_id`, never writing untracked files into the repo), redacts common secrets from command arguments and output before truncating, prints the failure tail to stderr, and exits `2` for up to `maxTries` attempts (default `3`, continuing through `stop_hook_active: true`). Once attempts exceed `maxTries`, it writes `<session>.failed.json` in that temp directory and exits `0` silently.
 
 ### Lifecycle events
 
