@@ -265,7 +265,7 @@ the same thing on every machine. The same request behaves differently once it is
 - **11 role agents (10 Core + 1 `--darkroom`).** Planner, explorer, implementer, tester, reviewer, security reviewer,
   deslopper, orchestrator, browser, a cross-model verifier, and the optional `--darkroom` Linear agent. Each role handles a
   distinct part of larger tasks and runs on the model tier its job needs.
-- **31 hooks on 18 lifecycle events.** Small programs that run around tool calls, compaction, and
+- **32 hooks on 18 lifecycle events.** Small programs that run around tool calls, compaction, and
   session start or end. They block destructive commands and git hook skips, remind about docs
   before an install, nudge when unreviewed agent output piles up, and inject
   context the model would otherwise never see (Linear and team-knowledge hooks activate with `--darkroom`). Claude gets the full set; Codex gets the compatible
