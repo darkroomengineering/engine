@@ -221,6 +221,11 @@
 						"type": "command",
 						"command": "bun --no-env-file --config=\"$HOME/.claude/src/bunfig.toml\" \"$HOME/.claude/src/hooks/ask-gate.ts\"",
 						"timeout": 5
+					},
+					{
+						"type": "command",
+						"command": "bun --no-env-file --config=\"$HOME/.claude/src/bunfig.toml\" \"$HOME/.claude/src/hooks/stop-gate.ts\"",
+						"timeout": 300
 					}
 				]
 			}

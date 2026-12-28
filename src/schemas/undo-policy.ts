@@ -54,12 +54,42 @@ export const UndoPolicyRuleSchema = z.strictObject({
 });
 export type UndoPolicyRule = z.infer<typeof UndoPolicyRuleSchema>;
 
+export const MAX_STOP_GATE_TIMEOUT_SEC = 270 as const;
+
+const StopGateCommandSchema = z
+  .array(z.string().regex(/\S/, "command token must contain at least one non-whitespace character"))
+  .min(1);
+
+const StopGateSharedFields = {
+  maxTries: z.number().int().min(1).max(20).optional(),
+  timeoutSec: z.number().int().min(1).max(MAX_STOP_GATE_TIMEOUT_SEC).optional(),
+};
+
+export const StopGateEnabledPolicySchema = z.strictObject({
+  enabled: z.literal(true),
+  command: StopGateCommandSchema,
+  ...StopGateSharedFields,
+});
+
+export const StopGateDisabledPolicySchema = z.strictObject({
+  enabled: z.literal(false),
+  command: StopGateCommandSchema.optional(),
+  ...StopGateSharedFields,
+});
+
+export const StopGatePolicySchema = z.discriminatedUnion("enabled", [
+  StopGateEnabledPolicySchema,
+  StopGateDisabledPolicySchema,
+]);
+export type StopGatePolicy = z.infer<typeof StopGatePolicySchema>;
+
 export const UndoPolicySchema = z
   .strictObject({
     $schema: z.string().min(1).optional(),
     version: z.literal(UNDO_POLICY_SCHEMA_VERSION),
     defaultTier: DefaultUndoCostTierSchema.default("cleanup"),
     rules: z.array(UndoPolicyRuleSchema).default([]),
+    stopGate: StopGatePolicySchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Map<string, number>();

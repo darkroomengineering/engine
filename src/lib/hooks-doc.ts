@@ -311,6 +311,8 @@ export const HOOK_DESCRIPTIONS: Record<string, string> = {
   "WorktreeCreate worktree-cow create": "Creates a copy-on-write worktree.",
   "WorktreeRemove worktree-cow remove": "Removes a discarded worktree.",
   "Stop ask-gate": "Blocks a turn ending in a prose question that should use AskUserQuestion.",
+  "Stop stop-gate":
+    "Runs an opt-in verification command on dirty worktrees before an autonomous session stops.",
   "SubagentStart swarm-log start": "Logs the subagent spawn.",
   "SubagentStop swarm-log stop": "Logs the subagent stop.",
   "TaskCreated swarm-log task": "Logs the task creation.",
