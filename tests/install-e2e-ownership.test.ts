@@ -861,6 +861,7 @@ describe("install E2E — uninstall ownership", () => {
             "src/lib/run-ledger.ts",
             "src/lib/schema.ts",
             "src/lib/stop-gate.ts",
+            "src/lib/swarm-board.ts",
             "src/lib/swarm-exec.ts",
             "src/lib/swarm-probe.ts",
             "src/lib/swarm-routing.ts",

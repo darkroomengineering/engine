@@ -1,7 +1,14 @@
 #!/usr/bin/env bun
 
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { Harness } from "../lib/audit-routing.ts";
+import {
+  cleanupSwarmBoardDir,
+  SWARM_BOARD_FILENAME,
+  SWARM_BOARD_MARKER_FILENAME,
+} from "../lib/swarm-board.ts";
 import {
   appendSwarmRunTelemetry,
   cleanupSwarmWorktrees,
@@ -43,10 +50,12 @@ Subcommands:
 
   run [--file <path>] [--allow-providers <all|claude,codex,agy>] [--author <claude|codex|gemini>]
       [--max-concurrency <1-8>] [--worktree-root <dir>] [--allow-verify | --no-allow-verify]
-      [--no-verify-retry] [--no-spread] [--no-fallback] [--keep-clean-worktrees] [--quiet]
-      [--verify-auth] [--json]
+      [--board | --no-board] [--no-verify-retry] [--no-spread] [--no-fallback]
+      [--keep-clean-worktrees] [--quiet] [--verify-auth] [--json]
       Execute the planned batch wave by wave (read-only lanes on repo, write lanes in isolated
       git worktrees). Native-MCP lanes return status "delegate-native" for the host lead.
+      Parallel read waves (2+ read lanes) or --board create an append-only claim/dead-end board
+      (.engine-swarm-board.jsonl) for read lanes only; write-lane path fencing is unchanged.
       Without --allow-providers (or operator policy in ~/.claude/swarm.json), routing stays on the
       current host. Pass --allow-verify (or configure ~/.claude/swarm.json) to authorize manifest
       "verify" commands, or --no-allow-verify to override operator policy and block verify.
@@ -55,8 +64,9 @@ Subcommands:
       Verify and apply disjoint diffs from <worktree-root> onto the repository working tree,
       then remove the worktrees unless --keep-worktrees is passed.
 
-  cleanup <worktree-root>
-      Remove swarm worktrees created under <worktree-root> and prune git worktree refs.
+  cleanup <worktree-root|board-dir>
+      Remove swarm worktrees created under <worktree-root> (or a read-only swarm board directory
+      created for parallel read batches) and prune git worktree refs.
 `;
 
 interface CliFlags {
@@ -69,6 +79,7 @@ interface CliFlags {
   readonly allowFallback?: boolean;
   readonly allowVerify?: boolean;
   readonly allowVerifyRetry?: boolean;
+  readonly board?: boolean;
   readonly keepCleanWorktrees?: boolean;
   readonly keepWorktrees?: boolean;
   readonly quiet?: boolean;
@@ -87,6 +98,7 @@ function parseFlags(args: string[]): CliFlags {
   let allowFallback: boolean | undefined;
   let allowVerify: boolean | undefined;
   let allowVerifyRetry: boolean | undefined;
+  let board: boolean | undefined;
   let keepCleanWorktrees = false;
   let keepWorktrees = false;
   let quiet = false;
@@ -138,6 +150,10 @@ function parseFlags(args: string[]): CliFlags {
       allowVerify = false;
     } else if (arg === "--no-verify-retry") {
       allowVerifyRetry = false;
+    } else if (arg === "--board") {
+      board = true;
+    } else if (arg === "--no-board") {
+      board = false;
     } else if (arg === "--keep-clean-worktrees") {
       keepCleanWorktrees = true;
     } else if (arg === "--keep-worktrees") {
@@ -165,6 +181,7 @@ function parseFlags(args: string[]): CliFlags {
     allowFallback,
     allowVerify,
     allowVerifyRetry,
+    board,
     keepCleanWorktrees,
     keepWorktrees,
     quiet,
@@ -325,6 +342,7 @@ async function main(): Promise<number> {
         allowFallback: flags.allowFallback,
         allowVerify: effectiveAllowVerify,
         allowVerifyRetry: flags.allowVerifyRetry,
+        board: flags.board,
         cleanupCleanWorktrees: !flags.keepCleanWorktrees,
         onProgress: flags.quiet
           ? undefined
@@ -348,7 +366,17 @@ async function main(): Promise<number> {
     }
     if (subcommand === "cleanup") {
       const target = flags.positionals[0];
-      if (!target) throw new Error("cleanup requires <worktree-root>.");
+      if (!target) throw new Error("cleanup requires <worktree-root|board-dir>.");
+      const resolvedTarget = resolve(target);
+      const boardCandidateDir =
+        basename(resolvedTarget) === SWARM_BOARD_FILENAME
+          ? dirname(resolvedTarget)
+          : resolvedTarget;
+      if (existsSync(join(boardCandidateDir, SWARM_BOARD_MARKER_FILENAME))) {
+        const res = await cleanupSwarmBoardDir(target);
+        console.log(JSON.stringify(res, null, 2));
+        return 0;
+      }
       const repoContext = await resolveRepoContext(process.cwd());
       const res = await cleanupSwarmWorktrees(repoContext.worktreeRoot, target);
       console.log(JSON.stringify(res, null, 2));

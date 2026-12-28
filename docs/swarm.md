@@ -88,6 +88,20 @@ Trust-sensitive policy and safe repo defaults are split into two files:
 - **Automatic single self-heal retry:** When a write lane's `verify` command fails, `swarm-run.ts` performs one automatic retry passing the `verify` stderr back to the worker so it can fix the failure in place before the lane reports failed.
 - **Landing passing lanes (`bun run swarm land <worktree-root>`):** Verifies every lane finished with `status: "succeeded"`, re-checks owned-path fencing, confirms repository `HEAD` still matches `baseHead` and the working tree is clean, checks disjointness across all lanes, dry-checks the combined patch stream, and applies atomically before cleaning up worktrees. Use `bun run swarm cleanup <worktree-root>` to remove worktrees without applying changes.
 
+## Shared Claim + Dead-End Board (parallel read waves)
+
+When a wave contains 2+ `read` lanes (`explore`, `perf`, `review`, `security`, or `mode: "read"`), or when `--board` is passed to `swarm-run.ts run` (disable with `--no-board`), `swarm-run.ts` initializes an append-only, owner-only (`0600`) JSONL board (`src/lib/swarm-board.ts`):
+
+- **Location:** `<worktreeRoot>/.engine-swarm-board.jsonl` when the batch has write lanes (recorded in `.engine-swarm-root.json` as `boardFile` and cleaned up safely by `cleanup` and `land` only when owned by that marker), or `<tempBoardDir>/.engine-swarm-board.jsonl` inside a `0700` temp directory for read-only batches (remove after inspection with `bun run swarm cleanup <tempBoardDir>`).
+- **Read-only scope:** Only read lanes receive the board path and its 4-line protocol. Write lanes never receive the board and keep strict disjoint `paths` fencing.
+- **Entry schema (`claim` | `finding` | `exhausted`):**
+  - `claim`: `{ "kind": "claim", "lane": "...", "target": "...", "hypothesis": "...", "ts": "..." }`
+  - `finding`: `{ "kind": "finding", "lane": "...", "target": "...", "summary": "...", "provenance": "direct" | "relayed", "ts": "..." }`
+  - `exhausted`: `{ "kind": "exhausted", "lane": "...", "target": "...", "scopeChecked": ["path:symbol"], "coverage": "exhaustive" | "partial", "provenance": "direct" | "relayed", "summary": "...", "ts": "..." }`
+- **Negative-claim guard & untrusted summary fencing:** `validateSwarmBoardEntry` rejects `exhausted` entries missing `scopeChecked`, `coverage`, or `provenance`. Downstream summaries read with bounded file/line caps, serialize fields as single-line untrusted JSON inside an explicit untrusted-data fence, mark only `exhaustive` + `direct` entries as safe dead ends, and tag `partial` or `relayed` entries `DO NOT PRUNE`.
+- **Peer cap (`N <= 6`):** Keep flat communicating peer groups at 4–6 agents; shard larger searches into `dependsOn` DAG waves or isolated sub-boards.
+- **Receipt:** Runs with a board record `boardPath`, `boardEntryCount`, and (when applicable) `boardInvalidLines` / `boardError` in the JSON run receipt (and `boardEntryCount` / `boardInvalidLines` in `~/.claude/logs/swarm-runs.jsonl`).
+
 ## Telemetry and run receipts
 
 - **Run receipts:** Each `swarm-run.ts run` appends a structured JSONL receipt to `~/.claude/logs/swarm-runs.jsonl` recording lane routing, wave execution, verification results, and diff metadata.

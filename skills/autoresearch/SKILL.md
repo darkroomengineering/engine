@@ -288,6 +288,22 @@ Keep evaluations blind. Give the sample agent only the input and skill, and
 keep the sample transcript from the judge. Write checklist criteria around
 what a good result achieves and leave room for the skill to exercise judgment.
 
+### Efficiency scoring and multi-agent baselines
+
+- **Success-only efficiency scoring:** When scoring token or compute efficiency,
+  apply the cost penalty only to passing runs (`succeeded ? 1 - λ * tokenFraction : 0`,
+  e.g. `successOnlyScore` in `src/lib/eval-route-compare.ts`). Never penalize token
+  cost on failed candidates: penalizing failed runs teaches the optimizer to quit
+  early on hard inputs to minimize cost instead of solving them. Report overall
+  `tokenEfficiency = passRate / meanTokenFraction` with failed runs included in
+  `meanTokenFraction`.
+- **Beat matched-budget Best-of-N, not N=1:** Multi-agent or swarm harness changes
+  must beat an independent Best-of-N baseline at the **same total compute/token
+  budget** (`compareAgainstBestOfN` in `src/lib/eval-route-compare.ts`), not just a
+  single N=1 run. Beating N=1 with extra agents proves only that more compute helps;
+  coordination earns its complexity only when it improves pass rate and token
+  efficiency over matched-budget independent retries.
+
 ---
 
 ## Dashboard

@@ -38,8 +38,16 @@ Every safety or risk claim reports the highest rung it reached, and the safety f
 5. **Reproduced it in the app**: observed in the running product.
 
 `dr-review` judges risk claims with the same rung names.
+- **Evidence-backed negative claims:** Any claim that an area is "ruled out", "clean", "dead end", or "exhausted" must include `scope_checked` (exact files, symbols, or commands run), `coverage` (`exhaustive` vs `partial`), and `provenance` (`direct` observation vs `relayed`). Never prune an unsolved search branch on a `partial` or `relayed` negative claim, and never treat repeated peer claims as independent verification.
 - "Where should X go?": read how similar code is organized, then recommend a location with the reason.
 - "Why is X done this way?": check comments, docs, and git history before offering an explanation.
+
+**Parallel exploration hygiene**
+
+- Optimize for the shared team outcome: a verified dead-end report with exact `scope_checked`, `coverage`, and `provenance` that saves a sibling lane time is a win.
+- Share your own claim or finding (for example on an append-only swarm board) before asking peers for theirs; avoid DM ping-pong and empty inbox polls.
+- Keep flat communicating peer groups to at most 4–6 agents (`N <= 6`); shard larger searches into DAG waves or isolated sub-boards.
+- Keep illustrative examples in prompts and notes unmistakably synthetic (e.g., `example-target-alpha`, `src/example/widget.ts`) so no peer copies plausible literal values into real conclusions.
 
 **Answer format**
 

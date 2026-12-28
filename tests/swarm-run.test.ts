@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -11,7 +12,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { cleanupSwarmBoardDir, SWARM_BOARD_FILENAME } from "../src/lib/swarm-board.ts";
 import {
   appendSwarmRunTelemetry,
   cleanupSwarmWorktrees,
@@ -1809,4 +1811,258 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
       await rm(binDir, { recursive: true, force: true });
     }
   });
+
+  test("parallel read waves auto-create a 0600/0700 claim board, record entry count, and feed summary downstream", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-board-"));
+    let boardDirToClean: string | null = null;
+    try {
+      await writeStub(
+        binDir,
+        "claude",
+        [
+          "PROMPT=$(cat)",
+          "LANE=$(printf '%s\\n' \"$PROMPT\" | sed -n 's/^\\[Engine Swarm Lane: \\([^ |]*\\).*/\\1/p' | head -n 1)",
+          `printf '%s' "$PROMPT" > "${binDir}/prompt-$LANE.txt"`,
+          "BOARD=$(printf '%s\\n' \"$PROMPT\" | sed -n 's/^Shared Claim + Dead-End Board ([^)]*): //p' | head -n 1)",
+          'if [ -n "$BOARD" ] && [ "$LANE" = "exp-a" ]; then',
+          '  printf \'{"kind":"claim","lane":"exp-a","target":"example-target-alpha","hypothesis":"trace api","ts":"2099-01-01T00:00:00Z"}\\n\' >> "$BOARD"',
+          '  printf \'{"kind":"exhausted","lane":"exp-a","target":"example-target-alpha","scopeChecked":["src/api/index.ts"],"coverage":"exhaustive","provenance":"direct","summary":"ruled out","ts":"2099-01-01T00:00:01Z"}\\n\' >> "$BOARD"',
+          '  printf \'{"kind":"exhausted","lane":"exp-a","target":"bad","coverage":"exhaustive","provenance":"direct","summary":"unbacked"}\\n\' >> "$BOARD"',
+          "fi",
+          'echo "claude-read-ok"',
+        ].join("\n"),
+      );
+
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const receipt = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "exp-a", role: "explore", prompt: "Inspect api" },
+            { id: "exp-b", role: "perf", prompt: "Inspect ui" },
+            {
+              id: "synth-singleton",
+              role: "explore",
+              dependsOn: ["exp-a", "exp-b"],
+              prompt: "Synthesize findings",
+            },
+            {
+              id: "independent-read",
+              role: "explore",
+              dependsOn: ["exp-b"],
+              prompt: "Only depends on exp-b, never exp-a",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env },
+      );
+
+      expect(receipt.ok, JSON.stringify(receipt, null, 2)).toBe(true);
+      expect(receipt.worktreeRoot).toBeNull();
+      expect(receipt.boardPath).toBeDefined();
+      expect(receipt.boardEntryCount).toBe(2);
+      expect(receipt.boardInvalidLines).toBe(1);
+      const boardPath = receipt.boardPath as string;
+      boardDirToClean = dirname(boardPath);
+      expect(boardPath.endsWith(`/${SWARM_BOARD_FILENAME}`)).toBe(true);
+      expect((await lstat(boardPath)).mode & 0o777).toBe(0o600);
+      expect((await lstat(boardDirToClean)).mode & 0o777).toBe(0o700);
+
+      const expAPrompt = await readFile(join(binDir, "prompt-exp-a.txt"), "utf8");
+      const synthPrompt = await readFile(join(binDir, "prompt-synth-singleton.txt"), "utf8");
+      const independentPrompt = await readFile(join(binDir, "prompt-independent-read.txt"), "utf8");
+      expect(expAPrompt).toContain(
+        "Shared Claim + Dead-End Board (append-only JSONL, write-only for workers):",
+      );
+      // Downstream lane depending on exp-a receives exp-a's board summary.
+      expect(synthPrompt).toContain("[Shared Swarm Board Summary: 2 valid entries]");
+      expect(synthPrompt).toContain("Verified dead ends (exhaustive + direct");
+      expect(synthPrompt).toContain("trace api");
+      // Downstream lane depending ONLY on exp-b must NOT receive exp-a's board summary.
+      expect(independentPrompt).not.toContain("[Shared Swarm Board Summary:");
+      expect(independentPrompt).not.toContain("trace api");
+
+      await cleanupSwarmBoardDir(boardPath);
+      expect(existsSync(boardDirToClean)).toBe(false);
+      boardDirToClean = null;
+
+      // Singleton downstream synthesis lane (wave 1 size = 1) still receives upstream explorers' board summary.
+      await writeStub(
+        binDir,
+        "claude",
+        [
+          "PROMPT=$(cat)",
+          "LANE=$(printf '%s\\n' \"$PROMPT\" | sed -n 's/^\\[Engine Swarm Lane: \\([^ |]*\\).*/\\1/p' | head -n 1)",
+          `printf '%s' "$PROMPT" > "${binDir}/singleton-$LANE.txt"`,
+          "BOARD=$(printf '%s\\n' \"$PROMPT\" | sed -n 's/^Shared Claim + Dead-End Board ([^)]*): //p' | head -n 1)",
+          'if [ -n "$BOARD" ] && [ "$LANE" = "exp-a" ]; then',
+          '  printf \'{"kind":"finding","lane":"exp-a","target":"api-route","summary":"found cache miss","provenance":"direct","ts":"2099-01-01T00:00:00Z"}\\n\' >> "$BOARD"',
+          "fi",
+          'echo "claude-singleton-ok"',
+        ].join("\n"),
+      );
+      const singletonReceipt = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "exp-a", role: "explore", prompt: "Inspect api" },
+            { id: "exp-b", role: "perf", prompt: "Inspect ui" },
+            {
+              id: "synth-only",
+              role: "explore",
+              dependsOn: ["exp-a", "exp-b"],
+              prompt: "Synthesize alone in wave 1",
+            },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env },
+      );
+      expect(singletonReceipt.ok).toBe(true);
+      expect(singletonReceipt.boardEntryCount).toBe(1);
+      if (singletonReceipt.boardPath) {
+        boardDirToClean = dirname(singletonReceipt.boardPath);
+        await cleanupSwarmBoardDir(singletonReceipt.boardPath);
+        boardDirToClean = null;
+      }
+      const synthOnlyPrompt = await readFile(join(binDir, "singleton-synth-only.txt"), "utf8");
+      expect(synthOnlyPrompt).toContain("[Shared Swarm Board Summary: 1 valid entry]");
+      expect(synthOnlyPrompt).toContain("found cache miss");
+
+      // board: false suppresses board creation even for parallel read waves
+      const disabled = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "exp-a", role: "explore", prompt: "Inspect api" },
+            { id: "exp-b", role: "perf", prompt: "Inspect ui" },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, board: false },
+      );
+      expect(disabled.ok).toBe(true);
+      expect(disabled.boardPath).toBeUndefined();
+      expect(disabled.boardEntryCount).toBeUndefined();
+    } finally {
+      if (boardDirToClean && existsSync(boardDirToClean)) {
+        await rm(boardDirToClean, { recursive: true, force: true });
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test("mixed read+write batch places board inside worktreeRoot, excludes write lanes, lands cleanly, and rejects symlinked board", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-bin-mixed-board-"));
+    const writePromptFile = join(binDir, "write-prompt.txt");
+    let worktreeRoot: string | null = null;
+    let symlinkWorktreeRoot: string | null = null;
+    try {
+      await writeStub(
+        binDir,
+        "claude",
+        [
+          "PROMPT=$(cat)",
+          'if printf \'%s\' "$PROMPT" | grep -q "mode=write"; then',
+          `  printf '%s' "$PROMPT" > "${writePromptFile}"`,
+          '  printf "export const api = 42;\\n" > src/api/index.ts',
+          '  echo "write-ok"',
+          "else",
+          '  echo "read-ok"',
+          "fi",
+        ].join("\n"),
+      );
+
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+      const receipt = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "api", role: "implement", paths: ["src/api"], prompt: "Update api" },
+            { id: "exp-a", role: "explore", prompt: "Read A" },
+            { id: "exp-b", role: "perf", prompt: "Read B" },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env },
+      );
+
+      worktreeRoot = receipt.worktreeRoot;
+      expect(receipt.ok, JSON.stringify(receipt, null, 2)).toBe(true);
+      expect(worktreeRoot).not.toBeNull();
+      expect(receipt.boardPath).toBe(
+        join(await realpath(worktreeRoot as string), SWARM_BOARD_FILENAME),
+      );
+      expect(receipt.boardEntryCount).toBe(0);
+
+      // Write lane must NOT receive board protocol.
+      const writePrompt = await readFile(writePromptFile, "utf8");
+      expect(writePrompt).not.toContain("Shared Claim + Dead-End Board");
+
+      // Landing must succeed and delete .engine-swarm-board.jsonl cleanly.
+      const landed = await landSwarmWorktrees(repo, worktreeRoot as string);
+      expect(landed.landedLanes).toEqual(["api"]);
+      expect(existsSync(worktreeRoot as string)).toBe(false);
+      worktreeRoot = null;
+
+      // When board is disabled, an unrelated regular file named .engine-swarm-board.jsonl must NOT be deleted.
+      const receiptNoBoard = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "api", role: "implement", paths: ["src/api"], prompt: "Update api again" },
+            { id: "exp-a", role: "explore", prompt: "Read A" },
+            { id: "exp-b", role: "perf", prompt: "Read B" },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env, board: false },
+      );
+      symlinkWorktreeRoot = receiptNoBoard.worktreeRoot;
+      expect(symlinkWorktreeRoot).not.toBeNull();
+      const unrelatedBoard = join(symlinkWorktreeRoot as string, SWARM_BOARD_FILENAME);
+      await writeFile(unrelatedBoard, "unrelated user data\n");
+      await expect(cleanupSwarmWorktrees(repo, symlinkWorktreeRoot as string)).rejects.toThrow(
+        "unexpected entry present",
+      );
+      expect(await readFile(unrelatedBoard, "utf8")).toBe("unrelated user data\n");
+      await rm(unrelatedBoard);
+      await cleanupSwarmWorktrees(repo, symlinkWorktreeRoot as string);
+      symlinkWorktreeRoot = null;
+
+      // When board IS owned by the marker, replacing it with a symlink must still be rejected.
+      const receiptWithBoard = await executeSwarmBatch(
+        {
+          lanes: [
+            { id: "api", role: "implement", paths: ["src/api"], prompt: "Update api third time" },
+            { id: "exp-a", role: "explore", prompt: "Read A" },
+            { id: "exp-b", role: "perf", prompt: "Read B" },
+          ],
+        },
+        makeStubEnv(binDir, "claude"),
+        { repoRoot: repo, env },
+      );
+      symlinkWorktreeRoot = receiptWithBoard.worktreeRoot;
+      expect(symlinkWorktreeRoot).not.toBeNull();
+      await rm(join(symlinkWorktreeRoot as string, SWARM_BOARD_FILENAME));
+      const decoy = join(binDir, "decoy.jsonl");
+      await writeFile(decoy, "");
+      await symlink(decoy, join(symlinkWorktreeRoot as string, SWARM_BOARD_FILENAME));
+      await expect(cleanupSwarmWorktrees(repo, symlinkWorktreeRoot as string)).rejects.toThrow(
+        "must be a regular file",
+      );
+      await rm(join(symlinkWorktreeRoot as string, SWARM_BOARD_FILENAME));
+      await cleanupSwarmWorktrees(repo, symlinkWorktreeRoot as string);
+      symlinkWorktreeRoot = null;
+    } finally {
+      if (worktreeRoot && existsSync(worktreeRoot)) {
+        await cleanupSwarmWorktrees(repo, worktreeRoot).catch(() => {});
+      }
+      if (symlinkWorktreeRoot && existsSync(symlinkWorktreeRoot)) {
+        await rm(join(symlinkWorktreeRoot, SWARM_BOARD_FILENAME), { force: true }).catch(() => {});
+        await cleanupSwarmWorktrees(repo, symlinkWorktreeRoot).catch(() => {});
+      }
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
