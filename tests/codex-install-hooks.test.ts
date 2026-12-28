@@ -56,7 +56,7 @@ describe("Codex installer lifecycle", () => {
         const expected = handlersOf(template);
         const actual = handlersOf(written);
 
-        expect(actual.length).toBe(3);
+        expect(actual.length).toBe(4);
         expect(actual.map(([event]) => event)).toEqual(expected.map(([event]) => event));
         // The installer swaps only $PLUGIN_ROOT, so the template's forward-slash tail stays (mixed separators on Windows).
         const script = `${join(codexHome, "darkroom", "source")}/src/scripts/codex-hook.ts`;

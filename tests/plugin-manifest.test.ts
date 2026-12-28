@@ -284,7 +284,13 @@ describe("Codex hook package", () => {
         }>;
       }>
     >;
-    const supportedEvents = new Set(["PreToolUse", "UserPromptSubmit", "PreCompact", "SessionEnd"]);
+    const supportedEvents = new Set([
+      "PreToolUse",
+      "Stop",
+      "UserPromptSubmit",
+      "PreCompact",
+      "SessionEnd",
+    ]);
 
     expect(Object.keys(hooks).length).toBeGreaterThan(0);
     for (const [event, groups] of Object.entries(hooks)) {

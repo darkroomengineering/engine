@@ -12,8 +12,9 @@
 // It asks instead of blocking: setting up an MCP server or a plugin is
 // legitimate, and only the user knows whether they asked for it. Fail-open.
 
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { OP, parseShellCommand, scanShell, shellWords } from "../lib/hook-command.ts";
 import { type HookIO, processIO, runHook } from "../lib/hook-runtime.ts";
 
@@ -47,7 +48,9 @@ function redirectTargets(stage: string): string[] {
 }
 
 function inDirectory(dir: string, path: string): string {
-  return dir || isAbsolute(path) ? resolve(dir, path) : path;
+  if (!dir && !isAbsolute(path)) return path;
+  const raw = !dir || isAbsolute(path) ? path : `${dir.replace(/[/\\]+$/, "")}${sep}${path}`;
+  return raw.includes("..") ? canonicalizePath(raw) : resolve(dir, path);
 }
 
 function changeDirectory(dir: string, path: string): string {
@@ -128,6 +131,101 @@ export async function main(
   if (found.length > 0) io.ask(`[Config Guard] ${found.join("; ")}. ${REASON_TAIL}`);
 }
 
+const CODEX_PROTECTED_FILES = new Set([
+  "hooks.json",
+  "config.toml",
+  "mcp.json",
+  "plugin.json",
+  "darkroom.rules",
+]);
+
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+
+function normalizeForFs(path: string): string {
+  return CASE_INSENSITIVE_FS ? path.toLowerCase() : path;
+}
+
+function isInsideDir(path: string, dir: string): boolean {
+  const rel = relative(normalizeForFs(dir), normalizeForFs(path));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Resolve path components in filesystem order so symlinks followed by `..` and
+ *  dangling symlinks pointing into protected directories resolve accurately. */
+function canonicalizePath(inputPath: string, maxSymlinks = 40): string {
+  const current = isAbsolute(inputPath) ? inputPath : join(process.cwd(), inputPath);
+  const parsedRoot = parse(current).root;
+  let resolved = parsedRoot;
+  let symlinks = 0;
+  const queue = current
+    .slice(parsedRoot.length)
+    .split(/[/\\]+/)
+    .filter(Boolean);
+  while (queue.length > 0) {
+    const segment = queue.shift() as string;
+    if (segment === ".") continue;
+    if (segment === "..") {
+      resolved = dirname(resolved);
+      continue;
+    }
+    const next = join(resolved, segment);
+    try {
+      const stat = lstatSync(next);
+      if (stat.isSymbolicLink() && symlinks < maxSymlinks) {
+        symlinks++;
+        const target = readlinkSync(next);
+        if (isAbsolute(target)) {
+          const targetRoot = parse(target).root;
+          resolved = targetRoot;
+          queue.unshift(
+            ...target
+              .slice(targetRoot.length)
+              .split(/[/\\]+/)
+              .filter(Boolean),
+          );
+        } else {
+          queue.unshift(...target.split(/[/\\]+/).filter(Boolean));
+        }
+        continue;
+      }
+      resolved = stat.isSymbolicLink() ? next : realpathSync.native(next);
+    } catch {
+      resolved = next;
+      while (queue.length > 0) {
+        const rest = queue.shift() as string;
+        if (rest === ".") continue;
+        if (rest === "..") resolved = dirname(resolved);
+        else resolved = join(resolved, rest);
+      }
+    }
+  }
+  return resolved;
+}
+
+function matchesCodexProtectedPath(path: string, codexHomeRoots: readonly string[]): boolean {
+  const parts = path.split(/[/\\]+/).map((part) => part.toLowerCase());
+  const file = parts.at(-1);
+  if (file === ".mcp.json" || parts.includes(".claude-plugin") || parts.includes(".codex-plugin")) {
+    return true;
+  }
+  if (file === undefined || !CODEX_PROTECTED_FILES.has(file)) return false;
+  if (parts.includes(".codex")) return true;
+  const resolved = resolve(path);
+  return codexHomeRoots.some((root) => isInsideDir(resolved, root));
+}
+
+export function isCodexConfig(
+  path: string,
+  codexHome = process.env.CODEX_HOME || join(homedir(), ".codex"),
+): boolean {
+  const resolvedHome = resolve(codexHome);
+  const canonicalHome = canonicalizePath(resolvedHome);
+  const roots = canonicalHome === resolvedHome ? [resolvedHome] : [resolvedHome, canonicalHome];
+  if (matchesCodexProtectedPath(path, roots)) return true;
+  const canonical = canonicalizePath(path);
+  return canonical !== path && matchesCodexProtectedPath(canonical, roots);
+}
+
 function isAntigravityConfig(path: string): boolean {
   const parts = path.split(/[/\\]+/);
   const file = parts.at(-1);
@@ -143,7 +241,12 @@ function isAntigravityConfig(path: string): boolean {
 }
 
 if (import.meta.main) {
-  await runHook(() =>
-    main(processIO, process.argv[2] === "antigravity" ? isAntigravityConfig : isProtectedConfig),
-  );
+  const mode = process.argv[2];
+  const predicate =
+    mode === "antigravity"
+      ? isAntigravityConfig
+      : mode === "codex"
+        ? (path: string) => isCodexConfig(path)
+        : isProtectedConfig;
+  await runHook(() => main(processIO, predicate));
 }

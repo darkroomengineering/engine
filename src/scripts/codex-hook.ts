@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 
-import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { HookIO } from "../lib/hook-runtime.ts";
 import {
   installedHookPaths,
@@ -29,102 +29,22 @@ interface HookInvocation {
   hook: InProcessHook;
 }
 
-const CODEX_PROTECTED_FILES = new Set([
-  "hooks.json",
-  "config.toml",
-  "mcp.json",
-  "plugin.json",
-  "darkroom.rules",
-]);
-
-const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
-
-function normalizeForFs(path: string): string {
-  return CASE_INSENSITIVE_FS ? path.toLowerCase() : path;
-}
-
-function isInsideDir(path: string, dir: string): boolean {
-  const rel = relative(normalizeForFs(dir), normalizeForFs(path));
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-}
-
-/** Resolve symlinks across both existing paths and missing tails (including dangling
- *  symlinks pointing into protected directories whose target file does not exist yet). */
-function canonicalizePath(inputPath: string, maxSymlinks = 40): string {
-  let current = resolve(inputPath);
-  for (let depth = 0; depth < maxSymlinks; depth++) {
-    try {
-      return realpathSync.native(current);
-    } catch {
-      // Walk up to find either an existing ancestor or a dangling symlink.
-    }
-    let cursor = current;
-    const tail: string[] = [];
-    let expandedSymlink = false;
-    while (true) {
-      try {
-        const stat = lstatSync(cursor);
-        if (stat.isSymbolicLink()) {
-          const linkTarget = readlinkSync(cursor);
-          const resolvedTarget = isAbsolute(linkTarget)
-            ? linkTarget
-            : resolve(dirname(cursor), linkTarget);
-          current = tail.length > 0 ? join(resolvedTarget, ...tail) : resolvedTarget;
-          expandedSymlink = true;
-          break;
-        }
-        const realAncestor = realpathSync.native(cursor);
-        return tail.length > 0 ? join(realAncestor, ...tail) : realAncestor;
-      } catch {
-        const parent = dirname(cursor);
-        if (parent === cursor) return current;
-        tail.unshift(basename(cursor));
-        cursor = parent;
-      }
-    }
-    if (!expandedSymlink) break;
-  }
-  return current;
-}
-
-function matchesProtectedConfigPath(path: string, codexHomeRoots: readonly string[]): boolean {
-  const parts = path.split(/[/\\]+/).map((part) => part.toLowerCase());
-  const file = parts.at(-1);
-  if (file === ".mcp.json" || parts.includes(".claude-plugin") || parts.includes(".codex-plugin")) {
-    return true;
-  }
-  if (file === undefined || !CODEX_PROTECTED_FILES.has(file)) return false;
-  if (parts.includes(".codex")) return true;
-  const resolved = resolve(path);
-  return codexHomeRoots.some((root) => isInsideDir(resolved, root));
-}
-
-function isCodexProtectedConfig(path: string, codexHomeRoots: readonly string[]): boolean {
-  if (matchesProtectedConfigPath(path, codexHomeRoots)) return true;
-  const canonical = canonicalizePath(path);
-  return canonical !== path && matchesProtectedConfigPath(canonical, codexHomeRoots);
-}
-
-function codexHomeRootsFor(codexHome: string): string[] {
-  const resolved = resolve(codexHome);
-  const canonical = canonicalizePath(resolved);
-  return canonical === resolved ? [resolved] : [resolved, canonical];
-}
-
 interface ChildOutcome {
   blocked?: string;
   ask?: string;
   context?: string;
+  malformed?: boolean;
 }
 
 function parseChildOutcome(exitCode: number, stdout: string): ChildOutcome {
+  if (stdout.trim() === "") return {};
   let output: unknown;
   try {
     output = JSON.parse(stdout);
   } catch {
-    return {};
+    return { malformed: true };
   }
-  if (!isPlainObject(output)) return {};
+  if (!isPlainObject(output)) return { malformed: true };
   if (exitCode === 2 && output.decision === "block" && typeof output.reason === "string") {
     return { blocked: output.reason };
   }
@@ -250,7 +170,6 @@ async function runPreToolUseInProcess(
   // minimal adapter checkouts and fallback targets stay self-contained.
   const { captureParsedIO, HookBlocked, parseHookPayload } = await import("../lib/hook-runtime.ts");
   const parsed = parseHookPayload(raw);
-  const codexHomeRoots = codexHomeRootsFor(codexHome);
 
   const unique = dedupeInvocations(invocations);
   const failClosedHooks = unique.filter((item) => item.hook === "safety-net");
@@ -265,7 +184,7 @@ async function runPreToolUseInProcess(
       await testProtect.main(io);
     } else if (hook === "config-guard") {
       const configGuard = await import("../hooks/config-guard.ts");
-      await configGuard.main(io, (p) => isCodexProtectedConfig(p, codexHomeRoots));
+      await configGuard.main(io, (p) => configGuard.isCodexConfig(p, codexHome));
     } else if (hook === "pre-edit-validate") {
       const preEditValidate = await import("../hooks/pre-edit-validate.ts");
       await preEditValidate.main(io);
@@ -349,25 +268,27 @@ async function runPreToolUseSubprocess(
   const asksByHook = new Map<InProcessHook, string[]>();
   const contextsByHook = new Map<InProcessHook, string[]>();
 
-  const spawnOne = async (script: string): Promise<{ exitCode: number; stdout: string }> => {
-    const child = spawnInstalledHook(paths, script, [], raw, payload, { stdout: "pipe" });
+  const spawnOne = async (
+    script: string,
+    hookArgs: string[],
+  ): Promise<{ exitCode: number; stdout: string }> => {
+    const child = spawnInstalledHook(paths, script, hookArgs, raw, payload, { stdout: "pipe" });
     const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
     return { exitCode, stdout };
   };
 
-  // Phase 1: fail-closed hooks run sequentially first so a block or crash stops immediately.
+  // Phase 1: fail-closed hooks run sequentially first so a block, crash, or malformed
+  // output stops immediately.
   for (const { script, hook } of failClosedHooks) {
-    const { exitCode, stdout } = await spawnOne(script);
+    const { exitCode, stdout } = await spawnOne(script, []);
     const outcome = parseChildOutcome(exitCode, stdout);
     if (outcome.blocked !== undefined) {
       await Bun.write(Bun.stderr, `${outcome.blocked}\n`);
       process.exit(2);
     }
-    if (exitCode !== 0) {
-      await Bun.write(
-        Bun.stderr,
-        `[Safety Net] internal error, failing closed: exited with code ${exitCode}\n`,
-      );
+    if (exitCode !== 0 || outcome.malformed) {
+      const detail = outcome.malformed ? "malformed hook output" : `exited with code ${exitCode}`;
+      await Bun.write(Bun.stderr, `[Safety Net] internal error, failing closed: ${detail}\n`);
       process.exit(2);
     }
     if (outcome.ask !== undefined) asksByHook.set(hook, [outcome.ask]);
@@ -379,7 +300,8 @@ async function runPreToolUseSubprocess(
   const phase2Results = await Promise.all(
     advisoryHooks.map(async ({ script, hook }) => {
       try {
-        const { exitCode, stdout } = await spawnOne(script);
+        const hookArgs = hook === "config-guard" ? ["codex"] : [];
+        const { exitCode, stdout } = await spawnOne(script, hookArgs);
         return { hook, outcome: parseChildOutcome(exitCode, stdout) };
       } catch {
         return { hook, outcome: {} as ChildOutcome };
@@ -433,7 +355,7 @@ try {
     await Bun.write(Bun.stderr, `${reason}\n`);
     process.exit(2);
   }
-  await Bun.write(Bun.stdout, stdout);
+  if (stdout.length > 0) await Bun.write(Bun.stdout, stdout);
   process.exit(exitCode);
 } catch (cause) {
   console.error(`[codex-hook] ${cause instanceof Error ? cause.message : String(cause)}`);

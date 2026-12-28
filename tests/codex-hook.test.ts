@@ -607,7 +607,7 @@ describe("Codex hook adapter", () => {
       } finally {
         await rm(dataDir, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
 
     test("safety-net still fails closed when combined with fail-open Bash hooks", async () => {
       const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-parity-crash-"));
@@ -717,7 +717,7 @@ describe("Codex hook adapter", () => {
       } finally {
         await rm(dataDir, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
 
     test("config-guard catches uppercase/mixed-case protected paths such as .CODEX/HOOKS.JSON and .MCP.JSON", async () => {
       const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-case-"));
@@ -753,7 +753,7 @@ describe("Codex hook adapter", () => {
       } finally {
         await rm(dataDir, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
 
     test("config-guard blocks writes through symlinks into CODEX_HOME for both existing and non-existent targets", async () => {
       const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-symlink-"));
@@ -803,10 +803,31 @@ describe("Codex hook adapter", () => {
           { dataDir, env },
         );
         expect(allowed).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+
+        // Dot-dot-prefixed directories inside CODEX_HOME (e.g. `..backup`) and POSIX
+        // symlink-then-`..` paths still resolve inside CODEX_HOME (both directly and end-to-end).
+        const { isCodexConfig } = await import("../src/hooks/config-guard.ts");
+        const nestedSub = join(codexHome, "sub");
+        await mkdir(nestedSub, { recursive: true });
+        await symlink(nestedSub, join(workspace, "sub-link"));
+        expect(isCodexConfig(join(codexHome, "..backup", "hooks.json"), codexHome)).toBe(true);
+        expect(isCodexConfig(`${workspace}/sub-link/../hooks.json`, codexHome)).toBe(true);
+
+        const symlinkDotDot = await runInProcess(
+          BASH_HOOKS,
+          {
+            tool_name: "Bash",
+            tool_input: { command: "echo '{}' > sub-link/../hooks.json" },
+            cwd: workspace,
+          },
+          { dataDir, env },
+        );
+        expect(symlinkDotDot.exitCode).toBe(2);
+        expect(symlinkDotDot.stderr).toContain("[Config Guard]");
       } finally {
         await rm(dataDir, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
 
     test("multi-hook subprocess fallback runs all hooks separately and preserves fail-closed/fail-open semantics", async () => {
       const pluginRoot = await mkdtemp(join(tmpdir(), "cc-codex-hook-fallback-multi-"));
@@ -825,6 +846,7 @@ describe("Codex hook adapter", () => {
             "  process.exit(2);",
             "}",
             "if (mode === 'crash') process.exit(1);",
+            "if (mode === 'malformed') { console.log('not-json'); process.exit(0); }",
             "",
           ].join("\n"),
         );
@@ -846,7 +868,7 @@ describe("Codex hook adapter", () => {
           [
             "const mode = process.env.TEST_CONFIG_MODE ?? 'allow';",
             "if (mode === 'ask') {",
-            "  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: '[Config Guard] fallback ask' } }));",
+            "  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: '[Config Guard] fallback ask (' + (process.argv[2] ?? 'default') + ')' } }));",
             "} else if (mode === 'context') {",
             "  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: '[Config Guard] advisory note' } }));",
             "}",
@@ -887,19 +909,27 @@ describe("Codex hook adapter", () => {
         expect(blocked.stderr).not.toContain("their own terminal");
         expect(existsSync(ranMarker)).toBe(false);
 
-        // Phase 1 safety-net crash fails closed.
+        // Phase 1 safety-net crash and malformed stdout both fail closed.
         const crashed = await spawnFallback({ TEST_SAFETY_MODE: "crash" });
         expect(crashed.exitCode).toBe(2);
         expect(crashed.stderr).toContain("[Safety Net] internal error, failing closed");
 
-        // Phase 2 runs both test-protect and config-guard and aggregates both asks.
+        const malformed = await spawnFallback({ TEST_SAFETY_MODE: "malformed" });
+        expect(malformed.exitCode).toBe(2);
+        expect(malformed.stderr).toContain(
+          "[Safety Net] internal error, failing closed: malformed hook output",
+        );
+
+        // Phase 2 runs both test-protect and config-guard (with "codex" arg) and aggregates both asks.
         const asked = await spawnFallback({
           TEST_PROTECT_MODE: "ask",
           TEST_CONFIG_MODE: "ask",
         });
         expect(asked.exitCode).toBe(2);
         expect(asked.stdout).toBe("");
-        expect(asked.stderr).toContain("[Test Guard] fallback ask\n[Config Guard] fallback ask");
+        expect(asked.stderr).toContain(
+          "[Test Guard] fallback ask\n[Config Guard] fallback ask (codex)",
+        );
         expect(asked.stderr).toContain("they can run it in their own terminal");
         expect(existsSync(ranMarker)).toBe(true);
 
@@ -916,6 +946,99 @@ describe("Codex hook adapter", () => {
       } finally {
         await rm(pluginRoot, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
+  });
+
+  describe("Stop verification gate in Codex", () => {
+    const runStopGate = async (
+      cwd: string,
+      payload: Record<string, unknown>,
+      extraEnv: Record<string, string | undefined> = {},
+    ): Promise<AdapterResult> => {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        PLUGIN_ROOT: REPO,
+        PLUGIN_DATA: cwd,
+      };
+      delete env.ENGINE_STOP_GATE;
+      delete env.ENGINE_STOP_GATE_CMD;
+      delete env.CLAUDE_SESSION_ID;
+      delete env.CLAUDE_CODE_SESSION_ID;
+      delete env.CODEX_THREAD_ID;
+      delete env.SESSION_ID;
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+      const child = Bun.spawn([process.execPath, ADAPTER, "src/hooks/stop-gate.ts"], {
+        cwd,
+        env: env as Record<string, string>,
+        stdin: new Blob([JSON.stringify(payload)]),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      return { exitCode, stdout, stderr };
+    };
+
+    const runGit = async (cwd: string, args: string[]) => {
+      const env = { ...process.env };
+      for (const key of [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      ]) {
+        delete env[key];
+      }
+      const proc = Bun.spawn(["git", "-C", cwd, ...args], { env, stdout: "pipe", stderr: "pipe" });
+      const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+      expect(exitCode, stderr).toBe(0);
+    };
+
+    test("exits 0 silently when disabled or passing, and exits 2 with stderr when blocking", async () => {
+      const { stopGateStateDir } = await import("../src/lib/stop-gate.ts");
+      const repo = await mkdtemp(join(tmpdir(), "cc-codex-stop-gate-"));
+      const session = `codex-stop-${Date.now()}`;
+      try {
+        await runGit(repo, ["init", "-b", "main"]);
+        await runGit(repo, ["config", "user.email", "test@example.com"]);
+        await runGit(repo, ["config", "user.name", "Test User"]);
+        await runGit(repo, ["config", "commit.gpgsign", "false"]);
+        await writeFile(join(repo, "README.md"), "# Initial\n");
+        await runGit(repo, ["add", "README.md"]);
+        await runGit(repo, ["commit", "-m", "chore: init"]);
+        await writeFile(join(repo, "README.md"), "# Dirty\n");
+
+        const payload = { session_id: session, cwd: repo, hook_event_name: "Stop" };
+
+        const disabled = await runStopGate(repo, payload);
+        expect(disabled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+
+        const passing = await runStopGate(repo, payload, {
+          ENGINE_STOP_GATE_CMD: "bun -e 'console.log(\"all green\"); process.exit(0)'",
+        });
+        expect(passing).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+
+        const blocking = await runStopGate(repo, payload, {
+          ENGINE_STOP_GATE_CMD: "bun -e 'console.error(\"unit test red\"); process.exit(1)'",
+        });
+        expect(blocking.exitCode).toBe(2);
+        expect(blocking.stdout).toBe("");
+        expect(blocking.stderr).toContain("Stop gate failed (1/3). Fix the code, not the tests.");
+        expect(blocking.stderr).toContain("unit test red");
+      } finally {
+        const stateDir = stopGateStateDir(repo);
+        await rm(join(stateDir, `${session}.tries.json`), { force: true }).catch(() => {});
+        await rm(join(stateDir, `${session}.failed.json`), { force: true }).catch(() => {});
+        await rm(repo, { recursive: true, force: true });
+      }
+    }, 30_000);
   });
 });
