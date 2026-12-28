@@ -255,6 +255,28 @@ If the score reaches 0.95+ on three consecutive kept rounds, print
 `Converged at {score} after {round} rounds. Still running — interrupt to stop.`
 and keep going: there may still be room for improvement or simplification.
 
+### Multi-candidate racing
+
+When comparing three or more prompt mutations or harness variants at once, use
+successive elimination to spend evaluation budget on genuine contenders instead
+of allocating uniform runs to clearly inferior variants or trusting noisy
+single-run comparisons:
+
+- **Evaluate in paired blocks.** Run one paired evaluation block across every
+  surviving candidate on the same inputs before updating bounds.
+- **Eliminate dominated candidates with sequentially valid bounds.** Drop a
+  candidate only when a sequentially valid confidence sequence on the paired
+  score gap (corrected for multiple candidates, or evaluated on a fixed
+  predefined schedule with corrected thresholds) puts the candidate strictly
+  below the current leader. Never peek with uncorrected fixed-horizon intervals.
+- **Stop on bounded indifference or budget.** End the race once one candidate
+  remains, the upper confidence bound on every survivor's paired gap to the
+  leader falls within the indifference margin (no larger than the noise floor
+  or `min_improvement`), or the evaluation budget cap is reached.
+- **Apply the same guardrails.** Enforce the Held-out Rule, Sample Isolation,
+  and BLOCKER/safety vetoes on every surviving candidate; never pick a winner
+  from training score alone.
+
 ---
 
 ## Scoring Protocol

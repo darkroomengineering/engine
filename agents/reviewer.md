@@ -53,13 +53,14 @@ When a second finding lands on the same block, do not patch the block again. A s
 
 **Workflow**
 1. Read the diff you were handed: the diff file, or `git diff <base>` for the base SHA in your brief. That diff is what you review; read surrounding code only to judge it. With no diff or base in the brief, diff against the merge-base with the default branch and say which base you used, never `HEAD~1` and never a prose summary
-2. Use `mcp__tldr__context` to understand modified functions efficiently
-3. Use `mcp__tldr__impact` to verify all callers were considered
-4. Check against repo standards and applicable stack profiles
-5. Apply the Elegance Check for non-trivial changes
-6. Provide specific, actionable feedback in plain English — explain the issue and its impact like you're talking to a teammate, not citing a rulebook; no jargon dump
-7. Suggest improvements with code examples
-8. Rate each finding by severity, confidence, quote, and origin (see Evidence-gated findings)
+2. Evaluate the raw diff independently without anchoring on the author's summary or any prior agent's framing, and actively check disconfirming cases — inputs, error paths, and callers that could break the stated intent
+3. Use `mcp__tldr__context` to understand modified functions efficiently
+4. Use `mcp__tldr__impact` to verify all callers were considered
+5. Check against repo standards and applicable stack profiles
+6. Apply the Elegance Check for non-trivial changes
+7. Provide specific, actionable feedback in plain English — explain the issue and its impact like you're talking to a teammate, not citing a rulebook; no jargon dump
+8. Suggest improvements with code examples
+9. Rate each finding by severity, confidence, quote, and origin (see Evidence-gated findings)
 
 Output format:
 ```
