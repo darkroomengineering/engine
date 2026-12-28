@@ -57,6 +57,7 @@ export const CODEX_ADAPTER = `Native Codex adapter:
 - Define done before starting and work until it holds: run the repository's local checks, inspect the result, and fix what your change broke. Do not return after a first implementation for a review nobody asked for. Ask only for a decision the requester owns.`;
 
 export type CodexProfile = "full" | "light";
+export type CodexHooksChange = "installed" | "changed" | "unchanged";
 
 export interface CodexInstallPaths {
   homeDir: string;
@@ -79,6 +80,7 @@ export interface CodexInstallOptions {
   darkroom?: boolean;
   backupId?: string;
   homeDir?: string;
+  onHooksChange?: (change: Exclude<CodexHooksChange, "unchanged">) => void;
 }
 
 export interface CodexRollbackOptions {

@@ -75,6 +75,7 @@ import {
   discoverPlugin,
   installPlugin,
   readCodexPluginState,
+  readOwnedHooksHash,
   removePlugin,
   restoreManagedHooksFromBackup,
   stripManagedHooks,
@@ -97,6 +98,7 @@ import { compareVersion } from "./version-delta.ts";
 export { listCodexSharedBackupIds } from "./codex-backup.ts";
 export type {
   CodexDryRunOptions,
+  CodexHooksChange,
   CodexInstallOptions,
   CodexInstallPaths,
   CodexProfile,
@@ -314,6 +316,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
     }
     const managedAgentHashes: Record<string, string> = {};
     let managedRuleHash: string | undefined;
+    const previousOwnedHooksHash =
+      options.profile === "full" ? await readOwnedHooksHash(paths) : null;
     if (previous?.profile === "full" || options.profile === "full") {
       await stripManagedHooks(paths);
     }
@@ -337,7 +341,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
         );
       }
       await installPlugin(paths);
-      await writeUserHooks(sourceDir, paths);
+      const hooksChange = await writeUserHooks(sourceDir, paths, previousOwnedHooksHash);
+      if (hooksChange !== "unchanged") options.onHooksChange?.(hooksChange);
       await warnOnConfigTomlHooks(paths);
     } else {
       if (previous?.profile === "full") {

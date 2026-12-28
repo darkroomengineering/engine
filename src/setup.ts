@@ -73,6 +73,7 @@ import { askOnePasswordUpfrontWithProbe, probeClaudeVersionWarning } from "./lib
 import { resolveEngine } from "./lib/code-intel-engine.ts";
 import {
   codexCliAvailable,
+  type CodexHooksChange,
   codexInstallPaths,
   type CodexStatus,
   dryRunCodex,
@@ -459,6 +460,14 @@ async function printCodexStatus(sourceDir: string): Promise<void> {
   renderCodexStatus(await gatherCodexStatus({ sourceDir }));
 }
 
+function warnCodexHooksApproval(change: CodexHooksChange | null): void {
+  if (change === null || change === "unchanged") return;
+  const action = change === "installed" ? "installed" : "updated";
+  warn(
+    `Codex hooks were ${action} (${codexInstallPaths().hooksPath}). Codex silently skips new or modified hooks until you approve them in /hooks.`,
+  );
+}
+
 function renderAntigravityStatus(
   release: Awaited<ReturnType<typeof readAntigravityRelease>>,
 ): void {
@@ -681,6 +690,7 @@ async function main(): Promise<number> {
     // on the Claude path below; this one keeps its marker in Codex's home.
     const { codexHome } = codexInstallPaths();
     const rsrcAnswer = await askRsrcUpfront(args.profile, args.fresh, codexHome);
+    let codexHooksChange: CodexHooksChange | null = null;
     startPhases(2);
     const installCode = await underInstallLock(target, async () => {
       if (!(await normalInstallVersionGuard(target))) return 1;
@@ -691,6 +701,9 @@ async function main(): Promise<number> {
           version: VERSION,
           profile: args.profile,
           darkroom: codexDarkroom,
+          onHooksChange: (change) => {
+            codexHooksChange = change;
+          },
         }),
       );
       phase("Optional tools");
@@ -700,6 +713,10 @@ async function main(): Promise<number> {
     startPhases(0);
     if (installCode !== 0) return installCode;
     await printCodexStatus(args.sourceDir);
+    if (codexHooksChange !== null) {
+      console.log("");
+      warnCodexHooksApproval(codexHooksChange);
+    }
     console.log("");
     console.log(`Installed to: ${palette.cyan}${codexHome}${palette.reset}`);
     console.log("");
@@ -861,6 +878,7 @@ async function main(): Promise<number> {
   // sentinel so a later install can recognize it as our own prior output.
   let mcpWritten: McpServers | null = null;
   let backupId: string | undefined;
+  let codexHooksChange: CodexHooksChange | null = null;
   const installCode = await underInstallLock(target, async () => {
     if (!(await normalInstallVersionGuard(target))) return 1;
     // Start the advisory Claude CLI version check early so its startup overlaps
@@ -902,6 +920,9 @@ async function main(): Promise<number> {
                   profile: args.profile,
                   backupId,
                   darkroom: codexDarkroom,
+                  onHooksChange: (change) => {
+                    codexHooksChange = change;
+                  },
                 }),
                 installAntigravity(args.sourceDir, VERSION, backupId, antigravityDarkroom),
               ]),
@@ -932,6 +953,9 @@ async function main(): Promise<number> {
                   profile: args.profile,
                   backupId,
                   darkroom: codexDarkroom,
+                  onHooksChange: (change) => {
+                    codexHooksChange = change;
+                  },
                 }),
               ),
             });
@@ -1166,6 +1190,10 @@ async function main(): Promise<number> {
   if (codexStatus) {
     console.log("");
     renderCodexStatus(codexStatus);
+    if (codexHooksChange !== null) {
+      console.log("");
+      warnCodexHooksApproval(codexHooksChange);
+    }
   }
   if (includesTarget(target, "antigravity")) {
     console.log("");

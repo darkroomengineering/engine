@@ -685,6 +685,137 @@ describe("Codex installer lifecycle", () => {
         await rm(home, { recursive: true, force: true });
       }
     }, 240_000);
+
+    test("warns to approve hooks in /hooks when newly installed or modified, and stays silent when unchanged", async () => {
+      const home = await mkdtemp(join(tmpdir(), "cc-codex-hooks-approval-warn-"));
+      const notice = "Codex silently skips new or modified hooks until you approve them in /hooks.";
+      try {
+        const source = await copySourceFixture(home);
+        // Seed foreign hooks first so event key order differs from codex/hooks.json.
+        await seedForeign(home);
+
+        const first = await runCodex(home, [], "codex", {}, source);
+        expectSuccess(first);
+        expect(`${first.stdout}\n${first.stderr}`).toContain("Codex hooks were installed");
+        expect(`${first.stdout}\n${first.stderr}`).toContain(notice);
+
+        const unchanged = await runCodex(home, [], "codex", {}, source);
+        expectSuccess(unchanged);
+        expect(`${unchanged.stdout}\n${unchanged.stderr}`).not.toContain(notice);
+
+        await retimeoutHook(source);
+        const updated = await runCodex(home, [], "codex", {}, source);
+        expectSuccess(updated);
+        expect(`${updated.stdout}\n${updated.stderr}`).toContain("Codex hooks were updated");
+        expect(`${updated.stdout}\n${updated.stderr}`).toContain(notice);
+
+        const light = await runCodex(home, ["--light"], "codex", {}, source);
+        expectSuccess(light);
+        expect(`${light.stdout}\n${light.stderr}`).not.toContain(notice);
+
+        const restoredFull = await runCodex(home, [], "codex", {}, source);
+        expectSuccess(restoredFull);
+        expect(`${restoredFull.stdout}\n${restoredFull.stderr}`).toContain(
+          "Codex hooks were installed",
+        );
+        expect(`${restoredFull.stdout}\n${restoredFull.stderr}`).toContain(notice);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    }, 240_000);
+
+    test("owned hook hashing is invariant to nested object key order but sensitive to array order", async () => {
+      const { readOwnedHooksHash } = await import("../src/lib/codex-plugin.ts");
+      const { codexInstallPaths } = await import("../src/lib/codex-install-state.ts");
+      const homeA = await mkdtemp(join(tmpdir(), "cc-codex-hash-a-"));
+      const homeB = await mkdtemp(join(tmpdir(), "cc-codex-hash-b-"));
+      const homeC = await mkdtemp(join(tmpdir(), "cc-codex-hash-c-"));
+      try {
+        const cmd1 =
+          'bun --no-env-file --config="/x/darkroom/source/src/bunfig.toml" "/x/darkroom/source/src/scripts/codex-hook.ts" "src/hooks/safety-net.ts"';
+        const cmd2 =
+          'bun --no-env-file --config="/x/darkroom/source/src/bunfig.toml" "/x/darkroom/source/src/scripts/codex-hook.ts" "src/scripts/handoff.ts"';
+        const writeHooks = async (home: string, doc: unknown) => {
+          const paths = codexInstallPaths(home);
+          await mkdir(paths.codexHome, { recursive: true });
+          await writeFile(paths.hooksPath, `${JSON.stringify(doc, null, 2)}\n`);
+          return await readOwnedHooksHash(paths);
+        };
+
+        const hashA = await writeHooks(homeA, {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "Bash",
+                hooks: [
+                  {
+                    type: "command",
+                    command: cmd1,
+                    timeout: 5,
+                    onFailure: "block",
+                  },
+                ],
+              },
+            ],
+            SessionEnd: [{ hooks: [{ type: "command", command: cmd2, timeout: 3 }] }],
+          },
+        });
+        const hashB = await writeHooks(homeB, {
+          hooks: {
+            SessionEnd: [{ hooks: [{ timeout: 3, command: cmd2, type: "command" }] }],
+            PreToolUse: [
+              {
+                hooks: [
+                  {
+                    onFailure: "block",
+                    timeout: 5,
+                    command: cmd1,
+                    type: "command",
+                  },
+                ],
+                matcher: "Bash",
+              },
+            ],
+          },
+        });
+        const hashC = await writeHooks(homeC, {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "Bash",
+                hooks: [
+                  { type: "command", command: cmd2, timeout: 5, onFailure: "block" },
+                  { type: "command", command: cmd1, timeout: 5, onFailure: "block" },
+                ],
+              },
+            ],
+          },
+        });
+        const hashD = await writeHooks(homeC, {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "Bash",
+                hooks: [
+                  { type: "command", command: cmd1, timeout: 5, onFailure: "block" },
+                  { type: "command", command: cmd2, timeout: 5, onFailure: "block" },
+                ],
+              },
+            ],
+          },
+        });
+
+        expect(hashA).not.toBeNull();
+        expect(hashB).toBe(hashA);
+        expect(hashC).not.toBe(hashD);
+      } finally {
+        await Promise.all([
+          rm(homeA, { recursive: true, force: true }),
+          rm(homeB, { recursive: true, force: true }),
+          rm(homeC, { recursive: true, force: true }),
+        ]);
+      }
+    });
   });
 });
 

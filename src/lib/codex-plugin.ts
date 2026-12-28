@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type BackupPluginState,
   codexCliAvailable,
+  type CodexHooksChange,
   type CodexInstallPaths,
   type CodexPluginState,
   type CodexSentinel,
@@ -542,6 +543,30 @@ function serializeHooksFile(document: Record<string, unknown>, events: HookEvent
   return `${JSON.stringify(next, null, 2)}\n`;
 }
 
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (!isPlainObject(value)) return value;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    sorted[key] = canonicalJsonValue(value[key]);
+  }
+  return sorted;
+}
+
+function ownedHooksHash(events: HookEvents): string | null {
+  if (Object.keys(events).length === 0) return null;
+  return contentHash(JSON.stringify(canonicalJsonValue(events)));
+}
+
+/** Hash of cc-settings' owned hook groups currently in `$CODEX_HOME/hooks.json`,
+ *  or null when the file does not exist or contains none of our groups. */
+export async function readOwnedHooksHash(paths: CodexInstallPaths): Promise<string | null> {
+  const existing = await readHooksFile(paths.hooksPath);
+  if (!existing) return null;
+  const { owned, removed } = splitOwned(existing.events);
+  return removed ? ownedHooksHash(owned) : null;
+}
+
 /** Fail closed before any write when `$CODEX_HOME/hooks.json` cannot be merged into. */
 export async function assertManagedHooksMergeable(paths: CodexInstallPaths): Promise<void> {
   await readHooksFile(paths.hooksPath);
@@ -550,9 +575,14 @@ export async function assertManagedHooksMergeable(paths: CodexInstallPaths): Pro
 /**
  * Merge the plugin's hook groups into the user-level hooks file: strip our
  * previous groups, append the fresh ones after each event's foreign groups, and
- * keep every other key and group as it was.
+ * keep every other key and group as it was. Returns whether our hook groups
+ * were newly installed, modified, or unchanged compared to the prior state.
  */
-export async function writeUserHooks(sourceDir: string, paths: CodexInstallPaths): Promise<void> {
+export async function writeUserHooks(
+  sourceDir: string,
+  paths: CodexInstallPaths,
+  previousOwnedHash?: string | null,
+): Promise<CodexHooksChange> {
   const template: unknown = JSON.parse(
     serializeUserHooks(
       await readFile(join(sourceDir, "codex", "hooks.json"), "utf8"),
@@ -561,7 +591,10 @@ export async function writeUserHooks(sourceDir: string, paths: CodexInstallPaths
   );
   const fresh = (isPlainObject(template) ? template.hooks : {}) as HookEvents;
   const existing = await readHooksFile(paths.hooksPath);
-  const { foreign } = splitOwned(existing?.events ?? {});
+  const { foreign, owned, removed } = splitOwned(existing?.events ?? {});
+  const priorHash =
+    previousOwnedHash !== undefined ? previousOwnedHash : removed ? ownedHooksHash(owned) : null;
+  const nextHash = ownedHooksHash(fresh);
   const merged: HookEvents = { ...foreign };
   for (const [event, groups] of Object.entries(fresh)) {
     merged[event] = [...(merged[event] ?? []), ...groups];
@@ -572,6 +605,9 @@ export async function writeUserHooks(sourceDir: string, paths: CodexInstallPaths
     serializeHooksFile(existing?.document ?? {}, merged),
     existing?.mode ?? 0o644,
   );
+  if (nextHash === null) return "unchanged";
+  if (priorHash === null) return "installed";
+  return priorHash === nextHash ? "unchanged" : "changed";
 }
 
 /** Remove only our hook groups. Deletes the file when nothing else was in it. */
