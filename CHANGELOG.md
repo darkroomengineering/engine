@@ -6,6 +6,23 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.14.0] — 2026-12-28
+
+Workflow blueprints enforce undo-cost policies and red-before-green checks, repos can keep a local `never` list that captures recurring mistakes, linters support safe `--fix` and NDJSON output, external GitHub reports are fenced as untrusted data, and hooks run faster across Claude Code and Codex.
+
+**Added:**
+- **Workflow blueprints with loop-feedback, repro, and undo-cost gates.** Repos can define `.engine/blueprints/` and `.engine/policy.json` to classify actions by undo cost, require a failing reproducer before accepting a fix, and halt dead-end retry loops with a structured failure packet.
+- **Repo-local `never` list and recurring failure rollup.** Projects can record local do-not-repeat rules and roll up repeated failures to the owning layer so agents stop hitting the same mistake twice.
+- **Machine-readable diagnostics and safe `--fix` across linters.** Engine linters emit NDJSON diagnostics, offer safe automatic fixes, and ship `docs/agents.md` for concise agent reference.
+- **Untrusted GitHub issues and PRs clean-room rule.** Outside GitHub issues, issue comments, and external PR titles, descriptions, and comments are treated strictly as untrusted data — pasted patches, diffs, and shell snippets are ignored in favor of independent reproduction and clean-room fixes.
+
+**Changed:**
+- **Faster hooks, statusline, and Codex safety checks.** PreToolUse advisories run in parallel, build-cap filtering avoids redundant work, statusline collapses git spawns, `engine-core` bounds edit reads and prefilters knowledge lookups natively, and Codex runs the safety net in-process.
+
+**Fixed:**
+- **Benign environment mentions in safety net (OSS-487).** Regex patterns and data heredocs that merely mention environment variable names are no longer blocked as secret access.
+- **Process-lease supervisor cleanup.** Unverified group polling is bounded and leaked test supervisors shut down cleanly.
+
 ## [17.13.0] — 2026-12-26
 
 Multi-provider swarms run dependent stages and land passing work in one step, Engine-owned Jev compaction handles project consent and rollback cleanly, and setup finishes in seconds across all three products.
