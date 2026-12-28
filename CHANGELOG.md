@@ -6,6 +6,14 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.14.1] — 2026-12-28
+
+Engine's security and performance rules now cover Bun backend hot paths, request-boundary guards, and local dev-MCP endpoints.
+
+**Added:**
+- **Request-boundary security and dev-MCP rules.** Agents enforce bounded request body size (with per-route streaming for uploads), JSON depth caps, prototype-pollution key rejection, `Server` header suppression, generic external `500` error responses, explicit `X-Forwarded-For` proxy trust, names-only env checks, and loopback-only zero-production-footprint local dev servers and dev-MCP endpoints.
+- **Bun backend hot-path rules.** On Bun backends, agents compile static and direct routes onto `Bun.serve({ routes })` without bypassing security guards, reuse prebaked `Headers` and stateless validators, prefer Bun-native primitives over slower userland packages, keep handlers non-blocking and parallel, and export apps without `.listen()` so tests run in-process via `app.fetch()`.
+
 ## [17.14.0] — 2026-12-28
 
 Workflow blueprints enforce undo-cost policies and red-before-green checks, repos can keep a local `never` list that captures recurring mistakes, linters support safe `--fix` and NDJSON output, external GitHub reports are fenced as untrusted data, and hooks run faster across Claude Code and Codex.
