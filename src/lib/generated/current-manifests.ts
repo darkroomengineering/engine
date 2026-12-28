@@ -900,4 +900,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 85, added: ["src/lib/undo-policy.ts", "src/schemas/undo-policy.ts"], removed: [] },
   { version: 86, added: ["src/lib/never-list.ts", "src/schemas/never-list.ts"], removed: [] },
   { version: 87, added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
+  { version: 88, added: ["src/hooks/config-guard.ts", "src/hooks/test-protect.ts"], removed: [] },
 ];

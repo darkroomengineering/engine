@@ -6,11 +6,24 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun \"$PLUGIN_ROOT/src/scripts/codex-hook.ts\" \"src/hooks/safety-net.ts\"",
-            "commandWindows": "bun \"%PLUGIN_ROOT%/src/scripts/codex-hook.ts\" \"src/hooks/safety-net.ts\"",
+            "command": "bun \"$PLUGIN_ROOT/src/scripts/codex-hook.ts\" \"src/hooks/safety-net.ts\" \"src/hooks/test-protect.ts\" \"src/hooks/config-guard.ts\"",
+            "commandWindows": "bun \"%PLUGIN_ROOT%/src/scripts/codex-hook.ts\" \"src/hooks/safety-net.ts\" \"src/hooks/test-protect.ts\" \"src/hooks/config-guard.ts\"",
             "timeout": 5,
             "onFailure": "block",
             "statusMessage": "Checking command safety"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun \"$PLUGIN_ROOT/src/scripts/codex-hook.ts\" \"src/hooks/stop-gate.ts\"",
+            "commandWindows": "bun \"%PLUGIN_ROOT%/src/scripts/codex-hook.ts\" \"src/hooks/stop-gate.ts\"",
+            "timeout": 300,
+            "statusMessage": "Running stop verification gate"
           }
         ]
       }
