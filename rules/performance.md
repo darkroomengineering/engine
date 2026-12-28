@@ -5,13 +5,17 @@ paths:
   - "**/components/**/*.ts"
   - "**/hooks/**/*.ts"
   - "**/webgl/**/*.ts"
+  - "**/api/**/*.ts"
+  - "**/routes/**/*.ts"
+  - "**/server/**/*.ts"
+  - "**/server.ts"
 ---
 
 # Performance
 
-> Waterfalls, barrels, dynamic imports, and `React.cache` are in `AGENTS.md`. This file holds the forms, thresholds, and frame-loop rules. Implementation reference (resource hints, images, fonts, cache headers, DOM, third-party, CLS debugging): `~/.claude/docs/performance-reference.md` — read it when doing that work.
+> Waterfalls, barrels, dynamic imports, and `React.cache` are in `AGENTS.md`. This file holds the forms, thresholds, frame-loop, and Bun backend hot-path rules. Implementation reference (resource hints, images, fonts, cache headers, DOM, third-party, CLS debugging): `~/.claude/docs/performance-reference.md` — read it when doing that work.
 
-In non-React or zero-framework projects, skip framework-specific guidance below and keep the platform-universal frame-loop, DOM, media, and budget rules.
+In non-React or zero-framework projects, skip React-specific guidance below and keep the platform-universal frame-loop, DOM, media, and budget rules (plus the Bun backend section when running on Bun).
 
 ## Forms
 
@@ -43,6 +47,14 @@ Avoid streaming when layout depends on data dimensions, for above-fold SEO conte
 - **Gate infinite CSS animations and per-frame writes on visibility** (IntersectionObserver). Opacity 0 does not stop the work, and `::after` animations run on the main thread.
 - **No `toDataURL()` images on `style` or custom properties.** The string is inherited and carried through every style recalculation under that element. Ship a static asset, or use a blob URL if it must be dynamic.
 - **Review rule:** before approving a perf or motion PR, grep the frame loops for layout reads and custom-property writes.
+
+## Bun backend hot paths
+
+- **Compile static and direct routes onto `Bun.serve({ routes })` without bypassing guards.** Let Bun's native router match static paths and direct handlers while keeping every required auth, rate-limit, and input-validation guard attached to protected routes.
+- **Reuse prebaked `Headers` and stateless compiled validators.** Construct static header templates, stateless `RegExp` instances (avoid sharing stateful `/g` or `/y` regexes across requests), and runtime schemas at module load, never per request inside a handler.
+- **Prefer Bun-native primitives over userland packages.** Use `Bun.file()`, `Bun.CryptoHasher`, `Bun.sql`, `Bun.password`, and native compression instead of slower userland equivalents.
+- **Keep request handlers non-blocking and parallel.** Avoid blocking `*Sync` I/O on the request path, run independent async calls concurrently instead of sequential `await`s, and keep `await` out of hot loops (batch or bound concurrency).
+- **Export app instances without `.listen()`.** Keep server startup in the entry file so `bun test` exercises routes in-process via `app.fetch(new Request(...))` without port collisions.
 
 ## Also enforce (details in the reference doc)
 
