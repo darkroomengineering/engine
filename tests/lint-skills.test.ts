@@ -10,6 +10,7 @@ import {
   formatFindings,
   hasErrors,
   lintSkillsDir,
+  PORTABLE_SKILL_FRONTMATTER_KEYS,
   SKILL_BODY_LINE_EXEMPTIONS,
   SKILL_BODY_LINE_LIMIT,
 } from "../src/lib/lint-skills.ts";
@@ -477,6 +478,134 @@ description: A reasonably long description that explains what it does. Use for "
       const rules = (await lintSkillsDir(dir)).findings.map((f) => f.rule);
       expect(rules).not.toContain("description-multiline");
       expect(rules).not.toContain("description-nonstandard-trigger");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("lintSkillsDir — portability frontmatter audit", () => {
+  test("exports the 6-key portable Agent Skills frontmatter set", () => {
+    expect([...PORTABLE_SKILL_FRONTMATTER_KEYS].sort()).toEqual([
+      "allowed-tools",
+      "compatibility",
+      "description",
+      "license",
+      "metadata",
+      "name",
+    ]);
+  });
+
+  test("default mode emits zero warnings on canonical skills", async () => {
+    const result = await lintSkillsDir(resolve(ROOT, "skills"), { checkManaged: true });
+    expect(result.findings).toEqual([]);
+  });
+
+  test("checkPortability accepts all 6 portable keys with zero warnings", async () => {
+    const dir = await sandbox();
+    try {
+      await writeSkill(
+        dir,
+        "portable",
+        `---
+name: portable
+description: A reasonably long description that explains what it does. Triggers "test", "example".
+license: MIT
+compatibility: claude, codex, antigravity
+metadata:
+  owner: darkroom
+allowed-tools:
+  - Read
+---
+
+# Body
+`,
+      );
+      const result = await lintSkillsDir(dir, { checkPortability: true });
+      expect(result.findings).toEqual([]);
+      expect(hasErrors(result)).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("checkPortability flags host-only keys as non-blocking warnings while default mode stays silent", async () => {
+    const dir = await sandbox();
+    try {
+      await writeSkill(
+        dir,
+        "host-specific",
+        `---
+name: host-specific
+description: A reasonably long description that explains what it does. Triggers "test", "example".
+context: fork
+agent: reviewer
+argument-hint: "[target]"
+requires:
+  - command: git
+---
+
+# Body
+`,
+      );
+      const defaultResult = await lintSkillsDir(dir);
+      expect(defaultResult.findings).toEqual([]);
+
+      const auditResult = await lintSkillsDir(dir, { checkPortability: true });
+      expect(hasErrors(auditResult)).toBe(false);
+      expect(auditResult.findings).toEqual([
+        {
+          skill: "host-specific",
+          severity: "warning",
+          rule: "host-only-frontmatter",
+          message:
+            "frontmatter uses host-only key(s) outside the portable Agent Skills standard: agent, argument-hint, context, requires",
+        },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI --check-portability exits 0 and emits host-only-frontmatter warnings", async () => {
+    const dir = await sandbox();
+    try {
+      await writeSkill(
+        dir,
+        "forked",
+        `---
+name: forked
+description: A reasonably long description that explains what it does. Triggers "test", "example".
+context: fork
+---
+
+# Body
+`,
+      );
+      const script = join(ROOT, "src/scripts/lint-skills.ts");
+      const defaultProc = Bun.spawn([process.execPath, "--no-env-file", script, dir], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [defaultOut, defaultCode] = await Promise.all([
+        new Response(defaultProc.stdout).text(),
+        defaultProc.exited,
+      ]);
+      expect(defaultCode).toBe(0);
+      expect(defaultOut).toContain("0 error(s), 0 warning(s).");
+
+      const optInProc = Bun.spawn(
+        [process.execPath, "--no-env-file", script, "--check-portability", dir],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [optInOut, optInCode] = await Promise.all([
+        new Response(optInProc.stdout).text(),
+        optInProc.exited,
+      ]);
+      expect(optInCode).toBe(0);
+      expect(optInOut).toContain("[host-only-frontmatter]");
+      expect(optInOut).toContain("context");
+      expect(optInOut).toContain("0 error(s), 1 warning(s).");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

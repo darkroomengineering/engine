@@ -443,6 +443,14 @@ goes to `AGENTS.md`: other agents ignore what they do not understand, and one
 file is the point. Only when the user objects, keep a `CLAUDE.md` holding
 `@AGENTS.md` followed by the Claude-only lines.
 
+- **Never symlink `CLAUDE.md` <-> `AGENTS.md`**: symlinks check out as 1-line
+  plain text files on Windows without `core.symlinks=true`; always keep a real
+  `AGENTS.md` (and when keeping `CLAUDE.md` for compatibility or user-retained
+  Claude-only rules, use a regular file starting with `@AGENTS.md`).
+- **Prune and justify during migration**: drop rules agents can read straight
+  from `package.json`/types/code, and add a short "because ..." clause to each
+  rule that stays (every line in `AGENTS.md` is paid on every turn).
+
 ### Phase 2 — Show the plan and stop
 
 Print the classification, the target file, the byte counts, and, for a merge,

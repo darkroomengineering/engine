@@ -98,6 +98,22 @@ describe("handoff resume contract", () => {
   });
 });
 
+describe("cc migrate contract", () => {
+  const migrate = section(read("skills/cc/SKILL.md"), "## Mode: migrate");
+
+  test("forbids symlinking CLAUDE.md and AGENTS.md", () => {
+    expect(migrate).toContain("Never symlink");
+    expect(migrate).toContain("core.symlinks=true");
+    expect(migrate).toContain("@AGENTS.md");
+  });
+
+  test("requires pruning discoverable rules and adding because clauses", () => {
+    expect(migrate).toContain("Prune and justify during migration");
+    expect(migrate).toContain("package.json");
+    expect(migrate).toContain("because ...");
+  });
+});
+
 describe("section()", () => {
   test("stops at the next heading of the same level", () => {
     const text = "### A\none\n#### A.1\ntwo\n### B\nthree";
