@@ -78,11 +78,16 @@ Push the fact to level 4 when that is cheap, usually one small script importing 
 
 ### Agent 3: Referee
 
-Takes both inputs and produces the final verdict.
+Takes both reports and produces the final verdict. The final turn carries the
+strongest framing leverage over the verdict, so the referee checks the code
+directly instead of splitting the difference between two narratives.
 
 ```
-Agent(explore, "You are a neutral referee. Judge each issue from the code itself, not from
-which report argues its case better.
+Agent(explore, "You are the final-turn referee. Push back against both reports'
+framing: refuse polite consensus, do not anchor on the Finder's initial premise
+or scope, and do not defer to whichever report argues its case better. Verify
+every surviving claim directly against the code and cited evidence before
+ruling; drop any claim neither report can back from the source.
 
 For each issue, produce a final verdict:
 
