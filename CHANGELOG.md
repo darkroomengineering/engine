@@ -6,6 +6,18 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.15.0] — 2026-12-28
+
+Codex gains PreToolUse and Stop hook parity, autonomous runs can enforce an opt-in verification gate before stopping, multi-agent read waves can share a verified claim and dead-end board, and skill evaluations measure rework, cost per verified task, and matched-budget Best-of-N gains.
+
+**Added:**
+- **Codex PreToolUse and Stop hook parity.** Codex runs the same destructive-command safety net, test-integrity guard, protected-config guard (including symlink and case-insensitive checks), and Stop verification gate as Claude Code, with a clear `/hooks` re-approval warning whenever managed hook files change.
+- **Opt-in autonomous Stop verification gate.** Setting `ENGINE_STOP_GATE=1` lets long-running Claude Code and Codex sessions run a repository's configured check before exiting and automatically feed redacted failures back into the agent loop up to a bounded retry cap.
+- **Shared claim and dead-end board for parallel read waves.** Parallel read and exploration waves can share an append-only board of active claims, findings, and evidence-backed dead ends so agents stop repeating each other's searches without pruning unsolved branches on partial or relayed claims.
+- **Swarm communication hygiene and peer-group sizing.** Orchestration guidance caps flat communicating peer groups at 4–6 agents, requires sharing your own findings before querying peers, and keeps prompt examples synthetic.
+- **Multi-candidate racing and final-turn anti-anchoring.** `/autoresearch` can race multiple candidates sequentially under confidence-sequence gating with success-only efficiency scoring, and `/poke-holes` and `reviewer` perform an independent final-turn pass before judging.
+- **Rework, cost-per-verified-task, Best-of-N, and skill portability checks.** Route comparisons report human lines rewritten, USD per verified task, failure-inclusive token efficiency, and matched-budget Best-of-N verdicts; skill linting flags Claude-only portability issues; and `/cc migrate` preserves user-owned `CLAUDE.md` directives when moving to `AGENTS.md`.
+
 ## [17.14.1] — 2026-12-28
 
 Engine's security and performance rules now cover Bun backend hot paths, request-boundary guards, and local dev-MCP endpoints.
