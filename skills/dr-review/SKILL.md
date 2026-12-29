@@ -145,7 +145,9 @@ When the Darkroom layer is enabled, check against `~/.claude/skills/stories/SKIL
 | Copied boilerplate | The same Verify, QA or rules block repeated across three or more tickets; it belongs once in the kickoff |
 | Done from a reasoned check | A ticket marked done whose closing comment lists "verified by logic, not live" items, or has no closing comment, or validates only by reading code |
 
-Also flag: a story with fewer than four or more than ten criteria, no explicit negative, a missing template section, and a title that names an implementation instead of what the visitor or merchant gets.
+Apply “Writing for people” in Engine’s AGENTS.md. Flag wording that hides the action, decision or problem. Check that edits preserve facts, owners, deadlines, thresholds, exclusions, sources and real checks.
+
+Client build stories need the approved wording, four to ten criteria and every required section. Internal tickets need at least two criteria. Accept a short description and checks without a story prefix, a user story or empty headings. Bugs need steps to reproduce and the expected and actual results. Flag missing exclusions and titles that describe only the implementation.
 
 Output: one line per finding (ticket, anti-pattern, quoted line, the fix), grouped by anti-pattern, then counts per anti-pattern and a verdict (READY / NEEDS CHANGES).
 

@@ -1,16 +1,20 @@
 # Ticket template
 
-Every ticket has the same core, so whoever picks it up, a person or an agent, knows what done means and what to leave alone. Then it adds the sections for its kind:
+Follow “Writing for people” in Engine’s AGENTS.md. Keep approved client stories, criteria and quotes verbatim.
 
 | Kind | Title | Adds to the core |
 |---|---|---|
 | Client build story, from `/stories` | `US-<n>: <what the visitor or merchant gets> (<where>)`, for example `US-2: Waitlist sign-up form (product page)` | Client input, Design references, QA (1:1 with the design) |
-| Internal feature or follow-up | `US: <what the person gets> (<where>)`, for example `US: Retry failed transcript uploads (NoteTaker desktop)` | Design references, only when a design exists |
+| Internal feature, decision or follow-up | Name the action or decision, e.g. `Decide which projects to compare in the retainer pilot` | Design references only when a design exists |
 | Bug | `Bug: <what goes wrong> (<where>)`, for example `Bug: Summary is empty after a call over 2 hours (NoteTaker)` | What happens, in place of User story |
 
-A title never names the implementation, like `` `<campaign-timer>` custom element``.
+Title the ticket for the outcome. Keep implementation details in the body.
 
-Every core section and every section of the ticket's kind is present. Write "None" in one that has nothing, so a reader can tell it was considered. Leave out the sections of other kinds.
+For internal work, open with what someone needs to do or decide and why. Skip the `US:` prefix and user story. Use the core below as a checklist. A short paragraph and two checks can be enough.
+
+Omit empty sections. Keep the owner, dates, thresholds, sources, exclusions and how someone will verify the result. Ask only unresolved questions and name who can answer them. For bugs, keep the reproduction steps and expected and actual results.
+
+For client build stories, include every core and client section. Write "None" for an empty section.
 
 ## Core
 
@@ -86,5 +90,5 @@ Its first criterion is that the steps above no longer reproduce the problem; add
 - At least one explicit negative: in the criteria of a client build story, in the criteria or Out of scope of any other ticket.
 - A client build front-end ticket has a desktop and a mobile reference, each described in words.
 - A bug has numbered steps to reproduce, and expected and actual results.
-- Verify holds nothing the kickoff or the repo's docs already say.
+- Give a real check and the expected result. Link to shared instructions instead of repeating them.
 - A parent ticket has its own criteria; sub-issues exist only for split ownership or a shared piece.
