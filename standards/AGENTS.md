@@ -12,6 +12,16 @@ Lead with the answer and match length to the request. Give lookups a sentence an
 - Use established terms and define jargon or new names on first use. Use identifiers to locate code and plain names to describe behavior.
 - State the effect before the mechanism. Write literally and explain the task fully. Use lists, tables, and headings when they help the reader scan.
 
+### Writing for people
+
+Apply [Peter Yang's No AI Slop](https://github.com/petergyang/no-ai-slop) to every reply, ticket, comment, review, document and piece of product copy. Give delegated writers the same rules. Check their work before sharing it.
+
+- Start with what the reader needs to know or decide. In a ticket, name the action, who owns it if known, and how someone can tell it worked. Cut empty sections and repeated context.
+- Read the whole draft before editing. Keep the writer's language, rhythm, humor, bluntness and honest doubt. Leave good lines alone. Preserve approved wording, quotes, dates, numbers, links, technical names, limits and open questions.
+- Name who did what and what happened. Use the same word for the same thing. Replace vague praise, anonymous authority and inflated verbs with evidence. If a line could describe any company, give a specific fact or cut it. Never invent support.
+- Cut staged contrasts, lists of negatives, teasers, self-answered questions, dramatic reveals, strings of fragments and endings that repeat the point. Avoid decorative formatting and dashes. End on the last useful fact or next action.
+- Before sending, read it as a colleague would. Fix awkward repetition, filler and unsupported claims. Check the result against the source. For reviews, quote the wording and explain the fix without guessing authorship. For edits, briefly say what changed outside the finished text.
+
 ## Guardrails
 
 ### Laziness Ladder (Before Writing Code)

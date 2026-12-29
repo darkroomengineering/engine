@@ -432,6 +432,35 @@ test("uninstall removes the deny array it added to an existing permissions objec
   }
 }, 120_000);
 
+test("a full install gives every host the same writing rules", async () => {
+  const { home, config } = await fixture();
+  try {
+    const copilot = join(home, ".copilot");
+    await mkdir(copilot);
+    const installed = await runInstall(home, ["--darkroom"], "all", {
+      COPILOT_HOME: copilot,
+      // Keep system tools like tar available without discovering a user's agy install.
+      PATH:
+        process.platform === "win32"
+          ? join(process.env.SystemRoot ?? "C:\\Windows", "System32")
+          : "/usr/bin:/bin",
+    });
+    expect(installed.exitCode, installed.stdout + installed.stderr).toBe(0);
+    const standards = await readFile(join(REPO, "standards", "AGENTS.md"), "utf8");
+    expect(standards).toContain("https://github.com/petergyang/no-ai-slop");
+    for (const path of [
+      join(home, ".claude", "AGENTS.md"),
+      join(home, ".codex", "AGENTS.md"),
+      join(config, "rules", "darkroom-agents.md"),
+      join(copilot, "copilot-instructions.md"),
+    ]) {
+      expect(await readFile(path, "utf8"), path).toContain(standards.trim());
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}, 120_000);
+
 test.skipIf(process.platform === "win32")(
   "all rolls back the three products to the same backup",
   async () => {
