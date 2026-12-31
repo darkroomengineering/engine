@@ -43,6 +43,11 @@ This skill runs as `maestro` (`agents/maestro.md`). Pick one primary road for th
 
 ## Verify Subagent Claims Independently
 
+Give isolated workers repository-relative paths and the expected branch or base commit.
+If a worker reports a missing checkout or an isolation error, confirm its worktree
+and branch before retrying. A passing test in the parent checkout tells you
+nothing about edits that exist only in the worker’s tree.
+
 A subagent's "done" is a claim, not proof. Before building on it, committing, or reporting success:
 
 1. **Re-run verification yourself** against the real artifact (build, test output, grep sweep). Never forward a subagent's self-reported pass as your own.
