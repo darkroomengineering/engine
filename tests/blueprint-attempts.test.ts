@@ -423,16 +423,19 @@ function runCli(args: readonly string[], cwd: string): Promise<CliResult> {
   return spawnCli(args, cwd).result;
 }
 
-// The check records its pid and attempt id, then holds at a barrier until the
-// test creates `go`. `effect` places the counter append before or after it.
+// The fixture owns its crash. Never signal a PID read from a file: the test
+// can observe an empty file before the writer finishes, and Number("") is 0.
 function checkScript(effect: "before-barrier" | "after-barrier"): string {
   const append = 'appendFileSync("counter", "x\\n");';
   return [
     'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
     effect === "before-barrier" ? append : "",
     'writeFileSync("attempt-id", process.env.ENGINE_RUN_ATTEMPT_ID ?? "");',
-    'writeFileSync("check.pid", String(process.pid));',
-    'while (!existsSync("go")) await Bun.sleep(10);',
+    'writeFileSync("check.ready", "");',
+    'while (!existsSync("go")) {',
+    '  if (existsSync("crash")) process.kill(process.pid, "SIGKILL");',
+    "  await Bun.sleep(10);",
+    "}",
     effect === "after-barrier" ? append : "",
   ].join("\n");
 }
@@ -476,7 +479,7 @@ async function setup(
 
 // The verify claim once its check process is registered and the check runs.
 async function runningClaim(dir: string): Promise<AttemptClaim> {
-  await waitForFile(join(dir, "check.pid"));
+  await waitForFile(join(dir, "check.ready"));
   const loaded = await loadRunState(join(dir, "state.json"));
   const stage = loaded.ok ? loaded.state.stages.verify : undefined;
   const claim = stage?.status === "running" ? stage.claim : undefined;
@@ -489,11 +492,11 @@ async function runningClaim(dir: string): Promise<AttemptClaim> {
 // by a moment.
 async function killRunner(dir: string, runner: ReturnType<typeof spawnCli>): Promise<void> {
   const claim = await runningClaim(dir);
-  const checkPid = Number(await readFile(join(dir, "check.pid"), "utf8"));
   runner.proc.kill("SIGKILL");
-  process.kill(checkPid, "SIGKILL");
+  await writeFile(join(dir, "crash"), "");
   await runner.result;
   while (ownerActivity(claim) !== "gone") await Bun.sleep(10);
+  await rm(join(dir, "crash"));
 }
 
 describe("run-checks claims an attempt before executing", () => {
@@ -728,7 +731,7 @@ describe("run-checks claims an attempt before executing", () => {
       const json = [...args, "--json"];
       const statePath = join(dir, "state.json");
       const runner = spawnCli(["run-checks", ...json, "--stage", "verify"], dir);
-      await waitForFile(join(dir, "check.pid"));
+      await waitForFile(join(dir, "check.ready"));
       expect(await counterLines(dir)).toBe(1);
 
       // A person approves the gate while the check is still running.
@@ -1070,7 +1073,7 @@ describe(windows ? "Windows check lifetime" : "POSIX check lifetime", () => {
         join(dir, "child.ts"),
         [
           'import { writeFileSync } from "node:fs";',
-          'writeFileSync("check.pid", String(process.pid));',
+          'writeFileSync("check.ready", "");',
           "await Bun.sleep(3800);",
           'writeFileSync("counter", "late\\n");',
         ].join("\n"),
