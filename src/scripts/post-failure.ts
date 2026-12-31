@@ -17,7 +17,12 @@ import {
   sanitizeSample,
   type SignatureMap,
 } from "../lib/problem-signature.ts";
-import { appendEntries, failureEntry, isSafeSessionId } from "../lib/session-ledger.ts";
+import {
+  appendEntries,
+  failureEntry,
+  isSafeSessionId,
+  MAX_ERROR_CHARS,
+} from "../lib/session-ledger.ts";
 
 const LOG_DIR = claudePath("logs");
 const LOG_FILE = join(LOG_DIR, "tool-failures.log");
@@ -55,7 +60,9 @@ const timestamp = isoNow();
 // and the signature sample recorded further down.
 const sanitizedError = sanitizeSample(fullError);
 const boundedSample =
-  sanitizedError.length > 200 ? `${sanitizedError.slice(0, 200)}...` : sanitizedError;
+  sanitizedError.length > MAX_ERROR_CHARS
+    ? `${sanitizedError.slice(0, MAX_ERROR_CHARS)}...`
+    : sanitizedError;
 
 // JSON line — Bun/JSON.stringify escapes quotes + newlines safely, same
 // intent as the bash `jq -n --arg ... '{...}'` path.

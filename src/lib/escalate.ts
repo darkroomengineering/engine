@@ -43,6 +43,25 @@ export interface TopSignature {
   entry: SignatureEntry;
 }
 
+// A new worker inherits the same checkout restrictions, shell and signing agent.
+// Match tool diagnostics at the start so an assertion quoting one still qualifies.
+function needsLocalRecovery(entry: SignatureEntry): boolean {
+  if (typeof entry.sample !== "string") return false;
+  if (entry.tool === "Read") {
+    return entry.sample.startsWith("File does not exist. Note: your current working directory is ");
+  }
+  if (entry.tool !== "Bash") return false;
+  const error = entry.sample.replace(/^Exit code \d+ /, "");
+  return (
+    error.startsWith("This agent is isolated in the worktree ") ||
+    /^Working directory .+ no longer exists, so this command was not run\./.test(error) ||
+    error.startsWith("The working directory no longer leads where it did when this call was ") ||
+    /^(?:\(eval\)|zsh):(?:\d+:)? no matches found: /.test(error) ||
+    (error.startsWith("error: 1Password: ") &&
+      error.includes("fatal: failed to write commit object"))
+  );
+}
+
 /** The highest-count signature in `map` that has NOT already been announced
  *  for this session, or null if every signature is announced or the map is
  *  empty. Selecting from the unannounced set (rather than picking the global
@@ -62,7 +81,7 @@ export function topUnannouncedSignature(
   );
   let best: TopSignature | null = null;
   for (const [key, entry] of Object.entries(map)) {
-    if (announced.has(key)) continue;
+    if (announced.has(key) || needsLocalRecovery(entry)) continue;
     if (!best || entry.count > best.entry.count) best = { key, entry };
   }
   return best;
