@@ -3045,7 +3045,8 @@ describe("TS safety-net — gh writes, more forms", () => {
 
 describe("TS safety-net — rm in a removed cwd, induced crash, hook env", () => {
   const inGoneDir = async (command: string) => {
-    const dir = mkdtempSync(join(tmpdir(), "cc-safety-gone-"));
+    // Resolving a deleted cwd can take seconds under a crowded macOS temp directory.
+    const dir = mkdtempSync(join(GITCONFIG_DIR, "cc-safety-gone-"));
     const payload = JSON.stringify({ tool_input: { command } });
     const proc = Bun.spawn(
       ["sh", "-c", `cd "$GONE" && rmdir "$GONE" && exec bun "$HOOK" <<'EOF'\n${payload}\nEOF`],
