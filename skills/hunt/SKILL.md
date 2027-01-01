@@ -39,9 +39,14 @@ Each playbook contains a literal `## Mission Prompt` block. Pass that prompt **v
    - **Antigravity:** `~/.gemini/antigravity-cli/brain/*/`, `.system_generated/logs/transcript_full.jsonl`
    - **Retention check:** Engine sets `"cleanupPeriodDays": 180` for Claude Code. If the active host retains less than 6 months of history, note the gap in the summary so the operator can raise it.
 2. **Worktree isolation & host resources:** Give each PR its own isolated worktree and branch. Bound parallel workers to what the machine's RAM and CPU can sustain without thrashing. In standalone Codex, follow [native agent workflow](../README.md#native-agent-workflow) and serialize writers unless worktree isolation is active.
-3. **Real numbers only:** Measure before and after on the real workload (at least 5 alternating pairs for timing claims; report median and range). Never fabricate timings, cost estimates, or CI deltas; label projections `est.` with their source.
+3. **Real numbers & headline gains (`Nx` / `%`):** Measure before and after on the real workload (at least 5 alternating pairs for timing claims; report median and range). Compute and display the exact **`Nx` speedup and/or `%` change** directly from the measured medians alongside the raw before -> after values (for example `14.2x faster (-93.0%): 420ms -> 29.5ms`, `-48% CI wall time (6m12s -> 3m13s)`, `-1,840 LOC (-18%)`, or `+34pp eval pass rate (46% -> 80%)`). Never fabricate timings, cost estimates, or CI deltas; label projections `est.` with their source.
 4. **Disprover before shipping:** Do not skip the playbook's defender/disprover step (`slop`, `cost`, `tests`). A finding that a defender proves is live (via config, entry points, build scripts, dynamic loading, or external callers) is dropped before coding.
-5. **PR hygiene:** Keep each playbook's required top label (`COMPUTE WINS`, `TOOL CALL WINS`, `10WH (10x Win Hunt)`, `CI Win`), win size, and risk tier (`high`, `medium`, `low`). Follow the repository's commit and PR attribution rules (no AI footers when stealth mode applies).
+5. **PR hygiene & ranked scoreboard:** Keep each playbook's required top label (`COMPUTE WINS`, `TOOL CALL WINS`, `10WH (10x Win Hunt)`, `CI Win`), lead each PR description and ranked row with its measured `Nx` / `%` gain, and state win size and risk tier (`high`, `medium`, `low`). End every campaign (and each nudge check-in) with a scannable **Ranked Scoreboard** sorted high-win / low-risk first:
+
+   | Rank | PR / Item | Gain (`Nx` / `%`) | Before -> After (median, range) | Win Size | Risk |
+   |---|---|---|---|---|---|
+
+   Add a cumulative total line only when wins are strictly additive (such as independent CI minutes, LOC removed, or open items closed); never sum overlapping or non-additive speedups. Follow the repository's commit and PR attribution rules (no AI footers when stealth mode applies).
 6. **Hard approval gates:** Never bypass a mode's stop gate. Mass closures (`backlog`), code edits after `slop`, and merges touching billing, auth, migrations, or data deletion always stop for explicit user approval.
 
 ## What this skill does NOT do
