@@ -22,6 +22,100 @@ const IN_PROCESS_HOOKS = {
   "src/hooks/pre-edit-validate.ts": "pre-edit-validate",
 } as const;
 
+const FAST_SAFE_SHELL_META_RE = /['"\\;|&$`\r\n\0()<>^?*[{]/;
+const FAST_SAFE_SENSITIVE_RE =
+  /\.(?:ssh|aws|gnupg|netrc|git-credentials|npmrc|kube)\b|\.docker\/config|hosts\.yml|\.env(?:rc|\b)|dotenvx|\b(?:skills?|add-skill)\b/i;
+const CONFIG_WRITE_VERB_RE = /\b(?:tee|sed|perl)\b/i;
+const TEST_PROTECT_BASH_VERB_RE = /\b(?:rm|unlink|mv|find|remove-item|ri|rd|rmdir|del|erase)\b/i;
+
+/** Conservative allowlist mirroring engine-core's `is_fast_safe_bash` plus
+ *  secret/skill guards: commands that safety-net, test-protect, and
+ *  config-guard never block, ask about, or annotate. */
+function isFastSafeBash(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (trimmed.length === 0) return true;
+  if (FAST_SAFE_SHELL_META_RE.test(trimmed) || FAST_SAFE_SENSITIVE_RE.test(trimmed)) return false;
+  const parts = trimmed.split(/\s+/);
+  const prog = parts[0];
+  if (!prog) return true;
+  const rest = parts.slice(1);
+  switch (prog) {
+    case "pwd":
+    case "ls":
+    case "true":
+    case "false":
+    case "which":
+    case "whoami":
+    case "uname":
+    case "date":
+    case "wc":
+      return true;
+    case "git": {
+      const sub = rest[0];
+      if (
+        sub !== "status" &&
+        sub !== "diff" &&
+        sub !== "log" &&
+        sub !== "rev-parse" &&
+        sub !== "show" &&
+        sub !== "ls-files"
+      ) {
+        return false;
+      }
+      return !rest
+        .slice(1)
+        .some(
+          (a) =>
+            a === "-c" ||
+            a === "--ext-diff" ||
+            a === "--textconv" ||
+            a === "--output" ||
+            a.startsWith("--output=") ||
+            a.startsWith("--exec"),
+        );
+    }
+    case "bun":
+      return (
+        rest[0] === "test" ||
+        rest[0] === "check" ||
+        (rest[0] === "run" &&
+          rest.length === 2 &&
+          (rest[1] === "typecheck" || rest[1] === "lint" || rest[1] === "test"))
+      );
+    case "cargo":
+      return (
+        (rest[0] === "test" ||
+          rest[0] === "build" ||
+          rest[0] === "check" ||
+          rest[0] === "clippy" ||
+          rest[0] === "fmt") &&
+        !rest.slice(1).some((a) => a.startsWith("--config"))
+      );
+    default:
+      return false;
+  }
+}
+
+function mayHaveConfigWriteOp(command: string): boolean {
+  if (command.includes(">") || command.includes("$'")) return true;
+  if (CONFIG_WRITE_VERB_RE.test(command)) return true;
+  if (/['"\\]/.test(command)) {
+    const unquoted = command.replace(/\\\n/g, "").replace(/['"\\]/g, "");
+    if (CONFIG_WRITE_VERB_RE.test(unquoted)) return true;
+  }
+  return false;
+}
+
+function mayHaveTestProtectBashOp(command: string): boolean {
+  if (command.includes("$'")) return true;
+  if (TEST_PROTECT_BASH_VERB_RE.test(command)) return true;
+  if (/['"\\]/.test(command)) {
+    const unquoted = command.replace(/\\\n/g, "").replace(/['"\\]/g, "");
+    if (TEST_PROTECT_BASH_VERB_RE.test(unquoted)) return true;
+  }
+  return false;
+}
+
 type InProcessHook = (typeof IN_PROCESS_HOOKS)[keyof typeof IN_PROCESS_HOOKS];
 
 interface HookInvocation {
@@ -156,10 +250,32 @@ async function finishPreToolUse(
 
 async function runPreToolUseInProcess(
   paths: ReturnType<typeof installedHookPaths>,
-  raw: string,
+  payload: Record<string, unknown>,
   invocations: readonly HookInvocation[],
   codexHome: string,
 ): Promise<never> {
+  const unique = dedupeInvocations(invocations);
+  const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "";
+  const toolInput = isPlainObject(payload.tool_input) ? payload.tool_input : null;
+  const bashCommand =
+    toolName === "Bash" && toolInput && typeof toolInput.command === "string"
+      ? toolInput.command
+      : undefined;
+
+  // Zero-import fast path: commands that safety-net, test-protect, and
+  // config-guard never block, ask about, or annotate exit before loading
+  // hook-runtime or hook modules.
+  if (
+    bashCommand !== undefined &&
+    !process.env.CC_SAFETY_TEST_CRASH &&
+    unique.every(
+      ({ hook }) => hook === "safety-net" || hook === "test-protect" || hook === "config-guard",
+    ) &&
+    isFastSafeBash(bashCommand)
+  ) {
+    process.exit(0);
+  }
+
   // Set CC_SETTINGS_HOME before loading platform.ts (via hook-runtime.ts or
   // hook modules), since platform.ts captures RUNTIME_DIR and safety-net.ts
   // computes LOG_FILE at module load time.
@@ -168,12 +284,17 @@ async function runPreToolUseInProcess(
 
   // Dynamic imports keep top-level startup free of hook-runtime/platform so
   // minimal adapter checkouts and fallback targets stay self-contained.
-  const { captureParsedIO, HookBlocked, parseHookPayload } = await import("../lib/hook-runtime.ts");
-  const parsed = parseHookPayload(raw);
+  const { captureParsedIO, HookBlocked } = await import("../lib/hook-runtime.ts");
 
-  const unique = dedupeInvocations(invocations);
   const failClosedHooks = unique.filter((item) => item.hook === "safety-net");
-  const advisoryHooks = unique.filter((item) => item.hook !== "safety-net");
+  const advisoryHooks = unique.filter((item) => {
+    if (item.hook === "safety-net") return false;
+    if (bashCommand !== undefined) {
+      if (item.hook === "config-guard" && !mayHaveConfigWriteOp(bashCommand)) return false;
+      if (item.hook === "test-protect" && !mayHaveTestProtectBashOp(bashCommand)) return false;
+    }
+    return true;
+  });
 
   const runHookModule = async (hook: InProcessHook, io: HookIO): Promise<void> => {
     if (hook === "safety-net") {
@@ -196,7 +317,7 @@ async function runPreToolUseInProcess(
 
   // Phase 1: fail-closed hooks run sequentially first so a block stops immediately.
   for (const { hook } of failClosedHooks) {
-    const io = captureParsedIO(parsed);
+    const io = captureParsedIO(payload);
     try {
       await runHookModule(hook, io);
     } catch (cause) {
@@ -216,7 +337,7 @@ async function runPreToolUseInProcess(
   let blockedReason: string | undefined;
   const phase2Results = await Promise.all(
     advisoryHooks.map(async ({ hook }) => {
-      const io = captureParsedIO(parsed);
+      const io = captureParsedIO(payload);
       try {
         await runHookModule(hook, io);
         return {
@@ -341,7 +462,7 @@ try {
   const invocations = parsePreToolUseInvocations(paths.pluginRoot, [script, ...args]);
   if (invocations !== null) {
     if (canRunHooksInProcess(paths.pluginRoot, invocations)) {
-      await runPreToolUseInProcess(paths, raw, invocations, codexHome);
+      await runPreToolUseInProcess(paths, payload, invocations, codexHome);
     }
     await runPreToolUseSubprocess(paths, raw, payload, invocations);
   }

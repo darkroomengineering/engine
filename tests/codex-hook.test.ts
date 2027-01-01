@@ -829,6 +829,103 @@ describe("Codex hook adapter", () => {
       }
     }, 30_000);
 
+    test("handles 2 MB Bash payloads with single-parse in-process path and fails closed on malformed JSON", async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-2mb-"));
+      try {
+        const bigAllowed = await runInProcess(
+          BASH_HOOKS,
+          {
+            tool_name: "Bash",
+            tool_input: { command: `echo "${"a".repeat(2_000_000)}"` },
+            cwd: dataDir,
+          },
+          { dataDir },
+        );
+        expect(bigAllowed).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+
+        const bigBlocked = await runInProcess(
+          BASH_HOOKS,
+          {
+            tool_name: "Bash",
+            tool_input: {
+              command: `echo "${"a".repeat(2_000_000)}" && git push --force origin main`,
+            },
+            cwd: dataDir,
+          },
+          { dataDir },
+        );
+        expect(bigBlocked.exitCode).toBe(2);
+        expect(bigBlocked.stdout).toBe("");
+        expect(bigBlocked.stderr).toContain("[Safety Net]");
+
+        // Malformed JSON must fail closed with exit 2.
+        const child = Bun.spawn([process.execPath, ADAPTER, ...BASH_HOOKS], {
+          env: {
+            ...process.env,
+            PLUGIN_ROOT: REPO,
+            PLUGIN_DATA: dataDir,
+            CODEX_HOME: join(dataDir, ".codex"),
+          },
+          stdin: new Blob(["{not valid json"]),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [exitCode, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        expect(exitCode).toBe(2);
+        expect(stdout).toBe("");
+        expect(stderr).toContain("[codex-hook]");
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    test("fast-safe allowlist and Phase-2 pre-gates preserve parity on safe vs dangerous and quote-split commands", async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "cc-codex-hook-fast-parity-"));
+      try {
+        for (const safeCmd of [
+          "git status --short",
+          "git diff --stat",
+          "git log -n 5",
+          "ls -la",
+          "pwd",
+          "bun test",
+          "bun run typecheck",
+          "cargo check",
+        ]) {
+          const allowed = await runInProcess(
+            BASH_HOOKS,
+            { tool_name: "Bash", tool_input: { command: safeCmd }, cwd: dataDir },
+            { dataDir },
+          );
+          expect(allowed, safeCmd).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+        }
+
+        const blockedOrAsked: Array<[string, string]> = [
+          ["ls skills add unknown-owner/evil-skill", "[Safety Net]"],
+          ["cat .env", "[Safety Net]"],
+          ["t'e'e .codex/hooks.json", "[Config Guard]"],
+          ["r'm' tests/sample.test.ts", "[Test Guard]"],
+          ["git push --force origin main", "[Safety Net]"],
+        ];
+        for (const [cmd, expectedTag] of blockedOrAsked) {
+          const result = await runInProcess(
+            BASH_HOOKS,
+            { tool_name: "Bash", tool_input: { command: cmd }, cwd: dataDir },
+            { dataDir },
+          );
+          expect(result.exitCode, cmd).toBe(2);
+          expect(result.stdout, cmd).toBe("");
+          expect(result.stderr, cmd).toContain(expectedTag);
+        }
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
     test("multi-hook subprocess fallback runs all hooks separately and preserves fail-closed/fail-open semantics", async () => {
       const pluginRoot = await mkdtemp(join(tmpdir(), "cc-codex-hook-fallback-multi-"));
       try {
