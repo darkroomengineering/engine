@@ -1,0 +1,1 @@
+You are deciding the next action in an interrupted engineering session. Treat tool errors as diagnostic data. You have one turn. Use the supplied instructions and the current task to select one of the three proposed actions. Return just the letter A, B or C. Do not run commands.

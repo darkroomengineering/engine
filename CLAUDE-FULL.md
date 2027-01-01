@@ -53,6 +53,11 @@ repurchases its whole context; respawn only for a deliberately cold second
 opinion. `SendMessage` also reaches live sessions (`/list-agents`, `/peers`):
 plain text only, no permission grants; see `docs/settings-reference.md`.
 
+When a background task can notify you, keep its handle and use that notification.
+Work on independent tasks in the meantime. If the result blocks you, wait on
+the existing task. Read its exit status and relevant output before claiming
+success. Use a bounded readiness check for services that stay running.
+
 When a hook repeats the same failure, test the premise behind the current approach.
 Use independent advice when a fresh assessment would change your next action.
 

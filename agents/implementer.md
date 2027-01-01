@@ -30,8 +30,13 @@ changes **uncommitted**, so the caller can review the diff before it lands.
 > tree will not show your diff. The harness returns your `worktreePath` and
 > `worktreeBranch` to the caller automatically, so the path is not lost if you
 > omit it; **state it anyway, with the list of files you changed**, so the
-> caller can review without cross-referencing tool metadata. Run `pwd` if you
-> are unsure which tree you are in.
+> caller can review without cross-referencing tool metadata.
+>
+> Run `git rev-parse --show-toplevel` in the assigned checkout. Resolve owned
+> paths and checks from that root. If a brief uses the parent checkout’s paths,
+> verify the same tracked paths in your worktree. If isolation rejects a
+> command, check the root again and run the scoped checks separately. Stop
+> if you cannot establish which checkout owns the change.
 >
 > Your worktree and its branch **persist after you exit** — only an unchanged
 > worktree is auto-removed. Do not clean up after yourself; the caller inspects

@@ -79,6 +79,12 @@ bun --no-env-file "$HOME/.local/share/fleet/bin/fleet-box.ts" down <id>
 
 ## Phase 4 — Report the result
 
+When several workers fail the same way, check what they share before you dispatch again.
+For an unknown model, verify which models the chosen scope serves. For missing SDK
+headers, check the worker image and include paths. If generation repeats itself or
+hits the reasoning limit, keep the failing output in the redacted failure packet
+and narrow the next task. Respect the attempt limit below.
+
 - Lead with `READY FOR REVIEW` (exit 0) or `NOT READY` (exit 2) from the harness, not the planner's own verdict.
 - Report the branch, final check command and result, any weakened tests, cost, and reported screenshots.
 - On `NOT READY`, package the failing check output with Engine's `failure-packet` helper (`src/scripts/failure-packet.ts`, `--source fleet --state <path> --max-attempts 2`) to produce a redacted, byte-capped failure packet and enforce the bounded self-correction loop (`continue` / `change_approach` / `escalate`). On `escalate` (exit 2), stop autonomous reruns and present the escalation summary alongside the option to finish the gap in-session or rerun with a narrower ticket.
