@@ -132,12 +132,27 @@ if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/src/setup.ts" || ! -f "$SCRIPT_DIR/p
         printf '%s\n' "$hash"
     }
 
-    mkdir -p "$(dirname "$CLONE_DIR")"
-    STAGING_DIR="$(mktemp -d "$(dirname "$CLONE_DIR")/.source.XXXXXX")"
-    CHECK_DIR="$(mktemp -d "$(dirname "$CLONE_DIR")/.source-check.XXXXXX")"
-    BACKUP_DIR=""
-    trap 'rm -rf "$STAGING_DIR" "$CHECK_DIR"; [[ -z "$BACKUP_DIR" ]] || rm -rf "$BACKUP_DIR"' EXIT
+    is_safe_managed_git_config() {
+        local config_file="$1"
+        local keys key
+        keys="$(isolated_git config --file "$config_file" --no-includes --name-only --list 2>/dev/null)" || return 1
+        [[ -n "$keys" ]] || return 1
+        while IFS= read -r key; do
+            case "$key" in
+                core.repositoryformatversion|core.filemode|core.bare|core.logallrefupdates|core.ignorecase|core.precomposeunicode|core.symlinks|remote.origin.url|remote.origin.fetch|branch.main.remote|branch.main.merge)
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+        done <<< "$keys"
+        return 0
+    }
 
+    mkdir -p "$(dirname "$CLONE_DIR")"
+
+    EXISTING_VALID_CLONE=0
+    ORIGIN=""
     if [[ -e "$CLONE_DIR" || -L "$CLONE_DIR" ]]; then
         if [[ -L "$CLONE_DIR" || ! -d "$CLONE_DIR/.git" || -L "$CLONE_DIR/.git" ]]; then
             echo "ERROR: managed source collision at $CLONE_DIR." >&2
@@ -158,12 +173,66 @@ if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/src/setup.ts" || ! -f "$SCRIPT_DIR/p
             echo "Expected: $REPO_URL" >&2
             exit 1
         fi
+        EXISTING_VALID_CLONE=1
     fi
 
-    if ! isolated_git -c http.followRedirects=false clone --branch main --single-branch "$REPO_URL" "$STAGING_DIR"; then
-        echo "ERROR: git clone failed." >&2
-        echo "Clone manually: git clone $REPO_URL && bash engine/setup.sh" >&2
-        exit 1
+    # Fast path: when $CLONE_DIR already tracks $REPO_URL cleanly at the remote
+    # main commit, skip cloning into $STAGING_DIR and exec directly. Any error,
+    # legacy origin, dirty tree, or unexpected config falls through to the full
+    # isolated clone below.
+    if [[ "$EXISTING_VALID_CLONE" == "1" && "$ORIGIN" == "$REPO_URL" ]] && \
+       [[ -f "$CLONE_DIR/.git/HEAD" && ! -L "$CLONE_DIR/.git/HEAD" ]] && \
+       [[ -f "$CLONE_DIR/.git/index" && ! -L "$CLONE_DIR/.git/index" ]] && \
+       [[ ! -e "$CLONE_DIR/.git/objects/info/alternates" && ! -L "$CLONE_DIR/.git/objects/info/alternates" ]] && \
+       [[ ! -e "$CLONE_DIR/.git/info/attributes" && ! -L "$CLONE_DIR/.git/info/attributes" ]] && \
+       [[ ! -L "$CLONE_DIR/.git/info/exclude" ]] && \
+       ! grep -qE '^[[:space:]]*[^#[:space:]]' "$CLONE_DIR/.git/info/exclude" 2>/dev/null && \
+       [[ -f "$CLONE_DIR/setup.sh" && ! -L "$CLONE_DIR/setup.sh" ]] && \
+       [[ -f "$CLONE_DIR/src/setup.ts" && ! -L "$CLONE_DIR/src/setup.ts" ]] && \
+       [[ -f "$CLONE_DIR/package.json" && ! -L "$CLONE_DIR/package.json" ]] && \
+       is_safe_managed_git_config "$CLONE_DIR/.git/config"; then
+        HEAD_REF=""
+        IFS= read -r HEAD_REF < "$CLONE_DIR/.git/HEAD" || HEAD_REF=""
+        if [[ "$HEAD_REF" == "ref: refs/heads/main" ]] && \
+           LOCAL_HEAD="$(read_managed_head "$CLONE_DIR/.git")" && \
+           REMOTE_LINE="$(isolated_git -c http.followRedirects=false ls-remote "$REPO_URL" refs/heads/main 2>/dev/null)"; then
+            REMOTE_HEAD=""
+            if [[ "$REMOTE_LINE" =~ ^([0-9a-fA-F]{40})[[:blank:]]+refs/heads/main$ ]]; then
+                REMOTE_HEAD="${BASH_REMATCH[1]}"
+            fi
+            if [[ -n "$REMOTE_HEAD" && "$REMOTE_HEAD" == "$LOCAL_HEAD" ]]; then
+                RESOLVED_LOCAL="$(isolated_git -C "$CLONE_DIR" rev-parse --verify "${LOCAL_HEAD}^{commit}" 2>/dev/null || true)"
+                if [[ "$RESOLVED_LOCAL" == "$LOCAL_HEAD" ]] && \
+                   STATUS_OUT="$(isolated_git -C "$CLONE_DIR" -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal 2>/dev/null)" && \
+                   [[ -z "$STATUS_OUT" ]]; then
+                    export CC_SETTINGS_BOOTSTRAPPED=1
+                    exec bash "$CLONE_DIR/setup.sh" "$@"
+                fi
+            fi
+        fi
+    fi
+
+    STAGING_DIR="$(mktemp -d "$(dirname "$CLONE_DIR")/.source.XXXXXX")"
+    CHECK_DIR="$(mktemp -d "$(dirname "$CLONE_DIR")/.source-check.XXXXXX")"
+    BACKUP_DIR=""
+    trap 'rm -rf "$STAGING_DIR" "$CHECK_DIR"; [[ -z "$BACKUP_DIR" ]] || rm -rf "$BACKUP_DIR"' EXIT
+
+    CLONED=0
+    if [[ "$EXISTING_VALID_CLONE" == "1" && ! -e "$CLONE_DIR/.git/objects/info/alternates" && ! -L "$CLONE_DIR/.git/objects/info/alternates" ]]; then
+        if isolated_git -c http.followRedirects=false -c transfer.fsckObjects=true clone --reference-if-able "$CLONE_DIR" --dissociate --branch main --single-branch "$REPO_URL" "$STAGING_DIR" 2>/dev/null && \
+           [[ ! -e "$STAGING_DIR/.git/objects/info/alternates" && ! -L "$STAGING_DIR/.git/objects/info/alternates" ]]; then
+            CLONED=1
+        else
+            rm -rf "$STAGING_DIR"
+            STAGING_DIR="$(mktemp -d "$(dirname "$CLONE_DIR")/.source.XXXXXX")"
+        fi
+    fi
+    if [[ "$CLONED" != "1" ]]; then
+        if ! isolated_git -c http.followRedirects=false clone --branch main --single-branch "$REPO_URL" "$STAGING_DIR"; then
+            echo "ERROR: git clone failed." >&2
+            echo "Clone manually: git clone $REPO_URL && bash engine/setup.sh" >&2
+            exit 1
+        fi
     fi
     if ! OFFICIAL_HEAD="$(isolated_git -C "$STAGING_DIR" rev-parse HEAD)" || [[ ! "$OFFICIAL_HEAD" =~ ^[0-9a-fA-F]{40}$ ]]; then
         echo "ERROR: cloned official main could not be verified." >&2

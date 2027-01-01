@@ -489,3 +489,56 @@ test.skipIf(process.platform === "win32")(
   },
   30_000,
 );
+
+test("parallel unitDigest matches sequential deterministic digest and rejects symlinks", async () => {
+  const { unitDigest } = await import("../src/lib/antigravity-state.ts");
+  const { lstat, symlink } = await import("node:fs/promises");
+
+  async function referenceDigest(path: string): Promise<string> {
+    const metadata = await lstat(path);
+    if (metadata.isFile()) {
+      return new Bun.CryptoHasher("sha256")
+        .update("file\0")
+        .update(await readFile(path))
+        .digest("hex");
+    }
+    if (!metadata.isDirectory()) throw new Error(`Unsafe: ${path}`);
+    const names = (await readdir(path)).sort();
+    const hash = new Bun.CryptoHasher("sha256");
+    for (const name of names) {
+      hash.update(JSON.stringify([name, await referenceDigest(join(path, name))]));
+    }
+    return hash.update("directory").digest("hex");
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "cc-agy-digest-"));
+  try {
+    await mkdir(join(root, "tree", "Z-dir", "nested"), { recursive: true });
+    await mkdir(join(root, "tree", "a-dir"), { recursive: true });
+    await mkdir(join(root, "tree", "empty-dir"), { recursive: true });
+    await Promise.all([
+      writeFile(join(root, "tree", "B.txt"), "upper-b"),
+      writeFile(join(root, "tree", "a.txt"), "lower-a"),
+      writeFile(join(root, "tree", "_under.bin"), Buffer.from([0, 1, 2, 255])),
+      writeFile(join(root, "tree", "Z-dir", "nested", "leaf.md"), "# leaf\n"),
+      writeFile(join(root, "tree", "a-dir", "01.json"), '{"k":1}\n'),
+    ]);
+
+    const expected = await referenceDigest(join(root, "tree"));
+    expect(await unitDigest(join(root, "tree"))).toBe(expected);
+    // Single file parity.
+    expect(await unitDigest(join(root, "tree", "_under.bin"))).toBe(
+      await referenceDigest(join(root, "tree", "_under.bin")),
+    );
+    // Symlink inside directory is rejected.
+    await symlink(join(root, "tree", "a.txt"), join(root, "tree", "a-dir", "bad-link"));
+    await expect(unitDigest(join(root, "tree"))).rejects.toThrow("Unsafe Antigravity artifact");
+    // Root symlink is rejected.
+    await symlink(join(root, "tree", "a.txt"), join(root, "root-link"));
+    await expect(unitDigest(join(root, "root-link"))).rejects.toThrow(
+      "Unsafe Antigravity artifact",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
