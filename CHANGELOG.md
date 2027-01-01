@@ -6,6 +6,23 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.16.0] — 2027-01-01
+
+Engine adds `/hunt` for autonomous win-hunting and PR-shipping campaigns, defaults Claude Code transcript retention to six months, applies plain-writing rules across every installed host, sharpens `/audit` with defender and regression-protection checks, and keeps local tool errors out of model escalation prompts.
+
+**Added:**
+- **`/hunt` skill for autonomous win-hunting campaigns.** Nine campaign modes (`compute`, `tools`, `10x`, `evals`, `slop`, `cost`, `backlog`, `tests`, `ci`) mine agent history, CI failures, and live measurements to ship ranked PRs in isolated worktrees while holding approval gates for slop edits, backlog closures, auto-merges, and sensitive billing/auth/migration/data changes.
+- **Six-month transcript retention by default.** Claude Code installs now default to retaining 180 days of session history (preserving any custom value you already set) so long-window history audits and failure-replay campaigns have data to work from.
+- **Plain-writing defaults across hosts and internal tickets.** Every installed host receives the same plain-writing rules, and internal tickets and follow-ups lead with the action or decision and skip empty sections.
+- **Editable failure-replay suite.** Recurring agent tool failures can be replayed directly against editable skills, tools, and instructions to verify fixes before shipping.
+
+**Changed:**
+- **Stronger `/audit` verification.** Codebase audits now run a defender pass checking config, entry points, build scripts, dynamic loading, and external consumers before recommending removals; test audits protect tests that caught real CI or local regressions in the last 30 days; and performance audits reserve quiet timing windows and rank findings by measured user impact.
+
+**Fixed:**
+- **Local checkout and tool errors no longer trigger unnecessary escalations.** Missing working directories, shell/path issues, and signing diagnostics stay in the current session instead of competing with real code failures for escalation prompts.
+- **Faster run-ledger lookups.** Replayed runs whose log already determines their state skip redundant cache file reads.
+
 ## [17.15.0] — 2026-12-28
 
 Codex gains PreToolUse and Stop hook parity, autonomous runs can enforce an opt-in verification gate before stopping, multi-agent read waves can share a verified claim and dead-end board, and skill evaluations measure rework, cost per verified task, and matched-budget Best-of-N gains.
