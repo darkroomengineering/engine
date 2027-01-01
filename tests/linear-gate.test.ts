@@ -1,20 +1,27 @@
 // Linear Gate: a PR in a Linear-mapped repo must name an issue of that team.
 
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   commitReminder,
   type GateDeps,
   gateReason,
   hasGitCommit,
   hasIssueId,
+  LINEAR_NEGATIVE_CACHE_FILE,
   main,
   prCommands,
+  readLinearMapWithNegativeCache,
   teamKeys,
 } from "../src/hooks/linear-gate.ts";
 import { captureIO, HookBlocked } from "../src/lib/hook-runtime.ts";
 import type { LinearMap } from "../src/lib/knowledge-index.ts";
 import { type LinearTarget, lookup } from "../src/lib/team-knowledge.ts";
+import { git, GIT_ISOLATION_ENV, makeRepo } from "./support/git.ts";
+import { prependTestPath } from "./support/portable-process.ts";
+import { spawnCapture } from "./support/proc.ts";
 
 const CWD = "/work/app";
 
@@ -447,5 +454,146 @@ describe("linear-gate handler", () => {
 
   test("a skipped create returns before reading any mapping", async () => {
     expect(await run("Bash", "CC_SKIP_LINEAR=1 gh pr create -t x")).toBeNull();
+  });
+
+  test("local teams + matching issue ID short-circuits commitReminder and gateReason without calling readMap", async () => {
+    const teams = { "darkroomengineering/app": { team: "WEB" } };
+    const noMapDeps = (opts: FakeOpts = {}) => {
+      const deps = fakeDeps({ teams, ...opts });
+      deps.readMap = async () => {
+        throw new Error("readMap must not be called when local issue ID already matches");
+      };
+      return deps;
+    };
+
+    expect(
+      await commitReminder("git commit -m 'feat: x'", CWD, noMapDeps({ branch: "feat/WEB-42-x" })),
+    ).toBeNull();
+    expect(
+      await gateReason("gh pr create -t 'Fix (WEB-42)'", CWD, noMapDeps({ branch: "feat/other" })),
+    ).toBeNull();
+    expect(
+      await gateReason("gh pr create -t 'Fix' -b 'Fixes WEB-42'", CWD, noMapDeps()),
+    ).toBeNull();
+    expect(
+      await gateReason("gh pr create -t 'Fix'", CWD, noMapDeps({ branch: "feat/web-42-x" })),
+    ).toBeNull();
+    expect(
+      await gateReason(
+        "gh pr create -t 'Fix' -F body.md",
+        CWD,
+        noMapDeps({ files: { [join(CWD, "body.md")]: "Closes WEB-42" } }),
+      ),
+    ).toBeNull();
+
+    // A branch naming a DIFFERENT team not in local teams still consults readMap so
+    // cross-team issues from the shared map continue to pass.
+    let mapCalled = false;
+    const crossTeamDeps = fakeDeps({
+      teams,
+      branch: "feat/DR-77-cross-team",
+      map: { "darkroomengineering/other": { team: "DR", project: "p" } },
+    });
+    const origReadMap = crossTeamDeps.readMap;
+    crossTeamDeps.readMap = async () => {
+      mapCalled = true;
+      return origReadMap();
+    };
+    expect(await commitReminder("git commit -m x", CWD, crossTeamDeps)).toBeNull();
+    expect(mapCalled).toBe(true);
+  });
+
+  test("offline/blackholed GH_HOST hits negative cache on repeated commits without storing private map data", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-linear-negcache-"));
+    const repo = await makeRepo("cc-linear-neg");
+    try {
+      await git(repo, [
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/darkroomengineering/app.git",
+      ]);
+      await git(repo, ["checkout", "-qb", "feat/no-issue-yet"]);
+
+      const binDir = join(root, "bin");
+      const homeDir = join(root, "home");
+      const ghLog = join(root, "gh.log");
+      await mkdir(binDir, { recursive: true });
+      await mkdir(homeDir, { recursive: true });
+      await writeFile(ghLog, "");
+      await writeFile(
+        join(binDir, "gh"),
+        `#!/bin/sh\necho "$*" >> "${ghLog}"\n/bin/sleep 0.25\nexit 1\n`,
+      );
+      await chmod(join(binDir, "gh"), 0o755);
+
+      const hookScript = resolve(import.meta.dir, "..", "src", "hooks", "linear-gate.ts");
+      const env = {
+        ...GIT_ISOLATION_ENV,
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        CC_SETTINGS_HOME: join(homeDir, ".claude"),
+        GH_CONFIG_DIR: join(homeDir, "gh"),
+        GH_HOST: "github.com",
+        KNOWLEDGE_REPO: "darkroomengineering/team-knowledge",
+        PATH: prependTestPath(binDir),
+      };
+      const payload = JSON.stringify({
+        tool_name: "Bash",
+        cwd: repo,
+        tool_input: { command: "git commit -m 'wip'" },
+      });
+
+      // Commit 1: contacts gh once and records negative-only cache marker.
+      const first = await spawnCapture(["bun", "--no-env-file", hookScript], {
+        cwd: repo,
+        env,
+        stdin: payload,
+      });
+      expect(first.exit).toBe(0);
+      expect((await readFile(ghLog, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      const negCachePath = join(homeDir, ".claude", "tmp", LINEAR_NEGATIVE_CACHE_FILE);
+      const negRaw = JSON.parse(await readFile(negCachePath, "utf8")) as Record<string, unknown>;
+      expect(Object.keys(negRaw).sort()).toEqual(["authFingerprint", "failedAt", "source"]);
+      expect(await Bun.file(join(homeDir, ".claude", "tmp", "linear-map.json")).exists()).toBe(
+        false,
+      );
+
+      // Commit 2 (within 2-min negative TTL): hits negative cache, zero gh spawns.
+      const t1 = performance.now();
+      const second = await spawnCapture(["bun", "--no-env-file", hookScript], {
+        cwd: repo,
+        env,
+        stdin: payload,
+      });
+      expect(second.exit).toBe(0);
+      expect(performance.now() - t1).toBeLessThan(200);
+      expect((await readFile(ghLog, "utf8")).trim().split("\n")).toHaveLength(1);
+
+      // Commit 3 (GH_TOKEN changed): fingerprint changes, invalidates negative cache immediately.
+      const third = await spawnCapture(["bun", "--no-env-file", hookScript], {
+        cwd: repo,
+        env: { ...env, GH_TOKEN: "new-session-token" },
+        stdin: payload,
+      });
+      expect(third.exit).toBe(0);
+      expect((await readFile(ghLog, "utf8")).trim().split("\n")).toHaveLength(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("readLinearMapWithNegativeCache returns null fast when KNOWLEDGE_REPO is unset", async () => {
+    let calls = 0;
+    const res = await readLinearMapWithNegativeCache(async () => {
+      calls++;
+      return null;
+    });
+    if (!process.env.KNOWLEDGE_REPO) {
+      expect(res).toBeNull();
+      expect(calls).toBe(0);
+    }
   });
 });

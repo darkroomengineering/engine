@@ -113,6 +113,30 @@ const ONE_PASSWORD_SOCKET = join(
   "agent.sock",
 );
 
+/** Parse `git config --null --get-regexp` output into a lowercased key->value map (last wins). */
+export function parseGitConfigNull(raw: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const record of raw.split("\0")) {
+    if (!record) continue;
+    const nl = record.indexOf("\n");
+    if (nl === -1) {
+      values[record.toLowerCase()] = "true";
+    } else {
+      values[record.slice(0, nl).toLowerCase()] = record.slice(nl + 1);
+    }
+  }
+  return values;
+}
+
+/** Git `--type=bool` truthiness semantics. */
+export function isGitBoolTrue(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === "true" || trimmed === "yes" || trimmed === "on") return true;
+  if (/^[+-]?\d+$/.test(trimmed)) return Number(trimmed) !== 0;
+  return false;
+}
+
 /** Gathers the probe for the repo at `cwd` (default: the process cwd). Never throws. */
 export async function probeGitTransport(cwd?: string): Promise<TransportProbe> {
   const probe: TransportProbe = {
@@ -127,30 +151,44 @@ export async function probeGitTransport(cwd?: string): Promise<TransportProbe> {
     probe.origin = originKind(await runGit(["remote", "get-url", "--push", "origin"], { cwd }));
     if (probe.origin === "none") return probe;
 
-    probe.onePassword = process.platform === "darwin" && existsSync(ONE_PASSWORD_SOCKET);
-    const gitConfig = (key: string, type?: string) =>
-      runGit(["config", ...(type ? [`--type=${type}`] : []), "--get", key], { cwd });
-    const [gh, gpgsign, format, program] = await Promise.all([
-      exitCodeOf("gh", ["auth", "token"]),
-      gitConfig("commit.gpgsign", "bool"),
-      gitConfig("gpg.format"),
-      gitConfig("gpg.ssh.program"),
-    ]);
-    probe.ghLoggedIn = gh === 0;
-    // The 1Password probe is macOS-only, so off macOS an agent's state is unknown: say nothing.
-    probe.signing1P =
-      process.platform === "darwin" &&
-      gpgsign === "true" &&
-      format === "ssh" &&
-      program.toLowerCase().includes("op-ssh-sign");
-
+    const isDarwin = process.platform === "darwin";
+    probe.onePassword = isDarwin && existsSync(ONE_PASSWORD_SOCKET);
+    const hasAgentSock = Boolean(process.env.SSH_AUTH_SOCK);
+    const sameSocketAs1P = probe.onePassword && process.env.SSH_AUTH_SOCK === ONE_PASSWORD_SOCKET;
     const onePasswordEnv = { ...process.env, SSH_AUTH_SOCK: ONE_PASSWORD_SOCKET };
-    const [agent, onePasswordAgent] = await Promise.all([
-      process.env.SSH_AUTH_SOCK ? exitCodeOf("ssh-add", ["-l"]) : Promise.resolve(null),
-      probe.onePassword ? exitCodeOf("ssh-add", ["-l"], onePasswordEnv) : Promise.resolve(null),
+
+    const [gh, signingConfigRaw, agent, separateOnePasswordAgent] = await Promise.all([
+      exitCodeOf("gh", ["auth", "token"]),
+      // The 1Password signing probe is macOS-only; combine all 3 keys into one git config spawn.
+      isDarwin
+        ? runGit(
+            [
+              "config",
+              "--null",
+              "--get-regexp",
+              "^(commit\\.gpgsign|gpg\\.format|gpg\\.ssh\\.program)$",
+            ],
+            { cwd, trim: false },
+          )
+        : Promise.resolve(""),
+      hasAgentSock ? exitCodeOf("ssh-add", ["-l"]) : Promise.resolve(null),
+      probe.onePassword && !sameSocketAs1P
+        ? exitCodeOf("ssh-add", ["-l"], onePasswordEnv)
+        : Promise.resolve(null),
     ]);
+
+    probe.ghLoggedIn = gh === 0;
+    if (isDarwin && signingConfigRaw) {
+      const cfg = parseGitConfigNull(signingConfigRaw);
+      probe.signing1P =
+        isGitBoolTrue(cfg["commit.gpgsign"]) &&
+        cfg["gpg.format"] === "ssh" &&
+        (cfg["gpg.ssh.program"] ?? "").toLowerCase().includes("op-ssh-sign");
+    }
+
+    const onePasswordAgent = sameSocketAs1P ? agent : separateOnePasswordAgent;
     probe.onePasswordUnlocked = onePasswordAgent === 0;
-    probe.sshKeys = process.env.SSH_AUTH_SOCK
+    probe.sshKeys = hasAgentSock
       ? sshKeyState(agent)
       : sshKeyState(probe.onePassword ? onePasswordAgent : null);
   } catch {
