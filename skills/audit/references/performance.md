@@ -22,10 +22,15 @@ Whole-repo performance audit with one governing rule: **a finding does not exist
 
 ### Phase 0 — What's runnable
 
+Treat a requested speedup as a question. Pick a user action and the result that proves it completed. Compare ordinary use with a plausible bad case, such as restoring a large workspace or reconnecting with a backlog. Keep their results separate.
+
+Investigate independent paths in parallel. Give one person or agent the timing runs on each shared host, device, or service. Schedule competing builds and load tests outside those runs. Independent resources can run concurrently.
+
 Detect the repo's shape and build the measurement plan before measuring anything:
 
 - **Web app** — can you `next build && next start` (or the framework's equivalent)? Which routes matter most (traffic order if analytics are known, else: home, top nav destinations, heaviest template)? Does it serve its own font files (`public/`, `next/font/local`, `@font-face`)? Then fonts are a surface in the plan, even when every other number looks fine.
 - **Server/API** — can you start it locally and hit endpoints? Is there query logging to count round-trips?
+- **Native app** — can you drive a packaged release with production settings and a repeatable fixture? Check which path handles the action with those settings.
 - **CLI/library** — what are the entry points worth timing? (Startup, the hot command, the public API's hot function.)
 - **The build itself** — always measurable: full build wall-time, test-suite wall-time, CI duration from recent run logs.
 The plan lists each surface, the measurement command, and the budget or leverage anchor it will be graded against. Surfaces the repo doesn't have (no client? no client-runtime section) are marked not-applicable, not skipped silently.
@@ -39,6 +44,7 @@ One pass per applicable surface; every number goes into the Measurement Log.
 3. **Server & data** — timed requests (`curl -w '%{time_starttransfer} %{time_total}'`) against the local production serve, per key endpoint; query counts per request from logs to catch N+1s; request logs or Server-Timing headers to expose waterfalls.
 4. **Fonts** — per font file: bytes, glyph count, variable axes and ranges, OpenType features, hinting (fontTools: `ttx -l`, or `fontTools.ttLib` in a `python3 -c`). Per key route: font bytes transferred and every font `preload` (`./net-capture.mjs`). Then collect what the site uses, per step 2 of "Subsetting fonts without changing rendering" in `~/.claude/docs/performance-reference.md`. A file carrying characters, axes or features the site never uses, or a preload on a route with no first-viewport use, is a measured finding: its number is the file's bytes against the used set, and its direction is that procedure (preloaded core file, `unicode-range` extended file, pixel diffs before and after, a person approves any visible change). If the repo has a subset script, run its `--check`; when CI does not run it, that is a LOW finding.
 5. **Hot paths (code-level)** — CPU profile the heaviest flow (`node --cpu-prof` / bun's inspector / React Profiler for render counts), or micro-benchmark a suspect function with `hyperfine` or the test runner's bench support.
+6. **Native journeys** — measure through the first usable result. When work moves later, exercise the next interaction and follow the queue until it drains or reaches the timeout. Keep timeouts in the log as lower bounds on the wait. Report operation counts, isolated timings and whole-task latency separately.
 
 ### Phase 2 — Hypothesis sweep (static, generates no findings)
 
@@ -50,6 +56,7 @@ Run the confirming measurement for every hypothesis:
 
 - **Confirmed with a number** → finding, graded below.
 - **Measured and fine** → Considered & Rejected, with the number (this is the valuable half — it stops the next audit re-measuring it).
+- **Measured but inconclusive** → keep the run in the Measurement Log, outside the findings. Record the revision, conditions, what prevented a conclusion, and the smallest check that could resolve it.
 - **Couldn't be measured** → Unmeasured candidates appendix.
 
 ### Severity — two anchors, both empirical
@@ -63,5 +70,7 @@ Run the confirming measurement for every hypothesis:
 - **LOW** — within budget but measurably wasteful; low-frequency paths.
 
 ### Output
+
+For each measured finding, pair the impact on the user task with the risk of the proposed fix and a check that would expose a regression. Rank by the anchors above. A large multiplier for a rare operation alone cannot establish high leverage. Hand the next owner the reproducer and the outcome to protect, including any conditions under which the cost disappears.
 
 Shared Contract report at `docs/audits/performance-audit-YYYY-MM-DD.md`, with mode-specific mechanics: the summary-table status column reads **measured** (there is no PLAUSIBLE); every finding row carries its number, the command that produced it, and its anchor (budget source or leverage math); two extra sections — **Measurement Log** (every command run, median, spread, environment) and **Unmeasured candidates**. Findings hand off to `/fix` (client-runtime fixes) or the `implementer` agent (structural fixes); this mode never applies fixes itself. **Boundary:** animation frame-rate and jank findings belong to Motion mode's performance category, not here — note them and move on.

@@ -592,6 +592,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
   },
   {
     version: 104,
+    full: { added: ["skills/audit/RESEARCH.md"], removed: [] },
+    light: { added: [], removed: [] },
+  },
+  {
+    version: 105,
     full: {
       added: [
         "skills/hunt/SKILL.md",
@@ -926,8 +931,9 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 87, added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
   { version: 88, added: ["src/hooks/config-guard.ts", "src/hooks/test-protect.ts"], removed: [] },
   { version: 89, added: ["src/lib/swarm-board.ts"], removed: [] },
+  { version: 90, added: ["skills/audit/RESEARCH.md"], removed: [] },
   {
-    version: 90,
+    version: 91,
     added: [
       "skills/hunt/SKILL.md",
       "skills/hunt/references/10x.md",

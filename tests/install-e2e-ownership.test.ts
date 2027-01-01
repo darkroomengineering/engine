@@ -679,6 +679,7 @@ describe("install E2E — uninstall ownership", () => {
             "skills/1password/SKILL.md",
             "skills/1password/scripts/migrate-envs.ts",
             "skills/1password/scripts/vercel-sync.ts",
+            "skills/audit/RESEARCH.md",
             "skills/audit/references/bundle-attribution.py",
             "skills/audit/references/codebase.md",
             "skills/audit/references/debt.md",

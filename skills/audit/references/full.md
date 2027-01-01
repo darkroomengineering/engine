@@ -52,6 +52,8 @@ Claude use the Agent tool: `security-reviewer` for Threat-Model, a reader with B
   (`C` Codebase, `P` Performance, `T` Threat-Model, `X` Tests, `F` State, `D` Docs, `S` SEO, `M` Motion, `N` Platform,
   `R` Process), and to write no files.
 
+When Performance runs, the coordinator reserves its timing window on each shared resource. Other readers can keep investigating without running competing builds or benchmarks there.
+
 The coordinator writes the only report. On a large repo the Codebase reader may split by module;
 keep the whole run under the workflow size guideline (medium: fewer than 10 agents) unless the user
 raised it. In Claude, `/effort ultracode` or a dynamic workflow makes the run resumable.
