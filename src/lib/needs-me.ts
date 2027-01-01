@@ -54,15 +54,27 @@ export async function readLiveSessions(
   dir: string = SESSIONS_DIR,
   isAlive: (pid: number) => boolean = pidAlive,
 ): Promise<LiveSession[]> {
-  const names = (await readdir(dir)).filter((name) => /^\d+\.json$/.test(name));
+  const names = await readdir(dir);
+  const candidates: Array<{ name: string; pid: number }> = [];
+  for (const name of names) {
+    if (!/^\d+\.json$/.test(name)) continue;
+    const filenamePid = Number(name.slice(0, -5));
+    if (!Number.isSafeInteger(filenamePid) || filenamePid <= 0) continue;
+    try {
+      // SHORTCUT: liveness is "the pid exists".
+      // ceiling: a crashed session whose pid the OS reused still counts as live.
+      // upgrade: compare the file's procStart with the process start time when a stale entry is reported.
+      if (!isAlive(filenamePid)) continue;
+    } catch {
+      continue;
+    }
+    candidates.push({ name, pid: filenamePid });
+  }
   const sessions = await Promise.all(
-    names.map(async (name): Promise<LiveSession | null> => {
+    candidates.map(async ({ name, pid: filenamePid }): Promise<LiveSession | null> => {
       try {
         const file = SessionFileSchema.parse(JSON.parse(await readFile(join(dir, name), "utf8")));
-        // SHORTCUT: liveness is "the pid exists".
-        // ceiling: a crashed session whose pid the OS reused still counts as live.
-        // upgrade: compare the file's procStart with the process start time when a stale entry is reported.
-        if (!isAlive(file.pid)) return null;
+        if (file.pid !== filenamePid && !isAlive(file.pid)) return null;
         return {
           pid: file.pid,
           sessionId: file.sessionId,
@@ -94,7 +106,7 @@ export async function readTranscriptTail(
   try {
     const { size } = await handle.stat();
     const start = Math.max(0, size - bytes);
-    const buf = Buffer.alloc(size - start);
+    const buf = Buffer.allocUnsafe(size - start);
     const { bytesRead } = await handle.read(buf, 0, buf.length, start);
     const text = buf.subarray(0, bytesRead).toString("utf8");
     // A mid-file start lands inside a line; drop the partial first line.
@@ -134,10 +146,29 @@ function isHumanTurn(entry: Record<string, unknown>, blocks: unknown[]): boolean
  *  Both rules look only at entries after the question, so a tail read that
  *  cut off older turns stays correct. */
 export function pendingQuestion(jsonl: string): PendingQuestion | null {
-  const asks = new Map<string, string>();
+  if (!jsonl) return null;
+  const mayHaveAsk = jsonl.includes("AskUserQuestion") || jsonl.includes("\\u");
+  const answered = mayHaveAsk ? new Set<string>() : null;
+  let proseResolved = false;
   let prose: string | null = null;
-  for (const line of jsonl.split("\n")) {
+
+  let end = jsonl.length;
+  while (end > 0) {
+    const nl = jsonl.lastIndexOf("\n", end - 1);
+    const start = nl + 1;
+    const line = jsonl.slice(start, end);
+    end = nl;
     if (!line.trim()) continue;
+
+    const hasUnicodeEscape = line.includes("\\u");
+    if (!hasUnicodeEscape) {
+      if (!line.includes('"message"')) continue;
+      const hasUser = line.includes('"user"');
+      const hasAssistant = line.includes('"assistant"');
+      if (!hasUser && !hasAssistant) continue;
+      if (proseResolved && !hasUser && !line.includes('"AskUserQuestion"')) continue;
+    }
+
     let entry: unknown;
     try {
       entry = JSON.parse(line);
@@ -149,31 +180,45 @@ export function pendingQuestion(jsonl: string): PendingQuestion | null {
     const blocks: unknown[] = Array.isArray(content) ? content : [{ type: "text", text: content }];
     if (entry.type === "user") {
       if (isHumanTurn(entry, blocks)) {
-        asks.clear();
-        prose = null;
-        continue;
+        // A human turn clears all earlier asks and prose questions.
+        break;
       }
-      for (const b of blocks) {
-        if (isPlainObject(b) && b.type === "tool_result" && typeof b.tool_use_id === "string") {
-          asks.delete(b.tool_use_id);
+      if (answered !== null) {
+        for (const b of blocks) {
+          if (isPlainObject(b) && b.type === "tool_result" && typeof b.tool_use_id === "string") {
+            answered.add(b.tool_use_id);
+          }
         }
       }
     } else if (entry.type === "assistant") {
-      for (const b of blocks) {
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const b = blocks[i];
         if (!isPlainObject(b)) continue;
         if (b.type === "tool_use") {
-          prose = null;
-          if (b.name === "AskUserQuestion" && typeof b.id === "string") {
-            asks.set(b.id, firstAskQuestion(b.input));
+          if (!proseResolved) {
+            proseResolved = true;
+            prose = null;
+          }
+          if (
+            answered !== null &&
+            b.name === "AskUserQuestion" &&
+            typeof b.id === "string" &&
+            !answered.has(b.id)
+          ) {
+            return { kind: "ask", text: firstAskQuestion(b.input) };
           }
         } else if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
-          prose = proseQuestionLine(b.text);
+          if (!proseResolved) {
+            proseResolved = true;
+            prose = proseQuestionLine(b.text);
+          }
         }
+      }
+      if (proseResolved && answered === null) {
+        break;
       }
     }
   }
-  const ask = [...asks.values()].at(-1);
-  if (ask !== undefined) return { kind: "ask", text: ask };
   return prose === null ? null : { kind: "prose", text: prose };
 }
 
@@ -490,14 +535,18 @@ function plural(n: number, word: string): string {
 export async function needsMeCounts(opts: {
   sessionId?: string;
   cwd: string;
-  inRepo: boolean;
+  inRepo: boolean | Promise<boolean>;
   transcriptPath?: string;
 }): Promise<NeedsMeCounts> {
   const [agents, prs, questions] = await Promise.all([
     readLiveSessions()
       .then((live) => live.filter((s) => s.sessionId !== opts.sessionId).length)
       .catch(() => 0),
-    opts.inRepo && opts.cwd ? cachedPrCount(opts.cwd).catch(() => 0) : 0,
+    opts.cwd
+      ? Promise.resolve(opts.inRepo)
+          .then((inRepo) => (inRepo ? cachedPrCount(opts.cwd) : 0))
+          .catch(() => 0)
+      : 0,
     opts.transcriptPath
       ? readTranscriptTail(opts.transcriptPath)
           .then((tail) => (pendingQuestion(tail) ? 1 : 0))
