@@ -117,7 +117,9 @@ import {
   assertAutoUpdateRequestDoesNotClaimIndependentState,
   createCombinedTxn,
   createSharedBackupId,
+  promoteReusableBackup,
   resolveEnrolledRepoPath,
+  type ReusableBackupSnapshot,
   runFullInstall,
   runSelectedRollback,
   runSelectedUninstall,
@@ -889,20 +891,29 @@ async function main(): Promise<number> {
 
     const txn = createCombinedTxn("install");
     backupId = isCombinedTarget(target) ? createSharedBackupId() : undefined;
+    let reusableBackup: ReusableBackupSnapshot | undefined;
     return txn.run([
       async () => {
         const autoUpdateSnapshot = await snapshotAutoUpdateState();
         txn.dispatch({ type: "autoUpdate", snapshot: autoUpdateSnapshot });
         assertAutoUpdateRequestDoesNotClaimIndependentState(args, autoUpdateSnapshot);
+        const compensationSnapshot = await createBackup({
+          temporary: true,
+          backupId,
+          managedFiles: preparedClaudeInstallOwnership.files,
+        });
+        const sharedExplicitState = await captureClaudeSharedExplicitState();
+        reusableBackup = {
+          snapshot: compensationSnapshot,
+          sharedExplicitState,
+          autoUpdateSnapshot,
+        };
         txn.dispatch({
           type: "claude",
           compensation: await prepareClaudeCompensation(
-            await createBackup({
-              temporary: true,
-              backupId,
-              managedFiles: preparedClaudeInstallOwnership.files,
-            }),
+            compensationSnapshot,
             preparedClaudeInstallOwnership.targetPaths,
+            { deferExtraction: true },
           ),
         });
       },
@@ -997,8 +1008,11 @@ async function main(): Promise<number> {
           phase("Backup");
           info("Migrate-only: backup + merger + sentinel; skipping file copy");
           await assertClaudeLifecycleOwnershipUnchanged(preparedClaudeInstallOwnership.snapshot);
-          await createBackup({ managedFiles: preparedClaudeInstallOwnership.files });
-          await assertClaudeLifecycleOwnershipUnchanged(preparedClaudeInstallOwnership.snapshot);
+          const promoted = await promoteReusableBackup(reusableBackup, {});
+          if (!promoted) {
+            await createBackup({ managedFiles: preparedClaudeInstallOwnership.files });
+            await assertClaudeLifecycleOwnershipUnchanged(preparedClaudeInstallOwnership.snapshot);
+          }
           await createDirectories(); // idempotent — ensures ~/.claude/ shape exists for merger
         } else {
           const files = await runFullInstall(
@@ -1010,7 +1024,7 @@ async function main(): Promise<number> {
             true,
             backupId,
             optionalTools,
-            { claudeVersionWarning: claudeVersionWarningPromise },
+            { claudeVersionWarning: claudeVersionWarningPromise, reusableBackup },
           );
           installEvent = {
             type: "replace",

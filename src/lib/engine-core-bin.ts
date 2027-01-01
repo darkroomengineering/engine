@@ -4,7 +4,7 @@
 // a verified release binary is available, callers fall back to zero-dep JS/TS.
 
 import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
-import { chmod, copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { progressOk, progressWarn, withProgress, withProgressBar } from "./colors.ts";
@@ -48,27 +48,38 @@ export function installedEngineCoreDigestPath(
 }
 
 /**
+ * Return the verified lowercase SHA-256 digest of `<claudeDir>/bin/engine-core(.exe)`
+ * when it is a regular (non-symlink) executable file matching its `.sha256` sidecar,
+ * or null otherwise.
+ */
+function readVerifiedInstalledDigest(
+  claudeDir: string = process.env.CC_SETTINGS_HOME ?? join(homedir(), ".claude"),
+): string | null {
+  const binPath = installedEngineCorePath(claudeDir);
+  const digestPath = installedEngineCoreDigestPath(claudeDir);
+  try {
+    const st = lstatSync(binPath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    const dst = lstatSync(digestPath);
+    if (!dst.isFile() || dst.isSymbolicLink()) return null;
+    if (process.platform !== "win32") accessSync(binPath, constants.X_OK);
+    const expected = readFileSync(digestPath, "utf8").trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(expected)) return null;
+    const actual = sha256Bytes(new Uint8Array(readFileSync(binPath)));
+    return actual === expected ? expected : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Verify that `<claudeDir>/bin/engine-core(.exe)` is a regular (non-symlink)
  * executable file whose SHA-256 matches the installer-recorded `.sha256` sidecar.
  */
 export function isVerifiedEngineCoreInstalled(
   claudeDir: string = process.env.CC_SETTINGS_HOME ?? join(homedir(), ".claude"),
 ): boolean {
-  const binPath = installedEngineCorePath(claudeDir);
-  const digestPath = installedEngineCoreDigestPath(claudeDir);
-  try {
-    const st = lstatSync(binPath);
-    if (!st.isFile() || st.isSymbolicLink()) return false;
-    const dst = lstatSync(digestPath);
-    if (!dst.isFile() || dst.isSymbolicLink()) return false;
-    if (process.platform !== "win32") accessSync(binPath, constants.X_OK);
-    const expected = readFileSync(digestPath, "utf8").trim().toLowerCase();
-    if (!/^[a-f0-9]{64}$/.test(expected)) return false;
-    const actual = sha256Bytes(new Uint8Array(readFileSync(binPath)));
-    return actual === expected;
-  } catch {
-    return false;
-  }
+  return readVerifiedInstalledDigest(claudeDir) !== null;
 }
 
 /** Parse a standard `sha256sum` / `shasum -a 256` manifest (`<hex>  <filename>`). */
@@ -97,11 +108,11 @@ function formatBytes(n: number): string {
   return `${n} B`;
 }
 
-async function writeDigestSidecar(bytes: Uint8Array, destPath: string): Promise<void> {
+async function writeDigestSidecar(digest: string, destPath: string): Promise<void> {
   const digestPath = `${destPath}.sha256`;
   const tmp = `${digestPath}.tmp-${process.pid}-${Date.now()}`;
   try {
-    await writeFile(tmp, `${sha256Bytes(bytes)}\n`, { mode: 0o600 });
+    await writeFile(tmp, `${digest}\n`, { mode: 0o600 });
     await rename(tmp, digestPath);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
@@ -109,39 +120,44 @@ async function writeDigestSidecar(bytes: Uint8Array, destPath: string): Promise<
   }
 }
 
-async function atomicInstallBinary(bytes: Uint8Array, destPath: string): Promise<void> {
+async function atomicInstallBinary(
+  bytes: Uint8Array,
+  destPath: string,
+  digest: string = sha256Bytes(bytes),
+): Promise<void> {
   await mkdir(dirname(destPath), { recursive: true });
   const tmp = `${destPath}.tmp-${process.pid}-${Date.now()}`;
   try {
     await writeFile(tmp, bytes);
     if (process.platform !== "win32") await chmod(tmp, 0o755);
     await rename(tmp, destPath);
-    await writeDigestSidecar(bytes, destPath);
+    await writeDigestSidecar(digest, destPath);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
     throw err;
   }
 }
 
-async function copyLocalBinary(srcPath: string, destPath: string): Promise<void> {
-  await mkdir(dirname(destPath), { recursive: true });
-  const tmp = `${destPath}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    await copyFile(srcPath, tmp);
-    if (process.platform !== "win32") await chmod(tmp, 0o755);
-    await rename(tmp, destPath);
-    await writeDigestSidecar(new Uint8Array(readFileSync(destPath)), destPath);
-  } catch (err) {
-    await rm(tmp, { force: true }).catch(() => {});
-    throw err;
+async function installLocalBinaryIfChanged(
+  srcPath: string,
+  destPath: string,
+  installedDigest: string | null,
+): Promise<{ unchanged: boolean }> {
+  const bytes = new Uint8Array(await readFile(srcPath));
+  const digest = sha256Bytes(bytes);
+  if (installedDigest !== null && installedDigest === digest) {
+    return { unchanged: true };
   }
+  await atomicInstallBinary(bytes, destPath, digest);
+  return { unchanged: false };
 }
 
 async function downloadVerifiedReleaseBinary(
   version: string,
   destPath: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ installed: boolean; reason?: string }> {
+  installedDigest: string | null = null,
+): Promise<{ installed: boolean; unchanged?: boolean; reason?: string }> {
   const asset = releaseAssetName();
   if (!asset) {
     return {
@@ -165,6 +181,9 @@ async function downloadVerifiedReleaseBinary(
   const expected = parseSha256Sums(await sumsRes.text()).get(asset);
   if (!expected) {
     return { installed: false, reason: `no SHA-256 entry for ${asset}` };
+  }
+  if (installedDigest !== null && installedDigest === expected) {
+    return { installed: true, unchanged: true };
   }
 
   const bytes = await withProgressBar(`Downloading ${asset}`, 100, async (bar) => {
@@ -215,7 +234,7 @@ async function downloadVerifiedReleaseBinary(
     };
   }
 
-  await atomicInstallBinary(bytes, destPath);
+  await atomicInstallBinary(bytes, destPath, actual);
   return { installed: true };
 }
 
@@ -230,8 +249,8 @@ export interface InstallEngineCoreResult {
  * Provision the native Rust + SIMD `engine-core` binary into `<claudeDir>/bin/`.
  * Order:
  *   1. Already-built `<sourceDir>/target/release/engine-core(.exe)`
- *   2. Local `cargo build --release` when Cargo + crate sources are present
- *   3. Checksum-verified download from GitHub Releases for `v<version>`
+ *   2. Checksum-verified download from GitHub Releases for `v<version>`
+ *   3. Local `cargo build --release --locked` fallback when Cargo + crate sources are present
  *   4. Fail open (zero-dep JS/TS fallback covers both codemap and hooks)
  */
 export async function installEngineCoreBinary(
@@ -245,15 +264,30 @@ export async function installEngineCoreBinary(
   }
 
   const dest = installedEngineCorePath(claudeDir);
+  const installedDigest = readVerifiedInstalledDigest(claudeDir);
   const prebuilt = resolve(sourceDir, "target", "release", ENGINE_CORE_BIN_NAME);
   if (existsSync(prebuilt)) {
-    await copyLocalBinary(prebuilt, dest);
-    progressOk(`engine-core (Rust + SIMD) installed from local build`);
+    const { unchanged } = await installLocalBinaryIfChanged(prebuilt, dest, installedDigest);
+    progressOk(
+      unchanged
+        ? "engine-core (Rust + SIMD) already up to date"
+        : "engine-core (Rust + SIMD) installed from local build",
+    );
     return { installed: true, path: dest, source: "local-prebuilt" };
   }
 
+  const downloaded = await downloadVerifiedReleaseBinary(version, dest, fetchImpl, installedDigest);
+  if (downloaded.installed) {
+    progressOk(
+      downloaded.unchanged
+        ? "engine-core (Rust + SIMD) already up to date"
+        : "engine-core (Rust + SIMD) verified and installed",
+    );
+    return { installed: true, path: dest, source: "release-download" };
+  }
+
   const cargoManifest = resolve(sourceDir, "crates", "engine-core", "Cargo.toml");
-  const cargoBin = Bun.which("cargo");
+  const cargoBin = Bun.which("cargo", { PATH: process.env.PATH });
   if (existsSync(cargoManifest) && cargoBin && process.env.CC_SKIP_NATIVE_BUILD !== "1") {
     const built = await withProgress("Building native engine-core (Rust + SIMD)", async () => {
       const env = { ...process.env };
@@ -268,16 +302,10 @@ export async function installEngineCoreBinary(
       return (await proc.exited) === 0;
     });
     if (built && existsSync(prebuilt)) {
-      await copyLocalBinary(prebuilt, dest);
-      progressOk(`engine-core (Rust + SIMD) built and installed`);
+      await installLocalBinaryIfChanged(prebuilt, dest, installedDigest);
+      progressOk("engine-core (Rust + SIMD) built and installed");
       return { installed: true, path: dest, source: "cargo-build" };
     }
-  }
-
-  const downloaded = await downloadVerifiedReleaseBinary(version, dest, fetchImpl);
-  if (downloaded.installed) {
-    progressOk(`engine-core (Rust + SIMD) verified and installed`);
-    return { installed: true, path: dest, source: "release-download" };
   }
 
   progressWarn(
