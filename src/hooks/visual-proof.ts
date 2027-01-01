@@ -269,9 +269,11 @@ const MAX_SHELL_DEPTH = 16;
 const BRACE_OPEN = /^(?:\{(?:[ \t]+|$))+/;
 const BRACE_CLOSE = /^\}(?:[ \t]|$)/;
 
+const MAY_INVOKE_GH_RE = /g['"\\]*h|[$`]/;
+
 /** GitHub body writers and the working directory established by a literal `cd`. */
 export function ghBodyCommands(command: string, cwd: string): GhBodyCommand[] {
-  if (!command.includes("gh")) return [];
+  if (!MAY_INVOKE_GH_RE.test(command)) return [];
   return collectGhBodyCommands(command, cwd, { written: new Set(), directories: new Set() }, 0);
 }
 
