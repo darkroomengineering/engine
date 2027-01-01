@@ -13,12 +13,13 @@
 // This module never edits `config.toml`; it reads it to learn which plugins are
 // enabled and reports what each source costs so the user can decide.
 
-import { existsSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { codexInstallPaths } from "./codex-install-state.ts";
 import { parseFrontmatter } from "./frontmatter.ts";
 import { isPlainObject } from "./merge-keyed.ts";
+import { type ConcurrencyLimiter, createConcurrencyLimiter, mapConcurrent } from "./platform.ts";
 
 /** 2% of a 500K window; the cap Codex applies for gpt-6-astra. */
 export const DEFAULT_CODEX_SKILL_BUDGET_TOKENS = 10_000;
@@ -36,6 +37,7 @@ const CHARS_PER_TOKEN = 4;
 const LISTING_OVERHEAD_CHARS = 64;
 
 const MAX_WALK_DEPTH = 6;
+const SKILL_IO_CONCURRENCY = 32;
 
 export interface CodexSkillEntry {
   name: string;
@@ -142,7 +144,106 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const ALWAYS_SKIPPED_DIRS = new Set([".tmp", "node_modules"]);
+
+async function cachedRealpath(
+  path: string,
+  cache: Map<string, string | null>,
+  limiter: ConcurrencyLimiter,
+): Promise<string | null> {
+  const existing = cache.get(path);
+  if (existing !== undefined) return existing;
+  const resolved = await limiter.run(async () => {
+    try {
+      return await realpath(path);
+    } catch {
+      return null;
+    }
+  });
+  cache.set(path, resolved);
+  return resolved;
+}
+
+async function findSkillFilesInternal(
+  root: string,
+  skip: ReadonlySet<string>,
+  depth: number,
+  limiter: ConcurrencyLimiter,
+  realPathCache: Map<string, string | null>,
+  ancestors: readonly string[],
+): Promise<string[]> {
+  if (depth > MAX_WALK_DEPTH) return [];
+  if (depth === MAX_WALK_DEPTH) {
+    const skillPath = join(root, "SKILL.md");
+    const exists = await limiter.run(() => pathExists(skillPath));
+    return exists ? [skillPath] : [];
+  }
+
+  let entries: Dirent[];
+  try {
+    entries = await limiter.run(() => readdir(root, { withFileTypes: true, encoding: "utf8" }));
+  } catch {
+    return [];
+  }
+
+  const skillEntry = entries.find((entry) => entry.name === "SKILL.md");
+  if (skillEntry) {
+    const skillPath = join(root, "SKILL.md");
+    if (!skillEntry.isSymbolicLink() || (await limiter.run(() => pathExists(skillPath)))) {
+      return [skillPath];
+    }
+  }
+
+  const childCandidates = entries
+    .filter(
+      (entry) =>
+        !ALWAYS_SKIPPED_DIRS.has(entry.name) &&
+        !skip.has(entry.name) &&
+        (entry.isDirectory() || entry.isSymbolicLink()),
+    )
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  if (childCandidates.length === 0) return [];
+
+  const nestedLists = await mapConcurrent(
+    childCandidates,
+    SKILL_IO_CONCURRENCY,
+    async (entry): Promise<string[]> => {
+      const childPath = join(root, entry.name);
+      if (entry.isSymbolicLink()) {
+        const isDir = await limiter.run(() => isDirectory(childPath));
+        if (!isDir) return [];
+        const targetReal = await cachedRealpath(childPath, realPathCache, limiter);
+        if (targetReal === null) return [];
+        for (const ancestor of ancestors) {
+          const ancestorReal = await cachedRealpath(ancestor, realPathCache, limiter);
+          if (ancestorReal === targetReal) return [];
+        }
+      }
+      return findSkillFilesInternal(childPath, skip, depth + 1, limiter, realPathCache, [
+        ...ancestors,
+        childPath,
+      ]);
+    },
+  );
+
+  const found: string[] = [];
+  for (const nested of nestedLists) {
+    for (const item of nested) {
+      found.push(item);
+    }
+  }
+  return found;
+}
 
 /**
  * Every `SKILL.md` at or below `root`, stopping at each skill directory.
@@ -154,20 +255,10 @@ export async function findSkillFiles(
   skip: ReadonlySet<string> = new Set(),
   depth = 0,
 ): Promise<string[]> {
-  if (depth > MAX_WALK_DEPTH || !(await isDirectory(root))) return [];
-  if (existsSync(join(root, "SKILL.md"))) return [join(root, "SKILL.md")];
-  const found: string[] = [];
-  let names: string[];
-  try {
-    names = (await readdir(root)).sort();
-  } catch {
-    return found;
-  }
-  for (const name of names) {
-    if (ALWAYS_SKIPPED_DIRS.has(name) || skip.has(name)) continue;
-    found.push(...(await findSkillFiles(join(root, name), skip, depth + 1)));
-  }
-  return found;
+  if (depth > MAX_WALK_DEPTH) return [];
+  const limiter = createConcurrencyLimiter(SKILL_IO_CONCURRENCY);
+  const realPathCache = new Map<string, string | null>();
+  return findSkillFilesInternal(root, skip, depth, limiter, realPathCache, [root]);
 }
 
 /** Numeric-aware version order so `1.10.0` sorts after `1.9.0`. */
@@ -211,13 +302,43 @@ async function resolvePluginDir(
   codexHome: string,
   plugin: PluginRef,
   marketplaceSources: Map<string, string>,
+  limiter: ConcurrencyLimiter,
 ): Promise<string | null> {
   const cache = join(codexHome, "plugins", "cache", plugin.marketplace, plugin.name);
-  if (await isDirectory(cache)) {
-    if (existsSync(join(cache, "skills"))) return cache;
+  let cacheEntries: Dirent[] | null = null;
+  try {
+    cacheEntries = await limiter.run(() =>
+      readdir(cache, { withFileTypes: true, encoding: "utf8" }),
+    );
+  } catch {
+    cacheEntries = null;
+  }
+  if (cacheEntries !== null) {
+    const skillsEntry = cacheEntries.find((entry) => entry.name === "skills");
+    if (skillsEntry) {
+      if (
+        !skillsEntry.isSymbolicLink() ||
+        (await limiter.run(() => pathExists(join(cache, "skills"))))
+      ) {
+        return cache;
+      }
+    }
     const versions: string[] = [];
-    for (const entry of await readdir(cache)) {
-      if (await isDirectory(join(cache, entry))) versions.push(entry);
+    const symlinkNames: string[] = [];
+    for (const entry of cacheEntries) {
+      if (entry.isDirectory()) {
+        versions.push(entry.name);
+      } else if (entry.isSymbolicLink()) {
+        symlinkNames.push(entry.name);
+      }
+    }
+    if (symlinkNames.length > 0) {
+      const checked = await mapConcurrent(symlinkNames, SKILL_IO_CONCURRENCY, async (name) =>
+        (await limiter.run(() => isDirectory(join(cache, name)))) ? name : null,
+      );
+      for (const name of checked) {
+        if (name !== null) versions.push(name);
+      }
     }
     if (versions.length) return join(cache, versions.sort(compareVersionDirs).at(-1) as string);
   }
@@ -227,7 +348,7 @@ async function resolvePluginDir(
       join(marketplace, plugin.name),
       join(marketplace, "plugins", plugin.name),
     ]) {
-      if (await isDirectory(candidate)) return candidate;
+      if (await limiter.run(() => isDirectory(candidate))) return candidate;
     }
   }
   return null;
@@ -251,44 +372,97 @@ export async function measureCodexSkillBudget(
     }
   }
 
-  const sources: CodexSkillSource[] = [];
-  const entries: CodexSkillEntry[] = [];
-
-  const disabledSkills: string[] = [];
-  const addSource = async (
-    label: string,
-    roots: string[],
-    pluginId?: string,
-    skip?: ReadonlySet<string>,
-  ) => {
-    const source: CodexSkillSource = { label, pluginId, skills: 0, descriptionChars: 0 };
-    for (const root of roots) {
-      for (const skillPath of await findSkillFiles(root, skip)) {
-        if (view.disabledSkillPaths.has(resolve(skillPath))) {
-          disabledSkills.push(skillPath);
-          continue;
-        }
-        const { name, description } = await readSkillDescription(skillPath);
-        source.skills += 1;
-        source.descriptionChars += description.length;
-        entries.push({
-          name,
-          path: skillPath,
-          source: label,
-          descriptionChars: description.length,
-        });
-      }
-    }
-    sources.push(source);
-  };
+  const limiter = createConcurrencyLimiter(SKILL_IO_CONCURRENCY);
+  const pluginDirs = await mapConcurrent(view.enabledPlugins, SKILL_IO_CONCURRENCY, (plugin) =>
+    resolvePluginDir(paths.codexHome, plugin, view.marketplaceSources, limiter),
+  );
 
   const userSkills = join(paths.codexHome, "skills");
-  await addSource("user $CODEX_HOME/skills", [userSkills], undefined, new Set([".system"]));
-  await addSource("codex built-in (.system)", [join(userSkills, ".system")]);
-  await addSource("user ~/.agents/skills", [join(paths.homeDir, ".agents", "skills")]);
-  for (const plugin of view.enabledPlugins) {
-    const dir = await resolvePluginDir(paths.codexHome, plugin, view.marketplaceSources);
-    await addSource(`plugin ${plugin.id}`, dir ? [join(dir, "skills")] : [], plugin.id);
+  interface SourceSpec {
+    readonly label: string;
+    readonly roots: readonly string[];
+    readonly pluginId?: string;
+    readonly skip?: ReadonlySet<string>;
+  }
+  const sourceSpecs: SourceSpec[] = [
+    {
+      label: "user $CODEX_HOME/skills",
+      roots: [userSkills],
+      skip: new Set([".system"]),
+    },
+    {
+      label: "codex built-in (.system)",
+      roots: [join(userSkills, ".system")],
+    },
+    {
+      label: "user ~/.agents/skills",
+      roots: [join(paths.homeDir, ".agents", "skills")],
+    },
+    ...view.enabledPlugins.map((plugin, index): SourceSpec => {
+      const dir = pluginDirs[index];
+      return {
+        label: `plugin ${plugin.id}`,
+        roots: dir ? [join(dir, "skills")] : [],
+        pluginId: plugin.id,
+      };
+    }),
+  ];
+
+  const realPathCache = new Map<string, string | null>();
+  const discoveredBySource = await mapConcurrent(
+    sourceSpecs,
+    SKILL_IO_CONCURRENCY,
+    async (spec): Promise<string[]> => {
+      const perRoot = await mapConcurrent(spec.roots, SKILL_IO_CONCURRENCY, (root) =>
+        findSkillFilesInternal(root, spec.skip ?? new Set(), 0, limiter, realPathCache, [root]),
+      );
+      const flat: string[] = [];
+      for (const list of perRoot) {
+        for (const skillPath of list) {
+          flat.push(skillPath);
+        }
+      }
+      return flat;
+    },
+  );
+
+  const sources: CodexSkillSource[] = sourceSpecs.map((spec) => ({
+    label: spec.label,
+    pluginId: spec.pluginId,
+    skills: 0,
+    descriptionChars: 0,
+  }));
+  const disabledSkills: string[] = [];
+  const activeJobs: Array<{ readonly sourceIndex: number; readonly skillPath: string }> = [];
+
+  for (let sourceIndex = 0; sourceIndex < discoveredBySource.length; sourceIndex++) {
+    const skillPaths = discoveredBySource[sourceIndex] as string[];
+    for (const skillPath of skillPaths) {
+      if (view.disabledSkillPaths.has(resolve(skillPath))) {
+        disabledSkills.push(skillPath);
+        continue;
+      }
+      activeJobs.push({ sourceIndex, skillPath });
+    }
+  }
+
+  const parsedDescriptions = await mapConcurrent(activeJobs, SKILL_IO_CONCURRENCY, (job) =>
+    readSkillDescription(job.skillPath),
+  );
+
+  const entries: CodexSkillEntry[] = [];
+  for (let i = 0; i < activeJobs.length; i++) {
+    const job = activeJobs[i] as (typeof activeJobs)[number];
+    const parsed = parsedDescriptions[i] as { name: string; description: string };
+    const source = sources[job.sourceIndex] as CodexSkillSource;
+    source.skills += 1;
+    source.descriptionChars += parsed.description.length;
+    entries.push({
+      name: parsed.name,
+      path: job.skillPath,
+      source: source.label,
+      descriptionChars: parsed.description.length,
+    });
   }
 
   const descriptionChars = sources.reduce((sum, source) => sum + source.descriptionChars, 0);
