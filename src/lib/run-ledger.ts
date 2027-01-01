@@ -364,12 +364,15 @@ async function prepareLedgerForAppend(dir: string): Promise<ReplayState> {
  *  every log line came from Engine before replay: that writer updated the
  *  cache first, so a crash between its two writes left the newest state only
  *  in the cache. */
-function currentRun(
+async function currentRun(
   state: ReplayState,
   runId: string,
-  cached: RunLedgerEntry | null,
-): RunLedgerEntry | null {
-  if (cached !== null && cached.runId === runId && cacheMayLead(state, runId)) return cached;
+  path: string,
+): Promise<RunLedgerEntry | null> {
+  if (cacheMayLead(state, runId)) {
+    const cached = await readCachedRun(path);
+    if (cached?.runId === runId) return cached;
+  }
   return state.runs.get(runId) ?? null;
 }
 
@@ -462,7 +465,7 @@ export async function appendRun(
 
       // A pre-replay run whose newest state is only in its cache is copied
       // into the log first; that line marks the run migrated.
-      const base = currentRun(state, runId, await readCachedRun(path));
+      const base = await currentRun(state, runId, path);
       if (base !== null && base !== state.runs.get(runId)) pending.push(snapshotLine(base));
 
       const eventId = runEventId(runId, eventIdentity);
@@ -597,7 +600,7 @@ async function syncDirectory(path: string, openDirectory: OpenDirectory): Promis
 export async function getRun(runId: string, dir?: string): Promise<RunLedgerEntry | null> {
   if (!isSafeRunId(runId)) return null;
   const state = await replayLedger(dir);
-  return currentRun(state, runId, await readCachedRun(runEntryPath(runId, dir)));
+  return currentRun(state, runId, runEntryPath(runId, dir));
 }
 
 export interface ListRunsFilter {
@@ -672,7 +675,7 @@ export async function listRuns(
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
     const runId = name.slice(0, -".json".length);
-    const current = currentRun(state, runId, await readCachedRun(join(runsDir, name)));
+    const current = await currentRun(state, runId, join(runsDir, name));
     if (current !== null) byId.set(runId, current);
   }
   return filterRuns([...byId.values()], filter);
