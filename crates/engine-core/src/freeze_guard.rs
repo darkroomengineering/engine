@@ -303,10 +303,11 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let big_content = "a".repeat(4 * 1024 * 1024);
+        let file_path_json =
+            Value::String(outside.join("big.ts").to_string_lossy().into_owned()).to_json_string();
         let raw = format!(
-            r#"{{"session_id":"s1","tool_name":"Write","tool_input":{{"file_path":"{}","content":"{}"}}}}"#,
-            outside.join("big.ts").display(),
-            big_content
+            r#"{{"session_id":"s1","tool_name":"Write","tool_input":{{"file_path":{},"content":"{}"}}}}"#,
+            file_path_json, big_content
         );
         let parsed = json::parse(&raw).expect("valid large Write JSON");
         assert_eq!(
