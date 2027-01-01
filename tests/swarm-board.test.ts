@@ -372,4 +372,97 @@ describe("swarm-board summary and protocol formatting", () => {
     expect(protocol).toContain("scopeChecked");
     expect(protocol).toContain("partial or relayed");
   });
+
+  test("summarizeSwarmBoard matches exact UTF-8 byte boundaries and 500-entry parity including multi-byte UTF-8", () => {
+    const entries = Array.from({ length: 500 }, (_, i) => {
+      const tag = `日本語-🚀-café-—-${i}`;
+      if (i % 4 === 0) {
+        return parseSwarmBoardEntry({
+          kind: "claim",
+          lane: `lane-${i % 8}`,
+          target: `target-${i}`,
+          hypothesis: `Check ${tag} cache path`,
+          ts: "2099-01-01T00:00:00Z",
+        });
+      }
+      if (i % 4 === 1) {
+        return parseSwarmBoardEntry({
+          kind: "finding",
+          lane: `lane-${i % 8}`,
+          target: `target-${i}`,
+          summary: `Found ${tag} issue`,
+          provenance: "direct",
+          ts: "2099-01-01T00:00:01Z",
+        });
+      }
+      if (i % 4 === 2) {
+        return parseSwarmBoardEntry({
+          kind: "exhausted",
+          lane: `lane-${i % 8}`,
+          target: `target-${i}`,
+          scopeChecked: [`src/mod-${i}.ts`],
+          coverage: "exhaustive",
+          provenance: "direct",
+          summary: `Ruled out ${tag}`,
+          ts: "2099-01-01T00:00:02Z",
+        });
+      }
+      return parseSwarmBoardEntry({
+        kind: "exhausted",
+        lane: `lane-${i % 8}`,
+        target: `target-${i}`,
+        scopeChecked: [`src/partial-${i}.ts`],
+        coverage: "partial",
+        provenance: "relayed",
+        summary: `Partial check ${tag}`,
+        ts: "2099-01-01T00:00:03Z",
+      });
+    });
+
+    // Reference O(N^2) byte calculation for a subset to verify exact byte-for-byte parity
+    // around exact truncation boundaries, including the last-record no-truncLine boundary.
+    const small = entries.slice(0, 12);
+    const full = summarizeSwarmBoard(small, { maxEntries: 12, maxBytes: 64 * 1024 });
+    const fullBytes = Buffer.byteLength(full, "utf8");
+    expect(full).not.toContain("[board summary truncated]");
+
+    // Exactly at fullBytes: no truncation, identical output
+    expect(summarizeSwarmBoard(small, { maxEntries: 12, maxBytes: fullBytes })).toBe(full);
+    // One byte below fullBytes: must truncate and stay <= fullBytes - 1
+    const oneShort = summarizeSwarmBoard(small, { maxEntries: 12, maxBytes: fullBytes - 1 });
+    expect(Buffer.byteLength(oneShort, "utf8")).toBeLessThanOrEqual(fullBytes - 1);
+    expect(oneShort).toContain("[board summary truncated]");
+    expect(oneShort.endsWith("--- END UNTRUSTED SWARM BOARD DATA ---")).toBe(true);
+
+    // Extreme caps around compact trust-boundary fallback
+    const compact = [
+      "--- BEGIN UNTRUSTED SWARM BOARD DATA ---",
+      "...[board summary truncated]",
+      "--- END UNTRUSTED SWARM BOARD DATA ---",
+    ].join("\n");
+    const compactBytes = Buffer.byteLength(compact, "utf8");
+    expect(summarizeSwarmBoard(small, { maxBytes: compactBytes })).toBe(compact);
+    expect(summarizeSwarmBoard(small, { maxBytes: compactBytes - 1 })).toBe("");
+    expect(summarizeSwarmBoard(small, { maxBytes: 0 })).toBe("");
+
+    // Sweep 500 entries across small, medium, and large (128 KB) byte caps
+    for (const maxBytes of [512, 4096, 16_384, 65_536, 128 * 1024]) {
+      const out = summarizeSwarmBoard(entries, { maxEntries: 500, maxBytes });
+      const actualBytes = Buffer.byteLength(out, "utf8");
+      expect(actualBytes).toBeLessThanOrEqual(maxBytes);
+      expect(out.startsWith("[Shared Swarm Board Summary: 500 valid entries]\n")).toBe(true);
+      expect(out.endsWith("--- END UNTRUSTED SWARM BOARD DATA ---")).toBe(true);
+      for (const line of out.split("\n")) {
+        if (line.startsWith("- ")) {
+          expect(() => JSON.parse(line.slice(2))).not.toThrow();
+        }
+      }
+    }
+
+    // At 128 KB all 500 multi-byte entries fit without truncation
+    const large = summarizeSwarmBoard(entries, { maxEntries: 500, maxBytes: 128 * 1024 });
+    expect(large).not.toContain("[board summary truncated]");
+    const recordLines = large.split("\n").filter((l) => l.startsWith("- "));
+    expect(recordLines).toHaveLength(500);
+  });
 });

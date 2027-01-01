@@ -2065,4 +2065,194 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
       await rm(binDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("landSwarmWorktrees handles multi-worktree mix of untracked files, tracked edits, clean lanes, conflicts, and deterministic order", async () => {
+    const repo = await createTempRepo();
+    const multiRoot = await mkdtemp(join(tmpdir(), "swarm-multi-land-"));
+    const conflictRoot = await mkdtemp(join(tmpdir(), "swarm-multi-conflict-"));
+    try {
+      const headProc = Bun.spawn(["git", "rev-parse", "HEAD"], {
+        cwd: repo,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const baseHead = (await new Response(headProc.stdout).text()).trim();
+      const resolvedRepo = await realpath(repo);
+
+      const canonicalDigest = async (wt: string, untracked: string[] = []): Promise<string> => {
+        if (untracked.length > 0) {
+          await runGit(["add", "-N", "--", ...untracked], wt);
+        }
+        const proc = Bun.spawn(
+          [
+            "git",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-color",
+            "--binary",
+            baseHead,
+          ],
+          { cwd: wt, stdout: "pipe", stderr: "pipe" },
+        );
+        const diff = await new Response(proc.stdout).text();
+        return new Bun.CryptoHasher("sha256").update(diff).digest("hex");
+      };
+
+      // Create 8 worktrees: 2 clean, 3 tracked edits, 3 untracked new files (including one left un-added before land!)
+      const laneSpecs = [
+        {
+          id: "lane-01",
+          kind: "tracked" as const,
+          file: "src/api/index.ts",
+          content: "export const api = 101;\n",
+        },
+        { id: "lane-02", kind: "clean" as const },
+        {
+          id: "lane-03",
+          kind: "untracked-unindexed" as const,
+          file: "src/lane03/new.ts",
+          content: "export const lane03 = 3;\n",
+        },
+        {
+          id: "lane-04",
+          kind: "tracked" as const,
+          file: "src/ui/index.ts",
+          content: "export const ui = 104;\n",
+        },
+        {
+          id: "lane-05",
+          kind: "untracked" as const,
+          file: "src/lane05/new.ts",
+          content: "export const lane05 = 5;\n",
+        },
+        { id: "lane-06", kind: "clean" as const },
+        {
+          id: "lane-07",
+          kind: "tracked" as const,
+          file: "README.md",
+          content: "# Updated by lane-07\n",
+        },
+        {
+          id: "lane-08",
+          kind: "untracked" as const,
+          file: "src/lane08/new.ts",
+          content: "export const lane08 = 8;\n",
+        },
+      ];
+
+      const laneStates: Record<string, { status: "succeeded"; diffDigest?: string }> = {};
+      for (const spec of laneSpecs) {
+        const wt = join(multiRoot, spec.id);
+        await runGit(["worktree", "add", "--detach", wt, baseHead], repo);
+        if (spec.kind === "clean") {
+          laneStates[spec.id] = { status: "succeeded" };
+        } else if (spec.kind === "tracked") {
+          await writeFile(join(wt, spec.file), spec.content);
+          laneStates[spec.id] = { status: "succeeded", diffDigest: await canonicalDigest(wt) };
+        } else if (spec.kind === "untracked") {
+          await mkdir(dirname(join(wt, spec.file)), { recursive: true });
+          await writeFile(join(wt, spec.file), spec.content);
+          laneStates[spec.id] = {
+            status: "succeeded",
+            diffDigest: await canonicalDigest(wt, [spec.file]),
+          };
+        } else {
+          // Compute digest with git add -N, then reset index so the file is genuinely untracked (??) when landSwarmWorktrees runs!
+          await mkdir(dirname(join(wt, spec.file)), { recursive: true });
+          await writeFile(join(wt, spec.file), spec.content);
+          const digest = await canonicalDigest(wt, [spec.file]);
+          await runGit(["reset", "--", spec.file], wt);
+          laneStates[spec.id] = { status: "succeeded", diffDigest: digest };
+        }
+      }
+
+      await writeFile(
+        join(multiRoot, ".engine-swarm-root.json"),
+        JSON.stringify({
+          marker: "engine-swarm-v1",
+          runId: "multi-land-test",
+          repoRoot: resolvedRepo,
+          baseHead,
+          batchStatus: "succeeded",
+          lanes: laneSpecs.map((s) => s.id),
+          laneStates,
+        }),
+      );
+
+      const landed = await landSwarmWorktrees(repo, multiRoot, { keepWorktrees: true });
+      expect(landed.ok).toBe(true);
+      expect(landed.landedLanes).toEqual([
+        "lane-01",
+        "lane-03",
+        "lane-04",
+        "lane-05",
+        "lane-07",
+        "lane-08",
+      ]);
+      expect(landed.skippedCleanLanes).toEqual(["lane-02", "lane-06"]);
+      expect(landed.filesApplied).toEqual([
+        "README.md",
+        "src/api/index.ts",
+        "src/lane03/new.ts",
+        "src/lane05/new.ts",
+        "src/lane08/new.ts",
+        "src/ui/index.ts",
+      ]);
+      expect(landed.cleanedWorktrees).toEqual([]);
+      expect(await readFile(join(repo, "src", "api", "index.ts"), "utf8")).toBe(
+        "export const api = 101;\n",
+      );
+      expect(await readFile(join(repo, "src", "lane03", "new.ts"), "utf8")).toBe(
+        "export const lane03 = 3;\n",
+      );
+      expect(await readFile(join(repo, "src", "lane08", "new.ts"), "utf8")).toBe(
+        "export const lane08 = 8;\n",
+      );
+
+      // Reset main repo back to baseHead and verify conflict detection across parallel dirty worktrees
+      await runGit(["checkout", "--", "."], repo);
+      await runGit(["clean", "-fd"], repo);
+
+      const conflictLanes = ["c-lane-a", "c-lane-b", "c-lane-c"];
+      const conflictStates: Record<string, { status: "succeeded"; diffDigest: string }> = {};
+      for (const id of conflictLanes) {
+        const wt = join(conflictRoot, id);
+        await runGit(["worktree", "add", "--detach", wt, baseHead], repo);
+        const rel = id === "c-lane-b" ? "src/ui/index.ts" : "src/api/index.ts";
+        await writeFile(join(wt, rel), `export const x = "${id}";\n`);
+        conflictStates[id] = { status: "succeeded", diffDigest: await canonicalDigest(wt) };
+      }
+      await writeFile(
+        join(conflictRoot, ".engine-swarm-root.json"),
+        JSON.stringify({
+          marker: "engine-swarm-v1",
+          runId: "multi-conflict-test",
+          repoRoot: resolvedRepo,
+          baseHead,
+          batchStatus: "succeeded",
+          lanes: conflictLanes,
+          laneStates: conflictStates,
+        }),
+      );
+      await expect(landSwarmWorktrees(repo, conflictRoot)).rejects.toThrow(
+        "overlapping modified paths across lanes: src/api/index.ts (c-lane-a, c-lane-c)",
+      );
+    } finally {
+      if (existsSync(multiRoot)) {
+        await cleanupSwarmWorktrees(repo, multiRoot).catch(() => {});
+        await rm(multiRoot, { recursive: true, force: true });
+      }
+      if (existsSync(conflictRoot)) {
+        await cleanupSwarmWorktrees(repo, conflictRoot).catch(() => {});
+        await rm(conflictRoot, { recursive: true, force: true });
+      }
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

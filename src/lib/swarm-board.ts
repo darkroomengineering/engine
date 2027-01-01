@@ -572,8 +572,11 @@ export function summarizeSwarmBoard(
     },
   ].filter((s) => s.records.length > 0);
 
-  const byteLen = (lines: readonly string[]): number => Buffer.byteLength(lines.join("\n"), "utf8");
-  const minWrapperBytes = byteLen([...headerLines, truncLine, footerLine]);
+  const headerBytes = Buffer.byteLength(headerLines.join("\n"), "utf8");
+  const footerBytes = Buffer.byteLength(footerLine, "utf8");
+  const truncBytes = Buffer.byteLength(truncLine, "utf8");
+  const baseWithoutTruncBytes = headerBytes + 1 + footerBytes;
+  const minWrapperBytes = baseWithoutTruncBytes + 1 + truncBytes;
   if (maxBytes < minWrapperBytes) {
     // Even under an extreme byte cap, never emit an unclosed trust boundary.
     const compact = ["--- BEGIN UNTRUSTED SWARM BOARD DATA ---", truncLine, footerLine].join("\n");
@@ -581,27 +584,33 @@ export function summarizeSwarmBoard(
   }
 
   const bodyLines: string[] = [];
+  let bodyBytes = 0;
   let truncated = false;
   for (let sIdx = 0; sIdx < sections.length; sIdx++) {
     const section = sections[sIdx] as {
       readonly title: string;
       readonly records: readonly string[];
     };
+    const titleBytes = Buffer.byteLength(section.title, "utf8");
     let sectionHeaderAdded = false;
     for (let rIdx = 0; rIdx < section.records.length; rIdx++) {
       const rec = section.records[rIdx] as string;
       const isLastOverall =
         !truncated && sIdx === sections.length - 1 && rIdx === section.records.length - 1;
-      const additions = sectionHeaderAdded ? [rec] : [section.title, rec];
-      const candidate = isLastOverall
-        ? [...headerLines, ...bodyLines, ...additions, footerLine]
-        : [...headerLines, ...bodyLines, ...additions, truncLine, footerLine];
-      if (byteLen(candidate) > maxBytes) {
+      const recBytes = Buffer.byteLength(rec, "utf8");
+      const additionBytes = sectionHeaderAdded ? 1 + recBytes : 1 + titleBytes + 1 + recBytes;
+      const candidateBytes =
+        (isLastOverall ? baseWithoutTruncBytes : minWrapperBytes) + bodyBytes + additionBytes;
+      if (candidateBytes > maxBytes) {
         truncated = true;
         continue;
       }
-      bodyLines.push(...additions);
-      sectionHeaderAdded = true;
+      if (!sectionHeaderAdded) {
+        bodyLines.push(section.title);
+        sectionHeaderAdded = true;
+      }
+      bodyLines.push(rec);
+      bodyBytes += additionBytes;
     }
   }
 

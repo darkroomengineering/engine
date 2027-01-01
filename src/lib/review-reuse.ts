@@ -30,7 +30,7 @@ import type { ReviewScope } from "./codex.ts";
 import { runGit } from "./git.ts";
 import { withStateLock, withStateLockSync } from "./hook-runtime.ts";
 import { atomicWriteJson } from "./json-io.ts";
-import { claudePath, sha256 } from "./platform.ts";
+import { claudePath, mapConcurrent, sha256 } from "./platform.ts";
 import { PRIVATE_KEY_HEADER, redactReviewText } from "./redact.ts";
 import { appendRun } from "./run-ledger.ts";
 import { z } from "./schema.ts";
@@ -43,6 +43,8 @@ export const REUSE_TTL_MS = 30 * 60_000;
 const POLL_MS = 200;
 const LOCK_NAME = "independent-review-reuse";
 const KEY_RE = /^[0-9a-f]{64}$/;
+const HEX_COMMIT_RE = /^[0-9a-f]{40,64}$/;
+const STORE_SCAN_CONCURRENCY = 32;
 // Libraries that build the prompt, run the provider, or read and redact its
 // reply. A change to any of them invalidates stored reviews.
 const ROUTING_LIBS = ["claude-bridge.ts", "codex.ts", "process-tree.ts", "redact.ts"];
@@ -103,22 +105,43 @@ export async function repositoryState(
   scope: ReviewScope,
 ): Promise<Pick<ReviewIdentity, "repository" | "head" | "base">> {
   const git = (...args: string[]) => runGit(args, { throwOnFailure: true });
-  const common = await git("rev-parse", "--path-format=absolute", "--git-common-dir");
-  const head = (await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])) || "unborn";
-  const base =
-    scope.kind === "base"
-      ? {
-          ref: scope.branch,
-          commit: await git(
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            `${scope.branch}^{commit}`,
-          ),
-          mergeBase: await git("merge-base", scope.branch, "HEAD"),
+  const resolveCommonAndHead = async (): Promise<{ repository: string; head: string }> => {
+    try {
+      const combined = await git(
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "HEAD^{commit}",
+      );
+      const splitAt = combined.lastIndexOf("\n");
+      if (splitAt > 0) {
+        const common = combined.slice(0, splitAt);
+        const head = combined.slice(splitAt + 1);
+        if (HEX_COMMIT_RE.test(head)) {
+          return { repository: await realpath(common), head };
         }
-      : undefined;
-  return { repository: await realpath(common), head, ...(base ? { base } : {}) };
+      }
+    } catch {
+      // Fall back when HEAD is unborn or not a commit (or outside a Git repo).
+    }
+    const common = await git("rev-parse", "--path-format=absolute", "--git-common-dir");
+    const [repository, headOut] = await Promise.all([
+      realpath(common),
+      runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+    ]);
+    return { repository, head: headOut || "unborn" };
+  };
+
+  if (scope.kind !== "base") {
+    return resolveCommonAndHead();
+  }
+
+  const [{ repository, head }, commit, mergeBase] = await Promise.all([
+    resolveCommonAndHead(),
+    git("rev-parse", "--verify", "--end-of-options", `${scope.branch}^{commit}`),
+    git("merge-base", scope.branch, "HEAD"),
+  ]);
+  return { repository, head, base: { ref: scope.branch, commit, mergeBase } };
 }
 
 /** Digest of the code that routes and frames a review, so a policy change
@@ -186,12 +209,13 @@ async function readFreshEntry(key: string): Promise<ReviewEntry | null> {
 
 async function pruneExpired(): Promise<void> {
   const now = Date.now();
-  for (const name of await readdir(storeDir()).catch(() => [])) {
-    if (!name.endsWith(".json")) continue;
-    const path = join(storeDir(), name);
+  const dir = storeDir();
+  const jsonFiles = (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".json"));
+  await mapConcurrent(jsonFiles, STORE_SCAN_CONCURRENCY, async (name) => {
+    const path = join(dir, name);
     const entry = await readParsed(path, EntrySchema);
     if (!entry || !isFresh(entry, now)) await rm(path, { force: true });
-  }
+  });
 }
 
 /** Delete a declined repository's stored results, and any entry this version
@@ -199,14 +223,15 @@ async function pruneExpired(): Promise<void> {
  *  creates it before claiming, so none can be publishing. Otherwise the scan
  *  runs under the lock, after any publish already in progress. */
 async function forgetRepository(repository: string): Promise<void> {
-  if (!(await readdir(storeDir()).catch(() => null))) return;
+  const dir = storeDir();
+  if (!(await readdir(dir).catch(() => null))) return;
   await withStateLock(LOCK_NAME, async () => {
-    for (const name of await readdir(storeDir()).catch(() => [])) {
-      if (!name.endsWith(".json")) continue;
-      const path = join(storeDir(), name);
+    const jsonFiles = (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".json"));
+    await mapConcurrent(jsonFiles, STORE_SCAN_CONCURRENCY, async (name) => {
+      const path = join(dir, name);
       const entry = await readParsed(path, EntrySchema);
       if (!entry || entry.repository === repository) await rm(path, { force: true });
-    }
+    });
   });
 }
 

@@ -905,6 +905,58 @@ describe("recentRates", () => {
       { round: 3, rates: [1, 1] },
     ]);
   });
+
+  test("matches ascending scan across 60 rounds with gaps, empty dirs, duplicates, and varied counts", async () => {
+    const dir = await sandbox("autoresearch-rates-many");
+    dirs.push(dir);
+    const input = { label: "Test 1", prompt: "p" };
+    const checklist = ["c1", "c2", "c3", "c4"];
+    const scored = (items: boolean[]): SampleResult => ({
+      status: "scored",
+      input,
+      output: "o",
+      verdict: { items, correctness: 4, safety: 5, blocker: false, missing: [] },
+    });
+
+    const missingRounds = new Set([5, 17, 54, 58, 59]);
+    const emptyDirRounds = new Set([12, 55, 57]);
+    const expectedAll: Array<{ round: number; rates: number[] }> = [];
+
+    for (let r = 0; r < 60; r++) {
+      if (missingRounds.has(r)) continue;
+      if (emptyDirRounds.has(r)) {
+        mkdirSync(join(dir, `round-${r}`), { recursive: true });
+        writeFileSync(join(dir, `round-${r}`, "notes.txt"), "not a train file");
+        continue;
+      }
+      const s1 = scored([r % 2 === 0, r % 3 === 0, r % 5 === 0, true]);
+      const s2: SampleResult =
+        r % 7 === 0
+          ? { status: "crashed", input, reason: "timeout" }
+          : scored([true, r % 2 === 1, false, r % 4 === 0]);
+      writeTrainFiles(dir, r, [s1, s2], checklist);
+      const passes = [0, 0, 0, 0];
+      for (const s of [s1, s2]) {
+        if (s.status === "scored") {
+          s.verdict.items.forEach((yes, idx) => {
+            if (yes) passes[idx] = (passes[idx] ?? 0) + 1;
+          });
+        }
+      }
+      expectedAll.push({ round: r, rates: passes.map((p) => p / 2) });
+    }
+
+    // Deliberately unsorted with duplicates
+    const inputRounds = [...Array.from({ length: 60 }, (_, i) => 59 - i), 56, 53, 0, 59];
+
+    for (const count of [1, 3, 5, 10, 100]) {
+      expect(recentRates(dir, checklist.length, inputRounds, count)).toEqual(
+        expectedAll.slice(-count),
+      );
+    }
+    expect(recentRates(dir, checklist.length, inputRounds, 0)).toEqual([]);
+    expect(recentRates(dir, checklist.length, [], 3)).toEqual([]);
+  });
 });
 
 async function withBaseline(best: Partial<ResultRow> = {}) {

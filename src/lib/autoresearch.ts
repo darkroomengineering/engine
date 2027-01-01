@@ -932,12 +932,16 @@ export function recentRates(
   rounds: number[],
   count = 3,
 ): RoundRates[] {
+  if (count <= 0) return [];
   const out: RoundRates[] = [];
-  for (const round of [...new Set(rounds)].sort((a, b) => a - b)) {
+  for (const round of [...new Set(rounds)].sort((a, b) => b - a)) {
     const rates = readRoundRates(dir, round, itemCount);
-    if (rates) out.push({ round, rates });
+    if (rates) {
+      out.push({ round, rates });
+      if (out.length >= count) break;
+    }
   }
-  return out.slice(-count);
+  return out.reverse();
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,9 +1134,12 @@ async function writeDashboard(
   rows: ResultRow[],
   checklist: string[],
   model: string,
+  precomputed?: { state: RunState; rates: RoundRates[] },
 ): Promise<string | null> {
-  const state = deriveState(rows);
+  const state = precomputed?.state ?? deriveState(rows);
   if (typeof state === "string") return null;
+  const rates =
+    precomputed?.rates ?? recentRates(deps.dir, checklist.length, roundsSinceBaseline(rows, state));
   const path = join(deps.dir, "dashboard.md");
   await atomicWriteString(
     path,
@@ -1141,7 +1148,7 @@ async function writeDashboard(
       rows,
       state,
       checklist,
-      rates: recentRates(deps.dir, checklist.length, roundsSinceBaseline(rows, state)),
+      rates,
       model,
       now: deps.now(),
     }),
@@ -1551,9 +1558,15 @@ async function evaluateRound(
   if (publishing.kind !== "publishing") throw new Error("Round did not enter publication");
   const rows = await appendRow(loaded, publishing.result);
   clearPending(deps.dir);
-  await writeDashboard(deps, opts.skill, rows, config.checklist, model);
   const next = deriveState(rows);
   const best = typeof next === "string" ? state : next;
+  const rates = recentRates(deps.dir, items, roundsSinceBaseline(rows, best));
+  if (typeof next !== "string") {
+    await writeDashboard(deps, opts.skill, rows, config.checklist, model, {
+      state: next,
+      rates,
+    });
+  }
   const gitLine = keep
     ? `Commit ${short(pin.head)} kept`
     : rollbackError === null
@@ -1566,10 +1579,7 @@ async function evaluateRound(
       gitLine,
       `Training ${f2(m.score)} · held-out ${f2(m.heldout)} · best now ${f2(best.bestScore)}, held-out ${f2(best.bestHeldout)} · bar +${f2(state.minImprovement)} · noise ${f2(state.noise)}`,
       `Guardrails: correctness ${f2(m.correctness)}/5 (floor ${f2(state.floors.correctness)}) · safety ${f2(m.safety)}/5 (floor ${f2(state.floors.safety)}) · blockers ${m.blockers}`,
-      ...formatRates(
-        config.checklist,
-        recentRates(deps.dir, items, roundsSinceBaseline(rows, best)),
-      ),
+      ...formatRates(config.checklist, rates),
       "Training outputs:",
       ...trainPaths.map((p) => `  ${p}`),
       `Cost: $${budget.spent.toFixed(2)}`,
