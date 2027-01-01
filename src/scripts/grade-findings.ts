@@ -11,24 +11,37 @@ import { z } from "../lib/schema.ts";
 const FindingSchema = z.object({ id: z.string().min(1), status: z.string().min(1) }).passthrough();
 export type Finding = z.infer<typeof FindingSchema>;
 
-const FILE_LINE = /[\w/.\-@[\]()]+\.\w+:\d+/g;
-const UNIT =
-  /\b\d[\d.,]*\s*(?:%|ms|s|sec|seconds?|min|minutes?|h|hours?|GB|MB|KB|kB|B|bytes?|rps|qps|lines?|files?|calls?|requests?)(?![\w])/gi;
+const FILE_LINE = /(?<![\w/.\-@[\]()])[\w/.\-@[\]()]+\.\w+:\d+/;
+// Consumes each maximal `\d[\d.,]*` run in one pass with an optional unit
+// suffix so long dotted/comma digit runs never backtrack quadratically.
+const UNIT_SCAN =
+  /\b\d[\d.,]*(\s*(?:%|ms|s|sec|seconds?|min|minutes?|h|hours?|GB|MB|KB|kB|B|bytes?|rps|qps|lines?|files?|calls?|requests?)(?!\w))?/gi;
 const HEDGE = /\b(?:might|may|could|possibly|perhaps|maybe|likely|probably|seems?|appears?)\b/gi;
 const ACTION =
   /\b(?:delete|remove|replace|merge|move|extract|inline|rename|split|add|validate|guard|cache|parallelize|upgrade|pin|drop|wrap)\b/i;
 
 const count = (text: string, re: RegExp) => text.match(re)?.length ?? 0;
 
+function countUnits(text: string): number {
+  let total = 0;
+  UNIT_SCAN.lastIndex = 0;
+  let m = UNIT_SCAN.exec(text);
+  while (m !== null) {
+    if (m[1] !== undefined) total++;
+    m = UNIT_SCAN.exec(text);
+  }
+  return total;
+}
+
 export function gradeFinding(finding: Finding): Finding {
   const text = Object.entries(finding)
     .filter(([key, value]) => key !== "status" && typeof value === "string")
     .map(([, value]) => value)
     .join("\n");
-  const grounded = count(text, FILE_LINE) > 0;
+  const grounded = FILE_LINE.test(text);
   const grade = {
     grounded,
-    evidence: count(text, UNIT),
+    evidence: countUnits(text),
     hedges: count(text, HEDGE),
     actionable: ACTION.test(text),
   };

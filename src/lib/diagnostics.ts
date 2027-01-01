@@ -213,62 +213,67 @@ export function emitDiagnosticsJson(
   if (output.length > 0) write(output);
 }
 
-interface LineIndex {
-  starts: number[];
-  lengths: number[];
+export interface LineIndex {
+  readonly length: number;
+  readonly lineCount: number;
+  /** Convert a 0-based string offset into 1-based `{ line, col }`. */
+  offsetToLineCol(offset: number): { line: number; col: number };
+  /** Convert 1-based `{ line, col }` into a 0-based string offset, or null when out of bounds. */
+  lineColToOffset(line: number, col: number): number | null;
 }
 
-function buildLineIndex(text: string): LineIndex {
+/** Build a reusable O(N) line-start index for O(log L) offset/line-col conversions. */
+export function createLineIndex(text: string): LineIndex {
   const starts: number[] = [0];
   const lengths: number[] = [];
+  const textLen = text.length;
   let lineStart = 0;
 
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\n") {
-      const lineEnd = i > lineStart && text[i - 1] === "\r" ? i - 1 : i;
-      lengths.push(lineEnd - lineStart);
-      lineStart = i + 1;
-      starts.push(lineStart);
-    }
+  while (true) {
+    const nl = text.indexOf("\n", lineStart);
+    if (nl === -1) break;
+    const lineEnd = nl > lineStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    lengths.push(lineEnd - lineStart);
+    lineStart = nl + 1;
+    starts.push(lineStart);
   }
-  lengths.push(text.length - lineStart);
-  return { starts, lengths };
+  lengths.push(textLen - lineStart);
+
+  return {
+    length: textLen,
+    lineCount: starts.length,
+    offsetToLineCol(offset: number): { line: number; col: number } {
+      const clamped = Math.max(0, Math.min(offset, textLen));
+      let lo = 0;
+      let hi = starts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if ((starts[mid] as number) <= clamped) lo = mid;
+        else hi = mid - 1;
+      }
+      return { line: lo + 1, col: clamped - (starts[lo] as number) + 1 };
+    },
+    lineColToOffset(line: number, col: number): number | null {
+      if (!Number.isInteger(line) || !Number.isInteger(col) || line < 1 || col < 1) return null;
+      const idx = line - 1;
+      if (idx >= starts.length) return null;
+      const lineLen = lengths[idx] as number;
+      // col - 1 === lineLen is valid for a zero-length insertion at end of line.
+      if (col - 1 > lineLen) return null;
+      return (starts[idx] as number) + (col - 1);
+    },
+  };
 }
 
 /** Convert a 0-based string offset into 1-based `{ line, col }`. */
 export function offsetToLineCol(text: string, offset: number): { line: number; col: number } {
-  const clamped = Math.max(0, Math.min(offset, text.length));
-  const { starts } = buildLineIndex(text);
-  let lo = 0;
-  let hi = starts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if ((starts[mid] as number) <= clamped) lo = mid;
-    else hi = mid - 1;
-  }
-  return { line: lo + 1, col: clamped - (starts[lo] as number) + 1 };
+  return createLineIndex(text).offsetToLineCol(offset);
 }
 
 /** Convert 1-based `{ line, col }` into a 0-based string offset, or null when out of bounds. */
 export function lineColToOffset(text: string, line: number, col: number): number | null {
   if (!Number.isInteger(line) || !Number.isInteger(col) || line < 1 || col < 1) return null;
-  const { starts, lengths } = buildLineIndex(text);
-  return lineColToOffsetIndexed(starts, lengths, line, col);
-}
-
-function lineColToOffsetIndexed(
-  starts: readonly number[],
-  lengths: readonly number[],
-  line: number,
-  col: number,
-): number | null {
-  if (!Number.isInteger(line) || !Number.isInteger(col) || line < 1 || col < 1) return null;
-  const idx = line - 1;
-  if (idx >= starts.length) return null;
-  const lineLen = lengths[idx] as number;
-  // col - 1 === lineLen is valid for a zero-length insertion at end of line.
-  if (col - 1 > lineLen) return null;
-  return (starts[idx] as number) + (col - 1);
+  return createLineIndex(text).lineColToOffset(line, col);
 }
 
 interface ResolvedSpan {
@@ -331,7 +336,7 @@ export async function applySafeFixits(
     }
 
     const originalHash = contentSha256(original);
-    const { starts, lengths } = buildLineIndex(original);
+    const lineIndex = createLineIndex(original);
     const valid: ResolvedSpan[] = [];
 
     for (const fixit of candidates) {
@@ -340,7 +345,7 @@ export async function applySafeFixits(
         skipped++;
         continue;
       }
-      const start = lineColToOffsetIndexed(starts, lengths, fixit.line, fixit.col);
+      const start = lineIndex.lineColToOffset(fixit.line, fixit.col);
       if (start === null) {
         skipped++;
         continue;
@@ -390,12 +395,18 @@ export async function applySafeFixits(
 
     if (applicable.length === 0) continue;
 
-    // Strictly reverse offset order so earlier spans stay valid as later spans change length.
-    applicable.sort((a, b) => b.start - a.start);
-    let updated = original;
+    // `applicable` is already sorted ascending and strictly non-overlapping
+    // (each span satisfies `prev.end <= cur.start`), so a single forward pass
+    // assembles the updated file in O(N + M).
+    const chunks: string[] = [];
+    let cursor = 0;
     for (const span of applicable) {
-      updated = updated.slice(0, span.start) + span.text + updated.slice(span.end);
+      if (span.start > cursor) chunks.push(original.slice(cursor, span.start));
+      if (span.text.length > 0) chunks.push(span.text);
+      cursor = span.end;
     }
+    if (cursor < original.length) chunks.push(original.slice(cursor));
+    const updated = chunks.join("");
 
     const tmpPath = join(
       dirname(absPath),
