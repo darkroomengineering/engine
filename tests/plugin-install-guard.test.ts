@@ -421,6 +421,58 @@ describe("marketplaceCloneMatchesSource", () => {
     }
   });
 
+  test("skips the refresh for a local unreleased commit when plugin versions match and clone holds origin/main", async () => {
+    const remote = await sourceWith(offeredAll);
+    const local = await mkdtemp(join(tmpdir(), "cc-mkt-local-"));
+    const clone = await mkdtemp(join(tmpdir(), "cc-mkt-clone-"));
+    try {
+      git(remote, "init", "-q", "-b", "main");
+      git(remote, "add", "-A");
+      git(remote, "commit", "-qm", "base");
+      git(local, "clone", "-q", remote, ".");
+      git(clone, "clone", "-q", remote, ".");
+
+      // Local unreleased branch commit with no plugin version bump: clone already holds origin/main.
+      git(local, "checkout", "-qb", "perf/local-work");
+      await writeFile(join(local, "README.md"), "local change");
+      git(local, "add", "-A");
+      git(local, "commit", "-qm", "local unreleased");
+      expect(await marketplaceCloneMatchesSource(local, offeredAll, clone)).toBe(true);
+
+      // If the local commit bumps a plugin version, refresh still runs.
+      const manifestPath = join(
+        local,
+        "plugins",
+        "compaction-trigger",
+        ".claude-plugin",
+        "plugin.json",
+      );
+      await writeFile(
+        manifestPath,
+        JSON.stringify({ name: "compaction-trigger", version: "0.4.0" }),
+      );
+      expect(await marketplaceCloneMatchesSource(local, offeredAll, clone)).toBe(false);
+      await writeFile(
+        manifestPath,
+        JSON.stringify({ name: "compaction-trigger", version: "0.3.0" }),
+      );
+
+      // If origin/main advances beyond clone, both released main and a local branch based on it refresh.
+      await writeFile(join(remote, "README.md"), "upstream main");
+      git(remote, "add", "-A");
+      git(remote, "commit", "-qm", "upstream main");
+      git(local, "fetch", "-q", "origin");
+      expect(await marketplaceCloneMatchesSource(local, offeredAll, clone)).toBe(false);
+      git(local, "checkout", "-q", "main");
+      git(local, "merge", "-q", "--ff-only", "origin/main");
+      expect(await marketplaceCloneMatchesSource(local, offeredAll, clone)).toBe(false);
+    } finally {
+      await rm(remote, { recursive: true, force: true });
+      await rm(local, { recursive: true, force: true });
+      await rm(clone, { recursive: true, force: true });
+    }
+  });
+
   test("refreshes when the checkout ships a newer version or a plugin the clone lacks", async () => {
     const dir = await sourceWith({
       "compaction-trigger": "0.4.0",
