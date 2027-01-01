@@ -590,6 +590,11 @@ export const CLAUDE_MANIFEST_RECORDS: readonly ClaudeManifestRecord[] = [
     full: { added: ["src/lib/swarm-board.ts"], removed: [] },
     light: { added: ["src/lib/swarm-board.ts"], removed: [] },
   },
+  {
+    version: 104,
+    full: { added: ["skills/audit/RESEARCH.md"], removed: [] },
+    light: { added: [], removed: [] },
+  },
 ];
 
 export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = [
@@ -907,4 +912,5 @@ export const CODEX_RUNTIME_MANIFEST_RECORDS: readonly RuntimeManifestRecord[] = 
   { version: 87, added: ["src/hooks/stop-gate.ts", "src/lib/stop-gate.ts"], removed: [] },
   { version: 88, added: ["src/hooks/config-guard.ts", "src/hooks/test-protect.ts"], removed: [] },
   { version: 89, added: ["src/lib/swarm-board.ts"], removed: [] },
+  { version: 90, added: ["skills/audit/RESEARCH.md"], removed: [] },
 ];
