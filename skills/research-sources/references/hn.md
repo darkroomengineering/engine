@@ -16,6 +16,7 @@ An item's `url` is the Hacker News discussion. The linked article is `raw.url` o
 
 `--comments` defaults to 50 and accepts up to 1000.
 
+- A link with `#COMMENT_ID` still reads the whole item with the same comment limit; when it names another item than the link, `meta.notes` gives the command for that comment.
 - Posting order is not a ranking, and Hacker News publishes no comment scores. Weigh a comment by what it says, whatever its position.
 - Comments without text (deleted) are left out.
 - `meta.readable_comments` counts readable comments in Algolia's fetched tree. `meta.notes` reports how many came back. The tree can omit branches present on Hacker News, even when all fetched comments fit under `--comments`.

@@ -16,7 +16,7 @@ import { isInteractive, promptYn } from "./prompts.ts";
 // The upstream commit a security review approved. Bumping it needs a fresh
 // security review of the new commit. skills/research-sources/ and
 // docs/install.md repeat it; tests/rsrc.test.ts fails when they disagree.
-export const RSRC_COMMIT = "2394fc608b956dcd0251022fa181a072172d422c";
+export const RSRC_COMMIT = "599dcf8f4498bc9bdfb51080f8e331915f4c284e";
 const REPO = "https://github.com/SamuelZ12/research-sources";
 export const RSRC_INSTALL = ["uv", "tool", "install", `git+${REPO}@${RSRC_COMMIT}`] as const;
 const INSTALL_LINE = RSRC_INSTALL.join(" ");

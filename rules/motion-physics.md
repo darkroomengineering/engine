@@ -118,7 +118,13 @@ stiffness/damping — easier to reason about.
 When a gesture ends, the animation must continue at the finger's exact release
 velocity, so there's no visible seam between dragging and animating. Track a short
 position/timestamp history during the drag (not just the current point) so velocity
-is available at release; pass it as the spring's initial velocity.
+is available at release; pass it as the spring's initial velocity. Read flick
+velocity from the **last move** (treating it as zero if the finger rested >50 ms
+before release) rather than a 100 ms average like Motion's `info.velocity`, which
+hides quick reversals. A flick back to cancel wins even past the distance
+threshold (`Math.sign(velocity)` must match travel direction), and a cancelled
+gesture (`event.type === "pointercancel"`) always returns to rest without
+dismissing.
 
 ## Momentum projection — animate to where the gesture is going
 
@@ -155,7 +161,11 @@ function rubberband(overshoot, dimension, constant = 0.55) {
 
 Pressing should be slow when it's deliberate (hold-to-confirm: 2s linear); release
 should always be snappy (200ms ease-out). Applies broadly: slow on the phase the
-user controls, fast on the phase the system controls.
+user controls, fast on the phase the system controls. Fire hold-to-confirm actions
+from a timer started on press — never `transitionend`, because re-pressing while a
+fill drains reverses and shortens the transition — and check pointer bounds on
+`pointermove` to cancel when sliding off on touch (touch captures the pointer and
+does not fire `pointerleave`).
 
 ## Spatial consistency
 

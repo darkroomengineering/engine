@@ -20,6 +20,7 @@ For opinions from the leading search results, put `--with-comments` after the qu
 - A pinned comment is skipped and named in `meta.notes`.
 - When fewer than three comments are readable, quote the per-thread reason in `meta.notes`: all comments accounted for, or completeness unconfirmed at the 15 s deadline.
 - Check `meta.failed` for missing comment groups even on exit 0. If every selected thread fails, the first error is returned.
+- `--subreddit` with a private or banned community exits `66`, as if nothing matched. Before reporting that a community has no posts on a topic, run `top` on it, which names the restriction.
 - A block, login wall or rate limit ends the batch with exit 1. All search posts and fully read comment groups remain in search order. Check `meta.notes` for the number of thread pages already requested and `meta.attempts` for cancelled reads. Then stop Reddit access for the session.
 
 For handpicked threads, search first and use `reddit read` on your choices.
@@ -34,7 +35,7 @@ A missing or removed linked comment returns `not_found`, and one that had not re
 
 A share link (`reddit.com/r/…/s/…`) costs one extra request, which finds the post it leads to. When that request fails with `upstream_error`, ask the user to open the link and give you the `/comments/` URL it lands on.
 
-Missing threads return `not_found`. Private or banned communities and login walls return `blocked`. A removed thread can still have a post record. Check `meta.notes` for the removal notice.
+Missing threads and threads in a private, banned or premium community return `not_found`: skip them and keep reading Reddit. A login wall returns `blocked`. A removed thread can still have a post record. Check `meta.notes` for the removal notice.
 
 ## Archive reads
 
@@ -49,7 +50,7 @@ An archive answer is a snapshot. Before you quote a score or comment count, read
 - Only `--sort top` is accepted.
 - `not_found` means the archive has no such post or comment.
 - For an `/s/` link, get the `/comments/` URL or post ID first.
-- `rate_limited` stops archive reads for the session.
+- `rate_limited` stops all Reddit access for the session, browser reads included.
 
 ## Errors on Reddit
 
