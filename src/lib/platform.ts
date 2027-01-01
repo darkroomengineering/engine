@@ -75,6 +75,8 @@ export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
   };
 }
 
+const WALK_CONCURRENCY = 32;
+
 /**
  * Recursive directory walk shared by the lint scripts: prune `opts.skipDirs`
  * directories, keep files that pass `opts.keep(name)`. An unreadable
@@ -86,24 +88,30 @@ export async function walkFiles(
   opts: { skipDirs?: Set<string>; keep: (name: string) => boolean },
 ): Promise<string[]> {
   const out: string[] = [];
+  const limiter = createConcurrencyLimiter(WALK_CONCURRENCY);
   async function walk(d: string): Promise<void> {
     let entries: Dirent[];
     try {
-      entries = await readdir(d, { withFileTypes: true, encoding: "utf8" });
+      entries = await limiter.run(() => readdir(d, { withFileTypes: true, encoding: "utf8" }));
     } catch {
       return;
     }
+    const subdirs: string[] = [];
     for (const entry of entries) {
       const full = join(d, entry.name);
       if (entry.isDirectory()) {
         if (opts.skipDirs?.has(entry.name)) continue;
-        await walk(full);
+        subdirs.push(full);
       } else if (entry.isFile() && opts.keep(entry.name)) {
         out.push(full);
       }
     }
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs.map(walk));
+    }
   }
   await walk(dir);
+  out.sort();
   return out;
 }
 

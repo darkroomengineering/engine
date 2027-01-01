@@ -339,6 +339,31 @@ export async function validateClaudeInstallBoundaries(): Promise<void> {
     [resolve("/var"), resolve("/private/var")],
     [resolve("/tmp"), resolve("/private/tmp")],
   ]);
+  const verifiedDirs = new Map<string, Promise<boolean>>();
+  const assertDirectoryBoundary = (current: string): Promise<boolean> => {
+    const cached = verifiedDirs.get(current);
+    if (cached !== undefined) return cached;
+    const check = (async (): Promise<boolean> => {
+      const metadata = await lstat(current).catch((cause) => {
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw cause;
+      });
+      if (!metadata) return false;
+      if (metadata.isSymbolicLink()) {
+        const allowedTarget = allowedSystemAliases.get(current);
+        if (!allowedTarget || (await realpath(current).catch(() => null)) !== allowedTarget) {
+          throw new Error(`Unsafe Claude install boundary symlink: ${current}`);
+        }
+        return true;
+      }
+      if (!metadata.isDirectory()) {
+        throw new Error(`Claude install boundary is not a directory: ${current}`);
+      }
+      return true;
+    })();
+    verifiedDirs.set(current, check);
+    return check;
+  };
   const assertBoundary = async (
     candidate: string,
     leafKind: "file" | "directory",
@@ -349,12 +374,16 @@ export async function validateClaudeInstallBoundaries(): Promise<void> {
     const segments = absolute.slice(root.length).split(sep).filter(Boolean);
     for (let index = 0; index < segments.length; index++) {
       current = join(current, segments[index] as string);
+      const leaf = index === segments.length - 1;
+      if (!leaf || leafKind === "directory") {
+        if (!(await assertDirectoryBoundary(current))) return;
+        continue;
+      }
       const metadata = await lstat(current).catch((cause) => {
         if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw cause;
       });
       if (!metadata) return;
-      const leaf = index === segments.length - 1;
       if (metadata.isSymbolicLink()) {
         const allowedTarget = allowedSystemAliases.get(current);
         if (!allowedTarget || (await realpath(current).catch(() => null)) !== allowedTarget) {
@@ -362,11 +391,7 @@ export async function validateClaudeInstallBoundaries(): Promise<void> {
         }
         continue;
       }
-      if (!leaf || leafKind === "directory") {
-        if (!metadata.isDirectory()) {
-          throw new Error(`Claude install boundary is not a directory: ${current}`);
-        }
-      } else if (!metadata.isFile()) {
+      if (!metadata.isFile()) {
         throw new Error(`Claude install boundary is not a regular file: ${current}`);
       }
     }
@@ -419,6 +444,74 @@ async function gitOutput(sourceDir: string, args: string[]): Promise<Buffer> {
     );
   }
   return Buffer.from(stdout);
+}
+
+export async function gitBlobSha256Batch(
+  sourceDir: string,
+  oids: readonly string[],
+): Promise<Map<string, string>> {
+  const uniqueOids = [...new Set(oids)];
+  const hashes = new Map<string, string>();
+  if (uniqueOids.length === 0) return hashes;
+
+  const child = Bun.spawn(["git", "-C", sourceDir, "cat-file", "--batch"], {
+    stdin: new TextEncoder().encode(`${uniqueOids.join("\n")}\n`),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdoutBuf, stderr, code] = await Promise.all([
+    new Response(child.stdout).arrayBuffer(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (code !== 0) {
+    throw new Error(
+      `Cannot inspect historical Claude ownership: ${stderr.trim() || "cat-file --batch"}`,
+    );
+  }
+
+  const buf = Buffer.from(stdoutBuf);
+  let offset = 0;
+  for (const expectedOid of uniqueOids) {
+    const nl = buf.indexOf(0x0a, offset);
+    if (nl === -1) {
+      throw new Error(
+        `Cannot inspect historical Claude ownership: truncated cat-file --batch header for ${expectedOid}`,
+      );
+    }
+    const header = buf.subarray(offset, nl).toString("utf8");
+    const parts = header.split(" ");
+    if (parts.length !== 3 || parts[1] !== "blob") {
+      throw new Error(
+        `Cannot inspect historical Claude ownership: unexpected cat-file --batch entry "${header}"`,
+      );
+    }
+    const [actualOid, , sizeStr] = parts;
+    if (actualOid !== expectedOid) {
+      throw new Error(
+        `Cannot inspect historical Claude ownership: oid mismatch (expected ${expectedOid}, got ${actualOid})`,
+      );
+    }
+    const size = Number.parseInt(sizeStr as string, 10);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error(`Cannot inspect historical Claude ownership: invalid blob size "${sizeStr}"`);
+    }
+    const dataStart = nl + 1;
+    const dataEnd = dataStart + size;
+    if (dataEnd + 1 > buf.length || buf[dataEnd] !== 0x0a) {
+      throw new Error(
+        `Cannot inspect historical Claude ownership: truncated blob payload for ${expectedOid}`,
+      );
+    }
+    hashes.set(expectedOid, sha256(buf.subarray(dataStart, dataEnd)));
+    offset = dataEnd + 1;
+  }
+  if (offset !== buf.length) {
+    throw new Error(
+      "Cannot inspect historical Claude ownership: unexpected trailing bytes in cat-file --batch output",
+    );
+  }
+  return hashes;
 }
 
 async function historicalClaudeOwnership(
@@ -490,18 +583,19 @@ async function historicalClaudeOwnership(
     .trim()
     .split("\n")
     .filter(Boolean);
-  const sourceFiles: string[] = [];
+  const sourceFiles: Array<{ path: string; oid: string }> = [];
   for (const line of listing) {
-    const match = /^(100644|100755) blob [a-f0-9]+\t(.+)$/.exec(line);
+    const match = /^(100644|100755) blob ([a-f0-9]+)\t(.+)$/.exec(line);
     if (!match) throw new Error(`Unsafe historical Claude source entry: ${line}`);
-    const path = match[2] as string;
+    const oid = match[2] as string;
+    const path = match[3] as string;
     if (path.includes("/.tldr/") || path.endsWith("/.tldrignore")) continue;
     if (["src/package.json", "src/tsconfig.json", "src/bun.lock"].includes(path)) continue;
-    sourceFiles.push(path);
+    sourceFiles.push({ path, oid });
   }
-  const hasStandardsAgents = sourceFiles.includes("standards/AGENTS.md");
+  const hasStandardsAgents = sourceFiles.some((entry) => entry.path === "standards/AGENTS.md");
   const filteredSourceFiles = hasStandardsAgents
-    ? sourceFiles.filter((path) => path !== "AGENTS.md")
+    ? sourceFiles.filter((entry) => entry.path !== "AGENTS.md")
     : sourceFiles;
   const sourceToDestination = (path: string): string => {
     if (path === "CLAUDE-FULL.md") return "CLAUDE.md";
@@ -511,19 +605,26 @@ async function historicalClaudeOwnership(
     if (path === "bun.lock") return "src/bun.lock";
     return path;
   };
-  const ownership: Record<string, string> = {};
-  for (const sourcePath of filteredSourceFiles) {
-    const destination = sourceToDestination(sourcePath);
-    const expected = sha256(await gitOutput(sourceDir, ["show", `${commit}:${sourcePath}`]));
-    if ((await regularFileHash(claudeManagedPath(destination))) !== expected) {
-      throw new Error(
-        `Historical Claude managed file is missing, unsafe, or modified: ${destination}. ` +
-          "Restore the exact installed version before migrating.",
-      );
-    }
-    ownership[destination] = expected;
-  }
-  return ownership;
+  const blobHashes = await gitBlobSha256Batch(
+    sourceDir,
+    filteredSourceFiles.map((entry) => entry.oid),
+  );
+  const verified = await mapConcurrent(
+    filteredSourceFiles,
+    IO_CONCURRENCY,
+    async ({ path: sourcePath, oid }) => {
+      const destination = sourceToDestination(sourcePath);
+      const expected = blobHashes.get(oid);
+      if (!expected || (await regularFileHash(claudeManagedPath(destination))) !== expected) {
+        throw new Error(
+          `Historical Claude managed file is missing, unsafe, or modified: ${destination}. ` +
+            "Restore the exact installed version before migrating.",
+        );
+      }
+      return [destination, expected] as const;
+    },
+  );
+  return Object.fromEntries(verified);
 }
 
 async function isStrictLegacyGeneratedFile(relativePath: string): Promise<boolean> {
@@ -804,14 +905,20 @@ async function validateOwnedClaudeFiles(
     darkroom,
   );
   if (inferredLegacy) {
-    for (const [relativePath, expectedHash] of Object.entries(managedFiles)) {
-      if ((await regularFileHash(claudeManagedPath(relativePath))) !== expectedHash.toLowerCase()) {
-        throw new Error(
-          `Legacy Claude managed_files ownership does not match the live file: ${relativePath}. ` +
-            "Reinstall cc-settings once to establish versioned ownership metadata.",
-        );
-      }
-    }
+    await mapConcurrent(
+      Object.entries(managedFiles),
+      IO_CONCURRENCY,
+      async ([relativePath, expectedHash]) => {
+        if (
+          (await regularFileHash(claudeManagedPath(relativePath))) !== expectedHash.toLowerCase()
+        ) {
+          throw new Error(
+            `Legacy Claude managed_files ownership does not match the live file: ${relativePath}. ` +
+              "Reinstall cc-settings once to establish versioned ownership metadata.",
+          );
+        }
+      },
+    );
   }
 }
 
@@ -830,16 +937,20 @@ export async function removeOwnedClaudeFiles(
         candidates.set(relativePath, hash.toLowerCase());
       }
       break;
-    case "legacy":
-      for (const [source, relativeDestination] of await profileFileMappings(
-        sourceDir,
-        profile,
-        darkroom ?? true,
-      )) {
-        const sourceHash = await regularFileHash(source);
-        if (sourceHash !== null) candidates.set(relativeDestination, sourceHash);
+    case "legacy": {
+      const hashed = await mapConcurrent(
+        await profileFileMappings(sourceDir, profile, darkroom ?? true),
+        IO_CONCURRENCY,
+        async ([source, relativeDestination]) => {
+          const sourceHash = await regularFileHash(source);
+          return sourceHash !== null ? ([relativeDestination, sourceHash] as const) : null;
+        },
+      );
+      for (const entry of hashed) {
+        if (entry) candidates.set(entry[0], entry[1]);
       }
       break;
+    }
     case "managed-absent":
       break;
   }
