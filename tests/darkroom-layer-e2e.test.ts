@@ -19,9 +19,9 @@
 
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { claudeManagedManifestPaths } from "../src/lib/claude-managed-file-manifests.ts";
 import { runtimePathsForVersion } from "../src/lib/codex-runtime-manifests.ts";
 import {
@@ -440,10 +440,22 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
         ".cc-settings-src-manifest",
         ".cc-settings-baseline.json",
       ]);
+      const removeWithEmptyParents = async (root: string, rel: string) => {
+        const target = join(root, rel);
+        await rm(target, { force: true });
+        for (let dir = dirname(target); dir !== root && dir.startsWith(root); dir = dirname(dir)) {
+          try {
+            await rmdir(dir);
+          } catch {
+            break;
+          }
+        }
+      };
+
       for (const rel of Object.keys(claudeSentinel.managed_files)) {
         if (v91ClaudePaths.has(rel)) continue;
         delete claudeSentinel.managed_files[rel];
-        await rm(join(claudeDir, rel), { force: true });
+        await removeWithEmptyParents(claudeDir, rel);
       }
       await rm(join(claudeDir, "darkroom"), { recursive: true, force: true });
       delete claudeSentinel.darkroom;
@@ -462,7 +474,7 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
       const v75RuntimeSet = new Set(v75RuntimePaths);
       for (const rel of Object.keys(codexSentinel.managed_source_hashes)) {
         if (!v75RuntimeSet.has(rel)) {
-          await rm(join(codexSource, rel), { force: true });
+          await removeWithEmptyParents(codexSource, rel);
         }
       }
       await rm(join(codexSource, "darkroom"), { recursive: true, force: true });
