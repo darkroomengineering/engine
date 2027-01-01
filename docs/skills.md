@@ -9,7 +9,7 @@ skill when you need an exact boundary: `/skill-name` in Claude Code or Antigravi
 `server:skill`; they are not part of this library.
 
 The executable procedure remains in each linked `SKILL.md`. This guide explains the human contract.
-Fresh installs ship **19 Core skills** by default; passing `--darkroom` adds **7 Darkroom-layer
+Fresh installs ship **20 Core skills** by default; passing `--darkroom` adds **7 Darkroom-layer
 skills** (marked *(Darkroom layer)* below — preserved automatically on bare upgrades of pre-split
 installs). The canonical active-name registry is `ACTIVE_SKILLS` in
 [`src/lib/managed-skills.ts`](../src/lib/managed-skills.ts).
@@ -87,6 +87,7 @@ non-bypassable human approval gates. [Workflow blueprints](./blueprints.md)
 | [`poke-holes`](../skills/poke-holes/SKILL.md): "poke holes in this claim" | Uses an issue finder, disprover, and judge to test a specific result adversarially. | Read-only. | Background. Both hosts use separate native agents; standalone Codex never calls the Codex bridge. |
 | [`triage`](../skills/triage/SKILL.md): "first pass on this client repo" | Returns up to 15 ranked, evidence-backed issues and separates safe fixes from client decisions. | Strictly read-only on external repositories. It does not checkout, pull, fetch, commit, push, or open a PR. | Background. Both hosts. Use `audit` for depth. |
 | [`audit`](../skills/audit/SKILL.md): "audit the codebase/docs/process/performance/security/motion/SEO", "find the implicit state machines", or "full audit" for all of them | Sweeps a whole repository with stable finding IDs, concrete scenarios, and disproof. | Reads the repository and writes a report under `<repo>/docs/audits/`. Optional issue filing is a separate external write decision. | Inline coordinator. Claude performance and dependency modes use configured MCP tools; Codex uses documented fallbacks. |
+| [`hunt`](../skills/hunt/SKILL.md): "hunt compute/tool/CI/cost wins", "10x win hunt", "purge flaky tests", "clean up open PRs and issues", "slop audit", "turn history into evals" | Runs high-conviction improvement campaigns (`compute`, `tools`, `10x`, `evals`, `slop`, `cost`, `backlog`, `tests`, `ci`) that mine local/CI history and measurements and ship ranked PRs (or an approval-gated report/purge plan). | Repository writes in isolated worktrees and PRs for shipping modes. Hard approval gates stop before code edits (`slop`), mass closures (`backlog`), auto-merges (`ci`), and merges touching billing, auth, migrations, or data deletion (`cost`). | Inline coordinator spawning parallel hunters and disprovers across Claude Code, Codex, and Antigravity. |
 | [`review-batch`](../skills/review-batch/SKILL.md): "review all pending agent diffs" | Builds re-entry cards and shows the real diffs so several changes can be reviewed in one sitting. | Read-only. | Inline. Both hosts; uses native agent state when available. |
 
 The closest review tools answer different questions:
@@ -99,6 +100,7 @@ The closest review tools answer different questions:
 | Does the rendered interface work visually and accessibly? | `proof-of-work` |
 | What is visibly risky in an unfamiliar repository? | `triage` |
 | What is wrong across an entire repository or journey? | `audit` |
+| Find measured compute, tool, cost, CI, test, or 10x perf wins and open ranked PRs | `hunt` |
 
 ### Check a draft
 

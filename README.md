@@ -259,7 +259,7 @@ the same thing on every machine. The same request behaves differently once it is
   cover, and nine stack profiles (Next.js, React Router, React Native, Tauri,
   native apps, [Swift](./profiles/swift.md), [Android](./profiles/android.md), durable agents, plus WebGL with `--darkroom`)
   add the specifics of each stack.
-- **26 skills (19 Core + 7 `--darkroom`).** Named workflows selected from ordinary language or pinned with `/name` in Claude
+- **27 skills (20 Core + 7 `--darkroom`).** Named workflows selected from ordinary language or pinned with `/name` in Claude
   and `$name` in Codex: fix, build, review, land, audit, poke-holes, handoff, and the
   rest. The [skill guide](./docs/skills.md) lists what each one changes, which layer owns it, and when it asks.
 - **11 role agents (10 Core + 1 `--darkroom`).** Planner, explorer, implementer, tester, reviewer, security reviewer,

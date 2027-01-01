@@ -6,7 +6,7 @@
 
 You do not need to memorize commands. Describe the outcome and let the host choose. Pin a shared
 skill as `/skill-name` in Claude Code and Antigravity, or `$skill-name` in standalone Codex
-when you need an exact workflow. Fresh installs ship **Core** (19 generic workflows); workflows
+when you need an exact workflow. Fresh installs ship **Core** (20 generic workflows); workflows
 marked *(Darkroom layer)* install with `--darkroom` (and stay enabled on bare upgrades of
 pre-split installs). See [Core vs. Darkroom layer](./docs/install.md#core-vs-darkroom-layer).
 
@@ -41,6 +41,7 @@ Open Claude Code, Codex, or Antigravity in a project and say the outcome:
 | "first pass on this client repo" | `triage` returns ranked findings and stays read-only on external repositories. |
 | "audit the whole codebase" | `audit` performs a deep repository-wide review and reports evidence. |
 | "full audit: performance, security, all of it" | `audit` runs every applicable mode in parallel and merges one ranked report. |
+| "hunt tool call wins" / "10x win hunt" / "slop audit" | `hunt` runs an autonomous win-hunting campaign from history or live measurements and ships ranked PRs (or stops at its approval gate). |
 | "save this for tomorrow" | `handoff` records the session so another session can continue it. |
 
 Several of these workflows inspect code, but they answer different questions:
@@ -164,6 +165,10 @@ Filing a GitHub issue is a separate, optional action.
 
 The substantive modes use stable finding IDs, concrete failure scenarios, and a disproof pass.
 
+### Hunt wins and ship ranked PRs
+
+`hunt` has nine campaign modes (`compute`, `tools`, `10x`, `evals`, `slop`, `cost`, `backlog`, `tests`, `ci`) that keep short, high-conviction mission briefs intact, mine agent session history and CI failures where applicable, verify candidates through a disprover or defender pass, and open ranked PRs in isolated worktrees. `slop` stops after reporting, `backlog` stops with a dry-run review before closing anything, and `cost`/`ci` require explicit approval before sensitive or automatic merges.
+
 ## Coordinate and preserve work
 
 ### Orchestrate a broad task
@@ -269,7 +274,7 @@ warnings, run `bun ~/.claude/src/scripts/audit-hooks.ts`. Follow
 
 ## Reference routes
 
-- [All 26 skills, effects, approvals, output, prerequisites, and host behavior](./docs/skills.md)
+- [All 27 skills, effects, approvals, output, prerequisites, and host behavior](./docs/skills.md)
 - [Installation flags, tiers, paths, side effects, rollback, and uninstall](./docs/install.md)
 - [Claude Code and Codex parity](./docs/claude-vs-codex.md)
 - [Antigravity installation, skill invocation, and hook coverage](./docs/antigravity.md)

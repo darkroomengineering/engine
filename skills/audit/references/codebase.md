@@ -113,9 +113,11 @@ Walk the largest files first, then the modules with the most outbound dependenci
 7. **Documentation** — README/docstrings/comments that are wrong, stale, or contradict the code; undocumented public behavior/params/errors/side effects; examples that wouldn't run.
 8. **Developer experience and feedback loop** — can a newcomer or agent build, run, test, and debug from the docs alone? Flag slow or flaky test loops, non-hermetic builds, missing CI gates, confusing errors, silent misconfig, and setup footguns.
 
-#### Phase 2b — Independent structural pass
+#### Phase 2b — Independent structural pass & defender pass
 
 Use the shared procedure (`./audit-contract.md` §1) to challenge the largest structural findings and identify simpler alternatives. Include evidence about oversized files, thin wrappers, misplaced logic, or duplicated abstractions where it bears on the question. In Full mode, use the combined pass on the merged findings.
+
+For every dead-code, unused-wrapper, or removal candidate, run a separate **defender pass** whose job is to prove the code is needed. Imports are not the only callers: defenders check config files, entry points, build and CI scripts, hooks, manifests, dynamic loading, and anything external consumers install or fork. Merge overlapping findings so each line is counted once.
 
 #### Phase 2c — Team-knowledge reconciliation (optional, when configured)
 

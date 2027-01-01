@@ -581,7 +581,7 @@ Per-server policy lists for MCP servers declared in project-level `.mcp.json` fi
 
 ### `cleanupPeriodDays`
 
-Retention window (days) for session transcripts and orphaned subagent worktrees. Default `30`, minimum `1`; upstream rejects `0` with a validation error. Increase if you rely on past-chat search or long-window analysis; decrease to reclaim disk. To disable transcript writes entirely, set the `CLAUDE_CODE_SKIP_PROMPT_HISTORY` env var instead.
+Retention window (days) for session transcripts and orphaned subagent worktrees. Upstream default `30`, minimum `1`; upstream rejects `0` with a validation error. Engine sets `180` so history-mining workflows (`/hunt compute`, `/hunt tools`, `/hunt evals`) have six months of transcripts to read; a user's own setting always wins on merge. To disable transcript writes entirely, set the `CLAUDE_CODE_SKIP_PROMPT_HISTORY` env var instead.
 
 ```json
 { "cleanupPeriodDays": 180 }
@@ -734,7 +734,7 @@ Class column: **G** = General, **E** = Enterprise/Managed, **A** = Auth/Provider
 | `channelsEnabled` | boolean | E | Opt into channel-based plugin distribution (v2.1.128) |
 | `claudeMd` | string | E | Managed system-prompt override (replaces CLAUDE.md lookup) |
 | `claudeMdExcludes` | string[] | G | Glob patterns for CLAUDE.md files to exclude |
-| `cleanupPeriodDays` | integer ≥ 1 | G | Retention window for transcripts and orphaned worktrees (default 30) |
+| `cleanupPeriodDays` | integer ≥ 1 | G | Retention window for transcripts and orphaned worktrees; Engine sets `180` (upstream default `30`) |
 | `companyAnnouncements` | string[] | E | Banner messages shown at session start |
 | `crossSessionInbound` | `"accept"` \| `"hold"` \| `"refuse"` | G | What this session does with messages arriving from your other sessions. Unset is **not** `accept` — see [cross-session messaging](#cross-session-messaging) (v2.1.224) |
 | `customHeadersHelper` | string | A | Shell command that adds HTTP headers to model requests, for gateways that need a short-lived token (v2.1.341) |

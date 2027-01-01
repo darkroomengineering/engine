@@ -16,12 +16,16 @@ Read the repo's `AGENTS.md` first; a project rule can make a test a contract.
 **Hunt for:** the junk patterns T1–T19 in `./test-audit.md`. Judge
 every candidate against that file's retention bar before it becomes a finding.
 
-**Method addition:** fill the evidence record from `./test-audit.md`
-for each finding. A finding with every field filled is CONFIRMED; one with a
-gap stays PLAUSIBLE and is not recommended for deletion. Where cheap, confirm a
-T10, T11, or T14 finding by breaking the production code and showing the test
-still passes (revert immediately; this is the one edit the mode allows). Prefer
-a few confirmed findings over a long speculative list.
+**Method addition:** before flagging candidates, mine the last 30 days of failed
+CI runs on real PRs and local agent sessions/run ledgers to flag tests that
+actually caught mistakes or prevented regressions as protected **good tests**.
+Fill the evidence record from `./test-audit.md` for each remaining finding. A
+finding with every field filled is CONFIRMED; one with a gap stays PLAUSIBLE and
+is not recommended for deletion. Where cheap, confirm a T10, T11, or T14 finding
+by breaking the production code and showing the test still passes (revert
+immediately; this is the one edit the mode allows). Prefer a few confirmed
+findings over a long speculative list. For an active PR-shipping test purge with
+a 10-run flake baseline and CI wall-time target, pair with `/hunt tests`.
 
 **Map section:** test files grouped by the production module they cover, with
 counts, so duplicate coverage (T6, T7) is visible.
