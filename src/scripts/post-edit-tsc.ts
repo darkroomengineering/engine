@@ -16,7 +16,7 @@
 import { existsSync } from "node:fs";
 import { relative } from "node:path";
 import { emitAdditionalContext, readToolInput } from "../lib/hook-runtime.ts";
-import { runTsc } from "../lib/tsc.ts";
+import { runCoalescedTsc } from "../lib/tsc.ts";
 
 // A broken file can produce many tsc diagnostic lines; injecting all of them
 // into context on every edit doesn't scale. Bound to a readable slice.
@@ -25,31 +25,38 @@ const MAX_LINES = 20;
 try {
   const { file_path: filePath = "" } = await readToolInput<{ file_path: string }>();
   if (filePath && /\.tsx?$/.test(filePath) && existsSync("tsconfig.json")) {
-    // Run tsc, filter to lines mentioning the edited file. Bash version used:
-    //   bunx tsc --noEmit 2>&1 | grep -E "$FILE_PATH" || true
-    const { combined } = await runTsc();
-    // tsc prints diagnostics with paths relative to cwd ("src/lib/foo.ts(1,2):
-    // error TS...") but Claude Code passes tool_input.file_path as an absolute
-    // path. Matching only the absolute form silently matched nothing, so the
-    // hook burned a full typecheck per edit and never reported anything.
-    // Match either form; substring matching avoids escaping the path as regex.
-    // On Windows `relative` returns `src\lib\foo.ts` while tsc prints
-    // `src/lib/foo.ts`, so neither the absolute nor the native-relative form
-    // matched and the hook silently reported nothing — the same failure the
-    // absolute-path fix above addressed, one separator later. Include the
-    // forward-slash form too; it is identical to `rel` on POSIX.
-    const rel = relative(process.cwd(), filePath);
-    const candidates = [filePath, rel, rel.replaceAll("\\", "/")].filter(Boolean);
-    const matchLines = combined
-      .split(/\r?\n/)
-      .filter((line) => line && candidates.some((candidate) => line.includes(candidate)));
+    // Serialize and coalesce concurrent edits to the same project so parallel
+    // PostToolUse hooks don't tear the shared `.tsbuildinfo` cache.
+    const outcome = await runCoalescedTsc({ filePath });
+    if (outcome.ran && outcome.result) {
+      // tsc prints diagnostics with paths relative to cwd ("src/lib/foo.ts(1,2):
+      // error TS...") but Claude Code passes tool_input.file_path as an absolute
+      // path. Matching only the absolute form silently matched nothing, so the
+      // hook burned a full typecheck per edit and never reported anything.
+      // Match either form; substring matching avoids escaping the path as regex.
+      // On Windows `relative` returns `src\lib\foo.ts` while tsc prints
+      // `src/lib/foo.ts`, so neither the absolute nor the native-relative form
+      // matched and the hook silently reported nothing — the same failure the
+      // absolute-path fix above addressed, one separator later. Include the
+      // forward-slash form too; it is identical to `rel` on POSIX.
+      const cwd = process.cwd();
+      const candidates = outcome.filePaths
+        .flatMap((fp) => {
+          const rel = relative(cwd, fp);
+          return [fp, rel, rel.replaceAll("\\", "/")];
+        })
+        .filter(Boolean);
+      const matchLines = outcome.result.combined
+        .split(/\r?\n/)
+        .filter((line) => line && candidates.some((candidate) => line.includes(candidate)));
 
-    if (matchLines.length > 0) {
-      const capped =
-        matchLines.length > MAX_LINES
-          ? `${matchLines.slice(0, MAX_LINES).join("\n")}\n...${matchLines.length - MAX_LINES} more`
-          : matchLines.join("\n");
-      emitAdditionalContext("PostToolUse", capped);
+      if (matchLines.length > 0) {
+        const capped =
+          matchLines.length > MAX_LINES
+            ? `${matchLines.slice(0, MAX_LINES).join("\n")}\n...${matchLines.length - MAX_LINES} more`
+            : matchLines.join("\n");
+        emitAdditionalContext("PostToolUse", capped);
+      }
     }
   }
 } catch {

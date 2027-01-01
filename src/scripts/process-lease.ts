@@ -23,6 +23,7 @@ import { createConnection } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withStateLock } from "../lib/hook-runtime.ts";
+import { observePosixGroup } from "../lib/process-tree.ts";
 import {
   claimWriterScope,
   releaseWriterScope,
@@ -37,12 +38,15 @@ import { BlueprintStageRole } from "../schemas/blueprint.ts";
 const TTL_MS = 15 * 60_000;
 const GRACE_MS = 60_000;
 const MAX_DURATION_MS = 7 * 24 * 60 * 60_000;
+export const STALE_LEASE_TTL_MS = 24 * 60 * 60_000;
 const SOCKET_LIMIT = 103;
 const LOG_LIMIT = 1024 * 1024;
 const MAX_UNVERIFIED_OBSERVATIONS = 3;
 const UNVERIFIED_POLL_MS = 1_500;
 const DESCENDANT_POLL_MS = 1_000;
 const ID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
+const LEASE_ARTIFACT_SUFFIX =
+  /^(?:started\.json(?:\.\d+\.tmp)?|scopes\.json(?:\.\d+\.tmp)?|intent|log|(?:scopes\.)?lock\.sqlite(?:-(?:wal|shm|journal))?)$/;
 const OWNER = /^[a-z\d][a-z\d_.:@/-]{0,127}$/i;
 const USAGE = `Usage: process-lease start <owner> [--id <uuid>] [--ttl-ms <ms>] [--grace-ms <ms>] [--apply] [--role <writer|read-only>] [--path <path> ...] [--scopes <path>] -- <command> [args...]
        process-lease claim <id> <owner> [--ttl-ms <ms>] [--role <writer|read-only>] [--path <path> ...] [--scopes <path>] [--scope-token <token>]
@@ -407,28 +411,10 @@ export async function waitForGroupExit(options: WaitForGroupExitOptions): Promis
 }
 
 async function observeOwnGroup(): Promise<GroupObservation> {
-  try {
-    const observer = Bun.spawn(["/bin/ps", "-A", "-o", "pid=,pgid=,stat="], {
-      stdout: "pipe",
-      stderr: "ignore",
-      timeout: 1000,
-    });
-    const [output, exitCode] = await Promise.all([
-      new Response(observer.stdout).text(),
-      observer.exited,
-    ]);
-    if (exitCode !== 0 || observer.signalCode !== null) return "unverified";
-    const self = String(process.pid);
-    const observerPid = String(observer.pid);
-    const members = output
-      .split("\n")
-      .map((line) => line.trim().split(/\s+/))
-      .filter(([, group, status]) => group === self && status && !status.startsWith("Z"));
-    if (!members.some(([pid]) => pid === self)) return "unverified";
-    return members.some(([pid]) => pid !== self && pid !== observerPid) ? "descendants" : "empty";
-  } catch {
-    return "unverified";
-  }
+  const state = await observePosixGroup(process.pid, 1000);
+  if (state === "alone") return "empty";
+  if (state === "active") return "descendants";
+  return "unverified";
 }
 
 async function supervise(directory: string, id: string, argv: string[]): Promise<void> {
@@ -767,6 +753,11 @@ function launchReceipt(directory: string, id: string): string | undefined {
 async function start(directory: string, argv: string[]): Promise<unknown> {
   const options = startOptions(argv);
   const id = options.id ?? randomUUID();
+  try {
+    pruneStaleLeaseArtifacts(directory, { excludeId: id });
+  } catch {
+    // Opportunistic stale cleanup must never block starting a lease.
+  }
   const wantsScope =
     options.role !== undefined ||
     (options.paths !== undefined && options.paths.length > 0) ||
@@ -945,8 +936,96 @@ function send(directory: string, id: string | undefined, control: Control): Prom
   });
 }
 
+export interface PruneStaleLeaseOptions {
+  nowMs?: number;
+  ttlMs?: number;
+  entries?: readonly string[];
+  excludeId?: string;
+}
+
+export interface PruneStaleLeaseResult {
+  prunedIds: string[];
+  prunedFiles: number;
+}
+
+/** Remove dead lease receipts, scope caches, and SQLite lock files once their
+ *  socket is gone and every file for that lease is older than `ttlMs`. Active
+ *  sockets and any file belonging to a lease with an existing socket are never
+ *  touched. */
+export function pruneStaleLeaseArtifacts(
+  directory: string,
+  options: PruneStaleLeaseOptions = {},
+): PruneStaleLeaseResult {
+  const uid = process.getuid?.();
+  if (uid === undefined) return { prunedIds: [], prunedFiles: 0 };
+  const nowMs = options.nowMs ?? Date.now();
+  const ttlMs = options.ttlMs ?? STALE_LEASE_TTL_MS;
+  const entries = options.entries ?? readdirSync(directory);
+
+  const activeIds = new Set<string>();
+  const artifactsById = new Map<string, string[]>();
+  for (const name of entries) {
+    if (name.length <= 37 || name[36] !== ".") continue;
+    const id = name.slice(0, 36);
+    if (!ID.test(id)) continue;
+    const suffix = name.slice(37);
+    if (suffix === "sock") {
+      activeIds.add(id);
+      continue;
+    }
+    if (!LEASE_ARTIFACT_SUFFIX.test(suffix)) continue;
+    const list = artifactsById.get(id);
+    if (list) list.push(name);
+    else artifactsById.set(id, [name]);
+  }
+
+  const prunedIds: string[] = [];
+  let prunedFiles = 0;
+  for (const [id, files] of artifactsById) {
+    if (id === options.excludeId || activeIds.has(id)) continue;
+    let allStale = true;
+    for (const file of files) {
+      let stat: ReturnType<typeof lstatSync>;
+      try {
+        stat = lstatSync(join(directory, file));
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) continue;
+        allStale = false;
+        break;
+      }
+      if (!stat.isFile() || stat.uid !== uid || nowMs - stat.mtimeMs < ttlMs) {
+        allStale = false;
+        break;
+      }
+    }
+    if (!allStale) continue;
+    // Re-check right before unlinking so a concurrent start --id never races.
+    if (artifact(socketFile(directory, id))) continue;
+    let unlinkedForId = 0;
+    for (const file of files) {
+      try {
+        unlinkSync(join(directory, file));
+        unlinkedForId += 1;
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) break;
+      }
+    }
+    if (unlinkedForId > 0) {
+      prunedIds.push(id);
+      prunedFiles += unlinkedForId;
+    }
+  }
+  return { prunedIds, prunedFiles };
+}
+
 async function list(directory: string): Promise<unknown[]> {
-  const ids = readdirSync(directory)
+  const entries = readdirSync(directory);
+  try {
+    pruneStaleLeaseArtifacts(directory, { entries });
+  } catch {
+    // Cleanup is opportunistic and must never fail listing active leases.
+  }
+  const ids = entries
     .filter((name) => name.endsWith(".sock") && ID.test(name.slice(0, -5)))
     .map((name) => name.slice(0, -5));
   return Promise.all(

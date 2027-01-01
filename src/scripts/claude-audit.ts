@@ -22,59 +22,242 @@ function padRight(s: string, width: number): string {
   return s.length >= width ? s.slice(0, width) : s + " ".repeat(width - s.length);
 }
 
-function classifyBashCommand(cmd: string): string {
-  const c = cmd.trim();
+function classifyBashCommandFallback(c: string): [string, string] {
   if (/^git\b/.test(c)) {
     const sub = c.match(/^git\s+([a-z-]+)/)?.[1] ?? "";
-    return `git:${sub}`;
+    return ["git", sub];
   }
-  if (/^python3?\s+-c\b/.test(c)) return "python:inline script";
+  if (/^python3?\s+-c\b/.test(c)) return ["python", "inline script"];
   if (/^python3?\s+[^-]/.test(c)) {
     const script = c.match(/^python3?\s+(\S+)/)?.[1] ?? "";
-    return `python:${basename(script)}`;
+    return ["python", basename(script)];
   }
   if (/^bun\s+run\b/.test(c)) {
     const task = c.match(/^bun run\s+(\S+)/)?.[1] ?? "";
-    return `bun:run ${task}`;
+    return ["bun", `run ${task}`];
   }
   if (/^(bunx|npx)\b/.test(c)) {
     const parts = c.split(/\s+/);
-    return `node:${parts[0] ?? ""} ${parts[1] ?? ""}`;
+    return ["node", `${parts[0] ?? ""} ${parts[1] ?? ""}`];
   }
   if (/^(bun|node|npm)\b/.test(c)) {
     const parts = c.split(/\s+/);
-    return `node:${parts[0] ?? ""} ${parts[1] ?? ""}`;
+    return ["node", `${parts[0] ?? ""} ${parts[1] ?? ""}`];
   }
-  if (/^bash\s+-c\b/.test(c)) return "bash:inline script";
+  if (/^bash\s+-c\b/.test(c)) return ["bash", "inline script"];
   if (/^bash\s+[^-]/.test(c)) {
     const script = c.match(/^bash\s+(\S+)/)?.[1] ?? "";
-    return `bash:${basename(script)}`;
+    return ["bash", basename(script)];
   }
-  if (/^(cat|head|tail|less|more|wc)\b/.test(c)) return `file:${c.split(/\s+/)[0]}`;
-  if (/^(ls|tree)\b/.test(c)) return `file:${c.split(/\s+/)[0]}`;
-  if (/^(cp|mv|mkdir|touch|chmod|chown)\b/.test(c)) return `file:${c.split(/\s+/)[0]}`;
-  if (/^rm\b/.test(c)) return "file:rm";
-  if (/^(find|grep|rg|ag|fd)\b/.test(c)) return `search:${c.split(/\s+/)[0]}`;
+  if (/^(cat|head|tail|less|more|wc)\b/.test(c)) return ["file", c.split(/\s+/)[0] ?? ""];
+  if (/^(ls|tree)\b/.test(c)) return ["file", c.split(/\s+/)[0] ?? ""];
+  if (/^(cp|mv|mkdir|touch|chmod|chown)\b/.test(c)) return ["file", c.split(/\s+/)[0] ?? ""];
+  if (/^rm\b/.test(c)) return ["file", "rm"];
+  if (/^(find|grep|rg|ag|fd)\b/.test(c)) return ["search", c.split(/\s+/)[0] ?? ""];
   if (/^(curl|wget|ssh|scp|rsync)\b/.test(c)) {
     const t = c.split(/\s+/)[0] ?? "";
-    return `net:${basename(t)}`;
+    return ["net", basename(t)];
   }
   if (/^(echo|printf|date|whoami|hostname|uname|env|defaults|pmset|sw_vers|ioreg)\b/.test(c)) {
-    return `system:${c.split(/\s+/)[0]}`;
+    return ["system", c.split(/\s+/)[0] ?? ""];
   }
   if (/^(docker|podman|docker-compose)\b/.test(c)) {
     const parts = c.split(/\s+/);
-    return `docker:${parts[0] ?? ""} ${parts[1] ?? ""}`;
+    return ["docker", `${parts[0] ?? ""} ${parts[1] ?? ""}`];
   }
   const first = c.split(/\s+/)[0] ?? "";
-  return `other:${basename(first)}`;
+  return ["other", basename(first)];
+}
+
+function isSpaceCode(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 11 ||
+    code === 12 ||
+    code === 160
+  );
+}
+
+function isWordCode(code: number): boolean {
+  return (
+    (code >= 97 && code <= 122) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 48 && code <= 57) ||
+    code === 95
+  );
+}
+
+function nextTokenEnd(s: string, start: number): number {
+  let i = start;
+  const len = s.length;
+  while (i < len && !isSpaceCode(s.charCodeAt(i))) i++;
+  return i;
+}
+
+function skipSpaces(s: string, start: number): number {
+  let i = start;
+  const len = s.length;
+  while (i < len && isSpaceCode(s.charCodeAt(i))) i++;
+  return i;
+}
+
+function hasNonWordChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (!isWordCode(s.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+type FirstWordKind =
+  | "git"
+  | "python"
+  | "bun"
+  | "node"
+  | "bash"
+  | "file"
+  | "rm"
+  | "search"
+  | "net"
+  | "system"
+  | "docker";
+
+const FIRST_WORD_KIND = new Map<string, FirstWordKind>([
+  ["git", "git"],
+  ["python", "python"],
+  ["python3", "python"],
+  ["bun", "bun"],
+  ["bunx", "node"],
+  ["npx", "node"],
+  ["node", "node"],
+  ["npm", "node"],
+  ["bash", "bash"],
+  ["cat", "file"],
+  ["head", "file"],
+  ["tail", "file"],
+  ["less", "file"],
+  ["more", "file"],
+  ["wc", "file"],
+  ["ls", "file"],
+  ["tree", "file"],
+  ["cp", "file"],
+  ["mv", "file"],
+  ["mkdir", "file"],
+  ["touch", "file"],
+  ["chmod", "file"],
+  ["chown", "file"],
+  ["rm", "rm"],
+  ["find", "search"],
+  ["grep", "search"],
+  ["rg", "search"],
+  ["ag", "search"],
+  ["fd", "search"],
+  ["curl", "net"],
+  ["wget", "net"],
+  ["ssh", "net"],
+  ["scp", "net"],
+  ["rsync", "net"],
+  ["echo", "system"],
+  ["printf", "system"],
+  ["date", "system"],
+  ["whoami", "system"],
+  ["hostname", "system"],
+  ["uname", "system"],
+  ["env", "system"],
+  ["defaults", "system"],
+  ["pmset", "system"],
+  ["sw_vers", "system"],
+  ["ioreg", "system"],
+  ["docker", "docker"],
+  ["podman", "docker"],
+  ["docker-compose", "docker"],
+]);
+
+/** O(1) first-word Map classifier returning [group, detail], preserving exact
+ *  word-boundary semantics of the regex classifier via fallback when a leading
+ *  identifier contains non-word punctuation (e.g. `git-lfs`, `cat/foo`). */
+function classifyCommandParts(c: string, first: string, firstEnd: number): [string, string] {
+  const kind = FIRST_WORD_KIND.get(first);
+  if (kind === undefined) {
+    if (first.length > 0) {
+      const c0 = first.charCodeAt(0);
+      if (c0 >= 97 && c0 <= 122 && hasNonWordChar(first)) {
+        return classifyBashCommandFallback(c);
+      }
+    }
+    return ["other", basename(first)];
+  }
+
+  switch (kind) {
+    case "file":
+      return ["file", first];
+    case "rm":
+      return ["file", "rm"];
+    case "search":
+      return ["search", first];
+    case "net":
+      return ["net", first];
+    case "system":
+      return ["system", first];
+    case "git": {
+      const s2 = skipSpaces(c, firstEnd);
+      if (s2 >= c.length) return ["git", ""];
+      let e2 = s2;
+      while (e2 < c.length) {
+        const ch = c.charCodeAt(e2);
+        if ((ch >= 97 && ch <= 122) || ch === 45) e2++;
+        else break;
+      }
+      return ["git", c.slice(s2, e2)];
+    }
+    case "node":
+    case "docker": {
+      const s2 = skipSpaces(c, firstEnd);
+      const e2 = nextTokenEnd(c, s2);
+      return [kind, `${first} ${c.slice(s2, e2)}`];
+    }
+    case "bun": {
+      const s2 = skipSpaces(c, firstEnd);
+      const e2 = nextTokenEnd(c, s2);
+      const second = c.slice(s2, e2);
+      if (
+        second === "run" ||
+        (second.startsWith("run") && second.length > 3 && !isWordCode(second.charCodeAt(3)))
+      ) {
+        if (s2 === 4 && c.charCodeAt(3) === 32 && e2 === 7 && e2 < c.length) {
+          const s3 = skipSpaces(c, e2);
+          const e3 = nextTokenEnd(c, s3);
+          return ["bun", `run ${c.slice(s3, e3)}`];
+        }
+        return ["bun", "run "];
+      }
+      return ["node", `bun ${second}`];
+    }
+    case "python":
+    case "bash": {
+      const s2 = skipSpaces(c, firstEnd);
+      if (s2 >= c.length) return ["other", first];
+      const e2 = nextTokenEnd(c, s2);
+      const second = c.slice(s2, e2);
+      if (
+        second === "-c" ||
+        (second.startsWith("-c") && second.length > 2 && !isWordCode(second.charCodeAt(2)))
+      ) {
+        return [kind, "inline script"];
+      }
+      if (second.charCodeAt(0) !== 45) {
+        return [kind, basename(second)];
+      }
+      return ["other", first];
+    }
+  }
 }
 
 // --- Log parsing ----------------------------------------------------------
 
 type LogLine = { time: string; project: string; cmd: string };
-
-const LINE_RE = /^\[([^\]]*)\]\s+\[([^\]]*)\]\s+(.*)$/;
 
 /**
  * Reverse log-bash.ts's `escapeForLog`: literal `\n`/`\r`/`\\` become real
@@ -88,18 +271,71 @@ const LINE_RE = /^\[([^\]]*)\]\s+\[([^\]]*)\]\s+(.*)$/;
  * is unaffected.
  */
 function unescapeLog(s: string): string {
+  if (s.indexOf("\\") === -1) return s;
   return s.replace(/\\\\|\\n|\\r/g, (m) => (m === "\\\\" ? "\\" : m === "\\n" ? "\n" : "\r"));
+}
+
+function parseLogText(text: string, out: LogLine[]): void {
+  const len = text.length;
+  let pos = 0;
+  while (pos < len) {
+    let lineEnd = text.indexOf("\n", pos);
+    if (lineEnd === -1) lineEnd = len;
+    const nextPos = lineEnd + 1;
+    if (lineEnd > pos && text.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+
+    if (pos < lineEnd && text.charCodeAt(pos) === 91 /* '[' */) {
+      const close1 = text.indexOf("]", pos + 1);
+      if (close1 !== -1 && close1 < lineEnd) {
+        let p = close1 + 1;
+        const ws1Start = p;
+        while (p < lineEnd && isSpaceCode(text.charCodeAt(p))) p++;
+        if (p > ws1Start && p < lineEnd && text.charCodeAt(p) === 91 /* '[' */) {
+          const close2 = text.indexOf("]", p + 1);
+          if (close2 !== -1 && close2 < lineEnd) {
+            let p2 = close2 + 1;
+            const ws2Start = p2;
+            while (p2 < lineEnd && isSpaceCode(text.charCodeAt(p2))) p2++;
+            if (p2 > ws2Start) {
+              out.push({
+                time: text.slice(pos + 1, close1),
+                project: text.slice(p + 1, close2),
+                cmd: unescapeLog(text.slice(p2, lineEnd)),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    pos = nextPos;
+  }
+}
+
+function parseFile(file: string): LogLine[] {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  const out: LogLine[] = [];
+  parseLogText(text, out);
+  return out;
 }
 
 function parseLines(files: string[]): LogLine[] {
   const out: LogLine[] = [];
   for (const f of files) {
-    if (!existsSync(f)) continue;
-    for (const raw of readFileSync(f, "utf8").split(/\r?\n/)) {
-      const m = raw.match(LINE_RE);
-      if (!m) continue;
-      out.push({ time: m[1] ?? "", project: m[2] ?? "", cmd: unescapeLog(m[3] ?? "") });
+    let text: string;
+    try {
+      text = readFileSync(f, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
     }
+    parseLogText(text, out);
   }
   return out;
 }
@@ -118,9 +354,6 @@ function sortDesc(m: Map<string, number>): Array<[string, number]> {
 }
 
 // --- AuditModel -----------------------------------------------------------
-
-/** A classified command line. */
-type ClassifiedLine = LogLine & { klass: string };
 
 /** Per-group aggregation for command categories. */
 interface CommandGroup {
@@ -182,89 +415,117 @@ export interface AuditModel {
 // --- analyzeCommands (pure data stage) ------------------------------------
 
 function timeToMs(t: string): number {
+  if (t.length === 8 && t.charCodeAt(2) === 58 && t.charCodeAt(5) === 58) {
+    const h0 = t.charCodeAt(0) - 48;
+    const h1 = t.charCodeAt(1) - 48;
+    const m0 = t.charCodeAt(3) - 48;
+    const m1 = t.charCodeAt(4) - 48;
+    const s0 = t.charCodeAt(6) - 48;
+    const s1 = t.charCodeAt(7) - 48;
+    if (
+      h0 >= 0 &&
+      h0 <= 9 &&
+      h1 >= 0 &&
+      h1 <= 9 &&
+      m0 >= 0 &&
+      m0 <= 9 &&
+      m1 >= 0 &&
+      m1 <= 9 &&
+      s0 >= 0 &&
+      s0 <= 9 &&
+      s1 >= 0 &&
+      s1 <= 9
+    ) {
+      return ((h0 * 10 + h1) * 3600 + (m0 * 10 + m1) * 60 + (s0 * 10 + s1)) * 1000;
+    }
+  }
   const parts = t.split(":").map(Number);
   return ((parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0)) * 1000;
 }
 
-/**
- * Parse and classify log lines, aggregate all sections into an `AuditModel`.
- * Pure function — no console output, no side effects.
- */
-export function analyzeCommands(label: string, files: string[]): AuditModel {
-  const lines = parseLines(files);
+const SECURITY_ANY_RE =
+  /curl|sudo|\brm\s+-rf|~\/\.(?:ssh|aws|gnupg|env)|chmod\s+777|(?:password|secret|token|api.key)=|\bscp\b|rsync|git\s+(?:push\s+(?:--force|-f)|reset\s+--hard)/i;
+
+function matchSecurityFlag(c: string): string {
+  if (!SECURITY_ANY_RE.test(c)) return "";
+  if (/curl.*\|\s*(ba)?sh/i.test(c)) return "piping curl to shell";
+  if (/\bsudo\b/i.test(c)) return "sudo usage";
+  if (/\brm\s+-rf\b/i.test(c)) return "recursive force delete";
+  if (/~\/\.ssh|~\/\.aws|~\/\.gnupg|~\/\.env/i.test(c)) return "touching sensitive paths";
+  if (/\bchmod\s+777\b/i.test(c)) return "world-writable permissions";
+  if (/password=|secret=|token=|api.key=/i.test(c)) return "possible credential in command";
+  if (/\bscp\b|rsync.*@/i.test(c)) return "remote file transfer";
+  if (/git\s+push\s+--force|git\s+push\s+-f/i.test(c)) return "force push";
+  if (/git\s+reset\s+--hard/i.test(c)) return "hard reset";
+  return "";
+}
+
+function matchCtxHit(c: string, first: string): string {
+  if (first.length === 0) return "";
+  const c0 = first.charCodeAt(0);
+  // Only commands starting with c(at), h(ead), t(ail|ree), l(ess|s), f(ind), g(rep) can match.
+  if (c0 !== 99 && c0 !== 104 && c0 !== 116 && c0 !== 108 && c0 !== 102 && c0 !== 103) {
+    return "";
+  }
+  if (/^(cat|head|tail|less)\b/.test(c)) return "file reader (prefer Read tool)";
+  if (/^find\s+[./~]/.test(c)) return "broad find scan";
+  if (/^grep\s.*-r\b(?!.*\s\S+\s*$)/.test(c) || /^grep\s+-r\b/.test(c))
+    return "recursive grep without explicit scope";
+  if (/^ls\s.*-[a-zA-Z]*R/.test(c) || /^ls\s+-R\b/.test(c)) return "recursive ls";
+  if (/^tree\b(?!.*--depth\b)(?!.*-L\b)/.test(c)) return "tree without depth limit";
+  return "";
+}
+
+function analyzeParsedLines(label: string, lines: readonly LogLine[]): AuditModel {
   if (lines.length === 0) {
     return { label, totalCommands: 0, data: null };
   }
 
-  const classified: ClassifiedLine[] = lines.map((l) => ({
-    ...l,
-    klass: classifyBashCommand(l.cmd),
-  }));
-
-  // --- Command groups ---
-  const groupCounts = countBy(classified, (v) => v.klass.split(":")[0] ?? "other");
-  const sortedGroups = sortDesc(groupCounts);
-  const globalMax = sortedGroups[0]?.[1] ?? 0;
-
-  const groups: CommandGroup[] = sortedGroups.map(([gname, gcount]) => {
-    const detailMap = countBy(
-      classified.filter((v) => v.klass.startsWith(`${gname}:`)),
-      (v) => v.klass.slice(gname.length + 1),
-    );
-    const sortedDetails = sortDesc(detailMap);
-    const dmax = sortedDetails[0]?.[1] ?? 0;
-    const details = sortedDetails.slice(0, 6).map(([dname, dcount]) => ({
-      name: dname,
-      count: dcount,
-    }));
-    return { name: gname, count: gcount, details, detailMax: dmax };
-  });
-
-  // --- Project distribution ---
-  const projectMap = countBy(lines, (v) => v.project);
-  const sortedProjects = sortDesc(projectMap);
-  const projectMax = sortedProjects[0]?.[1] ?? 0;
-  const projects = sortedProjects.map(([name, count]) => ({ name, count }));
-
-  // --- Security scan ---
+  const groupCounts = new Map<string, number>();
+  const groupDetails = new Map<string, Map<string, number>>();
+  const projectMap = new Map<string, number>();
   const securityFlags: SecurityFlag[] = [];
-  for (const l of lines) {
-    const c = l.cmd;
-    let desc = "";
-    if (/curl.*\|\s*(ba)?sh/i.test(c)) desc = "piping curl to shell";
-    else if (/\bsudo\b/i.test(c)) desc = "sudo usage";
-    else if (/\brm\s+-rf\b/i.test(c)) desc = "recursive force delete";
-    else if (/~\/\.ssh|~\/\.aws|~\/\.gnupg|~\/\.env/i.test(c)) desc = "touching sensitive paths";
-    else if (/\bchmod\s+777\b/i.test(c)) desc = "world-writable permissions";
-    else if (/password=|secret=|token=|api.key=/i.test(c)) desc = "possible credential in command";
-    else if (/\bscp\b|rsync.*@/i.test(c)) desc = "remote file transfer";
-    else if (/git\s+push\s+--force|git\s+push\s+-f/i.test(c)) desc = "force push";
-    else if (/git\s+reset\s+--hard/i.test(c)) desc = "hard reset";
-    if (desc) securityFlags.push({ time: l.time, desc, cmd: c });
-  }
+  const repeatMap = new Map<string, number>();
+  const ctxHits: CtxHit[] = [];
 
-  // --- Repeated commands ---
-  const repeatMap = countBy(lines, (v) => v.cmd);
-  const repeated = sortDesc(repeatMap)
-    .filter(([, count]) => count >= 3)
-    .slice(0, 5)
-    .map(([cmd, count]) => ({ cmd, count }));
-
-  // --- Sessions ---
   const SESSION_GAP_MS = 15 * 60 * 1000;
-
   type RawSession = {
     start: string;
     end: string;
     count: number;
     projects: Map<string, number>;
   };
-
   const rawSessions: RawSession[] = [];
   let cur: RawSession | null = null;
   let prevMs = -1;
 
   for (const l of lines) {
+    const rawCmd = l.cmd;
+    const trimmed = rawCmd.trim();
+    const firstEnd = nextTokenEnd(trimmed, 0);
+    const first = trimmed.slice(0, firstEnd);
+
+    // Command group + detail (O(1) nested Map lookup, no re-filtering)
+    const [gname, dname] = classifyCommandParts(trimmed, first, firstEnd);
+    groupCounts.set(gname, (groupCounts.get(gname) ?? 0) + 1);
+    let detailMap = groupDetails.get(gname);
+    if (detailMap === undefined) {
+      detailMap = new Map<string, number>();
+      groupDetails.set(gname, detailMap);
+    }
+    detailMap.set(dname, (detailMap.get(dname) ?? 0) + 1);
+
+    // Project distribution
+    projectMap.set(l.project, (projectMap.get(l.project) ?? 0) + 1);
+
+    // Security scan
+    const desc = matchSecurityFlag(rawCmd);
+    if (desc) securityFlags.push({ time: l.time, desc, cmd: rawCmd });
+
+    // Repeated commands
+    repeatMap.set(rawCmd, (repeatMap.get(rawCmd) ?? 0) + 1);
+
+    // Sessions
     const ms = timeToMs(l.time);
     if (cur === null || ms - prevMs > SESSION_GAP_MS) {
       cur = { start: l.time, end: l.time, count: 0, projects: new Map() };
@@ -274,8 +535,38 @@ export function analyzeCommands(label: string, files: string[]): AuditModel {
     cur.count++;
     cur.projects.set(l.project, (cur.projects.get(l.project) ?? 0) + 1);
     prevMs = ms;
+
+    // Context-heavy ops
+    const reason = matchCtxHit(trimmed, first);
+    if (reason) ctxHits.push({ time: l.time, cmd: trimmed, reason });
   }
 
+  // --- Command groups ---
+  const sortedGroups = sortDesc(groupCounts);
+  const globalMax = sortedGroups[0]?.[1] ?? 0;
+  const groups: CommandGroup[] = sortedGroups.map(([gname, gcount]) => {
+    const detailMap = groupDetails.get(gname);
+    const sortedDetails = detailMap ? sortDesc(detailMap) : [];
+    const dmax = sortedDetails[0]?.[1] ?? 0;
+    const details = sortedDetails.slice(0, 6).map(([dname, dcount]) => ({
+      name: dname,
+      count: dcount,
+    }));
+    return { name: gname, count: gcount, details, detailMax: dmax };
+  });
+
+  // --- Project distribution ---
+  const sortedProjects = sortDesc(projectMap);
+  const projectMax = sortedProjects[0]?.[1] ?? 0;
+  const projects = sortedProjects.map(([name, count]) => ({ name, count }));
+
+  // --- Repeated commands ---
+  const repeated = sortDesc(repeatMap)
+    .filter(([, count]) => count >= 3)
+    .slice(0, 5)
+    .map(([cmd, count]) => ({ cmd, count }));
+
+  // --- Sessions ---
   const totalSessions = rawSessions.length;
   const topSessions: AuditSession[] = [...rawSessions]
     .sort((a, b) => b.count - a.count)
@@ -287,20 +578,6 @@ export function analyzeCommands(label: string, files: string[]): AuditModel {
       domProject: [...s.projects.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "—",
       durationMs: timeToMs(s.end) - timeToMs(s.start),
     }));
-
-  // --- Context-heavy ops ---
-  const ctxHits: CtxHit[] = [];
-  for (const l of lines) {
-    const c = l.cmd.trim();
-    let reason = "";
-    if (/^(cat|head|tail|less)\b/.test(c)) reason = "file reader (prefer Read tool)";
-    else if (/^find\s+[./~]/.test(c)) reason = "broad find scan";
-    else if (/^grep\s.*-r\b(?!.*\s\S+\s*$)/.test(c) || /^grep\s+-r\b/.test(c))
-      reason = "recursive grep without explicit scope";
-    else if (/^ls\s.*-[a-zA-Z]*R/.test(c) || /^ls\s+-R\b/.test(c)) reason = "recursive ls";
-    else if (/^tree\b(?!.*--depth\b)(?!.*-L\b)/.test(c)) reason = "tree without depth limit";
-    if (reason) ctxHits.push({ time: l.time, cmd: c, reason });
-  }
 
   return {
     label,
@@ -317,6 +594,51 @@ export function analyzeCommands(label: string, files: string[]): AuditModel {
       ctxHits,
     },
   };
+}
+
+/**
+ * Parse and classify log lines, aggregate all sections into an `AuditModel`.
+ * Pure function — no console output, no side effects.
+ */
+export function analyzeCommands(label: string, files: string[]): AuditModel {
+  return analyzeParsedLines(label, parseLines(files));
+}
+
+/**
+ * Analyze Today and This week (Monday..today), parsing today's log file once
+ * and reusing its parsed lines for the weekly rollup.
+ */
+export function analyzeDayAndWeek(
+  logDir: string,
+  now: Date = new Date(),
+): { today: AuditModel; week: AuditModel | null } {
+  const todayKey = ymd(now);
+  const todayFile = join(logDir, `bash-${todayKey}.log`);
+  const todayLines = parseFile(todayFile);
+  const today = analyzeParsedLines("Today", todayLines);
+
+  const dow = weekdayIdx(now);
+  const weekFiles: string[] = [];
+  for (let d = 0; d < 7; d++) {
+    const dt = new Date(now);
+    dt.setDate(now.getDate() - (dow - 1) + d);
+    const key = ymd(dt);
+    if (key > todayKey) continue;
+    const f = join(logDir, `bash-${key}.log`);
+    if (existsSync(f)) weekFiles.push(f);
+  }
+
+  let week: AuditModel | null = null;
+  if (weekFiles.length > 1) {
+    const weekLines: LogLine[] = [];
+    for (const f of weekFiles) {
+      const dayLines = f === todayFile ? todayLines : parseFile(f);
+      for (const line of dayLines) weekLines.push(line);
+    }
+    week = analyzeParsedLines("This week", weekLines);
+  }
+
+  return { today, week };
 }
 
 // --- renderAudit (pure rendering stage) -----------------------------------
@@ -444,7 +766,13 @@ export interface GateModel {
  *  parseLines above for the bash command logs. */
 function parseGateLines(text: string): GateLogLine[] {
   const out: GateLogLine[] = [];
-  for (const raw of text.split(/\r?\n/)) {
+  const len = text.length;
+  let pos = 0;
+  while (pos < len) {
+    let lineEnd = text.indexOf("\n", pos);
+    if (lineEnd === -1) lineEnd = len;
+    const raw = text.slice(pos, lineEnd);
+    pos = lineEnd + 1;
     const line = raw.trim();
     if (!line) continue;
     let parsed: unknown;
@@ -527,7 +855,6 @@ function weekdayIdx(d: Date): number {
 
 function main(): void {
   const now = new Date();
-  const today = ymd(now);
   const header = now.toLocaleString("en-US", {
     weekday: "short",
     month: "short",
@@ -539,22 +866,11 @@ function main(): void {
   console.log(`🔍 Claude Audit · ${header}`);
   console.log("");
 
-  console.log(renderAudit(analyzeCommands("Today", [join(LOG_DIR, `bash-${today}.log`)])));
-
-  // Week: Monday through today.
-  const dow = weekdayIdx(now);
-  const weekFiles: string[] = [];
-  for (let d = 0; d < 7; d++) {
-    const dt = new Date(now);
-    dt.setDate(now.getDate() - (dow - 1) + d);
-    const key = ymd(dt);
-    if (key > today) continue;
-    const f = join(LOG_DIR, `bash-${key}.log`);
-    if (existsSync(f)) weekFiles.push(f);
-  }
-  if (weekFiles.length > 1) {
+  const { today, week } = analyzeDayAndWeek(LOG_DIR, now);
+  console.log(renderAudit(today));
+  if (week !== null) {
     console.log("");
-    console.log(renderAudit(analyzeCommands("This week", weekFiles)));
+    console.log(renderAudit(week));
   }
 
   const gateText = readGateLog();

@@ -99,16 +99,23 @@ export async function validateAntigravityStatePaths(): Promise<void> {
   await safeAntigravityPath("cc-settings/install.lock.guard", "file");
 }
 
-export async function unitDigest(
+async function unitDigestNode(
   path: string,
-  limiter: ConcurrencyLimiter = createConcurrencyLimiter(32),
-  abort: { failure: { error: unknown } | null } = { failure: null },
+  knownKind: "file" | "dir" | "unknown",
+  limiter: ConcurrencyLimiter,
+  abort: { failure: { error: unknown } | null },
 ): Promise<string> {
   const entry = await limiter.run(async () => {
     if (abort.failure !== null) throw abort.failure.error;
     try {
-      const metadata = await lstat(path);
-      if (metadata.isFile()) {
+      let kind = knownKind;
+      if (kind === "unknown") {
+        const metadata = await lstat(path);
+        if (metadata.isFile()) kind = "file";
+        else if (metadata.isDirectory()) kind = "dir";
+        else throw new Error(`Unsafe Antigravity artifact: ${path}`);
+      }
+      if (kind === "file") {
         return {
           kind: "file" as const,
           digest: new Bun.CryptoHasher("sha256")
@@ -117,8 +124,29 @@ export async function unitDigest(
             .digest("hex"),
         };
       }
-      if (!metadata.isDirectory()) throw new Error(`Unsafe Antigravity artifact: ${path}`);
-      return { kind: "dir" as const, names: (await readdir(path)).sort() };
+      const dirents = await readdir(path, { withFileTypes: true });
+      dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const children: Array<{ name: string; kind: "file" | "dir" | "unknown" }> = [];
+      for (const dirent of dirents) {
+        if (dirent.isSymbolicLink()) {
+          throw new Error(`Unsafe Antigravity artifact: ${join(path, dirent.name)}`);
+        }
+        if (dirent.isFile()) {
+          children.push({ name: dirent.name, kind: "file" });
+        } else if (dirent.isDirectory()) {
+          children.push({ name: dirent.name, kind: "dir" });
+        } else if (
+          dirent.isFIFO() ||
+          dirent.isSocket() ||
+          dirent.isBlockDevice() ||
+          dirent.isCharacterDevice()
+        ) {
+          throw new Error(`Unsafe Antigravity artifact: ${join(path, dirent.name)}`);
+        } else {
+          children.push({ name: dirent.name, kind: "unknown" });
+        }
+      }
+      return { kind: "dir" as const, children };
     } catch (error) {
       abort.failure ??= { error };
       throw error;
@@ -126,16 +154,26 @@ export async function unitDigest(
   });
   if (entry.kind === "file") return entry.digest;
   const settled = await Promise.allSettled(
-    entry.names.map((name) => unitDigest(join(path, name), limiter, abort)),
+    entry.children.map((child) =>
+      unitDigestNode(join(path, child.name), child.kind, limiter, abort),
+    ),
   );
   if (abort.failure !== null) throw abort.failure.error;
   const hash = new Bun.CryptoHasher("sha256");
-  for (let index = 0; index < entry.names.length; index++) {
+  for (let index = 0; index < entry.children.length; index++) {
     const result = settled[index];
     if (!result || result.status === "rejected") {
       throw result?.status === "rejected" ? result.reason : new Error(`Missing digest for ${path}`);
     }
-    hash.update(JSON.stringify([entry.names[index], result.value]));
+    hash.update(JSON.stringify([entry.children[index]?.name, result.value]));
   }
   return hash.update("directory").digest("hex");
+}
+
+export async function unitDigest(
+  path: string,
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(32),
+  abort: { failure: { error: unknown } | null } = { failure: null },
+): Promise<string> {
+  return await unitDigestNode(path, "unknown", limiter, abort);
 }

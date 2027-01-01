@@ -15,12 +15,13 @@ import {
   applySafeFixits,
   attachFixitGuard,
   contentSha256,
+  createLineIndex,
   type Diagnostic,
   diagnosticFilePath,
   type DiagnosticFixit,
   emitDiagnosticsJson,
+  type LineIndex,
   makeDiagnostic,
-  offsetToLineCol,
   parseDiagnosticFlags,
 } from "../lib/diagnostics.ts";
 import {
@@ -131,7 +132,42 @@ function formatRelativeLink(fromFile: string, toFile: string, originalRawPath: s
   return rel;
 }
 
-async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnostic[]> {
+interface IndexedQueue<T> {
+  items: T[];
+  next: number;
+}
+
+function linkOccurrenceKey(label: string, target: string): string {
+  return `${label.length}:${label}:${target}`;
+}
+
+function indexBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string, IndexedQueue<T>> {
+  const index = new Map<string, IndexedQueue<T>>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const bucket = index.get(key);
+    if (bucket) bucket.items.push(item);
+    else index.set(key, { items: [item], next: 0 });
+  }
+  return index;
+}
+
+function takeNextUnused<T>(
+  index: Map<string, IndexedQueue<T>>,
+  key: string,
+  used: Set<number>,
+  offsetOf: (item: T) => number,
+): T | undefined {
+  const bucket = index.get(key);
+  if (!bucket) return undefined;
+  while (bucket.next < bucket.items.length) {
+    const item = bucket.items[bucket.next++] as T;
+    if (!used.has(offsetOf(item))) return item;
+  }
+  return undefined;
+}
+
+export async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnostic[]> {
   if (result.findings.length === 0) return [];
 
   // Index files by basename once so broken-file fixits can verify uniqueness.
@@ -152,9 +188,10 @@ async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnost
 
   const textCache = new Map<string, string>();
   const hashCache = new Map<string, string>();
+  const lineIndexCache = new Map<string, LineIndex>();
   const anchorCache = new Map<string, string[]>();
-  const linkCache = new Map<string, LinkOccurrence[]>();
-  const inlineCache = new Map<string, InlineOccurrence[]>();
+  const linkIndexCache = new Map<string, Map<string, IndexedQueue<LinkOccurrence>>>();
+  const inlineIndexCache = new Map<string, Map<string, IndexedQueue<InlineOccurrence>>>();
   const consumed = new Map<string, Set<number>>();
 
   const getText = async (absPath: string): Promise<string> => {
@@ -171,6 +208,30 @@ async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnost
     const digest = contentSha256(text);
     hashCache.set(absPath, digest);
     return digest;
+  };
+
+  const getLineIndex = (absPath: string, text: string): LineIndex => {
+    const cached = lineIndexCache.get(absPath);
+    if (cached !== undefined) return cached;
+    const index = createLineIndex(text);
+    lineIndexCache.set(absPath, index);
+    return index;
+  };
+
+  const getLinkIndex = (absPath: string, text: string) => {
+    const cached = linkIndexCache.get(absPath);
+    if (cached !== undefined) return cached;
+    const indexed = indexBy(findLinkOccurrences(text), (l) => linkOccurrenceKey(l.label, l.target));
+    linkIndexCache.set(absPath, indexed);
+    return indexed;
+  };
+
+  const getInlineIndex = (absPath: string, text: string) => {
+    const cached = inlineIndexCache.get(absPath);
+    if (cached !== undefined) return cached;
+    const indexed = indexBy(findInlineOccurrences(text), (s) => s.ref);
+    inlineIndexCache.set(absPath, indexed);
+    return indexed;
   };
 
   const getAnchors = async (absPath: string): Promise<string[]> => {
@@ -213,17 +274,15 @@ async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnost
     if (missingFileMatch) {
       const label = missingFileMatch[1] ?? "";
       const target = missingFileMatch[2] ?? "";
-      let links = linkCache.get(absPath);
-      if (!links) {
-        links = findLinkOccurrences(text);
-        linkCache.set(absPath, links);
-      }
-      const occ = links.find(
-        (l) => l.label === label && l.target === target && !used.has(l.targetOffset),
+      const occ = takeNextUnused(
+        getLinkIndex(absPath, text),
+        linkOccurrenceKey(label, target),
+        used,
+        (l) => l.targetOffset,
       );
       if (occ) {
         used.add(occ.targetOffset);
-        const pos = offsetToLineCol(text, occ.targetOffset);
+        const pos = getLineIndex(absPath, text).offsetToLineCol(occ.targetOffset);
         line = pos.line;
         col = pos.col;
 
@@ -297,17 +356,16 @@ async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnost
       const label = missingAnchorMatch[1] ?? "";
       const target = missingAnchorMatch[2] ?? "";
       const fragment = missingAnchorMatch[3] ?? "";
-      let links = linkCache.get(absPath);
-      if (!links) {
-        links = findLinkOccurrences(text);
-        linkCache.set(absPath, links);
-      }
-      const occ = links.find(
-        (l) => l.label === label && l.target === target && !used.has(l.targetOffset),
+      const occ = takeNextUnused(
+        getLinkIndex(absPath, text),
+        linkOccurrenceKey(label, target),
+        used,
+        (l) => l.targetOffset,
       );
       if (occ) {
         used.add(occ.targetOffset);
-        const pos = offsetToLineCol(text, occ.targetOffset);
+        const lineIndex = getLineIndex(absPath, text);
+        const pos = lineIndex.offsetToLineCol(occ.targetOffset);
         line = pos.line;
         col = pos.col;
 
@@ -332,7 +390,7 @@ async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnost
               ? ciMatches
               : anchors.filter((a) => a.toLowerCase().replace(/-/g, "") === collapsedFrag);
 
-          const fragPos = offsetToLineCol(text, occ.targetOffset + hashIdx + 1);
+          const fragPos = lineIndex.offsetToLineCol(occ.targetOffset + hashIdx + 1);
           if (candidates.length === 1) {
             const matched = candidates[0] as string;
             fixits.push(
@@ -373,15 +431,10 @@ async function toDiagnostics(root: string, result: LinkResult): Promise<Diagnost
       }
     } else if (inlineMatch) {
       const ref = inlineMatch[1] ?? "";
-      let spans = inlineCache.get(absPath);
-      if (!spans) {
-        spans = findInlineOccurrences(text);
-        inlineCache.set(absPath, spans);
-      }
-      const occ = spans.find((s) => s.ref === ref && !used.has(s.offset));
+      const occ = takeNextUnused(getInlineIndex(absPath, text), ref, used, (s) => s.offset);
       if (occ) {
         used.add(occ.offset);
-        const pos = offsetToLineCol(text, occ.offset);
+        const pos = getLineIndex(absPath, text).offsetToLineCol(occ.offset);
         line = pos.line;
         col = pos.col;
       }
@@ -439,4 +492,4 @@ async function main(): Promise<number> {
   return hasErrors(result) ? 1 : 0;
 }
 
-process.exit(await main());
+if (import.meta.main) process.exit(await main());

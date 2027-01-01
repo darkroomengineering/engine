@@ -45,7 +45,7 @@ import {
 import { iterCommandHooks, parseHooksBlock } from "./hooks-block.ts";
 import { hashFileOrNull, readSrcManifest } from "./hooks-fingerprint.ts";
 import { readJsonOrNull } from "./json-io.ts";
-import { CLAUDE_DIR, installPaths } from "./platform.ts";
+import { CLAUDE_DIR, installPaths, mapConcurrent } from "./platform.ts";
 
 export type HookSeverity = "trusted" | "unknown" | "stale" | "suspicious";
 
@@ -120,19 +120,43 @@ export interface SrcIntegrity {
   fileExists: (rel: string) => boolean;
 }
 
-/** Build the SrcIntegrity view: every manifested file, hashed on disk and
+/** Build the SrcIntegrity view: every manifested file (or only the requested
+ *  subset when `onlyRelPaths` is supplied), hashed on disk concurrently and
  *  compared. Returns null when no manifest exists (pre-manifest install) or
  *  on any read error - fail-soft, never throws. */
-export async function loadSrcIntegrity(claudeDir?: string): Promise<SrcIntegrity | null> {
+export async function loadSrcIntegrity(
+  claudeDir?: string,
+  onlyRelPaths?: Iterable<string>,
+): Promise<SrcIntegrity | null> {
   try {
     const dir = claudeDir ?? CLAUDE_DIR;
     const manifest = await readSrcManifest(dir);
     if (!manifest) return null;
-    const files = new Map<string, boolean>();
-    for (const [rel, expected] of Object.entries(manifest.files)) {
-      files.set(rel, (await hashFileOrNull(join(dir, "src", rel))) === expected);
+    const srcDir = join(dir, "src");
+    let entries: [string, string][];
+    if (onlyRelPaths === undefined) {
+      entries = Object.entries(manifest.files);
+    } else {
+      entries = [];
+      const seen = new Set<string>();
+      for (const rel of onlyRelPaths) {
+        if (seen.has(rel)) continue;
+        seen.add(rel);
+        if (Object.hasOwn(manifest.files, rel)) {
+          entries.push([rel, manifest.files[rel] as string]);
+        }
+      }
     }
-    return { files, fileExists: (rel) => existsSync(join(dir, "src", rel)) };
+    const verified = await mapConcurrent(
+      entries,
+      32,
+      async ([rel, expected]): Promise<[string, boolean]> => [
+        rel,
+        (await hashFileOrNull(join(srcDir, rel))) === expected,
+      ],
+    );
+    const files = new Map<string, boolean>(verified);
+    return { files, fileExists: (rel) => existsSync(join(srcDir, rel)) };
   } catch {
     return null;
   }
@@ -528,14 +552,30 @@ export function classifyHookCommand(
   };
 }
 
-// Settings.json shape we care about: top-level `hooks` is `{ [event]: HookGroup[] }`
-// where each group has `hooks: Hook[]`. Traversal (including tolerance for
-// unknown/malformed shapes) lives in hooks-block.ts's `iterCommandHooks` —
-// single-sourced so the auditor and the fingerprint can never walk the same
-// settings.json differently.
-export function auditHooks(settings: unknown, integrity?: SrcIntegrity | null): HookFinding[] {
+/** Collect every manifest-relative path (script + optional bunfig) that
+ *  `classifyHookCommand` will verify against `SrcIntegrity` for `cmd`. */
+function collectCommandManifestPaths(cmd: string, out: Set<string>): void {
+  if (!validSafetyNetSuffix(cmd)) return;
+  const parsed = parseHookCommand(cmd);
+  if (parsed.managed && parsed.relPath) {
+    for (const rel of manifestPaths(parsed)) out.add(rel);
+    return;
+  }
+  const parts = cmd.split(SHELL_SEGMENT_SEP_RE).filter((p) => p.length > 0);
+  if (parts.length < 2) return;
+  const parsedParts = parts.map((p) => parseHookCommand(p));
+  if (!parsedParts.every((p) => p.managed && p.relPath)) return;
+  for (const part of parsedParts) {
+    for (const rel of manifestPaths(part)) out.add(rel);
+  }
+}
+
+function auditCommandHooks(
+  hooks: Iterable<{ event: string; groupIndex: number; hookIndex: number; command: string }>,
+  integrity?: SrcIntegrity | null,
+): HookFinding[] {
   const findings: HookFinding[] = [];
-  for (const { event, groupIndex, hookIndex, command } of iterCommandHooks(settings)) {
+  for (const { event, groupIndex, hookIndex, command } of hooks) {
     const cmd = command.trim();
     if (!cmd) continue;
     const { severity, reasons } = classifyHookCommand(cmd, integrity);
@@ -550,6 +590,15 @@ export function auditHooks(settings: unknown, integrity?: SrcIntegrity | null): 
     });
   }
   return findings;
+}
+
+// Settings.json shape we care about: top-level `hooks` is `{ [event]: HookGroup[] }`
+// where each group has `hooks: Hook[]`. Traversal (including tolerance for
+// unknown/malformed shapes) lives in hooks-block.ts's `iterCommandHooks` —
+// single-sourced so the auditor and the fingerprint can never walk the same
+// settings.json differently.
+export function auditHooks(settings: unknown, integrity?: SrcIntegrity | null): HookFinding[] {
+  return auditCommandHooks(iterCommandHooks(settings), integrity);
 }
 
 /** Sentinel message used when the hooks block doesn't match the schema. */
@@ -580,15 +629,14 @@ export async function auditSettingsFile(
       ? join(dirname(effectiveClaudeDir), ".claude.json")
       : installPaths().claudeJsonPath);
 
-  // Scanned FIRST, and independently of settings.json, because the two files
-  // fail independently. ~/.claude.json is where user-scope MCP servers actually
+  // Scanned independently of settings.json, because the two files fail
+  // independently. ~/.claude.json is where user-scope MCP servers actually
   // execute from (see src/lib/mcp.ts), so an absent or malformed settings.json —
   // an ordinary state, not an exotic one — must not short-circuit this scan and
   // report a clean audit while a malicious MCP server sits armed.
-  const claudeJsonParsed = await readJsonOrNull(resolvedClaudeJsonPath).catch(() => null);
-  const claudeJsonFindings = auditEnvAndMcp(claudeJsonParsed, resolvedClaudeJsonPath);
-
   if (!existsSync(settingsPath)) {
+    const claudeJsonParsed = await readJsonOrNull(resolvedClaudeJsonPath).catch(() => null);
+    const claudeJsonFindings = auditEnvAndMcp(claudeJsonParsed, resolvedClaudeJsonPath);
     return {
       settingsPath,
       exists: false,
@@ -599,9 +647,12 @@ export async function auditSettingsFile(
   }
 
   // Use canonical readJsonOrNull for ENOENT-vs-parse distinction and
-  // JsonParseError wrapping — the one settings.json reader that previously
-  // bypassed this. Returns null on ENOENT (already guarded above) or bad JSON.
-  const parsed = await readJsonOrNull(settingsPath).catch(() => null);
+  // JsonParseError wrapping. Read settings.json and ~/.claude.json concurrently.
+  const [claudeJsonParsed, parsed] = await Promise.all([
+    readJsonOrNull(resolvedClaudeJsonPath).catch(() => null),
+    readJsonOrNull(settingsPath).catch(() => null),
+  ]);
+  const claudeJsonFindings = auditEnvAndMcp(claudeJsonParsed, resolvedClaudeJsonPath);
   if (parsed === null) {
     // Malformed settings.json - no hooks to audit (this is not the file we're
     // trying to defend against; a broken file is its own problem). The
@@ -617,11 +668,11 @@ export async function auditSettingsFile(
 
   // Validate the hooks block against the schema before walking it. A failure
   // doesn't stop the audit - we surface it as a SchemaFinding (unknown severity)
-  // and then fall through to auditHooks (which degrades gracefully on malformed
-  // input, via the SAME parse — see parseHooksBlock in hooks-block.ts). Using
-  // `unknown` rather than `suspicious` because a schema mismatch alone doesn't
-  // prove malice - it might be forward-compat drift from a newer Claude Code
-  // version.
+  // and then fall through to auditCommandHooks (which degrades gracefully on
+  // malformed input, via the SAME parse — see parseHooksBlock in hooks-block.ts).
+  // Using `unknown` rather than `suspicious` because a schema mismatch alone
+  // doesn't prove malice - it might be forward-compat drift from a newer Claude
+  // Code version.
   const extraFindings: SchemaFinding[] = [];
   if (parsed !== null && typeof parsed === "object") {
     const { hadHooksKey, result: hooksParseResult } = parseHooksBlock(parsed);
@@ -641,16 +692,22 @@ export async function auditSettingsFile(
     }
   }
 
-  // Content verification against the install manifest - shipped-pattern
-  // commands are only "trusted" when the file they point at hashes to what
-  // setup.ts installed.
-  const integrity = await loadSrcIntegrity(effectiveClaudeDir);
+  // Extract command hooks once and hash only the manifest entries actually
+  // referenced by managed hooks (plus bunfig.toml when `--config` is used).
+  // Unmanifested paths still fall through to `integrity.fileExists(rel)` to
+  // distinguish stale entries from dropped payloads.
+  const commandHooks = [...iterCommandHooks(parsed)];
+  const referencedPaths = new Set<string>();
+  for (const { command } of commandHooks) {
+    const cmd = command.trim();
+    if (cmd) collectCommandManifestPaths(cmd, referencedPaths);
+  }
+  const integrity =
+    referencedPaths.size > 0 ? await loadSrcIntegrity(effectiveClaudeDir, referencedPaths) : null;
 
   // totalHooks counts audited command hooks (the "hook command(s) total" the
   // CLI prints) - NOT findings, which also include the schema pseudo-finding.
-  // auditHooks re-derives the hooks block itself via iterCommandHooks — no
-  // need to pre-validate/inject it here.
-  const hookFindings = auditHooks(parsed, integrity);
+  const hookFindings = auditCommandHooks(commandHooks, integrity);
   const findings: AuditFinding[] = [...extraFindings, ...hookFindings];
   // env/mcpServers are read from the raw parsed settings — they're untouched
   // by the hooks-schema validation above (H12).

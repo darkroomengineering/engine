@@ -53,13 +53,17 @@ export type ToolCall = {
   pinned: boolean;
 };
 
+type StructuredToolCall = { id: string; tool: string; input: string; result: string };
+
 type HistoryEntry = {
   i: number;
   role: SessionMessage["role"];
   text: string;
   /** One object per call, or one line per call once the state has to shrink. */
-  tool_calls?: { id: string; tool: string; input: string; result: string }[] | string[];
+  tool_calls?: StructuredToolCall[] | string[];
 };
+
+type EntryRow = { entry: HistoryEntry; cost: number };
 
 type State = { context: string; goal: string; history: HistoryEntry[] };
 type Questions = Record<string, { type: "noul"; instructions: string }>;
@@ -70,7 +74,19 @@ export type Plan = { state: State; batches: ToolCall[][] };
 /** What happens to a call that does not stay whole, by its tool_use_id. */
 export type Verdicts = Map<string, "drop_result" | "drop_call">;
 
-const TOKEN_PIECES = /[A-Za-z]+|\d+|[^\sA-Za-z\d]/g;
+function isNonAsciiWhitespace(code: number): boolean {
+  return (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
 
 /**
  * Estimates tokens without a tokenizer: a word costs one token per six letters,
@@ -78,11 +94,39 @@ const TOKEN_PIECES = /[A-Za-z]+|\d+|[^\sA-Za-z\d]/g;
  * land a little above the count Jev reports.
  */
 export function estimateTokens(text: string): number {
+  const len = text.length;
   let tokens = 0;
-  for (const [piece] of text.matchAll(TOKEN_PIECES)) {
-    if (/^\d/.test(piece)) tokens += piece.length / 2;
-    else if (/^[A-Za-z]/.test(piece)) tokens += 1 + Math.floor((piece.length - 1) / 6);
-    else tokens += 0.9;
+  let i = 0;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code < 128) {
+      const lower = code | 32;
+      if (lower >= 97 && lower <= 122) {
+        const start = i++;
+        while (i < len) {
+          const next = text.charCodeAt(i) | 32;
+          if (next >= 97 && next <= 122) i++;
+          else break;
+        }
+        tokens += 1 + Math.floor((i - start - 1) / 6);
+      } else if (code >= 48 && code <= 57) {
+        const start = i++;
+        while (i < len) {
+          const next = text.charCodeAt(i);
+          if (next >= 48 && next <= 57) i++;
+          else break;
+        }
+        tokens += (i - start) / 2;
+      } else if (code === 32 || (code >= 9 && code <= 13)) {
+        i++;
+      } else {
+        tokens += 0.9;
+        i++;
+      }
+    } else {
+      if (!isNonAsciiWhitespace(code)) tokens += 0.9;
+      i++;
+    }
   }
   return Math.ceil(tokens);
 }
@@ -134,52 +178,73 @@ function callLine(call: ToolCall): string {
   return `${call.id} ${call.tool} ${truncate(input, INPUT_CHARS[2])} → ${call.isError ? "error" : "ok"} ${call.resultChars}ch`;
 }
 
-function historyEntries(
-  messages: readonly SessionMessage[],
-  byMessage: ReadonlyMap<number, ToolCall[]>,
-  inputChars: number,
-): HistoryEntry[] {
-  const entries: HistoryEntry[] = [];
-  messages.forEach((message, i) => {
-    const toolCalls = (byMessage.get(i) ?? []).map((call) => ({
-      id: call.id,
-      tool: call.tool,
-      input: truncate(JSON.stringify(call.input), inputChars),
-      result: `${call.isError ? "error" : "ok"}, ${call.resultChars} chars (omitted)`,
-    }));
-    if (message.text.trim().length === 0 && toolCalls.length === 0) return;
-    const entry: HistoryEntry = { i, role: message.role, text: message.text };
-    if (toolCalls.length > 0) entry.tool_calls = toolCalls;
-    entries.push(entry);
-  });
-  return entries;
-}
-
 /** Folds runs of adjacent call-only entries into one, so the cost of an entry
  *  is paid once per run. The call lines keep their ids. */
-function mergeCallRuns(history: readonly HistoryEntry[], total: number): HistoryEntry[] {
+function mergeCallRunsWithCosts(
+  rows: readonly EntryRow[],
+  total: number,
+  baseTokens: number,
+  cost: (entry: HistoryEntry) => number,
+): { history: HistoryEntry[]; tokens: number } {
   const lines = (entry: HistoryEntry): string[] | undefined => {
     if (isPinned(entry.i, total) || entry.text.length > 0) return undefined;
     return entry.tool_calls?.every((call) => typeof call === "string") ? entry.tool_calls : undefined;
   };
   const merged: HistoryEntry[] = [];
-  for (const entry of history) {
-    const previous = merged.at(-1);
+  let tokens = baseTokens;
+  let prevEntry: HistoryEntry | undefined;
+  let prevLines: string[] | undefined;
+  let prevCloned = false;
+  let prevCost = 0;
+  let prevDirty = false;
+
+  const flushPrev = () => {
+    if (prevEntry !== undefined) {
+      tokens += prevDirty ? cost(prevEntry) : prevCost;
+    }
+  };
+
+  for (const row of rows) {
+    const entry = row.entry;
     const own = lines(entry);
-    const before = previous && previous.role === entry.role ? lines(previous) : undefined;
-    if (previous && own && before) previous.tool_calls = [...before, ...own];
-    else merged.push({ ...entry });
+    if (
+      prevEntry !== undefined &&
+      own !== undefined &&
+      prevLines !== undefined &&
+      prevEntry.role === entry.role
+    ) {
+      if (!prevCloned) {
+        prevLines = [...prevLines];
+        prevEntry.tool_calls = prevLines;
+        prevCloned = true;
+      }
+      for (const line of own) prevLines.push(line);
+      prevDirty = true;
+    } else {
+      flushPrev();
+      const copy: HistoryEntry = { ...entry };
+      merged.push(copy);
+      prevEntry = copy;
+      prevLines = own;
+      prevCloned = false;
+      prevCost = row.cost;
+      prevDirty = false;
+    }
   }
-  return merged;
+  flushPrev();
+  return { history: merged, tokens };
 }
 
 /** The last three prompts a person typed, as the task the state names. */
 function goalOf(messages: readonly SessionMessage[]): string {
-  return messages
-    .filter((m) => m.role === "user" && m.text.trim().length > 0 && (m.toolResults ?? []).length === 0)
-    .slice(-3)
-    .map((m) => truncate(m.text, 500))
-    .join("\n");
+  const recent: string[] = [];
+  for (let i = messages.length - 1; i >= 0 && recent.length < 3; i--) {
+    const m = messages[i];
+    if (m && m.role === "user" && m.text.trim().length > 0 && (m.toolResults ?? []).length === 0) {
+      recent.push(truncate(m.text, 500));
+    }
+  }
+  return recent.reverse().join("\n");
 }
 
 /**
@@ -188,58 +253,161 @@ function goalOf(messages: readonly SessionMessage[]): string {
  * last), old messages collapsed to a note, old calls shortened to one line, old
  * messages without a call left out, then runs of call-only messages folded.
  */
-export function fitState(messages: readonly SessionMessage[], calls: readonly ToolCall[]): { state: State; tokens: number } {
+export function fitState(
+  messages: readonly SessionMessage[],
+  calls: readonly ToolCall[],
+): { state: State; tokens: number } {
   const byMessage = new Map<number, ToolCall[]>();
-  for (const call of calls) byMessage.set(call.callIndex, [...(byMessage.get(call.callIndex) ?? []), call]);
-  const stateOf = (history: HistoryEntry[]): State => ({ context: STATE_CONTEXT, goal: goalOf(messages), history });
+  for (const call of calls) {
+    let list = byMessage.get(call.callIndex);
+    if (!list) {
+      list = [];
+      byMessage.set(call.callIndex, list);
+    }
+    list.push(call);
+  }
+  const goal = goalOf(messages);
+  const stateOf = (history: HistoryEntry[]): State => ({ context: STATE_CONTEXT, goal, history });
   const cost = (entry: HistoryEntry): number => estimateTokens(JSON.stringify(entry)) + 1;
   const base = estimateTokens(JSON.stringify(stateOf([])));
-  const total = (history: readonly HistoryEntry[]): number => history.reduce((sum, entry) => sum + cost(entry), base);
 
-  let history: HistoryEntry[] = [];
-  let tokens = 0;
-  for (const limit of INPUT_CHARS) {
-    history = historyEntries(messages, byMessage, limit);
-    tokens = total(history);
-    if (tokens <= MAX_STATE_TOKENS) return { state: stateOf(history), tokens };
+  const rows: EntryRow[] = [];
+  const shrinkableCalls: {
+    row: EntryRow;
+    calls: { target: StructuredToolCall; raw: string }[];
+  }[] = [];
+  let tokens = base;
+  const initialLimit = INPUT_CHARS[0];
+  const minLimit = INPUT_CHARS[INPUT_CHARS.length - 1] ?? 60;
+
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (!message) continue;
+    const msgCalls = byMessage.get(i);
+    const hasCalls = msgCalls !== undefined && msgCalls.length > 0;
+    if (message.text.trim().length === 0 && !hasCalls) continue;
+
+    const entry: HistoryEntry = { i, role: message.role, text: message.text };
+    let shrinkable: { target: StructuredToolCall; raw: string }[] | undefined;
+    if (hasCalls) {
+      const toolCalls: StructuredToolCall[] = [];
+      for (const call of msgCalls) {
+        const raw = JSON.stringify(call.input);
+        const target: StructuredToolCall = {
+          id: call.id,
+          tool: call.tool,
+          input: truncate(raw, initialLimit),
+          result: `${call.isError ? "error" : "ok"}, ${call.resultChars} chars (omitted)`,
+        };
+        toolCalls.push(target);
+        if (raw.length > minLimit) {
+          shrinkable ??= [];
+          shrinkable.push({ target, raw });
+        }
+      }
+      entry.tool_calls = toolCalls;
+    }
+
+    const entryCost = cost(entry);
+    const row: EntryRow = { entry, cost: entryCost };
+    rows.push(row);
+    tokens += entryCost;
+    if (shrinkable !== undefined) shrinkableCalls.push({ row, calls: shrinkable });
   }
 
-  const pinned = (entry: HistoryEntry): boolean => isPinned(entry.i, messages.length);
-  const old = history.filter((entry) => !pinned(entry));
+  if (tokens <= MAX_STATE_TOKENS) {
+    return { state: stateOf(rows.map((r) => r.entry)), tokens };
+  }
+
+  for (let pass = 1; pass < INPUT_CHARS.length; pass++) {
+    const limit = INPUT_CHARS[pass];
+    if (limit === undefined) continue;
+    for (const item of shrinkableCalls) {
+      let changed = false;
+      for (const call of item.calls) {
+        if (call.raw.length > limit) {
+          const nextInput = truncate(call.raw, limit);
+          if (call.target.input !== nextInput) {
+            call.target.input = nextInput;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        const nextCost = cost(item.row.entry);
+        tokens += nextCost - item.row.cost;
+        item.row.cost = nextCost;
+      }
+    }
+    if (tokens <= MAX_STATE_TOKENS) {
+      return { state: stateOf(rows.map((r) => r.entry)), tokens };
+    }
+  }
+
+  const oldRows: EntryRow[] = [];
+  const pinnedRows: EntryRow[] = [];
+  for (const row of rows) {
+    if (isPinned(row.entry.i, messages.length)) pinnedRows.push(row);
+    else oldRows.push(row);
+  }
   /** Shrinks entries one at a time, and says whether the state now fits. */
-  const shrink = (entries: readonly HistoryEntry[], change: (entry: HistoryEntry) => void): boolean => {
-    for (const entry of entries) {
-      const before = cost(entry);
-      change(entry);
-      tokens += cost(entry) - before;
+  const shrink = (
+    targetRows: readonly EntryRow[],
+    change: (entry: HistoryEntry) => void,
+  ): boolean => {
+    for (const row of targetRows) {
+      const before = row.cost;
+      change(row.entry);
+      const after = cost(row.entry);
+      row.cost = after;
+      tokens += after - before;
       if (tokens <= MAX_STATE_TOKENS) return true;
     }
     return false;
   };
-  const long = [...old, ...history.filter(pinned)].filter((e) => e.text.length > TEXT_HEAD + TEXT_TAIL + 40);
+  const longRows = [...oldRows, ...pinnedRows].filter(
+    (r) => r.entry.text.length > TEXT_HEAD + TEXT_TAIL + 40,
+  );
   const fits =
-    shrink(long, (entry) => {
+    shrink(longRows, (entry) => {
       entry.text = abridge(entry.text);
     }) ||
-    shrink(old.filter((entry) => entry.text.length > 0), (entry) => {
-      entry.text = `[… ${messages[entry.i]?.text.length ?? 0} chars omitted …]`;
-    }) ||
-    shrink(old.filter((entry) => entry.tool_calls), (entry) => {
-      entry.tool_calls = (byMessage.get(entry.i) ?? []).map(callLine);
-    });
-  if (fits) return { state: stateOf(history), tokens };
+    shrink(
+      oldRows.filter((r) => r.entry.text.length > 0),
+      (entry) => {
+        entry.text = `[… ${messages[entry.i]?.text.length ?? 0} chars omitted …]`;
+      },
+    ) ||
+    shrink(
+      oldRows.filter((r) => r.entry.tool_calls !== undefined),
+      (entry) => {
+        entry.tool_calls = (byMessage.get(entry.i) ?? []).map(callLine);
+      },
+    );
+  if (fits) return { state: stateOf(rows.map((r) => r.entry)), tokens };
 
-  const left = new Set<HistoryEntry>();
-  for (const entry of old) {
-    if (entry.tool_calls) continue;
-    left.add(entry);
-    tokens -= cost(entry);
-    if (tokens <= MAX_STATE_TOKENS) return { state: stateOf(history.filter((e) => !left.has(e))), tokens };
+  const dropped = new Set<HistoryEntry>();
+  for (const row of oldRows) {
+    if (row.entry.tool_calls) continue;
+    dropped.add(row.entry);
+    tokens -= row.cost;
+    if (tokens <= MAX_STATE_TOKENS) {
+      return {
+        state: stateOf(rows.filter((r) => !dropped.has(r.entry)).map((r) => r.entry)),
+        tokens,
+      };
+    }
   }
 
-  history = mergeCallRuns(history.filter((entry) => !left.has(entry)), messages.length);
-  tokens = total(history);
-  if (tokens <= MAX_STATE_TOKENS) return { state: stateOf(history), tokens };
+  const merged = mergeCallRunsWithCosts(
+    rows.filter((r) => !dropped.has(r.entry)),
+    messages.length,
+    base,
+    cost,
+  );
+  if (merged.tokens <= MAX_STATE_TOKENS) {
+    return { state: stateOf(merged.history), tokens: merged.tokens };
+  }
   throw new PruningFailure("the conversation is too large to ask about");
 }
 

@@ -7,7 +7,11 @@ import {
   NeverListSchema,
 } from "../schemas/never-list.ts";
 import { type BlueprintFormat, detectBlueprintFormat, formatZodIssues } from "./blueprints.ts";
-import { matchPolicyPattern } from "./undo-policy.ts";
+import {
+  compilePolicyPattern,
+  matchNormalizedPolicyPath,
+  normalizePolicyPath,
+} from "./undo-policy.ts";
 
 export const NEVER_LIST_CANDIDATES = [
   ".engine/never.json",
@@ -208,12 +212,20 @@ export function matchNeverEntries(
 
   if (filePaths.length === 0 && sigSet.size === 0) return [];
 
+  const normPaths = filePaths.length > 0 ? filePaths.map((fp) => normalizePolicyPath(fp)) : [];
+
   return entries.filter((entry) => {
-    const pathMatch =
-      filePaths.length > 0 &&
-      filePaths.some((fp) => entry.paths.some((pattern) => matchPolicyPattern(fp, pattern)));
-    const sigMatch = entry.signature !== undefined && sigSet.has(entry.signature);
-    return pathMatch || sigMatch;
+    if (entry.signature !== undefined && sigSet.has(entry.signature)) {
+      return true;
+    }
+    if (normPaths.length === 0) return false;
+    const compiled = entry.paths.map((pattern) => compilePolicyPattern(pattern));
+    for (const normPath of normPaths) {
+      for (const matcher of compiled) {
+        if (matchNormalizedPolicyPath(normPath, matcher)) return true;
+      }
+    }
+    return false;
   });
 }
 

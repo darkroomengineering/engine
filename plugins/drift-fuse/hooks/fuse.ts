@@ -277,11 +277,14 @@ async function fileSays(
   $: Pick<ConsentEngine, "fs">,
   folder: string,
   name: string,
+  parentKind?: Promise<string | undefined>,
 ): Promise<"granted" | "refused" | "none" | "unusable"> {
-  const parent = await kindAt($, `${folder}/.claude`);
+  const [parent, kind] = await Promise.all([
+    parentKind ?? kindAt($, `${folder}/.claude`),
+    kindAt($, `${folder}/.claude/${name}`),
+  ]);
   if (parent === undefined) return "none";
   if (parent !== "dir") return "unusable";
-  const kind = await kindAt($, `${folder}/.claude/${name}`);
   if (kind === undefined) return "none";
   if (kind !== "file") return "unusable";
   try {
@@ -292,18 +295,18 @@ async function fileSays(
   }
 }
 
-/** The folder Claude Code reads the project's settings from: `configRoot` when
- *  it names another one, else the session's root. */
-async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+/** The `configRoot` from `$.session.info()`, or undefined when the host has no
+ *  such call or does not set one. A call that exists and rejects propagates. */
+async function sessionConfigRoot($: Pick<ConsentEngine, "session">): Promise<string | undefined> {
   let info: Promise<{ configRoot?: string }>;
   try {
     info = $.session.info!();
   } catch (error) {
     // A call the host does not have throws here; one that fails rejects below.
-    if (error instanceof TypeError) return root;
+    if (error instanceof TypeError) return undefined;
     throw error;
   }
-  return (await info).configRoot ?? root;
+  return (await info).configRoot;
 }
 
 /**
@@ -327,28 +330,45 @@ async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): 
  */
 export async function projectConsent($: ConsentEngine): Promise<Consent> {
   try {
-    const root = await $.session.root();
-    const repo = await $.session.repo();
-    const folder = await settingsFolder($, root);
-    const sources = [
-      { source: "local", name: "settings.local.json", folders: new Set([folder, root, repo?.root ?? root]) },
-      { source: "project", name: "settings.json", folders: new Set([folder]) },
-    ] as const;
-    // Sequential: the project file is read only when local has no value, so an
-    // unreadable project file cannot override an explicit local decision.
-    for (const { source, name, folders } of sources) {
-      const loaded = consentIn(await $.settings.read({ source }));
-      const files: Awaited<ReturnType<typeof fileSays>>[] = [];
-      for (const at of folders) files.push(await fileSays($, at, name));
-      if (files.includes("unusable")) {
-        return { kind: "blocked", reason: `.claude/${name} is there but cannot be read as settings` };
-      }
-      if (loaded === "refused" || files.includes("refused")) return UNSET;
-      if (loaded === "none") continue;
-      if (!files.includes("granted")) {
+    // Wave 1: read session identity and the local settings layer concurrently.
+    const [root, repo, configRoot, localSettings] = await Promise.all([
+      $.session.root(),
+      $.session.repo(),
+      sessionConfigRoot($),
+      $.settings.read({ source: "local" }),
+    ]);
+    const folder = configRoot ?? root;
+    const localFolders = [...new Set([folder, root, repo?.root ?? root])];
+    const localLoaded = consentIn(localSettings);
+
+    // Wave 2: inspect all local folders concurrently. Only when local has no
+    // loaded value do we speculatively read the project layer in the same wave,
+    // so an explicit local decision never touches project settings.
+    const folderDir = kindAt($, `${folder}/.claude`);
+    const localFilesPromise = Promise.all(
+      localFolders.map((at) => fileSays($, at, "settings.local.json", at === folder ? folderDir : undefined)),
+    );
+    const projectPromise =
+      localLoaded === "none"
+        ? Promise.all([
+            $.settings.read({ source: "project" }).then(
+              (value) => ({ ok: true as const, value }),
+              () => ({ ok: false as const }),
+            ),
+            fileSays($, folder, "settings.json", folderDir),
+          ])
+        : undefined;
+
+    const localFiles = await localFilesPromise;
+    if (localFiles.includes("unusable")) {
+      return { kind: "blocked", reason: ".claude/settings.local.json is there but cannot be read as settings" };
+    }
+    if (localLoaded === "refused" || localFiles.includes("refused")) return UNSET;
+    if (localLoaded === "granted") {
+      if (!localFiles.includes("granted")) {
         return {
           kind: "blocked",
-          reason: `CC_TYPESAFE_PROJECT=1 is loaded from .claude/${name}, but that file does not set it`,
+          reason: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.local.json, but that file does not set it",
         };
       }
       if ((await $.session.root()) !== root) {
@@ -356,7 +376,27 @@ export async function projectConsent($: ConsentEngine): Promise<Consent> {
       }
       return { kind: "granted", root };
     }
-    return UNSET;
+
+    const [projectRead, projectFile] = await projectPromise!;
+    if (!projectRead.ok) {
+      return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
+    }
+    const projectLoaded = consentIn(projectRead.value);
+    if (projectFile === "unusable") {
+      return { kind: "blocked", reason: ".claude/settings.json is there but cannot be read as settings" };
+    }
+    if (projectLoaded === "refused" || projectFile === "refused") return UNSET;
+    if (projectLoaded === "none") return UNSET;
+    if (projectFile !== "granted") {
+      return {
+        kind: "blocked",
+        reason: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.json, but that file does not set it",
+      };
+    }
+    if ((await $.session.root()) !== root) {
+      return { kind: "blocked", reason: "the session moved to another folder during the check" };
+    }
+    return { kind: "granted", root };
   } catch {
     return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
   }
@@ -414,6 +454,9 @@ export const register: Register = (on: On, options: PluginOptions) => {
 
   // The last reason logged, so one that lasts is not repeated every turn.
   let blockedReason: string | undefined;
+  // In-flight post-turn scoring detached from turn.complete; awaited before the
+  // next non-person prompt of the same generation inspects fuse state.
+  let pendingScore: { promise: Promise<void>; generation: number } | undefined;
 
   // Called wherever the session's folder is read: a task and its strikes end
   // when the session leaves the folder they belong to.
@@ -421,6 +464,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
     if (root === task.root) return;
     task = { contract: "", root, stay: task.stay + 1, generation: task.generation + 1 };
     fuse = { kind: "armed", strikes: 0 };
+    pendingScore = undefined;
   };
 
   // A prompt takes a queue slot only once the rest of the chain accepts it:
@@ -440,7 +484,15 @@ export const register: Register = (on: On, options: PluginOptions) => {
       // A person redirecting is never drift: the contract follows them.
       task = { ...task, contract: nextContract(task.contract, event.text), generation: task.generation + 1 };
       fuse = { kind: "armed", strikes: 0 };
+      pendingScore = undefined;
       return admit(next(event), { origin: event.origin, task });
+    }
+    // Wait for any detached post-turn scoring of this generation to fold before
+    // inspecting fuse state.
+    while (pendingScore && pendingScore.generation === task.generation) {
+      const current = pendingScore;
+      await current.promise;
+      if (pendingScore === current) pendingScore = undefined;
     }
     // A non-person prompt carrying a turnId is delivered into the running turn.
     const slot = event.turnId ? undefined : { origin: event.origin, task };
@@ -478,37 +530,68 @@ export const register: Register = (on: On, options: PluginOptions) => {
   on("turn.complete", async ($, event: TurnCompleteInput, next) => {
     if (event.agentId) return next(event);
     settle(await sessionRoot($));
+    const snapTask = turnTask;
+    const snapRoot = turnRoot;
+    const snapTurn: TurnRecord = { actions: [...turn.actions], toolCalls: turn.toolCalls };
+    const snapAnswer = event.answer;
+    const snapUnattended = turnUnattended;
     const scored =
-      !event.isAborted && turnTask.contract && turnTask.stay === task.stay && turn.toolCalls > 0 && (config.scope === "all" || turnUnattended);
+      !event.isAborted &&
+      snapTask.contract &&
+      snapTask.stay === task.stay &&
+      snapTurn.toolCalls > 0 &&
+      (config.scope === "all" || snapUnattended);
     if (scored) {
-      try {
-        let consent = await projectConsent($);
-        const key = consent.kind === "granted" ? await typesafeKey($) : undefined;
-        // Consent may have changed while the host resolved the key.
-        if (key) consent = await projectConsent($);
-        // A project that did not opt in is passed over in silence.
-        const reason = consent.kind === "blocked" ? consent.reason : undefined;
-        if (reason && reason !== blockedReason) $.ui.log(`drift-fuse: turn not scored; ${reason}`);
-        blockedReason = reason;
-        if (consent.kind === "granted") settle(consent.root);
-        // An opt-in covers only what was recorded in the folder it is for.
-        if (key && consent.kind === "granted" && consent.root === turnRoot && turnTask.stay === task.stay) {
-          const onTask = await scoreTurn($, key, scoringState(turnTask.contract, turn, event.answer));
-          // A person's prompt during the turn replaced the contract; this
-          // turn served the old one and must not count against the new.
-          if (onTask !== null && turnTask.generation === task.generation) {
-            const before = fuse;
-            fuse = foldTurn(fuse, onTask, turn.actions, config);
-            if (fuse.kind === "tripped" && before.kind === "armed") {
-              $.ui.log(`drift-fuse: tripped after ${fuse.strikesAtTrip} off-task turns (on-task ${onTask.toFixed(2)})`);
-            } else if (fuse.kind === "armed" && fuse.strikes > 0) {
-              $.ui.log(`drift-fuse: off-task turn ${fuse.strikes}/${config.tripAfter} (on-task ${onTask.toFixed(2)})`, { to: "debug" });
-            }
+      const prev = pendingScore?.generation === snapTask.generation ? pendingScore.promise : undefined;
+      let done = false;
+      const entry: { promise: Promise<void>; generation: number } = {
+        promise: Promise.resolve(),
+        generation: snapTask.generation,
+      };
+      entry.promise = (async () => {
+        let onTask: number | null = null;
+        try {
+          let consent = await projectConsent($);
+          const key = consent.kind === "granted" ? await typesafeKey($) : undefined;
+          // Consent may have changed while the host resolved the key.
+          if (key) consent = await projectConsent($);
+          // A project that did not opt in is passed over in silence.
+          if (snapTask.stay === task.stay) {
+            const reason = consent.kind === "blocked" ? consent.reason : undefined;
+            if (reason && reason !== blockedReason) $.ui.log(`drift-fuse: turn not scored; ${reason}`);
+            blockedReason = reason;
+            if (consent.kind === "granted") settle(consent.root);
+          }
+          // An opt-in covers only what was recorded in the folder it is for.
+          if (key && consent.kind === "granted" && consent.root === snapRoot && snapTask.stay === task.stay) {
+            onTask = await scoreTurn($, key, scoringState(snapTask.contract, snapTurn, snapAnswer));
+          }
+        } catch (error) {
+          $.ui.log(`drift-fuse: skipped (${error instanceof Error ? error.message : String(error)})`, { to: "debug" });
+        }
+        // Preserve turn order when folding into fuse and ensure awaiting the
+        // latest pendingScore always waits for any earlier in-flight score.
+        if (prev) await prev;
+        // A person's prompt during or after the turn replaced the contract;
+        // this turn served the old one and must not count against the new.
+        if (onTask !== null && snapTask.generation === task.generation) {
+          const before = fuse;
+          fuse = foldTurn(fuse, onTask, snapTurn.actions, config);
+          if (fuse.kind === "tripped" && before.kind === "armed") {
+            $.ui.log(`drift-fuse: tripped after ${fuse.strikesAtTrip} off-task turns (on-task ${onTask.toFixed(2)})`);
+          } else if (fuse.kind === "armed" && fuse.strikes > 0) {
+            $.ui.log(`drift-fuse: off-task turn ${fuse.strikes}/${config.tripAfter} (on-task ${onTask.toFixed(2)})`, { to: "debug" });
           }
         }
-      } catch (error) {
-        $.ui.log(`drift-fuse: skipped (${error instanceof Error ? error.message : String(error)})`, { to: "debug" });
-      }
+      })()
+        .catch(() => {})
+        .finally(() => {
+          done = true;
+          if (pendingScore === entry) pendingScore = undefined;
+        });
+      if (snapTask.generation === task.generation) pendingScore = entry;
+      // Let pure-microtask hosts settle without blocking on real I/O or timers.
+      for (let i = 0; i < 128 && !done; i++) await Promise.resolve();
     }
     return next(event);
   });

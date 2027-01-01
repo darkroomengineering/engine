@@ -7,16 +7,34 @@
 //
 // Persistence layout under `<ledgerDir>` (default: `~/.claude/state/run-ledger`
 // or `$ENGINE_RUN_LEDGER_DIR`):
-//   ledger.jsonl       — the durable source: append-only snapshots and events,
-//                        written under the ledger's SQLite writer lock and
-//                        replayed by src/lib/run-ledger-replay.ts
-//   runs/<runId>.json  — cached latest state of one run, rewritten atomically
-//                        (tmp + rename) after each append; derived, never trusted
+//   ledger.jsonl            — the durable source: append-only snapshots and
+//                             events, written under the ledger's SQLite writer
+//                             lock and replayed by src/lib/run-ledger-replay.ts
+//   ledger.checkpoint.json  — derived replay checkpoint with file stat metadata
+//                             and a 4 KiB block-chain SHA-256 prefix digest for
+//                             O(1) reads and tail-only recovery; never trusted
+//                             when stat or prefix integrity checks fail
+//   runs/<runId>.json       — cached latest state of one run, rewritten
+//                             atomically (tmp + rename) after each append;
+//                             derived, never trusted
 //
 // All persisted strings and metadata values pass through canonical secret
 // redaction (reusing src/lib/redact.ts) before schema validation and disk I/O.
 
-import { mkdir, open, readdir, readFile, realpath, truncate } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   type ArtifactKind,
@@ -51,6 +69,7 @@ import type { GateResult, ProbeName } from "./proof-of-work.ts";
 import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
 import { parseAttemptReceipt, RECEIPT_PREFIX } from "./run-attempts.ts";
 import {
+  applyReplayRecords,
   applyRunPatch,
   cacheMayLead,
   parseLedgerText,
@@ -90,6 +109,10 @@ export function runEntryPath(runId: string, dir?: string): string {
 
 export function ledgerJsonlPath(dir?: string): string {
   return join(resolveLedgerDir(dir), "ledger.jsonl");
+}
+
+export function ledgerCheckpointPath(dir?: string): string {
+  return join(resolveLedgerDir(dir), CHECKPOINT_FILENAME);
 }
 
 /** A runId is used directly as a filename (`runs/<runId>.json`) and must never
@@ -318,13 +341,489 @@ export interface RecordRunInput extends Omit<
   updatedAt?: string;
 }
 
-async function readLedgerText(dir: string): Promise<string> {
+const CHECKPOINT_FILENAME = "ledger.checkpoint.json";
+const CHECKPOINT_VERSION = 1;
+const PREFIX_HASH_BLOCK_SIZE = 4096;
+const EMPTY_BLOCK_CHAIN_HASH = "0".repeat(64);
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const UINT_STR_RE = /^\d+$/;
+const INT_STR_RE = /^-?\d+$/;
+/** Guard window (ns) on non-darwin platforms where file timestamps can share a
+ *  coarse kernel tick across back-to-back writes. Within this window of mtime,
+ *  exact-size stat hits still verify the full prefix digest against disk. */
+const COARSE_MTIME_GUARD_NS = 50_000_000n;
+const MAX_MEMORY_CACHE_DIRS = 16;
+const CACHE_READ_CONCURRENCY = 16;
+
+interface PrefixDigestState {
+  blockChainHash: string;
+  tailBytes: Buffer;
+}
+
+interface CachedLedgerSnapshot {
+  dev: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  byteOffset: number;
+  lineCount: number;
+  blockChainHash: string;
+  tailBytes: Buffer;
+  state: ReplayState;
+}
+
+interface LedgerCheckpointFile {
+  version: typeof CHECKPOINT_VERSION;
+  dev: string;
+  ino: string;
+  mtimeNs: string;
+  ctimeNs: string;
+  byteOffset: number;
+  lineCount: number;
+  blockChainHash: string;
+  tailBytes: string;
+  runs: [string, RunLedgerEntry][];
+  events: [string, string][];
+  migrated: string[];
+}
+
+interface LoadedLedger {
+  state: ReplayState;
+  byteOffset: number;
+  lineCount: number;
+  blockChainHash: string;
+  tailBytes: Buffer;
+}
+
+const memoryCache = new Map<string, CachedLedgerSnapshot>();
+
+function setMemoryCache(dir: string, entry: CachedLedgerSnapshot): void {
+  memoryCache.delete(dir);
+  memoryCache.set(dir, entry);
+  while (memoryCache.size > MAX_MEMORY_CACHE_DIRS) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest !== undefined) memoryCache.delete(oldest);
+  }
+}
+
+function emptyReplayState(): ReplayState {
+  return { runs: new Map(), events: new Map(), migrated: new Set() };
+}
+
+function cloneReplayState(state: ReplayState): ReplayState {
+  const runs = new Map<string, RunLedgerEntry>();
+  for (const [id, entry] of state.runs) {
+    runs.set(id, structuredClone(entry));
+  }
+  return {
+    runs,
+    events: new Map(state.events),
+    migrated: new Set(state.migrated),
+  };
+}
+
+function advancePrefixDigest(prev: PrefixDigestState, chunk: Uint8Array): PrefixDigestState {
+  if (chunk.length === 0) return prev;
+  const combined =
+    prev.tailBytes.length === 0
+      ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+      : Buffer.concat([prev.tailBytes, chunk]);
+  let hash = prev.blockChainHash;
+  let offset = 0;
+  while (offset + PREFIX_HASH_BLOCK_SIZE <= combined.length) {
+    hash = createHash("sha256")
+      .update(hash)
+      .update(combined.subarray(offset, offset + PREFIX_HASH_BLOCK_SIZE))
+      .digest("hex");
+    offset += PREFIX_HASH_BLOCK_SIZE;
+  }
+  // Copy remainder so the cache never retains a slice of a large ledger buffer.
+  const tailBytes = Buffer.from(combined.subarray(offset));
+  return { blockChainHash: hash, tailBytes };
+}
+
+function computePrefixDigest(buf: Uint8Array): PrefixDigestState {
+  return advancePrefixDigest(
+    { blockChainHash: EMPTY_BLOCK_CHAIN_HASH, tailBytes: Buffer.alloc(0) },
+    buf,
+  );
+}
+
+function verifyPrefixDigest(
+  prefixBuf: Uint8Array,
+  expectedHash: string,
+  expectedTail: Buffer,
+): boolean {
+  const actual = computePrefixDigest(prefixBuf);
+  return actual.blockChainHash === expectedHash && actual.tailBytes.equals(expectedTail);
+}
+
+function parseCheckpointFile(raw: unknown): CachedLedgerSnapshot | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.version !== CHECKPOINT_VERSION) return null;
+  if (
+    typeof obj.dev !== "string" ||
+    !UINT_STR_RE.test(obj.dev) ||
+    typeof obj.ino !== "string" ||
+    !UINT_STR_RE.test(obj.ino) ||
+    typeof obj.mtimeNs !== "string" ||
+    !INT_STR_RE.test(obj.mtimeNs) ||
+    typeof obj.ctimeNs !== "string" ||
+    !INT_STR_RE.test(obj.ctimeNs)
+  ) {
+    return null;
+  }
+  if (
+    typeof obj.byteOffset !== "number" ||
+    !Number.isSafeInteger(obj.byteOffset) ||
+    obj.byteOffset < 0 ||
+    typeof obj.lineCount !== "number" ||
+    !Number.isSafeInteger(obj.lineCount) ||
+    obj.lineCount < 0
+  ) {
+    return null;
+  }
+  if (typeof obj.blockChainHash !== "string" || !SHA256_HEX_RE.test(obj.blockChainHash)) {
+    return null;
+  }
+  if (typeof obj.tailBytes !== "string") return null;
+  const tailBytes = Buffer.from(obj.tailBytes, "base64");
+  if (tailBytes.length !== obj.byteOffset % PREFIX_HASH_BLOCK_SIZE) return null;
+  if (!Array.isArray(obj.runs) || !Array.isArray(obj.events) || !Array.isArray(obj.migrated)) {
+    return null;
+  }
+
+  const runs = new Map<string, RunLedgerEntry>();
+  for (const pair of obj.runs) {
+    if (!Array.isArray(pair) || pair.length !== 2) return null;
+    const [id, entry] = pair as [unknown, unknown];
+    if (
+      typeof id !== "string" ||
+      entry === null ||
+      typeof entry !== "object" ||
+      Array.isArray(entry) ||
+      (entry as { runId?: unknown }).runId !== id
+    ) {
+      return null;
+    }
+    runs.set(id, entry as RunLedgerEntry);
+  }
+
+  const events = new Map<string, string>();
+  for (const pair of obj.events) {
+    if (!Array.isArray(pair) || pair.length !== 2) return null;
+    const [eventId, digest] = pair as [unknown, unknown];
+    if (typeof eventId !== "string" || typeof digest !== "string") return null;
+    events.set(eventId, digest);
+  }
+
+  const migrated = new Set<string>();
+  for (const id of obj.migrated) {
+    if (typeof id !== "string") return null;
+    migrated.add(id);
+  }
+
+  return {
+    dev: BigInt(obj.dev),
+    ino: BigInt(obj.ino),
+    mtimeNs: BigInt(obj.mtimeNs),
+    ctimeNs: BigInt(obj.ctimeNs),
+    byteOffset: obj.byteOffset,
+    lineCount: obj.lineCount,
+    blockChainHash: obj.blockChainHash,
+    tailBytes,
+    state: { runs, events, migrated },
+  };
+}
+
+async function readCheckpointFile(dir: string): Promise<CachedLedgerSnapshot | null> {
+  let raw: string;
   try {
-    return await readFile(ledgerJsonlPath(dir), "utf8");
+    raw = await readFile(ledgerCheckpointPath(dir), "utf8");
+  } catch {
+    return null;
+  }
+  try {
+    return parseCheckpointFile(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+async function writeCheckpointBestEffort(dir: string, snap: CachedLedgerSnapshot): Promise<void> {
+  const payload: LedgerCheckpointFile = {
+    version: CHECKPOINT_VERSION,
+    dev: snap.dev.toString(),
+    ino: snap.ino.toString(),
+    mtimeNs: snap.mtimeNs.toString(),
+    ctimeNs: snap.ctimeNs.toString(),
+    byteOffset: snap.byteOffset,
+    lineCount: snap.lineCount,
+    blockChainHash: snap.blockChainHash,
+    tailBytes: snap.tailBytes.toString("base64"),
+    runs: [...snap.state.runs.entries()],
+    events: [...snap.state.events.entries()],
+    migrated: [...snap.state.migrated],
+  };
+  const target = ledgerCheckpointPath(dir);
+  const tmp = join(dir, `.ledger-checkpoint-${process.pid}-${crypto.randomUUID()}.tmp`);
+  try {
+    await writeFile(tmp, JSON.stringify(payload));
+    await rename(tmp, target);
+  } catch {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+function statExactMatch(
+  snap: CachedLedgerSnapshot,
+  fileStat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
+): boolean {
+  return (
+    snap.dev === fileStat.dev &&
+    snap.ino === fileStat.ino &&
+    BigInt(snap.byteOffset) === fileStat.size &&
+    snap.mtimeNs === fileStat.mtimeNs &&
+    snap.ctimeNs === fileStat.ctimeNs
+  );
+}
+
+function needsCoarseClockVerification(mtimeNs: bigint): boolean {
+  if (process.platform === "darwin") return false;
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  return nowNs - mtimeNs < COARSE_MTIME_GUARD_NS;
+}
+
+async function loadLedgerState(dir: string, forAppend: boolean): Promise<LoadedLedger> {
+  const ledgerPath = ledgerJsonlPath(dir);
+  let fileStat: BigIntStats;
+  try {
+    fileStat = await stat(ledgerPath, { bigint: true });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      memoryCache.delete(dir);
+      return {
+        state: emptyReplayState(),
+        byteOffset: 0,
+        lineCount: 0,
+        blockChainHash: EMPTY_BLOCK_CHAIN_HASH,
+        tailBytes: Buffer.alloc(0),
+      };
+    }
     throw err;
   }
+
+  if (fileStat.size === 0n) {
+    memoryCache.delete(dir);
+    return {
+      state: emptyReplayState(),
+      byteOffset: 0,
+      lineCount: 0,
+      blockChainHash: EMPTY_BLOCK_CHAIN_HASH,
+      tailBytes: Buffer.alloc(0),
+    };
+  }
+
+  // Prefer the in-process cache if it matches exact stat metadata; otherwise
+  // check the on-disk checkpoint (which another process may have advanced).
+  const memCand = memoryCache.get(dir) ?? null;
+  let candidate: CachedLedgerSnapshot | null = null;
+  let fromMemory = false;
+  if (memCand && statExactMatch(memCand, fileStat)) {
+    candidate = memCand;
+    fromMemory = true;
+  } else {
+    const diskCand = await readCheckpointFile(dir);
+    if (diskCand && diskCand.dev === fileStat.dev && diskCand.ino === fileStat.ino) {
+      candidate = diskCand;
+    } else if (memCand && memCand.dev === fileStat.dev && memCand.ino === fileStat.ino) {
+      candidate = memCand;
+      fromMemory = true;
+    }
+  }
+
+  let rawBuf: Buffer | null = null;
+
+  // Fast path: exact stat match against the committed checkpoint.
+  if (candidate && statExactMatch(candidate, fileStat)) {
+    let verified = true;
+    if (needsCoarseClockVerification(fileStat.mtimeNs)) {
+      rawBuf = await readFile(ledgerPath);
+      verified =
+        rawBuf.length === candidate.byteOffset &&
+        verifyPrefixDigest(rawBuf, candidate.blockChainHash, candidate.tailBytes);
+    }
+    if (verified) {
+      if (!fromMemory) setMemoryCache(dir, candidate);
+      return {
+        state: candidate.state,
+        byteOffset: candidate.byteOffset,
+        lineCount: candidate.lineCount,
+        blockChainHash: candidate.blockChainHash,
+        tailBytes: candidate.tailBytes,
+      };
+    }
+  }
+
+  // Tail-replay path: file grew since the checkpoint (external append or torn
+  // trailing fragment). Verify every byte of the prefix before trusting it.
+  if (
+    candidate &&
+    candidate.byteOffset > 0 &&
+    candidate.dev === fileStat.dev &&
+    candidate.ino === fileStat.ino &&
+    BigInt(candidate.byteOffset) < fileStat.size
+  ) {
+    rawBuf ??= await readFile(ledgerPath);
+    if (
+      rawBuf.length >= candidate.byteOffset &&
+      verifyPrefixDigest(
+        rawBuf.subarray(0, candidate.byteOffset),
+        candidate.blockChainHash,
+        candidate.tailBytes,
+      )
+    ) {
+      const tailBuf = rawBuf.subarray(candidate.byteOffset);
+      const tailCommittedBytes = tailBuf.lastIndexOf(0x0a) + 1;
+      const tailCommittedBuf = tailBuf.subarray(0, tailCommittedBytes);
+      const parsed =
+        tailCommittedBytes > 0
+          ? parseLedgerText(tailCommittedBuf.toString("utf8"), candidate.lineCount + 1)
+          : { records: [], committedLength: 0, lineCount: 0 };
+      const nextState =
+        parsed.records.length > 0
+          ? applyReplayRecords(candidate.state, parsed.records)
+          : candidate.state;
+      const nextDigest = advancePrefixDigest(
+        { blockChainHash: candidate.blockChainHash, tailBytes: candidate.tailBytes },
+        tailCommittedBuf,
+      );
+      const nextByteOffset = candidate.byteOffset + tailCommittedBytes;
+      const nextLineCount = candidate.lineCount + parsed.lineCount;
+
+      if (forAppend && nextByteOffset < rawBuf.length) {
+        await truncate(ledgerPath, nextByteOffset);
+      }
+
+      if (forAppend || nextByteOffset === rawBuf.length) {
+        const afterStat = await stat(ledgerPath, { bigint: true }).catch(() => null);
+        if (
+          afterStat &&
+          afterStat.size === BigInt(nextByteOffset) &&
+          (forAppend ||
+            (afterStat.dev === fileStat.dev &&
+              afterStat.ino === fileStat.ino &&
+              afterStat.mtimeNs === fileStat.mtimeNs &&
+              afterStat.ctimeNs === fileStat.ctimeNs))
+        ) {
+          const snap: CachedLedgerSnapshot = {
+            dev: afterStat.dev,
+            ino: afterStat.ino,
+            mtimeNs: afterStat.mtimeNs,
+            ctimeNs: afterStat.ctimeNs,
+            byteOffset: nextByteOffset,
+            lineCount: nextLineCount,
+            blockChainHash: nextDigest.blockChainHash,
+            tailBytes: nextDigest.tailBytes,
+            state: nextState,
+          };
+          setMemoryCache(dir, snap);
+          await writeCheckpointBestEffort(dir, snap);
+        }
+      }
+
+      return {
+        state: nextState,
+        byteOffset: nextByteOffset,
+        lineCount: nextLineCount,
+        blockChainHash: nextDigest.blockChainHash,
+        tailBytes: nextDigest.tailBytes,
+      };
+    }
+  }
+
+  // Full byte-0 replay: no usable checkpoint, size shrink, stat mismatch at
+  // same size, or prefix digest mismatch. Guarantees RunLedgerDamagedError on
+  // any tampered or corrupt committed line.
+  rawBuf ??= await readFile(ledgerPath);
+  const committedByteLength = rawBuf.lastIndexOf(0x0a) + 1;
+  const committedBuf = rawBuf.subarray(0, committedByteLength);
+  const parsed = parseLedgerText(committedBuf.toString("utf8"), 1);
+  const state = replayRecords(parsed.records);
+
+  if (forAppend && committedByteLength < rawBuf.length) {
+    await truncate(ledgerPath, committedByteLength);
+  }
+
+  const digest = computePrefixDigest(committedBuf);
+  if (committedByteLength > 0 && (forAppend || committedByteLength === rawBuf.length)) {
+    const afterStat = await stat(ledgerPath, { bigint: true }).catch(() => null);
+    if (
+      afterStat &&
+      afterStat.size === BigInt(committedByteLength) &&
+      (forAppend ||
+        (afterStat.dev === fileStat.dev &&
+          afterStat.ino === fileStat.ino &&
+          afterStat.mtimeNs === fileStat.mtimeNs &&
+          afterStat.ctimeNs === fileStat.ctimeNs))
+    ) {
+      const snap: CachedLedgerSnapshot = {
+        dev: afterStat.dev,
+        ino: afterStat.ino,
+        mtimeNs: afterStat.mtimeNs,
+        ctimeNs: afterStat.ctimeNs,
+        byteOffset: committedByteLength,
+        lineCount: parsed.lineCount,
+        blockChainHash: digest.blockChainHash,
+        tailBytes: digest.tailBytes,
+        state,
+      };
+      setMemoryCache(dir, snap);
+      await writeCheckpointBestEffort(dir, snap);
+    }
+  }
+
+  return {
+    state,
+    byteOffset: committedByteLength,
+    lineCount: parsed.lineCount,
+    blockChainHash: digest.blockChainHash,
+    tailBytes: digest.tailBytes,
+  };
+}
+
+async function commitCheckpointAfterAppend(
+  dir: string,
+  loaded: LoadedLedger,
+  appendedText: string,
+  appendedLines: number,
+): Promise<void> {
+  const appendedBuf = Buffer.from(appendedText, "utf8");
+  const nextDigest = advancePrefixDigest(
+    { blockChainHash: loaded.blockChainHash, tailBytes: loaded.tailBytes },
+    appendedBuf,
+  );
+  const nextByteOffset = loaded.byteOffset + appendedBuf.length;
+  const nextLineCount = loaded.lineCount + appendedLines;
+  const afterStat = await stat(ledgerJsonlPath(dir), { bigint: true }).catch(() => null);
+  if (!afterStat || afterStat.size !== BigInt(nextByteOffset)) {
+    memoryCache.delete(dir);
+    return;
+  }
+  const snap: CachedLedgerSnapshot = {
+    dev: afterStat.dev,
+    ino: afterStat.ino,
+    mtimeNs: afterStat.mtimeNs,
+    ctimeNs: afterStat.ctimeNs,
+    byteOffset: nextByteOffset,
+    lineCount: nextLineCount,
+    blockChainHash: nextDigest.blockChainHash,
+    tailBytes: nextDigest.tailBytes,
+    state: loaded.state,
+  };
+  setMemoryCache(dir, snap);
+  await writeCheckpointBestEffort(dir, snap);
 }
 
 /** Read a cached `runs/<runId>.json`. The cache is derived, so an unreadable
@@ -342,22 +841,15 @@ async function readCachedRun(path: string): Promise<RunLedgerEntry | null> {
 
 /** Replay `ledger.jsonl` into the current state of every run. Throws
  *  RunLedgerDamagedError when history before the last line is unreadable. */
-// SHORTCUT: every read and every append replays the whole log.
-// ceiling: est. tens of thousands of lines before one replay passes ~100ms.
-// upgrade: when `run-ledger summary` takes over a second, checkpoint the replay state with the byte offset it covers and replay only the tail.
 export async function replayLedger(dir?: string): Promise<ReplayState> {
-  return replayRecords(parseLedgerText(await readLedgerText(resolveLedgerDir(dir))).records);
+  const loaded = await loadLedgerState(resolveLedgerDir(dir), false);
+  return cloneReplayState(loaded.state);
 }
 
 /** Under the ledger lock: cut an interrupted final write and return the
  *  replayed state. Refuses damaged history. */
-async function prepareLedgerForAppend(dir: string): Promise<ReplayState> {
-  const text = await readLedgerText(dir);
-  const parsed = parseLedgerText(text);
-  if (parsed.committedLength < text.length) {
-    await truncate(ledgerJsonlPath(dir), Buffer.byteLength(text.slice(0, parsed.committedLength)));
-  }
-  return replayRecords(parsed.records);
+async function prepareLedgerForAppend(dir: string): Promise<LoadedLedger> {
+  return loadLedgerState(dir, true);
 }
 
 /** The current state of one run. The log decides, except for a run whose
@@ -425,8 +917,13 @@ export async function recordRun(input: RecordRunInput, dir?: string): Promise<Ru
     LEDGER_LOCK_NAME,
     async () => {
       await mkdir(runEntriesDir(targetDir), { recursive: true });
-      await prepareLedgerForAppend(targetDir);
-      await appendDurable(ledgerJsonlPath(targetDir), `${snapshotLine(entry)}\n`);
+      const loaded = await prepareLedgerForAppend(targetDir);
+      const line = `${snapshotLine(entry)}\n`;
+      await appendDurable(ledgerJsonlPath(targetDir), line);
+      memoryCache.delete(targetDir);
+      loaded.state.runs.set(entry.runId, structuredClone(entry));
+      loaded.state.migrated.add(entry.runId);
+      await commitCheckpointAfterAppend(targetDir, loaded, line, 1);
       await refreshCache(runEntryPath(entry.runId, targetDir), entry);
     },
     targetDir,
@@ -459,7 +956,8 @@ export async function appendRun(
     LEDGER_LOCK_NAME,
     async () => {
       await mkdir(runEntriesDir(targetDir), { recursive: true });
-      const state = await prepareLedgerForAppend(targetDir);
+      const loaded = await prepareLedgerForAppend(targetDir);
+      const { state } = loaded;
       const path = runEntryPath(runId, targetDir);
       const pending: string[] = [];
 
@@ -475,8 +973,9 @@ export async function appendRun(
       if (seen !== undefined && seen !== digest) throw new RunEventConflictError(eventId);
 
       let next: RunLedgerEntry;
+      let recordedEvent = false;
       if (seen !== undefined && base !== null) {
-        next = base;
+        next = structuredClone(base);
       } else {
         let hasReceipt = false;
         for (const [key, value] of Object.entries(patch.metadata ?? {})) {
@@ -506,10 +1005,17 @@ export async function appendRun(
           patch: stamped,
         };
         pending.push(JSON.stringify(event));
+        recordedEvent = true;
       }
 
       if (pending.length > 0) {
-        await appendDurable(ledgerJsonlPath(targetDir), `${pending.join("\n")}\n`);
+        const text = `${pending.join("\n")}\n`;
+        await appendDurable(ledgerJsonlPath(targetDir), text);
+        memoryCache.delete(targetDir);
+        state.runs.set(runId, structuredClone(next));
+        state.migrated.add(runId);
+        if (recordedEvent) state.events.set(eventId, digest);
+        await commitCheckpointAfterAppend(targetDir, loaded, text, pending.length);
       }
       await refreshCache(path, next);
       return next;
@@ -599,8 +1105,10 @@ async function syncDirectory(path: string, openDirectory: OpenDirectory): Promis
  *  unsafe. Throws RunLedgerDamagedError for damaged history. */
 export async function getRun(runId: string, dir?: string): Promise<RunLedgerEntry | null> {
   if (!isSafeRunId(runId)) return null;
-  const state = await replayLedger(dir);
-  return currentRun(state, runId, runEntryPath(runId, dir));
+  const targetDir = resolveLedgerDir(dir);
+  const { state } = await loadLedgerState(targetDir, false);
+  const entry = await currentRun(state, runId, runEntryPath(runId, targetDir));
+  return entry ? structuredClone(entry) : null;
 }
 
 export interface ListRunsFilter {
@@ -663,22 +1171,37 @@ export async function listRuns(
   dir?: string,
   filter: ListRunsFilter = {},
 ): Promise<RunLedgerEntry[]> {
-  const state = await replayLedger(dir);
+  const targetDir = resolveLedgerDir(dir);
+  const { state } = await loadLedgerState(targetDir, false);
   const byId = new Map(state.runs);
-  const runsDir = runEntriesDir(dir);
+  const runsDir = runEntriesDir(targetDir);
   let names: string[] = [];
   try {
     names = await readdir(runsDir);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
+  // Only inspect cache files for runs that have not yet been migrated to the
+  // replay log; migrated runs are already authoritative in `state.runs`.
+  const unmigrated: { runId: string; path: string }[] = [];
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
     const runId = name.slice(0, -".json".length);
-    const current = await currentRun(state, runId, join(runsDir, name));
-    if (current !== null) byId.set(runId, current);
+    if (!cacheMayLead(state, runId)) continue;
+    unmigrated.push({ runId, path: join(runsDir, name) });
   }
-  return filterRuns([...byId.values()], filter);
+  for (let i = 0; i < unmigrated.length; i += CACHE_READ_CONCURRENCY) {
+    const batch = unmigrated.slice(i, i + CACHE_READ_CONCURRENCY);
+    const entries = await Promise.all(batch.map((item) => readCachedRun(item.path)));
+    for (let j = 0; j < batch.length; j++) {
+      const item = batch[j];
+      const cached = entries[j];
+      if (item && cached?.runId === item.runId) {
+        byId.set(item.runId, cached);
+      }
+    }
+  }
+  return filterRuns([...byId.values()], filter).map((r) => structuredClone(r));
 }
 
 export interface ProviderModelSummary {

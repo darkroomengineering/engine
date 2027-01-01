@@ -206,6 +206,94 @@ describe("readLastUsage", () => {
     const last = await readLastUsage(path);
     expect(last && coldResend(last, NOW)).toBeNull();
   });
+
+  test("6 MiB transcript with recent usage at the tail reads fast and matches exact entry", async () => {
+    const chunk = "a".repeat(512 * 1024);
+    const filler = Array.from({ length: 12 }, () => user(chunk));
+    const path = await transcript([
+      ...filler,
+      assistant({ agoMs: 2 * HOUR, tokens: 345_678, tier: "5m" }),
+      user("follow-up"),
+    ]);
+    const last = await readLastUsage(path);
+    expect(last?.tokens).toBe(345_678);
+    expect(last?.ttl).toBe("5m");
+    expect(last?.ts).toBe(NOW - 2 * HOUR);
+  });
+
+  test("multi-byte UTF-8 split directly across the 64 KiB chunk boundary parses intact", async () => {
+    // Craft an assistant line with 4-byte emoji characters placed so the 64 KiB
+    // boundary from EOF lands inside a multi-byte UTF-8 sequence.
+    const emojiPad = "😀".repeat(20_000); // 80,000 UTF-8 bytes
+    const assistantEntry = JSON.stringify({
+      type: "assistant",
+      isSidechain: false,
+      timestamp: new Date(NOW - 2 * HOUR).toISOString(),
+      message: {
+        model: "claude-opus-5-5",
+        content: emojiPad,
+        usage: {
+          input_tokens: 10,
+          cache_read_input_tokens: 210_000,
+          cache_creation_input_tokens: 2_000,
+        },
+      },
+    });
+    // Shift EOF by 1..3 bytes across offsets to guarantee splitting mid-codepoint.
+    for (const shift of [0, 1, 2, 3]) {
+      const path = await transcript([assistantEntry, user("z".repeat(shift))]);
+      const last = await readLastUsage(path);
+      expect(last?.tokens).toBe(212_010);
+    }
+  });
+
+  test("usage >64 KiB and >320 KiB back expands geometric chunks cleanly", async () => {
+    const path256k = await transcript([
+      assistant({ agoMs: 2 * HOUR, tokens: 180_000 }),
+      user("b".repeat(100 * 1024)),
+    ]);
+    expect((await readLastUsage(path256k))?.tokens).toBe(180_000);
+
+    const path1m = await transcript([
+      assistant({ agoMs: 2 * HOUR, tokens: 220_000 }),
+      user("c".repeat(400 * 1024)),
+    ]);
+    expect((await readLastUsage(path1m))?.tokens).toBe(220_000);
+  });
+
+  test("truncated final line without trailing newline is skipped cleanly", async () => {
+    const path = join(dir, `truncated-${n++}.jsonl`);
+    const body = `${assistant({ agoMs: 2 * HOUR, tokens: 275_000 })}\n{"type":"assistant","message":{"usage":{"input_to`;
+    await writeFile(path, body);
+    const last = await readLastUsage(path);
+    expect(last?.tokens).toBe(275_000);
+  });
+
+  test("6 MiB transcript with no usage returns null", async () => {
+    const chunk = "n".repeat(512 * 1024);
+    const filler = Array.from({ length: 12 }, () => user(chunk));
+    const path = await transcript(filler);
+    expect(await readLastUsage(path)).toBeNull();
+  });
+
+  test("unicode-escaped keys degrade cleanly to JSON.parse", async () => {
+    const raw = assistant({ agoMs: 2 * HOUR, tokens: 310_000 })
+      .replace('"assistant"', '"\\u0061ssistant"')
+      .replace('"usage"', '"\\u0075sage"');
+    const path = await transcript([raw]);
+    expect((await readLastUsage(path))?.tokens).toBe(310_000);
+
+    const escapedCompact = JSON.stringify({
+      type: "system",
+      subtype: "compact_boundary",
+      timestamp: new Date(NOW - HOUR).toISOString(),
+    }).replace('"compact_boundary"', '"\\u0063ompact_boundary"');
+    const compacted = await transcript([
+      assistant({ agoMs: 3 * HOUR, tokens: 310_000 }),
+      escapedCompact,
+    ]);
+    expect(await readLastUsage(compacted)).toBeNull();
+  });
 });
 
 describe("resume and fork (SessionStart)", () => {

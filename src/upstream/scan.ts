@@ -18,10 +18,11 @@
 //         commit or GitHub no longer has it) and releases from that date on
 //         count as drift. `--sources [owner/name
 //         ...]` prints capped release notes and commit subjects for /cc sync
-//         to triage. It uses `gh api`
-//         when gh is installed and signed in, else unauthenticated fetch
-//         (GITHUB_TOKEN as a bearer token when set). A source GitHub cannot
-//         answer for prints `<unknown — reason>` and never fails the scan.
+//         to triage. It uses a single `gh auth token` lookup when gh is signed
+//         in (or `GH_TOKEN`/`GITHUB_TOKEN` when set) and routes requests
+//         through pooled `fetch`, falling back to unauthenticated `fetch` or
+//         `gh api` if needed. A source GitHub cannot answer for prints
+//         `<unknown — reason>` and never fails the scan.
 //   (b) LOCAL-ONLY — diffs upstream/claude-code-manifest.json against the
 //       zod schemas' enumerated values (src/schemas/*.ts). Both files are
 //       hand-maintained by cc-settings authors (updated via `/cc sync` after
@@ -233,7 +234,10 @@ function parseCodexAppFeed(xml: string): CodexAppEntry[] {
 // (guid ends in -mobile), which touch no surface a Codex install writes.
 async function fetchCodexAppEntries(since: string): Promise<CodexAppEntry[] | null> {
   try {
-    const res = await fetch(CODEX_APP_FEED, { headers: { accept: "application/rss+xml" } });
+    const res = await fetch(CODEX_APP_FEED, {
+      headers: { accept: "application/rss+xml" },
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
     if (!res.ok) return null;
     return parseCodexAppFeed(await res.text())
       .filter((e) => e.date > since && !e.id.endsWith("-mobile"))
@@ -345,28 +349,64 @@ async function fetchLatestAntigravityCliVersion(get: GithubGet): Promise<string 
   }
 }
 
-async function fetchLatestNpmVersion(pkg: string): Promise<string | null> {
-  // Try `bun pm view` first (works offline in CI cache, no fetch dep).
+const NPM_REGISTRY = "https://registry.npmjs.org";
+
+export interface FetchNpmVersionOptions {
+  registryBase?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  fallbackToBunPm?: boolean;
+}
+
+export function encodeNpmPackagePath(pkg: string): string {
+  return pkg
+    .split("/")
+    .map((segment, index) => {
+      if (index === 0 && segment.startsWith("@")) {
+        return `@${encodeURIComponent(segment.slice(1))}`;
+      }
+      return encodeURIComponent(segment);
+    })
+    .join("/");
+}
+
+export async function fetchLatestNpmVersion(
+  pkg: string,
+  options: FetchNpmVersionOptions = {},
+): Promise<string | null> {
+  const registryBase = (options.registryBase ?? NPM_REGISTRY).replace(/\/+$/, "");
+  const timeoutMs = options.timeoutMs ?? GITHUB_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const encodedPkg = encodeNpmPackagePath(pkg);
+  try {
+    const res = await fetchImpl(`${registryBase}/${encodedPkg}/latest`, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.ok) {
+      const parsed = z.object({ version: z.string() }).safeParse(await res.json());
+      if (parsed.success && /^\d+\.\d+\.\d+/.test(parsed.data.version)) {
+        return parsed.data.version;
+      }
+    }
+  } catch {
+    // fall through to bun pm view fallback if enabled
+  }
+  if (options.fallbackToBunPm === false) return null;
   try {
     const proc = Bun.spawn(["bun", "pm", "view", pkg, "version"], {
       stdout: "pipe",
       stderr: "ignore",
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
     });
-    const out = (await new Response(proc.stdout).text()).trim();
-    if ((await proc.exited) === 0 && /^\d+\.\d+\.\d+/.test(out)) return out;
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    const trimmed = out.trim();
+    if (code === 0 && /^\d+\.\d+\.\d+/.test(trimmed)) return trimmed;
   } catch {
-    // fall through to fetch
+    // ignore fallback failure
   }
-  try {
-    const res = await fetch(`https://registry.npmjs.org/${pkg}/latest`, {
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) return null;
-    const parsed = z.object({ version: z.string() }).safeParse(await res.json());
-    return parsed.success ? parsed.data.version : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 const GithubCommit = z.looseObject({
@@ -560,13 +600,13 @@ export function formatSourceDrift(source: Source, drift: SourceDrift): string {
   return `${source.repo}: ${parts.join(", ")} since ${source.lastReviewed.date}`;
 }
 
-type SourceCheck =
+export type SourceCheck =
   | { status: "ok"; source: Source; drift: SourceDrift }
   | { status: "unknown"; source: Source; reason: string };
 
-type GithubGet = (path: string) => Promise<unknown>;
+export type GithubGet = (path: string) => Promise<unknown>;
 
-class GithubError extends Error {
+export class GithubError extends Error {
   constructor(
     message: string,
     readonly status: number | null,
@@ -580,13 +620,29 @@ function errorReason(err: unknown): string {
   return text.split("\n")[0]?.trim() || "request failed";
 }
 
-async function ghSignedIn(): Promise<boolean> {
+export function resolveGithubHost(env: NodeJS.ProcessEnv = process.env): string {
+  const rawHost = env.GH_HOST?.trim() ?? "";
+  const host = rawHost.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!host || host.toLowerCase() === "github.com") return "github.com";
+  return host;
+}
+
+export function resolveGithubApiBase(env: NodeJS.ProcessEnv = process.env): string {
+  const host = resolveGithubHost(env);
+  if (host === "github.com") return GITHUB_API;
+  return `https://${host}/api/v3`;
+}
+
+async function ghSignedIn(host: string, timeoutMs = GITHUB_TIMEOUT_MS): Promise<boolean> {
   if (!Bun.which("gh")) return false;
   try {
-    const proc = Bun.spawn(["gh", "auth", "status"], {
+    const cmd =
+      host === "github.com" ? ["gh", "auth", "status"] : ["gh", "auth", "status", "-h", host];
+    const proc = Bun.spawn(cmd, {
       stdout: "ignore",
       stderr: "ignore",
-      timeout: GITHUB_TIMEOUT_MS,
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
     });
     return (await proc.exited) === 0;
   } catch {
@@ -594,11 +650,81 @@ async function ghSignedIn(): Promise<boolean> {
   }
 }
 
+async function runGhAuthTokenDefault(
+  host: string,
+  timeoutMs: number,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const cmd =
+    host === "github.com" ? ["gh", "auth", "token"] : ["gh", "auth", "token", "--hostname", host];
+  const proc = Bun.spawn(cmd, {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { ok: code === 0, stdout, stderr };
+}
+
+export type ResolvedGithubAuth =
+  | { kind: "token"; token: string; source: "env" | "gh" }
+  | { kind: "gh-cli" }
+  | { kind: "unauthenticated" };
+
+export interface ResolveGithubAuthOptions {
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  hasGh?: () => boolean;
+  runGhAuthToken?: (
+    host: string,
+    timeoutMs: number,
+  ) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+  checkGhSignedIn?: (host: string, timeoutMs: number) => Promise<boolean>;
+}
+
+const GH_NOT_LOGGED_IN_RE = /no oauth token|not logged in|run:\s*gh auth login|no token found/i;
+
+export async function resolveGithubAuth(
+  options: ResolveGithubAuthOptions = {},
+): Promise<ResolvedGithubAuth> {
+  const env = options.env ?? process.env;
+  const timeoutMs = options.timeoutMs ?? GITHUB_TIMEOUT_MS;
+  const host = resolveGithubHost(env);
+  const envToken = (
+    host === "github.com"
+      ? (env.GH_TOKEN ?? env.GITHUB_TOKEN ?? "")
+      : (env.GH_ENTERPRISE_TOKEN ?? env.GITHUB_ENTERPRISE_TOKEN ?? "")
+  ).trim();
+  if (envToken) return { kind: "token", token: envToken, source: "env" };
+
+  const hasGh = options.hasGh ?? (() => Boolean(Bun.which("gh")));
+  if (!hasGh()) return { kind: "unauthenticated" };
+
+  const runToken = options.runGhAuthToken ?? runGhAuthTokenDefault;
+  try {
+    const res = await runToken(host, timeoutMs);
+    const token = res.stdout.trim();
+    if (res.ok && token) return { kind: "token", token, source: "gh" };
+    if (GH_NOT_LOGGED_IN_RE.test(res.stderr)) return { kind: "unauthenticated" };
+  } catch {
+    // fall through to signed-in check
+  }
+
+  const checkSignedIn = options.checkGhSignedIn ?? ghSignedIn;
+  if (await checkSignedIn(host, timeoutMs)) return { kind: "gh-cli" };
+  return { kind: "unauthenticated" };
+}
+
 async function ghApiGet(path: string): Promise<unknown> {
   const proc = Bun.spawn(["gh", "api", path], {
     stdout: "pipe",
     stderr: "pipe",
     timeout: GITHUB_TIMEOUT_MS,
+    killSignal: "SIGKILL",
   });
   const [out, err, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -612,22 +738,53 @@ async function ghApiGet(path: string): Promise<unknown> {
   return JSON.parse(out);
 }
 
-async function fetchGet(path: string): Promise<unknown> {
+export interface GithubGetOptions {
+  token?: string | null;
+  apiBase?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export function createGithubGet(options: GithubGetOptions = {}): GithubGet {
+  const apiBase = (options.apiBase ?? resolveGithubApiBase()).replace(/\/+$/, "");
+  const timeoutMs = options.timeoutMs ?? GITHUB_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
     "user-agent": "engine-upstream-scan",
+    "x-github-api-version": "2022-11-28",
   };
-  const token = process.env.GITHUB_TOKEN;
-  if (token) headers.authorization = `Bearer ${token}`;
-  const res = await fetch(`${GITHUB_API}/${path}`, {
-    headers,
-    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+  if (options.token) headers.authorization = `Bearer ${options.token}`;
+  return async (path: string): Promise<unknown> => {
+    const cleanPath = path.replace(/^\/+/, "");
+    const res = await fetchImpl(`${apiBase}/${cleanPath}`, {
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      const limited = res.headers.get("x-ratelimit-remaining") === "0";
+      throw new GithubError(`HTTP ${res.status}${limited ? ", rate limited" : ""}`, res.status);
+    }
+    return res.json();
+  };
+}
+
+export interface ResolveGithubGetOptions extends ResolveGithubAuthOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  ghApiFallback?: GithubGet;
+}
+
+export async function resolveGithubGet(options: ResolveGithubGetOptions = {}): Promise<GithubGet> {
+  const auth = await resolveGithubAuth(options);
+  if (auth.kind === "gh-cli") return options.ghApiFallback ?? ghApiGet;
+  const apiBase = options.apiBase ?? resolveGithubApiBase(options.env);
+  return createGithubGet({
+    token: auth.kind === "token" ? auth.token : null,
+    apiBase,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
   });
-  if (!res.ok) {
-    const limited = res.headers.get("x-ratelimit-remaining") === "0";
-    throw new GithubError(`HTTP ${res.status}${limited ? ", rate limited" : ""}`, res.status);
-  }
-  return res.json();
 }
 
 // The compare API counts every commit since the reviewed one, including a
@@ -671,8 +828,8 @@ async function checkSource(source: Source, get: GithubGet): Promise<SourceCheck>
   }
 }
 
-async function checkSources(sources: Source[], get?: GithubGet): Promise<SourceCheck[]> {
-  const api = get ?? ((await ghSignedIn()) ? ghApiGet : fetchGet);
+export async function checkSources(sources: Source[], get?: GithubGet): Promise<SourceCheck[]> {
+  const api = get ?? (await resolveGithubGet());
   return Promise.all(sources.map((s) => checkSource(s, api)));
 }
 
@@ -816,7 +973,7 @@ async function main() {
   const codexManifest = await loadCodexManifest();
   const antigravityManifest = await loadAntigravityManifest();
   const sources = await loadSources();
-  const githubGet = (await ghSignedIn()) ? ghApiGet : fetchGet;
+  const githubGet = await resolveGithubGet();
   const [
     liveVersion,
     liveCodexVersion,

@@ -1,6 +1,17 @@
-import { readFile, realpath, rm } from "node:fs/promises";
+import { constants as fsConstants, existsSync } from "node:fs";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   listAntigravityBackupIds,
   restoreAntigravityCompensation,
@@ -15,9 +26,10 @@ import {
   captureClaudeSharedExplicitDriftAfterFailure,
   captureClaudeSharedExplicitState,
   type ClaudeLifecycleOwnershipSnapshot,
+  claudeManagedPath,
   type ClaudeSharedExplicitDrift,
   type ClaudeSharedExplicitSnapshot,
-  hashInstalledProfileFiles,
+  regularFileHash,
   removeClaudeFilesWithHashes,
   removeOwnedClaudeFiles,
   restoreClaudeSharedExplicitDrift,
@@ -55,6 +67,9 @@ import {
   type PreparedClaudeRollback,
 } from "./install-cmds.ts";
 import {
+  claudeBackupScheduleSidecar,
+  type ClaudeBackupSnapshot,
+  claudeBackupStateSidecar,
   createBackup,
   createDirectories,
   installConfigFiles,
@@ -77,7 +92,13 @@ import {
   removeManagedMcpServers,
 } from "./mcp.ts";
 import type { OnePasswordProbe } from "./onepassword.ts";
-import { CLAUDE_DIR, createInstallBackupId as createSharedBackupId, os } from "./platform.ts";
+import {
+  CLAUDE_DIR,
+  createInstallBackupId as createSharedBackupId,
+  getTimestamp,
+  mapConcurrent,
+  os,
+} from "./platform.ts";
 import { isInteractive, promptYn } from "./prompts.ts";
 import { installRsrc } from "./rsrc.ts";
 import {
@@ -86,9 +107,175 @@ import {
   decideAutoUpdate,
   registerAutoUpdate,
   restoreAutoUpdateState,
+  serializeAutoUpdateState,
   snapshotAutoUpdateState,
   unregisterAutoUpdate,
 } from "./schedule.ts";
+
+const IO_CONCURRENCY = 32;
+const SHARED_BACKUP_ID = /^\d{14}-\d{3}-\d+-\d+$/;
+
+export interface ReusableBackupSnapshot {
+  snapshot: ClaudeBackupSnapshot;
+  sharedExplicitState: ClaudeSharedExplicitSnapshot;
+  autoUpdateSnapshot?: AutoUpdateStateSnapshot | null;
+}
+
+function serializeClaudeBackupState(snapshot: ClaudeBackupSnapshot): string {
+  return `${JSON.stringify(
+    {
+      version: 3,
+      present: snapshot.present,
+      shared_owned_files_present: snapshot.sharedOwnedFilesPresent,
+      managed_files_manifest_version: snapshot.managedFilesManifestVersion ?? null,
+      restore_scope: snapshot.restoreScope ?? "exact",
+      node_modules_target: snapshot.nodeModulesTarget ?? null,
+      managed_files: snapshot.managedFiles ?? {},
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+function sharedExplicitStateMatches(
+  left: ClaudeSharedExplicitSnapshot,
+  right: ClaudeSharedExplicitSnapshot,
+): boolean {
+  return (
+    left.settings.present === right.settings.present &&
+    left.settings.hash === right.settings.hash &&
+    left.global.present === right.global.present &&
+    left.global.hash === right.global.hash
+  );
+}
+
+async function pruneOldClaudeBackups(
+  backupDir: string,
+  preserveBackupName: string | null,
+): Promise<void> {
+  const kept = (await readdir(backupDir)).filter((e) => /^backup-.*\.tar\.gz$/.test(e)).sort();
+  await Promise.all(kept.map((name) => chmod(join(backupDir, name), 0o600).catch(() => {})));
+  if (kept.length > 5) {
+    const stale = kept.filter((name) => name !== preserveBackupName).slice(0, kept.length - 5);
+    await Promise.all(
+      stale.flatMap((old) => [
+        rm(join(backupDir, old), { force: true }).catch(() => {}),
+        rm(claudeBackupScheduleSidecar(join(backupDir, old)), { force: true }).catch(() => {}),
+        rm(claudeBackupStateSidecar(join(backupDir, old)), { force: true }).catch(() => {}),
+      ]),
+    );
+  }
+}
+
+/**
+ * Promote an already-built temporary compensation archive into `~/.claude/backups/`
+ * when the pre-install shared files (`settings.json`, `.claude.json`) are unchanged,
+ * avoiding a duplicate `tar -czf` and second full-tree hash pass on happy-path reinstalls.
+ * Copies rather than moves the archive so the compensation snapshot remains intact if a
+ * later install step fails.
+ */
+export async function promoteReusableBackup(
+  reusable: ReusableBackupSnapshot | undefined,
+  options: { backupId?: string; preserveBackupName?: string } = {},
+): Promise<boolean> {
+  if (!reusable?.snapshot.archivePath) return false;
+  const srcArchive = reusable.snapshot.archivePath;
+  const srcMeta = await lstat(srcArchive).catch(() => null);
+  if (!srcMeta?.isFile() || srcMeta.isSymbolicLink()) return false;
+  const currentShared = await captureClaudeSharedExplicitState();
+  if (!sharedExplicitStateMatches(reusable.sharedExplicitState, currentShared)) return false;
+
+  const backupDir = join(CLAUDE_DIR, "backups");
+  await mkdir(backupDir, { recursive: true, mode: 0o700 });
+  await chmod(backupDir, 0o700).catch(() => {});
+  let preserveBackupName: string | null = null;
+  if (options.preserveBackupName !== undefined) {
+    const name = options.preserveBackupName;
+    if (
+      basename(name) !== name ||
+      !/^backup-.*\.tar\.gz$/.test(name) ||
+      !(await lstat(join(backupDir, name)).catch(() => null))?.isFile()
+    ) {
+      throw new Error(`Invalid Claude backup retention exemption: ${name}`);
+    }
+    preserveBackupName = name;
+  }
+  if (options.backupId !== undefined && !SHARED_BACKUP_ID.test(options.backupId)) {
+    throw new Error(`Invalid shared backup identifier: ${options.backupId}`);
+  }
+
+  const stamp = getTimestamp();
+  let archive = join(backupDir, `backup-${options.backupId ?? stamp}.tar.gz`);
+  let suffix = 1;
+  while (
+    existsSync(archive) ||
+    existsSync(claudeBackupScheduleSidecar(archive)) ||
+    existsSync(claudeBackupStateSidecar(archive))
+  ) {
+    if (options.backupId) {
+      throw new Error(`Shared Claude backup already exists: ${options.backupId}`);
+    }
+    archive = join(backupDir, `backup-${stamp}z${String(suffix++).padStart(3, "0")}.tar.gz`);
+  }
+
+  await copyFile(srcArchive, archive, fsConstants.COPYFILE_EXCL);
+  await chmod(archive, 0o600);
+
+  const sidecar = claudeBackupScheduleSidecar(archive);
+  const stateSidecar = claudeBackupStateSidecar(archive);
+  const promotedSnapshot: ClaudeBackupSnapshot = {
+    ...reusable.snapshot,
+    archivePath: archive,
+  };
+  try {
+    const scheduleSnapshot =
+      reusable.autoUpdateSnapshot !== undefined
+        ? reusable.autoUpdateSnapshot
+        : await snapshotAutoUpdateState();
+    await Promise.all([
+      writeFile(sidecar, serializeAutoUpdateState(scheduleSnapshot), {
+        flag: "wx",
+        mode: 0o600,
+      }),
+      writeFile(stateSidecar, serializeClaudeBackupState(promotedSnapshot), {
+        flag: "wx",
+        mode: 0o600,
+      }),
+    ]);
+  } catch (cause) {
+    await Promise.all([
+      rm(archive, { force: true }).catch(() => {}),
+      rm(sidecar, { force: true }).catch(() => {}),
+      rm(stateSidecar, { force: true }).catch(() => {}),
+    ]);
+    throw cause;
+  }
+
+  await pruneOldClaudeBackups(backupDir, preserveBackupName);
+  return true;
+}
+
+async function cloneSnapshotForCompensation(
+  snapshot: ClaudeBackupSnapshot,
+  backupId?: string,
+): Promise<ClaudeBackupSnapshot> {
+  if (!snapshot.archivePath) return snapshot;
+  const tmpDir = join(CLAUDE_DIR, "tmp");
+  await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+  await chmod(tmpDir, 0o700).catch(() => {});
+  const stamp = getTimestamp();
+  let archive = join(tmpDir, `compensation-${backupId ?? stamp}.tar.gz`);
+  let suffix = 1;
+  while (existsSync(archive)) {
+    archive = join(
+      tmpDir,
+      `compensation-${backupId ?? stamp}z${String(suffix++).padStart(3, "0")}.tar.gz`,
+    );
+  }
+  await copyFile(snapshot.archivePath, archive, fsConstants.COPYFILE_EXCL);
+  await chmod(archive, 0o600);
+  return { ...snapshot, archivePath: archive };
+}
 import { readSettingsBaseline } from "./settings-baseline.ts";
 import { type ParsedSentinel, readDestructiveSentinel } from "./version-delta.ts";
 
@@ -606,17 +793,21 @@ export async function runSelectedRollback(
       async () => {
         if (!claudePreparation) return;
         txn.dispatch({ type: "autoUpdate", snapshot: await snapshotAutoUpdateState() });
-        if (combined) {
-          await createBackup({
-            preserveBackupName: claudePreparation.selectedArchiveName,
-            backupId,
-          });
-        }
+        const compensationSnapshot = combined
+          ? await cloneSnapshotForCompensation(
+              await createBackup({
+                preserveBackupName: claudePreparation.selectedArchiveName,
+                backupId,
+              }),
+              backupId,
+            )
+          : await createBackup({ temporary: true, backupId });
         txn.dispatch({
           type: "claude",
           compensation: await prepareClaudeCompensation(
-            await createBackup({ temporary: true, backupId }),
+            compensationSnapshot,
             claudePreparation.targetManagedPaths,
+            { deferExtraction: true },
           ),
         });
       },
@@ -660,16 +851,23 @@ export async function runSelectedUninstall(
   const backupId = isCombinedTarget(target) ? createSharedBackupId() : undefined;
   await txn.run([
     async () => {
+      let permanentSnapshot: ClaudeBackupSnapshot | null = null;
       if (includesTarget(target, "claude") && isCombinedTarget(target)) {
-        await createBackup({ backupId, managedAbsent: claudePreparation === null });
+        permanentSnapshot = await createBackup({
+          backupId,
+          managedAbsent: claudePreparation === null,
+        });
       }
       if (!claudePreparation) return;
       txn.dispatch({ type: "autoUpdate", snapshot: await snapshotAutoUpdateState() });
+      const compensationSnapshot = permanentSnapshot
+        ? await cloneSnapshotForCompensation(permanentSnapshot, backupId)
+        : await createBackup({ temporary: true, backupId });
       txn.dispatch({
         type: "claude",
-        compensation: await prepareClaudeCompensation(
-          await createBackup({ temporary: true, backupId }),
-        ),
+        compensation: await prepareClaudeCompensation(compensationSnapshot, [], {
+          deferExtraction: true,
+        }),
       });
     },
     async () => {
@@ -738,6 +936,7 @@ export interface OptionalToolAnswers {
 
 export interface FullInstallPrefetch {
   claudeVersionWarning?: Promise<string | null>;
+  reusableBackup?: ReusableBackupSnapshot;
 }
 
 /**
@@ -793,10 +992,16 @@ export async function runFullInstall(
   await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
   if (backup) {
     phase("Backup");
-    await withProgress("Backing up existing configuration", () =>
-      createBackup({ backupId, managedFiles: priorManagedFiles }),
-    );
-    await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
+    const promoted = await withProgress("Backing up existing configuration", async () => {
+      if (await promoteReusableBackup(prefetch.reusableBackup, { backupId })) {
+        return true;
+      }
+      await createBackup({ backupId, managedFiles: priorManagedFiles });
+      return false;
+    });
+    if (!promoted) {
+      await assertClaudeLifecycleOwnershipUnchanged(ownershipSnapshot);
+    }
   }
 
   phase("Configuration files");
@@ -820,17 +1025,41 @@ export async function runFullInstall(
   // Content manifest of the just-installed ~/.claude/src tree — the
   // supply-chain layer that catches dropped/patched script content. A failed
   // write aborts because the sentinel must never claim missing metadata.
-  const managedRuntimeFiles = currentClaudeManagedSourceFiles(args.profile, args.darkroom)
-    .map(({ destination }) => destination)
-    .filter((destination) => destination.startsWith("src/"))
-    .map((destination) => destination.slice("src/".length));
-  const [manifestResult, hashesResult] = await Promise.allSettled([
+  // Reuse the runtime file hashes from writeSrcManifest so ~215 src/ files are
+  // only read and SHA-256 hashed once.
+  const allManagedFiles = currentClaudeManagedSourceFiles(args.profile, args.darkroom);
+  const managedRuntimeFiles: string[] = [];
+  const nonRuntimeFiles: Array<readonly [source: string, destination: string]> = [];
+  for (const { source, destination } of allManagedFiles) {
+    if (destination.startsWith("src/")) {
+      managedRuntimeFiles.push(destination.slice("src/".length));
+    } else {
+      nonRuntimeFiles.push([join(args.sourceDir, source), destination]);
+    }
+  }
+  const [manifestResult, nonRuntimeHashesResult] = await Promise.allSettled([
     writeSrcManifest(join(CLAUDE_DIR, "src"), CLAUDE_DIR, managedRuntimeFiles),
-    hashInstalledProfileFiles(args.sourceDir, args.profile, args.darkroom),
+    mapConcurrent(nonRuntimeFiles, IO_CONCURRENCY, async ([source, relativeDestination]) => {
+      const sourceMeta = await lstat(source).catch((cause) => {
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw cause;
+      });
+      if (!sourceMeta?.isFile()) return null;
+      const installedHash = await regularFileHash(claudeManagedPath(relativeDestination));
+      return installedHash !== null ? ([relativeDestination, installedHash] as const) : null;
+    }),
   ]);
   if (manifestResult.status === "rejected") throw manifestResult.reason;
-  if (hashesResult.status === "rejected") throw hashesResult.reason;
-  return hashesResult.value;
+  if (nonRuntimeHashesResult.status === "rejected") throw nonRuntimeHashesResult.reason;
+  const managed: Record<string, string> = {};
+  for (const entry of nonRuntimeHashesResult.value) {
+    if (entry) managed[entry[0]] = entry[1];
+  }
+  for (const rel of managedRuntimeFiles) {
+    const hash = manifestResult.value.files[rel];
+    if (hash) managed[`src/${rel}`] = hash;
+  }
+  return managed;
 }
 
 function installLockPaths(target: ResolvedInstallTarget): string[] {

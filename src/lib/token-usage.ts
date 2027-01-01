@@ -112,41 +112,177 @@ function obj(v: unknown): Record<string, unknown> | undefined {
   return v !== null && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
 }
 
+/** Read the top-level `"type"` string value if it appears at brace depth 1
+ *  within the first `maxScan` chars of `text[start..end)` (before any large
+ *  nested payload). Returns undefined whenever syntax is unusual or `"type"`
+ *  lies past `maxScan`, letting callers fall back to substring checks + JSON.parse. */
+function peekTopLevelType(
+  text: string,
+  start: number,
+  end: number,
+  maxScan = 1024,
+): string | undefined {
+  const limit = Math.min(end, start + maxScan);
+  let i = start;
+  while (i < limit && text.charCodeAt(i) <= 32) i++;
+  if (i >= limit || text.charCodeAt(i) !== 123 /* { */) return undefined;
+  i++;
+  let depth = 1;
+  while (i < limit) {
+    const c = text.charCodeAt(i);
+    if (c <= 32 || c === 44 /* , */) {
+      i++;
+      continue;
+    }
+    if (depth === 1 && c === 34 /* " */) {
+      const keyStart = i + 1;
+      i++;
+      let hasEscape = false;
+      while (i < limit) {
+        const kc = text.charCodeAt(i);
+        if (kc === 92 /* \ */) {
+          hasEscape = true;
+          i += 2;
+          continue;
+        }
+        if (kc === 34 /* " */) break;
+        i++;
+      }
+      if (i >= limit) return undefined;
+      const keyLen = i - keyStart;
+      i++; // past closing "
+      while (i < limit && text.charCodeAt(i) <= 32) i++;
+      if (i >= limit || text.charCodeAt(i) !== 58 /* : */) return undefined;
+      i++; // past :
+      while (i < limit && text.charCodeAt(i) <= 32) i++;
+      if (i >= limit) return undefined;
+      if (
+        !hasEscape &&
+        keyLen === 4 &&
+        text.charCodeAt(keyStart) === 116 && // t
+        text.charCodeAt(keyStart + 1) === 121 && // y
+        text.charCodeAt(keyStart + 2) === 112 && // p
+        text.charCodeAt(keyStart + 3) === 101 // e
+      ) {
+        if (text.charCodeAt(i) !== 34 /* " */) return undefined;
+        const valStart = i + 1;
+        i++;
+        while (i < limit) {
+          const vc = text.charCodeAt(i);
+          if (vc === 92 /* \ */) return undefined;
+          if (vc === 34 /* " */) return text.slice(valStart, i);
+          i++;
+        }
+        return undefined;
+      }
+      const vc = text.charCodeAt(i);
+      if (vc === 34 /* " */) {
+        i++;
+        while (i < limit) {
+          const sc = text.charCodeAt(i);
+          if (sc === 92) {
+            i += 2;
+            continue;
+          }
+          if (sc === 34) {
+            i++;
+            break;
+          }
+          i++;
+        }
+      } else if (vc === 123 /* { */ || vc === 91 /* [ */) {
+        depth++;
+        i++;
+      } else {
+        while (i < limit) {
+          const pc = text.charCodeAt(i);
+          if (pc === 44 || pc === 125 || pc <= 32) break;
+          i++;
+        }
+      }
+    } else if (c === 34 /* " */) {
+      i++;
+      while (i < limit) {
+        const sc = text.charCodeAt(i);
+        if (sc === 92) {
+          i += 2;
+          continue;
+        }
+        if (sc === 34) {
+          i++;
+          break;
+        }
+        i++;
+      }
+    } else if (c === 123 /* { */ || c === 91 /* [ */) {
+      depth++;
+      i++;
+    } else if (c === 125 /* } */ || c === 93 /* ] */) {
+      depth--;
+      i++;
+      if (depth === 0) return undefined;
+    } else {
+      i++;
+    }
+  }
+  return undefined;
+}
+
 /** One transcript's assistant requests, deduped, in order. Malformed lines
  *  and `<synthetic>` placeholder messages are skipped. */
 export function parseTranscript(text: string): RequestUsage[] {
   const requests = new Map<string, RequestUsage>();
-  for (const line of text.split("\n")) {
-    if (!line) continue;
-    let entry: Record<string, unknown> | undefined;
-    try {
-      entry = obj(JSON.parse(line));
-    } catch {
-      continue;
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    if (end > pos) {
+      const topType = peekTopLevelType(text, pos, end);
+      if (topType === undefined || topType === "assistant") {
+        const line = text.slice(pos, end);
+        if ((topType === "assistant" || line.includes('"assistant"')) && line.includes('"usage"')) {
+          let entry: Record<string, unknown> | undefined;
+          try {
+            entry = obj(JSON.parse(line));
+          } catch {
+            entry = undefined;
+          }
+          if (entry?.type === "assistant") {
+            const message = obj(entry.message);
+            const usage = obj(message?.usage);
+            const model = typeof message?.model === "string" ? message.model : "";
+            const id =
+              usage && model && model !== "<synthetic>"
+                ? String(entry.requestId ?? message?.id ?? "")
+                : "";
+            if (usage && id) {
+              const creation = obj(usage.cache_creation);
+              const write5m = num(creation?.ephemeral_5m_input_tokens);
+              const write1h = num(creation?.ephemeral_1h_input_tokens);
+              // Older transcripts carry only the total; bill it at the 5-minute rate.
+              const untyped = Math.max(
+                0,
+                num(usage.cache_creation_input_tokens) - write5m - write1h,
+              );
+              const tokens = {
+                input: num(usage.input_tokens),
+                write5m: write5m + untyped,
+                write1h,
+                cacheRead: num(usage.cache_read_input_tokens),
+                output: num(usage.output_tokens),
+              };
+              const previous = requests.get(id);
+              if (!previous || total(tokens) > total(previous.tokens)) {
+                requests.set(id, { id, model, tokens });
+              }
+            }
+          }
+        }
+      }
     }
-    if (entry?.type !== "assistant") continue;
-    const message = obj(entry.message);
-    const usage = obj(message?.usage);
-    const model = typeof message?.model === "string" ? message.model : "";
-    if (!usage || !model || model === "<synthetic>") continue;
-    const id = String(entry.requestId ?? message?.id ?? "");
-    if (!id) continue;
-    const creation = obj(usage.cache_creation);
-    const write5m = num(creation?.ephemeral_5m_input_tokens);
-    const write1h = num(creation?.ephemeral_1h_input_tokens);
-    // Older transcripts carry only the total; bill it at the 5-minute rate.
-    const untyped = Math.max(0, num(usage.cache_creation_input_tokens) - write5m - write1h);
-    const tokens = {
-      input: num(usage.input_tokens),
-      write5m: write5m + untyped,
-      write1h,
-      cacheRead: num(usage.cache_read_input_tokens),
-      output: num(usage.output_tokens),
-    };
-    const previous = requests.get(id);
-    if (!previous || total(tokens) > total(previous.tokens)) {
-      requests.set(id, { id, model, tokens });
-    }
+    if (nl === -1) break;
+    pos = nl + 1;
   }
   return [...requests.values()];
 }
@@ -374,8 +510,9 @@ export function parseCodexMeta(
 }
 
 export function parseCodexSession(text: string): CodexSession | undefined {
-  const lines = text.split("\n");
-  const meta = parseCodexMeta(lines[0] ?? "");
+  const firstNl = text.indexOf("\n");
+  const firstLineText = firstNl === -1 ? text : text.slice(0, firstNl);
+  const meta = parseCodexMeta(firstLineText);
   if (!meta) return undefined;
   const turnModel = new Map<string, string>();
   const records: { id: string; turnId: string; tokens: CodexTokens }[] = [];
@@ -384,36 +521,72 @@ export function parseCodexSession(text: string): CodexSession | undefined {
   let window = 0;
   let peak = 0;
   let lastTotal = -1;
-  for (const line of lines) {
-    if (!line) continue;
-    let entry: Record<string, unknown> | undefined;
-    try {
-      entry = obj(JSON.parse(line));
-    } catch {
-      continue;
+
+  let pos = firstNl === -1 ? text.length : firstNl + 1;
+  const len = text.length;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    if (end > pos) {
+      const topType = peekTopLevelType(text, pos, end);
+      if (
+        topType === undefined ||
+        topType === "turn_context" ||
+        topType === "token_usage_record" ||
+        topType === "event_msg"
+      ) {
+        const line = text.slice(pos, end);
+        let shouldParse = false;
+        if (topType === "turn_context") shouldParse = line.includes('"model"');
+        else if (topType === "token_usage_record") shouldParse = line.includes('"usage"');
+        else if (topType === "event_msg") shouldParse = line.includes('"token_count"');
+        else {
+          shouldParse =
+            line.includes('"turn_context"') ||
+            line.includes('"token_usage_record"') ||
+            (line.includes('"event_msg"') && line.includes('"token_count"'));
+        }
+        if (shouldParse) {
+          let entry: Record<string, unknown> | undefined;
+          try {
+            entry = obj(JSON.parse(line));
+          } catch {
+            entry = undefined;
+          }
+          const payload = obj(entry?.payload);
+          if (payload) {
+            if (entry?.type === "turn_context" && typeof payload.model === "string") {
+              model = payload.model;
+              if (typeof payload.turn_id === "string" && payload.turn_id)
+                turnModel.set(payload.turn_id, model);
+            } else if (entry?.type === "token_usage_record") {
+              const id = typeof payload.response_id === "string" ? payload.response_id : "";
+              const tokens = codexResponseTokens(obj(payload.usage));
+              const turnId = typeof payload.turn_id === "string" ? payload.turn_id : "";
+              if (id && tokens) records.push({ id, turnId, tokens });
+            } else if (entry?.type === "event_msg" && payload.type === "token_count") {
+              const info = obj(payload.info);
+              if (info) {
+                window = num(info.model_context_window) || window;
+                const last = codexTokens(obj(info.last_token_usage));
+                if (window > 0) peak = Math.max(peak, last.input / window);
+                const totalNow = num(obj(info.total_token_usage)?.total_tokens);
+                if (totalNow !== lastTotal) {
+                  lastTotal = totalNow;
+                  counted.push({
+                    id: `${meta.id}:${counted.length}`,
+                    model: model || "unknown",
+                    tokens: last,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
     }
-    const payload = obj(entry?.payload);
-    if (!payload) continue;
-    if (entry?.type === "turn_context" && typeof payload.model === "string") {
-      model = payload.model;
-      if (typeof payload.turn_id === "string" && payload.turn_id)
-        turnModel.set(payload.turn_id, model);
-    } else if (entry?.type === "token_usage_record") {
-      const id = typeof payload.response_id === "string" ? payload.response_id : "";
-      const tokens = codexResponseTokens(obj(payload.usage));
-      const turnId = typeof payload.turn_id === "string" ? payload.turn_id : "";
-      if (id && tokens) records.push({ id, turnId, tokens });
-    } else if (entry?.type === "event_msg" && payload.type === "token_count") {
-      const info = obj(payload.info);
-      if (!info) continue;
-      window = num(info.model_context_window) || window;
-      const last = codexTokens(obj(info.last_token_usage));
-      if (window > 0) peak = Math.max(peak, last.input / window);
-      const totalNow = num(obj(info.total_token_usage)?.total_tokens);
-      if (totalNow === lastTotal) continue;
-      lastTotal = totalNow;
-      counted.push({ id: `${meta.id}:${counted.length}`, model: model || "unknown", tokens: last });
-    }
+    if (nl === -1) break;
+    pos = nl + 1;
   }
   const requests =
     records.length > 0

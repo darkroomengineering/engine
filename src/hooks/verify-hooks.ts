@@ -9,7 +9,9 @@
 //      and dropped-in plugins.
 //   2. Installed-runtime content manifest — SHA256 of managed source files and
 //      every production dependency vs the manifest written by setup.ts.
-//      A stdlib-only bootstrap runs this check before dependency-backed code.
+//      A stdlib-only single-pass bootstrap verifies every manifest entry,
+//      unexpected dependency file, and unexpected src/ file before any
+//      dependency-backed code can load.
 //
 // It also shows the user the safety-net checks personal overrides lift, every
 // session, as a top-level `systemMessage`.
@@ -18,27 +20,44 @@
 // manifest prevents dependency-backed checks from loading. We still never
 // block session start; the hook prints a warning and returns successfully.
 
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
+import {
+  closeSync,
+  constants,
+  type Dirent,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const RULE = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
+const MANAGED_BUNFIG_REL = "bunfig.toml";
+const PLUGIN_KEYS = ["enabledPlugins", "extraKnownMarketplaces", "pluginConfigs"] as const;
 
-interface TrustedModules {
-  audit: typeof import("../lib/audit-hooks.ts");
-  fingerprint: typeof import("../lib/hooks-fingerprint.ts");
-  hooksBlock: typeof import("../lib/hooks-block.ts");
-}
+const OPEN_NOFOLLOW_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const HAS_O_NOFOLLOW = Boolean(constants.O_NOFOLLOW);
+// Safe to reuse across synchronous calls: no await occurs between reads.
+const HASH_READ_BUF = new Uint8Array(65536);
 
 interface BootstrapDifferences {
   status: "checked";
   changed: string[];
   unmanifested: string[];
+  unmanifestedSrc: string[];
 }
 
 type BootstrapResult = { status: "unavailable"; diagnostic: string } | BootstrapDifferences;
+
+type SettingsReadState =
+  { status: "missing" } | { status: "unreadable" } | { status: "ok"; value: unknown };
+
+type FastFingerprintResult =
+  { status: "missing" } | { status: "valid"; hash: string; pluginsHash?: string };
 
 const claudeDir = join(homedir(), ".claude");
 const srcDir = join(claudeDir, "src");
@@ -66,87 +85,164 @@ function flush(notice: string | null): void {
   console.log(JSON.stringify({ systemMessage: notice, ...context }));
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function isSafeManifestPath(value: string): boolean {
   return value.length > 0 && !value.startsWith("/") && !value.split(/[/\\]/).includes("..");
 }
 
-async function hashRegularFile(path: string): Promise<string | null> {
+function hashRegularFileSync(path: string): string | null {
+  let fd: number | undefined;
   try {
-    const metadata = await lstat(path);
-    if (!metadata.isFile() || metadata.isSymbolicLink()) return null;
-    return createHash("sha256")
-      .update(await readFile(path))
-      .digest("hex");
+    if (!HAS_O_NOFOLLOW) {
+      const metadata = lstatSync(path);
+      if (!metadata.isFile() || metadata.isSymbolicLink()) return null;
+    }
+    fd = openSync(path, OPEN_NOFOLLOW_FLAGS);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const firstRead = readSync(fd, HASH_READ_BUF, 0, HASH_READ_BUF.length, null);
+    if (firstRead === stat.size && firstRead < HASH_READ_BUF.length) {
+      return Bun.CryptoHasher.hash("sha256", HASH_READ_BUF.subarray(0, firstRead), "hex");
+    }
+    const hasher = new Bun.CryptoHasher("sha256");
+    if (firstRead > 0) {
+      hasher.update(
+        firstRead === HASH_READ_BUF.length ? HASH_READ_BUF : HASH_READ_BUF.subarray(0, firstRead),
+      );
+    }
+    for (;;) {
+      const bytesRead = readSync(fd, HASH_READ_BUF, 0, HASH_READ_BUF.length, null);
+      if (bytesRead <= 0) break;
+      hasher.update(
+        bytesRead === HASH_READ_BUF.length ? HASH_READ_BUF : HASH_READ_BUF.subarray(0, bytesRead),
+      );
+    }
+    return hasher.digest("hex");
   } catch {
     return null;
-  }
-}
-
-async function walkDependencyFiles(dir: string, prefix: string): Promise<string[]> {
-  const files: string[] = [];
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const rel = `${prefix}/${entry.name}`;
-    if (entry.isSymbolicLink()) {
-      files.push(rel);
-    } else if (entry.isDirectory()) {
-      files.push(...(await walkDependencyFiles(join(dir, entry.name), rel)));
-    } else if (entry.isFile()) {
-      files.push(rel);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors after read/error.
+      }
     }
   }
-  return files.sort();
 }
 
-/** Verify dependency bytes before importing any module that can load Zod. */
-async function verifyRuntimeIntegrityBootstrap(): Promise<BootstrapResult> {
+function walkDirEntries(
+  dir: string,
+  prefix: string,
+  entries: Dirent[],
+  manifestFiles: Map<string, string>,
+  verified: Set<string>,
+  unmanifestedDeps: string[],
+  unmanifestedSrc: string[],
+): void {
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(dir, entry.name);
+    const dependencyFile = rel === "node_modules" || rel.startsWith("node_modules/");
+    if (entry.isSymbolicLink()) {
+      if (!manifestFiles.has(rel)) {
+        if (dependencyFile) unmanifestedDeps.push(rel);
+        else if (entry.name.endsWith(".ts") || rel === MANAGED_BUNFIG_REL) {
+          unmanifestedSrc.push(rel);
+        }
+      }
+      continue;
+    }
+    if (entry.isDirectory()) {
+      walkDirEntries(
+        full,
+        rel,
+        readdirSync(full, { withFileTypes: true }),
+        manifestFiles,
+        verified,
+        unmanifestedDeps,
+        unmanifestedSrc,
+      );
+    } else if (entry.isFile()) {
+      const expected = manifestFiles.get(rel);
+      if (expected !== undefined) {
+        if (hashRegularFileSync(full) === expected) verified.add(rel);
+      } else if (dependencyFile) {
+        unmanifestedDeps.push(rel);
+      } else if (entry.name.endsWith(".ts") || rel === MANAGED_BUNFIG_REL) {
+        unmanifestedSrc.push(rel);
+      }
+    }
+  }
+}
+
+/** Verify runtime and source integrity in one pass before any module loads. */
+function verifyRuntimeIntegrityBootstrap(): BootstrapResult {
   const manifestPath = join(claudeDir, ".cc-settings-src-manifest");
-  if (!existsSync(manifestPath)) {
-    return { status: "unavailable", diagnostic: "integrity manifest (missing)" };
+  let rawManifest: string;
+  try {
+    rawManifest = readFileSync(manifestPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { status: "unavailable", diagnostic: "integrity manifest (missing)" };
+    }
+    return { status: "unavailable", diagnostic: "integrity manifest" };
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await readFile(manifestPath, "utf8"));
+    parsed = JSON.parse(rawManifest);
   } catch {
     return { status: "unavailable", diagnostic: "integrity manifest" };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     return { status: "unavailable", diagnostic: "integrity manifest" };
   }
-  const files = (parsed as Record<string, unknown>).files;
-  if (!files || typeof files !== "object" || Array.isArray(files)) {
+  const files = parsed.files;
+  if (!isPlainObject(files)) {
     return { status: "unavailable", diagnostic: "integrity manifest" };
   }
   const entries = Object.entries(files);
-  if (
-    entries.some(
-      ([rel, hash]) =>
-        !isSafeManifestPath(rel) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash),
-    )
-  ) {
-    return { status: "unavailable", diagnostic: "integrity manifest" };
+  const manifestFiles = new Map<string, string>();
+  for (const [rel, hash] of entries) {
+    if (!isSafeManifestPath(rel) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) {
+      return { status: "unavailable", diagnostic: "integrity manifest" };
+    }
+    manifestFiles.set(rel, hash);
+  }
+
+  const verified = new Set<string>();
+  const unmanifested: string[] = [];
+  const unmanifestedSrc: string[] = [];
+
+  let rootEntries: Dirent[] | null;
+  try {
+    rootEntries = readdirSync(srcDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      rootEntries = null;
+    } else {
+      throw error;
+    }
+  }
+
+  if (rootEntries !== null) {
+    walkDirEntries(srcDir, "", rootEntries, manifestFiles, verified, unmanifested, unmanifestedSrc);
   }
 
   const changed: string[] = [];
-  const HASH_CONCURRENCY = 32;
-  for (let i = 0; i < entries.length; i += HASH_CONCURRENCY) {
-    const batch = entries.slice(i, i + HASH_CONCURRENCY);
-    const results = await Promise.all(
-      batch.map(async ([rel, expected]) =>
-        (await hashRegularFile(join(srcDir, rel))) === expected ? null : rel,
-      ),
-    );
-    for (const rel of results) {
-      if (rel !== null) changed.push(rel);
+  if (verified.size < entries.length) {
+    for (const [rel] of entries) {
+      if (!verified.has(rel)) changed.push(rel);
     }
   }
-  const dependencyDir = join(srcDir, "node_modules");
-  const onDiskDependencies = existsSync(dependencyDir)
-    ? await walkDependencyFiles(dependencyDir, "node_modules")
-    : [];
-  const manifested = new Set(entries.map(([rel]) => rel));
-  const unmanifested = onDiskDependencies.filter((rel) => !manifested.has(rel));
-  return { status: "checked", changed, unmanifested };
+  if (unmanifested.length > 1) unmanifested.sort();
+  if (unmanifestedSrc.length > 1) unmanifestedSrc.sort();
+
+  return { status: "checked", changed, unmanifested, unmanifestedSrc };
 }
 
 function printRuntimeMismatch(result: BootstrapResult): void {
@@ -174,21 +270,78 @@ function printRuntimeMismatch(result: BootstrapResult): void {
   say("");
 }
 
+function readSettingsOnce(): SettingsReadState {
+  const settingsPath = join(claudeDir, "settings.json");
+  let raw: string;
+  try {
+    raw = readFileSync(settingsPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { status: "missing" };
+    }
+    return { status: "unreadable" };
+  }
+  try {
+    return { status: "ok", value: JSON.parse(raw) as unknown };
+  } catch {
+    return { status: "unreadable" };
+  }
+}
+
+// Conservative pre-filter matching hooks-block.ts's iterCommandHooks +
+// shellWords: returns true whenever any hook command could possibly produce a
+// `--safety-net*` word (including quote-split, backslash-escaped, line-
+// continued, ANSI-C `$'...'`, or locale `$"..."` forms). Only then do we load
+// hooks-block.ts and its shell scanner.
+function mayHaveLiftedSafetyNetFlag(settings: unknown): boolean {
+  if (!settings || typeof settings !== "object") return false;
+  const hooksCandidate =
+    "hooks" in (settings as Record<string, unknown>)
+      ? (settings as Record<string, unknown>).hooks
+      : settings;
+  if (!hooksCandidate || typeof hooksCandidate !== "object") return false;
+  for (const groups of Object.values(hooksCandidate as Record<string, unknown>)) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (!group || typeof group !== "object") continue;
+      const hooks = (group as Record<string, unknown>).hooks;
+      if (!Array.isArray(hooks)) continue;
+      for (const hook of hooks) {
+        if (!hook || typeof hook !== "object") continue;
+        const h = hook as Record<string, unknown>;
+        if (h.type !== "command" || typeof h.command !== "string") continue;
+        const cmd = h.command;
+        const joined = cmd.includes("\\\n") ? cmd.replace(/\\\n/g, "") : cmd;
+        if (
+          joined.includes("$'") ||
+          joined.includes('$"') ||
+          joined.replace(/['"\\]/g, "").includes("--safety-net")
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Setup refreshes the fingerprint when it applies personal overrides, so a
 // lifted check never shows as a mismatch. Read from the wired hook commands,
 // which are what the safety net receives, not from personal-overrides.json.
-async function liftedChecksNotice(modules: TrustedModules): Promise<string | null> {
-  const settings: unknown = JSON.parse(await readFile(join(claudeDir, "settings.json"), "utf8"));
-  const lifted = modules.hooksBlock.liftedSafetyNetChecks(settings);
+async function liftedChecksNotice(settingsState: SettingsReadState): Promise<string | null> {
+  if (settingsState.status !== "ok") return null;
+  if (!mayHaveLiftedSafetyNetFlag(settingsState.value)) return null;
+  const hooksBlock = await import("../lib/hooks-block.ts");
+  const lifted = hooksBlock.liftedSafetyNetChecks(settingsState.value);
   if (lifted.length === 0) return null;
   return `ℹ Engine: safety-net checks lifted by personal overrides: ${lifted.join(", ")}`;
 }
 
 // A dropped rule leaves no trace in settings.json, so it is read from the
 // applied set setup records in the baseline.
-async function droppedRulesNotice(): Promise<string | null> {
+function droppedRulesNotice(): string | null {
   const baseline: unknown = JSON.parse(
-    await readFile(join(claudeDir, ".cc-settings-baseline.json"), "utf8"),
+    readFileSync(join(claudeDir, ".cc-settings-baseline.json"), "utf8"),
   );
   const permissions = (
     baseline as { personal_overrides?: { permissions?: Record<string, unknown> } } | null
@@ -205,8 +358,113 @@ async function droppedRulesNotice(): Promise<string | null> {
   return `ℹ Engine: permission rules dropped by personal overrides: ${dropped.join(", ")}`;
 }
 
-async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
-  const verify = await modules.fingerprint.verifyAgainstSettings();
+function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalize(v)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalize(v)}`).join(",")}}`;
+}
+
+function sha256String(text: string): string {
+  return Bun.CryptoHasher.hash("sha256", text, "hex");
+}
+
+function hashHooksFast(settings: unknown): string {
+  if (!settings || typeof settings !== "object") return hashHooksFast({ hooks: {} });
+  const hooks = (settings as Record<string, unknown>).hooks ?? {};
+  return sha256String(canonicalize(hooks));
+}
+
+function hashPluginKeysFast(settings: unknown): string {
+  const source =
+    settings && typeof settings === "object" ? (settings as Record<string, unknown>) : {};
+  const picked: Record<string, unknown> = {};
+  for (const key of PLUGIN_KEYS) {
+    picked[key] = source[key] ?? {};
+  }
+  return sha256String(canonicalize(picked));
+}
+
+function isValidPluginEntries(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  for (const group of Object.values(value)) {
+    if (!isPlainObject(group)) return false;
+    for (const digest of Object.values(group)) {
+      if (typeof digest !== "string") return false;
+    }
+  }
+  return true;
+}
+
+function readFingerprintFast(): FastFingerprintResult {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(claudeDir, ".cc-settings-hooks-fingerprint"), "utf8"));
+  } catch {
+    return { status: "missing" };
+  }
+  if (!isPlainObject(raw)) return { status: "missing" };
+  if (typeof raw.hash !== "string" || raw.hash.length === 0) return { status: "missing" };
+  if (raw.installedAt !== undefined && typeof raw.installedAt !== "string") {
+    return { status: "missing" };
+  }
+  if (
+    raw.hooksCount !== undefined &&
+    (typeof raw.hooksCount !== "number" ||
+      !Number.isSafeInteger(raw.hooksCount) ||
+      raw.hooksCount < 0)
+  ) {
+    return { status: "missing" };
+  }
+  if (
+    raw.pluginsHash !== undefined &&
+    (typeof raw.pluginsHash !== "string" || raw.pluginsHash.length === 0)
+  ) {
+    return { status: "missing" };
+  }
+  if (raw.pluginEntries !== undefined && !isValidPluginEntries(raw.pluginEntries)) {
+    return { status: "missing" };
+  }
+  return { status: "valid", hash: raw.hash, pluginsHash: raw.pluginsHash };
+}
+
+async function checkHooksFingerprint(settingsState: SettingsReadState): Promise<void> {
+  if (settingsState.status === "missing") return;
+
+  const fastFingerprint = readFingerprintFast();
+  if (fastFingerprint.status === "missing") {
+    // No fingerprint = fresh install or pre-fingerprint cc-settings version.
+    // Print a one-line nudge, no alarm.
+    say(
+      "ℹ Engine: no hooks fingerprint yet — run setup.sh to enable supply-chain integrity check.",
+    );
+    return;
+  }
+
+  // Clean fast path: hooks + plugin keys both match the covered fingerprint.
+  if (settingsState.status === "ok" && fastFingerprint.pluginsHash !== undefined) {
+    if (
+      hashHooksFast(settingsState.value) === fastFingerprint.hash &&
+      hashPluginKeysFast(settingsState.value) === fastFingerprint.pluginsHash
+    ) {
+      return;
+    }
+  }
+
+  // Slow path: legacy record (no pluginsHash), unreadable settings.json, or
+  // hooks/plugins mismatch. Load the full fingerprint + audit modules only here.
+  const fingerprint = await import("../lib/hooks-fingerprint.ts");
+  const verify = await fingerprint.verifyAgainstSettings(
+    join(claudeDir, "settings.json"),
+    claudeDir,
+    settingsState.status === "ok"
+      ? { kind: "read", value: settingsState.value }
+      : { kind: "unreadable" },
+  );
   if (verify.status === "missing-settings") return;
   if (verify.status === "match") {
     // Record written before plugin keys were fingerprinted: hooks are checked,
@@ -217,8 +475,6 @@ async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
     return;
   }
 
-  // No fingerprint = fresh install or pre-fingerprint cc-settings version.
-  // Print a one-line nudge, no alarm.
   if (verify.status === "missing-fingerprint") {
     say(
       "ℹ Engine: no hooks fingerprint yet — run setup.sh to enable supply-chain integrity check.",
@@ -227,8 +483,9 @@ async function checkHooksFingerprint(modules: TrustedModules): Promise<void> {
   }
 
   const pluginsChanged = verify.status === "mismatch" && "pluginDiff" in verify;
-  const audit = await modules.audit.auditSettingsFile();
-  const suspicious = modules.audit.hasSuspicious(audit);
+  const auditModule = await import("../lib/audit-hooks.ts");
+  const audit = await auditModule.auditSettingsFile();
+  const suspicious = auditModule.hasSuspicious(audit);
 
   say("");
   say(RULE);
@@ -274,27 +531,15 @@ function fileList(files: string[]): string {
   return files.length > 8 ? `${shown}, … +${files.length - 8} more` : shown;
 }
 
-async function checkSrcManifest(modules: TrustedModules): Promise<void> {
-  const result = await modules.fingerprint.verifySrcManifest();
-  // "missing" = pre-manifest install — the fingerprint check above already
-  // nudges toward setup.sh on fresh installs, so stay silent here.
-  if (
-    result.status === "missing" ||
-    (result.changed.length === 0 && result.unmanifested.length === 0)
-  )
-    return;
+function checkSrcManifest(unmanifestedSrc: string[]): void {
+  if (unmanifestedSrc.length === 0) return;
 
   say("");
   say(RULE);
   say("⚠  Engine: installed src/ content differs from install manifest");
   say(RULE);
   say("   Scripts under ~/.claude/src have changed since the last setup.sh run.");
-  if (result.changed.length > 0) {
-    say(`   modified or removed: ${fileList(result.changed)}`);
-  }
-  if (result.unmanifested.length > 0) {
-    say(`   unexpected new file(s): ${fileList(result.unmanifested)}`);
-  }
+  say(`   unexpected new file(s): ${fileList(unmanifestedSrc)}`);
   say("");
   say("   This can be supply-chain malware dropping or patching a payload");
   say("   in the directories the hook auditor trusts (Shai-Hulud pattern).");
@@ -308,10 +553,12 @@ async function checkSrcManifest(modules: TrustedModules): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const bootstrap = await verifyRuntimeIntegrityBootstrap().catch((): BootstrapResult => ({
-    status: "unavailable",
-    diagnostic: "integrity check",
-  }));
+  let bootstrap: BootstrapResult;
+  try {
+    bootstrap = verifyRuntimeIntegrityBootstrap();
+  } catch {
+    bootstrap = { status: "unavailable", diagnostic: "integrity check" };
+  }
   if (
     bootstrap.status === "unavailable" ||
     bootstrap.changed.length > 0 ||
@@ -321,32 +568,28 @@ async function main(): Promise<void> {
     return;
   }
 
-  const [audit, fingerprint, hooksBlock] = await Promise.all([
-    import("../lib/audit-hooks.ts"),
-    import("../lib/hooks-fingerprint.ts"),
-    import("../lib/hooks-block.ts"),
-  ]);
-  const modules: TrustedModules = { audit, fingerprint, hooksBlock };
+  const settingsState = readSettingsOnce();
+
   // Each check is independently fail-open: a crash in one must not silence
   // the others, and none may ever block session start.
   try {
-    notice = await liftedChecksNotice(modules);
+    notice = await liftedChecksNotice(settingsState);
   } catch {
     // Fail open.
   }
   try {
-    const dropped = await droppedRulesNotice();
+    const dropped = droppedRulesNotice();
     if (dropped) notice = notice ? `${notice}\n${dropped}` : dropped;
   } catch {
     // Fail open.
   }
   try {
-    await checkHooksFingerprint(modules);
+    await checkHooksFingerprint(settingsState);
   } catch {
     // Fail open.
   }
   try {
-    await checkSrcManifest(modules);
+    checkSrcManifest(bootstrap.unmanifestedSrc);
   } catch {
     // Fail open.
   }

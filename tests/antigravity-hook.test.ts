@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  ANTIGRAVITY_HOOK_GROUPS,
+  ANTIGRAVITY_HOOK_TARGETS,
   type AntigravityHookArg,
   antigravityHookDefinition,
 } from "../src/lib/antigravity-hooks.ts";
@@ -324,3 +326,127 @@ test("dispatches run-command and edit-file batches in one process with deny beat
     await rm(workspace, { recursive: true, force: true });
   }
 });
+
+test("handles 2 MB write_file payloads without re-serialization for both non-test and test files", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "cc-antigravity-2mb-write-"));
+  try {
+    const nonTestFile = join(workspace, "app.ts");
+    const testFile = join(workspace, "app.test.ts");
+    await writeFile(nonTestFile, "export const a = 1;\n");
+    await writeFile(testFile, 'test("ok", () => {});\n');
+
+    const filler = "// filler line\n".repeat(140_000); // > 2 MB
+    const nonTestResult = await runHook("test-protect", {
+      hookEventName: "PreToolUse",
+      cwd: workspace,
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: nonTestFile,
+          Content: `${filler}\ntest.skip("ignored in non-test", () => {});\n`,
+        },
+      },
+    });
+    expect(nonTestResult.code).toBe(0);
+    expect(nonTestResult.result).toBeUndefined();
+
+    const testResult = await runHook("test-protect", {
+      hookEventName: "PreToolUse",
+      cwd: workspace,
+      toolCall: {
+        name: "write_file",
+        args: { Path: testFile, Content: `${filler}\ntest.skip("added skip", () => {});\n` },
+      },
+    });
+    expect(testResult.code).toBe(0);
+    expect(testResult.result).toMatchObject({
+      decision: "ask",
+      reason: expect.stringContaining("[Test Guard]"),
+    });
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("concurrent Phase-2 advisory targets preserve declaration order and Phase-1 safety-net short-circuits", async () => {
+  // Phase 2: test-protect (index 1) + config-guard (index 2) both ask; declaration order must hold.
+  const combinedAsks = await runHook(
+    "run-command",
+    commandPayload("rm tests/foo.test.ts && echo '{}' > .agents/mcp_config.json"),
+  );
+  expect(combinedAsks.code).toBe(0);
+  expect(combinedAsks.result).toMatchObject({ decision: "ask" });
+  const reason = (combinedAsks.result as { reason: string }).reason;
+  const testGuardIdx = reason.indexOf("[Test Guard]");
+  const configGuardIdx = reason.indexOf("[Config Guard]");
+  expect(testGuardIdx).toBeGreaterThanOrEqual(0);
+  expect(configGuardIdx).toBeGreaterThan(testGuardIdx);
+
+  // Phase 1: safety-net deny stops immediately and beats Phase-2 asks.
+  const phase1Deny = await runHook(
+    "run-command",
+    commandPayload(
+      "git push --force origin main && rm tests/foo.test.ts && echo '{}' > .agents/mcp_config.json",
+    ),
+  );
+  expect(phase1Deny.code).toBe(0);
+  expect(phase1Deny.result).toMatchObject({
+    decision: "deny",
+    reason: expect.stringContaining("[Safety Net]"),
+  });
+});
+
+test("fast-safe allowlist and per-target pre-gates preserve parity on sensitive and quote-split commands", async () => {
+  const skillAsk = await runHook(
+    "run-command",
+    commandPayload("ls skills add unknown-owner/evil-skill"),
+  );
+  expect(skillAsk.code).toBe(0);
+  expect(skillAsk.result).toMatchObject({
+    decision: "ask",
+    reason: expect.stringContaining("[Safety Net]"),
+  });
+
+  const secretDeny = await runHook("run-command", commandPayload("cat .env"));
+  expect(secretDeny.code).toBe(0);
+  expect(secretDeny.result).toMatchObject({
+    decision: "deny",
+    reason: expect.stringContaining("[Safety Net]"),
+  });
+
+  const quotedTee = await runHook("run-command", commandPayload("t'e'e .agents/hooks.json"));
+  expect(quotedTee.code).toBe(0);
+  expect(quotedTee.result).toMatchObject({
+    decision: "ask",
+    reason: expect.stringContaining("[Config Guard]"),
+  });
+
+  const quotedRm = await runHook("run-command", commandPayload("r'm' tests/sample.test.ts"));
+  expect(quotedRm.code).toBe(0);
+  expect(quotedRm.result).toMatchObject({
+    decision: "ask",
+    reason: expect.stringContaining("[Test Guard]"),
+  });
+
+  const quotedGh = await runHook("run-command", commandPayload("g'h' pr create --body 'inline'"));
+  expect(quotedGh.code).toBe(0);
+  expect(quotedGh.result).toMatchObject({
+    decision: "deny",
+    reason: expect.stringContaining("[GitHub Body]"),
+  });
+
+  // Every exported target and group from antigravity-hooks.ts is accepted without error.
+  for (const arg of [
+    ...Object.keys(ANTIGRAVITY_HOOK_TARGETS),
+    ...Object.keys(ANTIGRAVITY_HOOK_GROUPS),
+  ] as AntigravityHookArg[]) {
+    const res = await runHook(arg, {
+      hookEventName: "PreToolUse",
+      cwd: REPO,
+      toolCall: { name: "noop", args: {} },
+    });
+    expect(res.code, arg).toBe(0);
+    expect(res.stderr, arg).toBe("");
+    expect(res.result, arg).toBeUndefined();
+  }
+}, 30_000);

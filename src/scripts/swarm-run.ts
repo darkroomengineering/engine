@@ -16,8 +16,10 @@ import {
   landSwarmWorktrees,
   type SwarmProgressEvent,
 } from "../lib/swarm-exec.ts";
-import { probeSwarmEnvironment } from "../lib/swarm-probe.ts";
+import { detectCurrentHost, probeSwarmEnvironment } from "../lib/swarm-probe.ts";
 import {
+  type AllowedProviders,
+  type CurrentHost,
   loadSwarmHostPolicy,
   loadSwarmRepoConfig,
   planSwarmBatch,
@@ -291,6 +293,28 @@ function formatProgressEvent(event: SwarmProgressEvent): string {
   }
 }
 
+/** Compute the exact set of harnesses that routing can possibly select, so
+ *  excluded harnesses (especially `agy usage --json`) are never spawned. */
+function resolveProbeHarnesses(
+  batch: SwarmBatchSpec,
+  currentHost: CurrentHost,
+  allowProviders?: AllowedProviders,
+): SwarmHarness[] {
+  if (allowProviders === undefined) {
+    return currentHost !== "standalone" ? [currentHost] : [];
+  }
+  const ceiling: SwarmHarness[] =
+    allowProviders === "all" ? ["claude", "codex", "agy"] : [...new Set(allowProviders)];
+  if (batch.allowedHarnesses !== undefined) {
+    const requested = new Set(batch.allowedHarnesses);
+    return ceiling.filter((harness) => requested.has(harness));
+  }
+  if (batch.allowAllInstalled === false) {
+    return currentHost !== "standalone" && ceiling.includes(currentHost) ? [currentHost] : [];
+  }
+  return ceiling;
+}
+
 async function main(): Promise<number> {
   const [subcommand, ...rest] = process.argv.slice(2);
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -305,8 +329,7 @@ async function main(): Promise<number> {
       return 0;
     }
     if (subcommand === "plan") {
-      const [env, rawText, repoContext] = await Promise.all([
-        probeSwarmEnvironment({ verifyAuth: flags.verifyAuth }),
+      const [rawText, repoContext] = await Promise.all([
         readRawManifestText(flags),
         resolveRepoContext(process.cwd()),
       ]);
@@ -316,6 +339,12 @@ async function main(): Promise<number> {
       ]);
       const batch = parseBatchSpec(rawText, flags, repoConfig, hostPolicy);
       const effectiveAllowProviders = flags.allowProviders ?? hostPolicy?.allowProviders;
+      const harnesses = resolveProbeHarnesses(
+        batch,
+        detectCurrentHost(process.env),
+        effectiveAllowProviders,
+      );
+      const env = await probeSwarmEnvironment({ verifyAuth: flags.verifyAuth, harnesses });
       const plan = planSwarmBatch(batch, env, repoContext, {
         allowProviders: effectiveAllowProviders,
       });
@@ -323,8 +352,7 @@ async function main(): Promise<number> {
       return plan.ok ? 0 : 2;
     }
     if (subcommand === "run") {
-      const [env, rawText, repoContext] = await Promise.all([
-        probeSwarmEnvironment({ verifyAuth: flags.verifyAuth }),
+      const [rawText, repoContext] = await Promise.all([
         readRawManifestText(flags),
         resolveRepoContext(process.cwd()),
       ]);
@@ -335,6 +363,12 @@ async function main(): Promise<number> {
       const batch = parseBatchSpec(rawText, flags, repoConfig, hostPolicy);
       const effectiveAllowProviders = flags.allowProviders ?? hostPolicy?.allowProviders;
       const effectiveAllowVerify = flags.allowVerify ?? hostPolicy?.allowVerify ?? false;
+      const harnesses = resolveProbeHarnesses(
+        batch,
+        detectCurrentHost(process.env),
+        effectiveAllowProviders,
+      );
+      const env = await probeSwarmEnvironment({ verifyAuth: flags.verifyAuth, harnesses });
       const receipt = await executeSwarmBatch(batch, env, {
         repoRoot: repoContext.worktreeRoot,
         worktreeRoot: flags.worktreeRoot,

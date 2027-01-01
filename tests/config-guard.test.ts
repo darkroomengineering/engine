@@ -2,9 +2,17 @@
 // for what a glob can express, config-guard.ts for shell writes it cannot.
 
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { configWrites, isProtectedConfig, main } from "../src/hooks/config-guard.ts";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  configWrites,
+  isAntigravityConfig,
+  isCodexConfig,
+  isProtectedConfig,
+  main,
+  mayHaveConfigWriteOp,
+} from "../src/hooks/config-guard.ts";
 import { captureIO } from "../src/lib/hook-runtime.ts";
 import { classifyCommand, extractBashRuleSet } from "../src/lib/permissions-check.ts";
 import { spawnCapture } from "./support/proc.ts";
@@ -166,6 +174,71 @@ describe("config/30-permissions.json ask rules", () => {
     const rules = extractBashRuleSet(full.permissions);
     for (const cmd of ["jq . .mcp.json", "cp .mcp.json /tmp/backup"]) {
       expect(classifyCommand(cmd, rules).decision).toBe("allow");
+    }
+  });
+});
+
+describe("config-guard pre-gate and cached codexHome parity", () => {
+  test("fast pre-gate never misses quote-split verbs, ANSI-C escapes, quote-split paths, or protected cwds", () => {
+    expect(configWrites("t'e'e .mcp.json")).toEqual(["writes .mcp.json through tee"]);
+    expect(configWrites('t"e"e .mcp.json')).toEqual(["writes .mcp.json through tee"]);
+    expect(configWrites("s\\ed -i '' 's/a/b/' .mcp.json")).toEqual([
+      "edits .mcp.json in place with sed",
+    ]);
+    expect(configWrites("echo '{}' > .mc'p'.json")).toEqual(["redirects output into .mcp.json"]);
+    expect(
+      configWrites("echo '{}' > plugin.json", isProtectedConfig, "/repo/.claude-plugin"),
+    ).toEqual(["redirects output into plugin.json"]);
+    expect(configWrites("echo '{}' > ho'o'ks.json", isAntigravityConfig, "/repo/.agents")).toEqual([
+      "redirects output into hooks.json",
+    ]);
+    expect(configWrites("echo '{}' > mcp_config.json", isAntigravityConfig, "/repo")).toEqual([
+      "redirects output into mcp_config.json",
+    ]);
+    expect(configWrites("echo '{}' > plugins/plugin.json", isAntigravityConfig, "/repo")).toEqual([
+      "redirects output into plugins/plugin.json",
+    ]);
+
+    // Non-write commands short-circuit via mayHaveConfigWriteOp.
+    expect(mayHaveConfigWriteOp("git status --short")).toBe(false);
+    expect(mayHaveConfigWriteOp(`echo "${"x".repeat(200_000)}"`)).toBe(false);
+    expect(configWrites(`echo "${"x".repeat(200_000)}"`)).toEqual([]);
+    expect(configWrites(`echo "${"x".repeat(200_000)}" > /tmp/out.txt`)).toEqual([]);
+    expect(
+      configWrites(`echo "${"x".repeat(200_000)}" > /tmp/out.txt`, isAntigravityConfig),
+    ).toEqual([]);
+  });
+
+  test("cached codexHome roots preserve parity across repeated checks, symlinks, and dangling links", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-config-guard-codex-cache-"));
+    const realCodex = join(dir, "real-codex");
+    const linkedCodex = join(dir, "linked-codex");
+    const workspace = join(dir, "work");
+    try {
+      await mkdir(realCodex, { recursive: true });
+      await mkdir(workspace, { recursive: true });
+      await symlink(realCodex, linkedCodex);
+      await writeFile(join(realCodex, "hooks.json"), "{}\n");
+      await symlink(join(realCodex, "config.toml"), join(workspace, "dangling-link"));
+
+      // Repeated calls exercise the cached codexHome roots for both direct and symlinked homes.
+      for (let i = 0; i < 5; i++) {
+        expect(isCodexConfig(join(realCodex, "hooks.json"), linkedCodex)).toBe(true);
+        expect(isCodexConfig(join(linkedCodex, "config.toml"), realCodex)).toBe(true);
+        expect(isCodexConfig(join(workspace, "dangling-link"), linkedCodex)).toBe(true);
+        expect(isCodexConfig(join(workspace, "notes.txt"), linkedCodex)).toBe(false);
+      }
+
+      // Symlinked write with no protected keywords in the command string must still be caught.
+      expect(
+        configWrites(
+          "echo 'x = 1' > dangling-link",
+          (p) => isCodexConfig(p, linkedCodex),
+          workspace,
+        ),
+      ).toEqual(["redirects output into dangling-link"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

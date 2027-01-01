@@ -6,17 +6,25 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   AntigravityManifest,
+  checkSources,
   commitDriftFromCompare,
   commitDriftFromList,
+  createGithubGet,
   DETAIL_BODY_CHARS,
   DETAIL_COMMITS,
   DETAIL_RELEASE_BODIES,
+  encodeNpmPackagePath,
+  fetchLatestNpmVersion,
   filterAntigravityChangelogEntries,
   formatSourceDetails,
   formatSourceDrift,
   hasSourceDrift,
   parseAntigravityChangelog,
   releaseDrift,
+  resolveGithubApiBase,
+  resolveGithubAuth,
+  resolveGithubGet,
+  resolveGithubHost,
   safeReleaseUrl,
   scanVerdict,
   type Source,
@@ -522,5 +530,307 @@ describe("parseAntigravityChangelog", () => {
     expect(filterAntigravityChangelogEntries(entries, "2026-12-08")).toEqual([]);
     expect(filterAntigravityChangelogEntries(entries.slice(0, 1), "2026-12-08")).toBeNull();
     expect(filterAntigravityChangelogEntries([], "2026-12-08")).toBeNull();
+  });
+});
+
+describe("GitHub auth resolution and pooled HTTP sweep", () => {
+  test("resolves GH_HOST and API base URL for github.com and enterprise hosts", () => {
+    expect(resolveGithubHost({})).toBe("github.com");
+    expect(resolveGithubApiBase({})).toBe("https://api.github.com");
+    expect(resolveGithubHost({ GH_HOST: "github.com" })).toBe("github.com");
+    expect(resolveGithubApiBase({ GH_HOST: "https://github.com/" })).toBe("https://api.github.com");
+    expect(resolveGithubHost({ GH_HOST: "https://ghe.example.com/" })).toBe("ghe.example.com");
+    expect(resolveGithubApiBase({ GH_HOST: "ghe.example.com" })).toBe(
+      "https://ghe.example.com/api/v3",
+    );
+  });
+
+  test("prefers env tokens without spawning gh, respecting GH_HOST", async () => {
+    let tokenCalls = 0;
+    const ghToken = await resolveGithubAuth({
+      env: { GH_TOKEN: "gh-env-tok", GITHUB_TOKEN: "github-env-tok" },
+      hasGh: () => true,
+      runGhAuthToken: async () => {
+        tokenCalls++;
+        return { ok: true, stdout: "from-gh\n", stderr: "" };
+      },
+    });
+    expect(ghToken).toEqual({ kind: "token", token: "gh-env-tok", source: "env" });
+    expect(tokenCalls).toBe(0);
+
+    const gheToken = await resolveGithubAuth({
+      env: {
+        GH_HOST: "ghe.example.com",
+        GITHUB_TOKEN: "public-tok",
+        GITHUB_ENTERPRISE_TOKEN: "ghe-tok",
+      },
+      hasGh: () => false,
+    });
+    expect(gheToken).toEqual({ kind: "token", token: "ghe-tok", source: "env" });
+  });
+
+  test("falls back cleanly to unauthenticated fetch when gh is absent or not signed in", async () => {
+    let signedInChecks = 0;
+    const noGh = await resolveGithubAuth({
+      env: {},
+      hasGh: () => false,
+      checkGhSignedIn: async () => {
+        signedInChecks++;
+        return true;
+      },
+    });
+    expect(noGh).toEqual({ kind: "unauthenticated" });
+    expect(signedInChecks).toBe(0);
+
+    const loggedOut = await resolveGithubAuth({
+      env: {},
+      hasGh: () => true,
+      runGhAuthToken: async () => ({
+        ok: false,
+        stdout: "",
+        stderr: "no oauth token found for github.com",
+      }),
+      checkGhSignedIn: async () => {
+        signedInChecks++;
+        return true;
+      },
+    });
+    expect(loggedOut).toEqual({ kind: "unauthenticated" });
+    expect(signedInChecks).toBe(0);
+  });
+
+  test("falls back to gh-cli only if gh auth token fails unexpectedly while signed in", async () => {
+    const auth = await resolveGithubAuth({
+      env: {},
+      hasGh: () => true,
+      runGhAuthToken: async () => ({
+        ok: false,
+        stdout: "",
+        stderr: 'unknown command "token" for "gh auth"',
+      }),
+      checkGhSignedIn: async () => true,
+    });
+    expect(auth).toEqual({ kind: "gh-cli" });
+  });
+
+  test("sweeps 18 repos via 1x token lookup + pooled HTTP fetch with 404 fallback and rate-limit handling", async () => {
+    const requests: { path: string; auth: string | null }[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      const headers = new Headers(init?.headers);
+      requests.push({ path: url.pathname + url.search, auth: headers.get("authorization") });
+      const match = /^\/repos\/org\/repo-(\d+)\/(compare\/.+|commits|releases)$/.exec(url.pathname);
+      if (!match) return new Response("not found", { status: 404 });
+      const idx = Number(match[1]);
+      const kind = match[2] ?? "";
+      if (idx === 17) {
+        return new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+          status: 403,
+          headers: { "content-type": "application/json", "x-ratelimit-remaining": "0" },
+        });
+      }
+      if (kind.startsWith("compare/")) {
+        if (idx === 5) {
+          return new Response(JSON.stringify({ message: "Not Found" }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const baseSha = sha(idx);
+        const headSha = sha(1000 + idx);
+        return Response.json({
+          status: idx % 2 === 0 ? "ahead" : "identical",
+          ahead_by: idx % 2 === 0 ? 1 : 0,
+          commits: idx % 2 === 0 ? [commit(headSha, "2026-12-10", `feat: update repo-${idx}`)] : [],
+          merge_base_commit: { sha: baseSha },
+        });
+      }
+      if (kind === "commits") {
+        return Response.json([commit(sha(2000 + idx), "2026-12-12", `fallback commit ${idx}`)]);
+      }
+      if (kind === "releases") {
+        return Response.json(idx === 2 ? [release("v2.0.0", "2026-12-11T00:00:00Z")] : []);
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    let tokenLookups = 0;
+    const get = await resolveGithubGet({
+      env: {},
+      apiBase: "https://api.github.test",
+      fetchImpl: mockFetch,
+      hasGh: () => true,
+      runGhAuthToken: async (host) => {
+        tokenLookups++;
+        expect(host).toBe("github.com");
+        return { ok: true, stdout: "gho_test_token_123\n", stderr: "" };
+      },
+    });
+
+    const testSources: Source[] = Array.from({ length: 18 }, (_, i) => ({
+      repo: `org/repo-${i}`,
+      kind: "idea",
+      took: `item ${i}`,
+      where: ["CHANGELOG.md"],
+      lastReviewed: { date: "2026-12-01", commit: sha(i) },
+    }));
+
+    const checks = await checkSources(testSources, get);
+    expect(tokenLookups).toBe(1);
+    // 18 compare + 18 releases + 1 fallback commits list (repo-5 404) = 37 HTTP requests
+    expect(requests.length).toBe(37);
+    expect(requests.every((r) => r.auth === "Bearer gho_test_token_123")).toBe(true);
+
+    expect(checks.length).toBe(18);
+    const repo5 = checks[5];
+    expect(repo5?.status).toBe("ok");
+    if (repo5?.status === "ok") {
+      expect(repo5.drift.commitCount).toBe(1);
+      expect(repo5.drift.commits[0]?.subject).toBe("fallback commit 5");
+    }
+    const repo2 = checks[2];
+    expect(repo2?.status).toBe("ok");
+    if (repo2?.status === "ok") {
+      expect(repo2.drift.releases.map((r) => r.tag)).toEqual(["v2.0.0"]);
+    }
+    const repo17 = checks[17];
+    expect(repo17?.status).toBe("unknown");
+    if (repo17?.status === "unknown") {
+      expect(repo17.reason).toContain("HTTP 403, rate limited");
+    }
+  });
+
+  test("unauthenticated createGithubGet omits authorization and respects timeout", async () => {
+    let seenAuth: string | null = "unexpected";
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenAuth = headers.get("authorization");
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      if (url.pathname.includes("slow")) {
+        await new Promise<void>((resolveDelay, rejectDelay) => {
+          const timer = setTimeout(resolveDelay, 5000);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              rejectDelay(init.signal?.reason ?? new DOMException("Timed out", "TimeoutError"));
+            },
+            { once: true },
+          );
+        });
+      }
+      return Response.json([]);
+    }) as typeof fetch;
+
+    const get = createGithubGet({
+      token: null,
+      apiBase: "https://api.github.test",
+      timeoutMs: 80,
+      fetchImpl: mockFetch,
+    });
+    expect(await get("repos/a/b/releases")).toEqual([]);
+    expect(seenAuth).toBeNull();
+    await expect(get("repos/a/b/slow")).rejects.toThrow();
+  });
+});
+
+describe("fetchLatestNpmVersion", () => {
+  test("encodes scoped and unscoped package paths properly", () => {
+    expect(encodeNpmPackagePath("@anthropic-ai/claude-code")).toBe("@anthropic-ai/claude-code");
+    expect(encodeNpmPackagePath("@openai/codex")).toBe("@openai/codex");
+    expect(encodeNpmPackagePath("plain-pkg")).toBe("plain-pkg");
+    expect(encodeNpmPackagePath("@scope/pkg name")).toBe("@scope/pkg%20name");
+  });
+
+  test("fetches latest version directly from npm registry and handles 500/timeout/malformed", async () => {
+    const requestedPaths: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/@anthropic-ai/claude-code/latest") {
+        return Response.json({ name: "@anthropic-ai/claude-code", version: "2.1.358" });
+      }
+      if (url.pathname === "/@openai/codex/latest") {
+        return Response.json({ name: "@openai/codex", version: "0.180.0" });
+      }
+      if (url.pathname === "/broken-500/latest") {
+        return new Response("Internal Server Error", { status: 500 });
+      }
+      if (url.pathname === "/bad-shape/latest") {
+        return Response.json({ version: "not-a-semver" });
+      }
+      if (url.pathname === "/dropped/latest") {
+        throw new Error("socket closed unexpectedly");
+      }
+      if (url.pathname === "/slow-pkg/latest") {
+        await new Promise<void>((resolveDelay, rejectDelay) => {
+          const timer = setTimeout(resolveDelay, 5000);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              rejectDelay(init.signal?.reason ?? new DOMException("Timed out", "TimeoutError"));
+            },
+            { once: true },
+          );
+        });
+        return Response.json({ version: "1.0.0" });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    const registryBase = "https://registry.npmjs.test";
+    const [claude, codex] = await Promise.all([
+      fetchLatestNpmVersion("@anthropic-ai/claude-code", {
+        registryBase,
+        fetchImpl: mockFetch,
+        fallbackToBunPm: false,
+      }),
+      fetchLatestNpmVersion("@openai/codex", {
+        registryBase,
+        fetchImpl: mockFetch,
+        fallbackToBunPm: false,
+      }),
+    ]);
+    expect(claude).toBe("2.1.358");
+    expect(codex).toBe("0.180.0");
+    expect(requestedPaths).toContain("/@anthropic-ai/claude-code/latest");
+    expect(requestedPaths).toContain("/@openai/codex/latest");
+
+    expect(
+      await fetchLatestNpmVersion("broken-500", {
+        registryBase,
+        fetchImpl: mockFetch,
+        fallbackToBunPm: false,
+      }),
+    ).toBeNull();
+    expect(
+      await fetchLatestNpmVersion("bad-shape", {
+        registryBase,
+        fetchImpl: mockFetch,
+        fallbackToBunPm: false,
+      }),
+    ).toBeNull();
+    expect(
+      await fetchLatestNpmVersion("dropped", {
+        registryBase,
+        fetchImpl: mockFetch,
+        fallbackToBunPm: false,
+      }),
+    ).toBeNull();
+    expect(
+      await fetchLatestNpmVersion("slow-pkg", {
+        registryBase,
+        timeoutMs: 80,
+        fetchImpl: mockFetch,
+        fallbackToBunPm: false,
+      }),
+    ).toBeNull();
   });
 });

@@ -8,7 +8,7 @@
 // TTL tier it wrote. Only the transcript tail is read; transcripts reach
 // hundreds of MB.
 
-import { open } from "node:fs/promises";
+import { type FileHandle, open } from "node:fs/promises";
 import { formatAge } from "./review-queue.ts";
 import { costOf, total, zero } from "./token-usage.ts";
 
@@ -18,6 +18,14 @@ export const COLD_RESEND_MIN_TOKENS = 100_000;
 /** Bytes read from the end of the transcript. One large tool result can push
  *  the last assistant entry out of this window; the hook then stays silent. */
 export const TAIL_BYTES = 4 * 1024 * 1024;
+
+const INITIAL_CHUNK_BYTES = 64 * 1024;
+const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+
+const BUF_ASSISTANT = Buffer.from('"assistant"');
+const BUF_USAGE = Buffer.from('"usage"');
+const BUF_COMPACT = Buffer.from('"compact_boundary"');
+const BUF_UNICODE_ESC = Buffer.from("\\u");
 
 export const CACHE_TTL_MS = { "5m": 5 * 60_000, "1h": 60 * 60_000 } as const;
 export type CacheTtl = keyof typeof CACHE_TTL_MS;
@@ -55,7 +63,9 @@ function parseLine(line: string): Record<string, unknown> | undefined {
  *  (model `<synthetic>`: aborted turns, API errors) carry a fresh timestamp but
  *  no request, so they must not count as a cache use. */
 export function parseUsageLine(line: string): LastUsage | null {
-  if (!line.includes('"assistant"') || !line.includes('"usage"')) return null;
+  if ((!line.includes('"assistant"') || !line.includes('"usage"')) && !line.includes("\\u")) {
+    return null;
+  }
   const entry = parseLine(line);
   if (entry?.type !== "assistant" || entry.isSidechain === true) return null;
   const message = record(entry.message);
@@ -77,45 +87,115 @@ export function parseUsageLine(line: string): LastUsage | null {
 /** /compact and auto-compaction write this entry and no usage; the usage
  *  before it describes a context that no longer exists. */
 function isCompactBoundary(line: string): boolean {
-  if (!line.includes('"compact_boundary"')) return false;
+  if (!line.includes('"compact_boundary"') && !line.includes("\\u")) return false;
   const entry = parseLine(line);
   return entry?.type === "system" && entry.subtype === "compact_boundary";
 }
 
+type LineHit = { kind: "usage"; usage: LastUsage } | { kind: "compact" };
+
+function inspectLineBuf(lineBuf: Buffer): LineHit | null {
+  if (lineBuf.length === 0) return null;
+  const hasUnicodeEscape = lineBuf.includes(BUF_UNICODE_ESC);
+  const maybeCompact = hasUnicodeEscape || lineBuf.includes(BUF_COMPACT);
+  const maybeUsage =
+    hasUnicodeEscape || (lineBuf.includes(BUF_USAGE) && lineBuf.includes(BUF_ASSISTANT));
+  if (!maybeCompact && !maybeUsage) return null;
+  const line = lineBuf.toString("utf8");
+  if (maybeCompact && isCompactBoundary(line)) return { kind: "compact" };
+  if (maybeUsage) {
+    const usage = parseUsageLine(line);
+    if (usage) return { kind: "usage", usage };
+  }
+  return null;
+}
+
+async function readRange(file: FileHandle, position: number, length: number): Promise<Buffer> {
+  const buf = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await file.read(buf, offset, length - offset, position + offset);
+    if (bytesRead === 0) return buf.subarray(0, offset);
+    offset += bytesRead;
+  }
+  return buf;
+}
+
 /** The newest usable assistant usage in the transcript's last `tailBytes`.
  *  Null when the file is missing or unreadable, when none is in the window, or
- *  when a compaction is newer than it. */
+ *  when a compaction is newer than it. Reads backwards in geometric chunks
+ *  (64 KiB → 256 KiB → 1 MiB → 4 MiB) and stops on the newest match. */
 export async function readLastUsage(
   path: string,
   tailBytes: number = TAIL_BYTES,
 ): Promise<LastUsage | null> {
-  let text: string;
-  let partialFirst: boolean;
+  if (tailBytes <= 0) return null;
   try {
     const file = await open(path, "r");
     try {
       const { size } = await file.stat();
-      const start = Math.max(0, size - tailBytes);
-      const buf = Buffer.alloc(size - start);
-      await file.read(buf, 0, buf.length, start);
-      text = buf.toString("utf8");
-      partialFirst = start > 0;
+      if (size === 0) return null;
+      const windowStart = Math.max(0, size - tailBytes);
+      const partialFirst = windowStart > 0;
+      let cursor = size;
+      let chunkSize = INITIAL_CHUNK_BYTES;
+      let carry: Buffer | null = null;
+
+      while (cursor > windowStart) {
+        const readLen = Math.min(chunkSize, cursor - windowStart);
+        const chunkStart = cursor - readLen;
+        const chunk = await readRange(file, chunkStart, readLen);
+        cursor = chunkStart;
+        chunkSize = Math.min(chunkSize * 4, MAX_CHUNK_BYTES);
+        if (chunk.length === 0) continue;
+
+        const lastNl = chunk.lastIndexOf(0x0a);
+        if (lastNl === -1) {
+          carry = carry ? Buffer.concat([chunk, carry]) : chunk;
+          continue;
+        }
+
+        const tail = chunk.subarray(lastNl + 1);
+        const newestLine =
+          carry && carry.length > 0
+            ? tail.length > 0
+              ? Buffer.concat([tail, carry])
+              : carry
+            : tail;
+        carry = null;
+        if (newestLine.length > 0) {
+          const hit = inspectLineBuf(newestLine);
+          if (hit) return hit.kind === "usage" ? hit.usage : null;
+        }
+
+        let lineEnd = lastNl;
+        while (lineEnd > 0) {
+          const prevNl = chunk.lastIndexOf(0x0a, lineEnd - 1);
+          if (prevNl === -1) break;
+          if (lineEnd > prevNl + 1) {
+            const hit = inspectLineBuf(chunk.subarray(prevNl + 1, lineEnd));
+            if (hit) return hit.kind === "usage" ? hit.usage : null;
+          }
+          lineEnd = prevNl;
+        }
+
+        if (lineEnd > 0) {
+          carry = Buffer.from(chunk.subarray(0, lineEnd));
+        }
+      }
+
+      // The first line of a mid-file window is cut; never parse it.
+      if (!partialFirst && carry && carry.length > 0) {
+        const hit = inspectLineBuf(carry);
+        if (hit) return hit.kind === "usage" ? hit.usage : null;
+      }
+      return null;
     } finally {
       await file.close();
     }
   } catch {
     return null;
   }
-  const lines = text.split("\n");
-  // The first line of a mid-file window is cut; never parse it.
-  const first = partialFirst ? 1 : 0;
-  for (let i = lines.length - 1; i >= first; i--) {
-    const line = lines[i] as string;
-    if (isCompactBoundary(line)) return null;
-    const usage = parseUsageLine(line);
-    if (usage) return usage;
-  }
-  return null;
 }
 
 export interface ColdResend {

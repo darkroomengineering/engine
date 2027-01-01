@@ -697,4 +697,9 @@ describe("ghBodyCommands across the two readings of a <<", () => {
   test("the same PR command written twice is still found twice", () => {
     expect(ghBodyCommands(`${PR}; ${PR}`, "/repo")).toHaveLength(2);
   });
+
+  test("commands without gh skip scanning immediately", () => {
+    const bigCurl = `curl -X POST https://example.com -d "${"a".repeat(520 * 1024)}"`;
+    expect(ghBodyCommands(bigCurl, "/repo")).toEqual([]);
+  });
 });

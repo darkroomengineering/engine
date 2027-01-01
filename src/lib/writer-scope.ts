@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   type Blueprint,
@@ -397,13 +397,254 @@ function relativeFromRoot(candidate: string, root: string, ignoreCase: boolean):
   return null;
 }
 
-/**
- * Inspect a repository/worktree directory read-only to establish its canonical
- * repo identity, linked worktree roots, case-sensitivity, and default scope store.
- * Degrades cleanly when `git` is unavailable or `dir` is not a git repository.
- */
-export async function resolveRepoContext(dir: string): Promise<RepoContext> {
-  const resolvedDir = realpathExistingPrefix(dir);
+const REPO_CONTEXT_CACHE_TTL_MS = 5_000;
+const REPO_CONTEXT_CACHE_MAX_ENTRIES = 128;
+
+interface CachedRepoContext {
+  readonly ctx: RepoContext;
+  readonly expiresAt: number;
+  readonly stamp: string;
+}
+
+const repoContextCache = new Map<string, CachedRepoContext>();
+const inFlightRepoContext = new Map<string, Promise<RepoContext>>();
+
+/** Clear the in-process `resolveRepoContext` memoization cache. */
+export function clearRepoContextCache(): void {
+  repoContextCache.clear();
+  inFlightRepoContext.clear();
+}
+
+function statSignature(path: string): string {
+  try {
+    const st = statSync(path, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function computeGitContextStamp(ctx: RepoContext): string {
+  if (!ctx.isGitRepo || !ctx.gitDir || !ctx.commonGitDir) return "non-git";
+  const parts = [
+    statSignature(ctx.gitDir),
+    statSignature(join(ctx.commonGitDir, "config")),
+    statSignature(join(ctx.commonGitDir, "worktrees")),
+    statSignature(join(ctx.gitDir, "config.worktree")),
+    statSignature(join(ctx.worktreeRoot, ".git")),
+  ];
+  if (ctx.commonGitDir !== ctx.gitDir) {
+    parts.push(statSignature(ctx.commonGitDir));
+  }
+  return parts.join("|");
+}
+
+function hasAncestorGitMarker(dir: string, stopAtExclusive?: string): boolean {
+  let cursor = dir;
+  for (;;) {
+    if (stopAtExclusive !== undefined && cursor === stopAtExclusive) return false;
+    if (existsSync(join(cursor, ".git"))) return true;
+    const parent = dirname(cursor);
+    if (parent === cursor) return false;
+    cursor = parent;
+  }
+}
+
+function isCachedEntryValid(resolvedDir: string, entry: CachedRepoContext, now: number): boolean {
+  if (now >= entry.expiresAt) return false;
+  if (!entry.ctx.isGitRepo) {
+    return !hasAncestorGitMarker(resolvedDir);
+  }
+  return computeGitContextStamp(entry.ctx) === entry.stamp;
+}
+
+function lookupCachedRepoContext(resolvedDir: string, now: number): RepoContext | null {
+  const direct = repoContextCache.get(resolvedDir);
+  if (direct) {
+    if (isCachedEntryValid(resolvedDir, direct, now)) {
+      return direct.ctx;
+    }
+    repoContextCache.delete(resolvedDir);
+  }
+
+  if (!existsSync(resolvedDir)) return null;
+
+  let cursor = dirname(resolvedDir);
+  let prev = resolvedDir;
+  while (cursor !== prev) {
+    const ancestor = repoContextCache.get(cursor);
+    if (ancestor?.ctx.isGitRepo && ancestor.ctx.worktreeRoot === cursor) {
+      if (isCachedEntryValid(cursor, ancestor, now) && !hasAncestorGitMarker(resolvedDir, cursor)) {
+        return ancestor.ctx;
+      }
+      break;
+    }
+    prev = cursor;
+    cursor = dirname(cursor);
+  }
+  return null;
+}
+
+function storeCachedRepoContext(resolvedDir: string, ctx: RepoContext, now: number): void {
+  const entry: CachedRepoContext = {
+    ctx,
+    expiresAt: now + REPO_CONTEXT_CACHE_TTL_MS,
+    stamp: computeGitContextStamp(ctx),
+  };
+  const setEntry = (key: string): void => {
+    if (repoContextCache.has(key)) repoContextCache.delete(key);
+    repoContextCache.set(key, entry);
+  };
+  setEntry(resolvedDir);
+  if (ctx.isGitRepo && ctx.worktreeRoot !== resolvedDir) {
+    setEntry(ctx.worktreeRoot);
+  }
+  while (repoContextCache.size > REPO_CONTEXT_CACHE_MAX_ENTRIES) {
+    const oldestKey = repoContextCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    repoContextCache.delete(oldestKey);
+  }
+}
+
+interface ParsedCoreConfig {
+  hasInclude: boolean;
+  bare?: boolean;
+  hasWorktreeOverride: boolean;
+  ignoreCase?: boolean;
+}
+
+function parseGitBool(raw: string): boolean | undefined {
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === "" ||
+    normalized === "true" ||
+    normalized === "yes" ||
+    normalized === "on" ||
+    normalized === "1"
+  ) {
+    return true;
+  }
+  if (normalized === "false" || normalized === "no" || normalized === "off" || normalized === "0") {
+    return false;
+  }
+  return undefined;
+}
+
+function stripGitConfigComment(value: string): string {
+  let inQuotes = false;
+  let escaped = false;
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i] ?? "";
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && (ch === "#" || ch === ";")) break;
+    out += ch;
+  }
+  return out.trim();
+}
+
+function parseSimpleGitCoreConfig(content: string): ParsedCoreConfig {
+  let inCore = false;
+  let hasInclude = false;
+  let hasWorktreeOverride = false;
+  let bare: boolean | undefined;
+  let ignoreCase: boolean | undefined;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      const close = line.indexOf("]");
+      if (close === -1) {
+        return { hasInclude: true, hasWorktreeOverride: true };
+      }
+      const header = line.slice(1, close).trim();
+      const lowerHeader = header.toLowerCase();
+      if (lowerHeader === "include" || lowerHeader.startsWith("includeif ")) {
+        hasInclude = true;
+        inCore = false;
+      } else {
+        inCore = lowerHeader === "core";
+      }
+      continue;
+    }
+    if (!inCore) continue;
+    const eq = line.indexOf("=");
+    const key = (eq === -1 ? line : line.slice(0, eq)).trim().toLowerCase();
+    const val = eq === -1 ? "" : stripGitConfigComment(line.slice(eq + 1));
+    if (key === "bare") {
+      bare = parseGitBool(val);
+    } else if (key === "worktree") {
+      hasWorktreeOverride = true;
+    } else if (key === "ignorecase") {
+      ignoreCase = parseGitBool(val);
+    }
+  }
+  return { hasInclude, bare, hasWorktreeOverride, ignoreCase };
+}
+
+function readLocalCoreConfig(commonGitDir: string, gitDir: string): ParsedCoreConfig | null {
+  try {
+    const commonRaw = readFileSync(join(commonGitDir, "config"), "utf8");
+    const merged = parseSimpleGitCoreConfig(commonRaw);
+    if (merged.hasInclude) return null;
+    const worktreeConfigPath = join(gitDir, "config.worktree");
+    if (existsSync(worktreeConfigPath)) {
+      const wtParsed = parseSimpleGitCoreConfig(readFileSync(worktreeConfigPath, "utf8"));
+      if (wtParsed.hasInclude) return null;
+      if (wtParsed.bare !== undefined) merged.bare = wtParsed.bare;
+      if (wtParsed.hasWorktreeOverride) merged.hasWorktreeOverride = true;
+      if (wtParsed.ignoreCase !== undefined) merged.ignoreCase = wtParsed.ignoreCase;
+    }
+    return merged;
+  } catch {
+    return null;
+  }
+}
+
+function tryReadWorktreeRoots(
+  commonGitDir: string,
+  worktreeRoot: string,
+  coreCfg: ParsedCoreConfig | null,
+): string[] | null {
+  if (!coreCfg || coreCfg.hasWorktreeOverride || coreCfg.bare === true) return null;
+  const roots = new Set<string>([worktreeRoot]);
+  if (basename(commonGitDir) === ".git") {
+    roots.add(realpathExistingPrefix(dirname(commonGitDir)));
+  }
+  const worktreesDir = join(commonGitDir, "worktrees");
+  try {
+    const entries = readdirSync(worktreesDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const entryDir = join(worktreesDir, entry.name);
+      const gitdirFile = join(entryDir, "gitdir");
+      const raw = readFileSync(gitdirFile, "utf8").trim();
+      if (!raw) return null;
+      const resolvedGitdir = isAbsolute(raw) ? raw : resolve(entryDir, raw);
+      if (basename(resolvedGitdir) !== ".git") return null;
+      roots.add(realpathExistingPrefix(dirname(resolvedGitdir)));
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") return null;
+  }
+  return [...roots].sort((a, b) => b.length - a.length || a.localeCompare(b));
+}
+
+async function resolveRepoContextUncached(resolvedDir: string): Promise<RepoContext> {
   const revParse = await runReadOnlyGit(resolvedDir, [
     "rev-parse",
     "--path-format=absolute",
@@ -447,27 +688,43 @@ export async function resolveRepoContext(dir: string): Promise<RepoContext> {
   const commonGitDir = realpathExistingPrefix(commonGitDirLine);
   const worktreeRoot = realpathExistingPrefix(worktreeRootLine);
 
+  const coreCfg = readLocalCoreConfig(commonGitDir, gitDir);
+  const fastRoots = tryReadWorktreeRoots(commonGitDir, worktreeRoot, coreCfg);
+  const fastIgnoreCase = coreCfg?.ignoreCase;
+
   const [worktreeList, ignoreCaseCfg] = await Promise.all([
-    runReadOnlyGit(worktreeRoot, ["worktree", "list", "--porcelain"]),
-    runReadOnlyGit(worktreeRoot, ["config", "--bool", "--get", "core.ignorecase"]),
+    fastRoots === null
+      ? runReadOnlyGit(worktreeRoot, ["worktree", "list", "--porcelain"])
+      : Promise.resolve(null),
+    fastIgnoreCase === undefined
+      ? runReadOnlyGit(worktreeRoot, ["config", "--bool", "--get", "core.ignorecase"])
+      : Promise.resolve(null),
   ]);
 
-  const roots = new Set<string>([worktreeRoot]);
-  if (worktreeList.ok) {
-    for (const line of worktreeList.stdout.split(/\r?\n/)) {
-      if (line.startsWith("worktree ")) {
-        const wtPath = line.slice("worktree ".length).trim();
-        if (wtPath.length > 0) {
-          roots.add(realpathExistingPrefix(wtPath));
+  let sortedRoots: string[];
+  if (fastRoots !== null) {
+    sortedRoots = fastRoots;
+  } else {
+    const roots = new Set<string>([worktreeRoot]);
+    if (worktreeList?.ok) {
+      for (const line of worktreeList.stdout.split(/\r?\n/)) {
+        if (line.startsWith("worktree ")) {
+          const wtPath = line.slice("worktree ".length).trim();
+          if (wtPath.length > 0) {
+            roots.add(realpathExistingPrefix(wtPath));
+          }
         }
       }
     }
+    sortedRoots = [...roots].sort((a, b) => b.length - a.length || a.localeCompare(b));
   }
-  const sortedRoots = [...roots].sort((a, b) => b.length - a.length);
 
-  const ignoreCase = ignoreCaseCfg.ok
-    ? ignoreCaseCfg.stdout.trim().toLowerCase() === "true"
-    : process.platform === "darwin" || process.platform === "win32";
+  const ignoreCase =
+    fastIgnoreCase !== undefined
+      ? fastIgnoreCase
+      : ignoreCaseCfg?.ok
+        ? ignoreCaseCfg.stdout.trim().toLowerCase() === "true"
+        : process.platform === "darwin" || process.platform === "win32";
 
   return {
     isGitRepo: true,
@@ -479,6 +736,32 @@ export async function resolveRepoContext(dir: string): Promise<RepoContext> {
     worktreeRoots: sortedRoots,
     ignoreCase,
   };
+}
+
+/**
+ * Inspect a repository/worktree directory read-only to establish its canonical
+ * repo identity, linked worktree roots, case-sensitivity, and default scope store.
+ * Degrades cleanly when `git` is unavailable or `dir` is not a git repository.
+ */
+export async function resolveRepoContext(dir: string): Promise<RepoContext> {
+  const resolvedDir = realpathExistingPrefix(dir);
+  const now = Date.now();
+  const cached = lookupCachedRepoContext(resolvedDir, now);
+  if (cached) return cached;
+
+  const existing = inFlightRepoContext.get(resolvedDir);
+  if (existing) return existing;
+
+  const pending = resolveRepoContextUncached(resolvedDir)
+    .then((ctx) => {
+      storeCachedRepoContext(resolvedDir, ctx, Date.now());
+      return ctx;
+    })
+    .finally(() => {
+      inFlightRepoContext.delete(resolvedDir);
+    });
+  inFlightRepoContext.set(resolvedDir, pending);
+  return pending;
 }
 
 function resolveRelativeWithSymlinks(root: string, posixInput: string): string {

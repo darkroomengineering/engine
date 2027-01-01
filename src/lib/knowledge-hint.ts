@@ -93,7 +93,7 @@ export const GENERIC_TOKENS = new Set([
 ]);
 
 const QUALIFY_THRESHOLD = 3;
-const MAX_SHOWN = 3;
+export const MAX_SHOWN = 3;
 const MAX_HAYSTACK_CHARS = 20_000;
 
 /** Filter + normalize a raw token list: lowercase, drop stop words and
@@ -112,12 +112,6 @@ function normalizeTokens(raw: string[]): string[] {
   return out;
 }
 
-/** The note's curated-tag tokens, normalized the same way as tokensFor — used
- *  to decide the tag-vs-slug weight tier in scoreNote. */
-function tagTokensFor(note: KnowledgeNote): Set<string> {
-  return new Set(normalizeTokens(note.tags));
-}
-
 /** Distinct, filtered tokens for a note: slug words (split on `-`) plus tags,
  *  minus stop words and tokens shorter than 3 chars. Slug words come first,
  *  so tokensFor's order matches the note's filename before its tags. */
@@ -125,51 +119,109 @@ export function tokensFor(note: KnowledgeNote): string[] {
   return normalizeTokens([...note.name.split("-"), ...note.tags]);
 }
 
-/** Weight of a single token for a given note: 1 if generic (regardless of
- *  source), else 3 if it's one of the note's tags, else 2 (slug-only). */
-function tokenWeight(token: string, tagTokens: ReadonlySet<string>): number {
-  if (GENERIC_TOKENS.has(token)) return 1;
-  return tagTokens.has(token) ? 3 : 2;
+function isAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 128) return false;
+  }
+  return true;
 }
 
-const ASCII_ONLY = /^\p{ASCII}*$/u;
+function isAsciiAlnum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+}
+
+/** Whole-word match for an ASCII candidate in lowercased `hay`, matching
+ *  `/(?:^|[^a-z0-9])<candidate>(?:$|[^a-z0-9])/i` without allocating a RegExp
+ *  or padded haystack copy. */
+function wholeWordAscii(candidate: string, hay: string): boolean {
+  const len = candidate.length;
+  if (len === 0 || len > hay.length) return false;
+  let offset = 0;
+  for (;;) {
+    const idx = hay.indexOf(candidate, offset);
+    if (idx === -1) return false;
+    const leftOk = idx === 0 || !isAsciiAlnum(hay.charCodeAt(idx - 1));
+    const end = idx + len;
+    const rightOk = end === hay.length || !isAsciiAlnum(hay.charCodeAt(end));
+    if (leftOk && rightOk) return true;
+    offset = idx + 1;
+  }
+}
+
+function wholeWordCandidate(candidate: string, hay: string): boolean {
+  if (isAscii(candidate)) return wholeWordAscii(candidate, hay);
+  // Non-ASCII candidates keep the `/i` RegExp path because `/i` folds pairs
+  // (e.g. final vs medial sigma) that `.toLowerCase()` leaves distinct.
+  const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const rx = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i");
+  return rx.test(` ${hay} `);
+}
 
 /** Whether `token` (or its naive singular, minus one trailing 's') appears as
- *  a whole word in `haystack`. Word boundary = string start/end or a
- *  non `[a-z0-9]` character on both sides. */
+ *  a whole word in lowercased `haystack`. Word boundary = string start/end or
+ *  a non `[a-z0-9]` character on both sides. */
 function tokenMatches(token: string, haystack: string): boolean {
-  const candidates = new Set([token]);
-  if (token.endsWith("s") && token.length > 3) {
-    candidates.add(token.slice(0, -1));
-  }
-  for (const candidate of candidates) {
-    // Cheap exact prefilter: the regex below can only match where the literal
-    // candidate occurs. Restricted to ASCII candidates because the `i` flag
-    // folds some non-ASCII pairs (final vs medial sigma) that lowercasing
-    // leaves distinct.
-    if (ASCII_ONLY.test(candidate) && !haystack.includes(candidate)) continue;
-    const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const rx = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i");
-    // Pad haystack with sentinel boundaries so start/end matches work without
-    // a lookbehind (broad Bun/engine compat).
-    if (rx.test(` ${haystack} `)) return true;
+  if (wholeWordCandidate(token, haystack)) return true;
+  if (token.length > 3 && token.endsWith("s")) {
+    return wholeWordCandidate(token.slice(0, -1), haystack);
   }
   return false;
 }
 
+function scoreNoteLower(note: KnowledgeNote, hay: string): number {
+  const tagTokens = new Set<string>();
+  for (const rawTag of note.tags) {
+    const tok = rawTag.toLowerCase().trim();
+    if (tok.length < 3 || STOP_WORDS.has(tok)) continue;
+    tagTokens.add(tok);
+  }
+
+  let score = 0;
+  for (const tok of tagTokens) {
+    if (tokenMatches(tok, hay)) score += GENERIC_TOKENS.has(tok) ? 1 : 3;
+  }
+
+  let seenSlug: Set<string> | undefined;
+  for (const rawPart of note.name.split("-")) {
+    const tok = rawPart.toLowerCase().trim();
+    if (tok.length < 3 || STOP_WORDS.has(tok) || tagTokens.has(tok)) continue;
+    if (seenSlug?.has(tok)) continue;
+    seenSlug ??= new Set();
+    seenSlug.add(tok);
+    if (tokenMatches(tok, hay)) score += GENERIC_TOKENS.has(tok) ? 1 : 2;
+  }
+
+  return score;
+}
+
 /** Score a note against a haystack: sum of weights of distinct matched
- *  tokens. Weight tiers (see tokenWeight): 1 generic, 3 non-generic-from-tag,
- *  2 non-generic-slug-only. A token present in both the slug and the tags
+ *  tokens. Weight tiers: 1 generic, 3 non-generic-from-tag, 2
+ *  non-generic-slug-only. A token present in both the slug and the tags
  *  uses the tag weight. */
 export function scoreNote(note: KnowledgeNote, haystack: string): number {
-  const hay = haystack.toLowerCase();
-  const tagTokens = tagTokensFor(note);
-  let score = 0;
-  for (const token of tokensFor(note)) {
-    if (!tokenMatches(token, hay)) continue;
-    score += tokenWeight(token, tagTokens);
+  return scoreNoteLower(note, haystack.toLowerCase());
+}
+
+export interface ScoredNote {
+  note: KnowledgeNote;
+  score: number;
+}
+
+/** Score notes against a haystack (capped and lowercased once), dropping ones
+ *  already in `shown` and keeping only notes meeting QUALIFY_THRESHOLD. */
+export function scoreNotes(
+  notes: KnowledgeNote[],
+  haystack: string,
+  shown: ReadonlySet<string> = new Set(),
+): ScoredNote[] {
+  const lowerCapped = haystack.slice(0, MAX_HAYSTACK_CHARS).toLowerCase();
+  const qualifying: ScoredNote[] = [];
+  for (const note of notes) {
+    if (shown.has(note.name)) continue;
+    const score = scoreNoteLower(note, lowerCapped);
+    if (score >= QUALIFY_THRESHOLD) qualifying.push({ note, score });
   }
-  return score;
+  return qualifying;
 }
 
 /** Rank notes against a haystack, dropping ones already shown this session,
@@ -186,11 +238,7 @@ export function rankNotes(
   repoNames: () => ReadonlySet<string> = () => new Set(),
   followsNulla: () => boolean = () => false,
 ): KnowledgeNote[] {
-  const capped = haystack.slice(0, MAX_HAYSTACK_CHARS);
-  return notes
-    .filter((n) => !shown.has(n.name))
-    .map((n) => ({ note: n, score: scoreNote(n, capped) }))
-    .filter((r) => r.score >= QUALIFY_THRESHOLD)
+  return scoreNotes(notes, haystack, shown)
     .filter((r) => {
       const scope = r.note.scope;
       if (!scope || scope.length === 0) return true;

@@ -15,7 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pointLatest, pruneStaleFiles } from "../src/lib/artifact-store.ts";
+import { pointLatest, pruneArtifacts, pruneStaleFiles } from "../src/lib/artifact-store.ts";
 import {
   claudeVersionWarning,
   installHintForPM,
@@ -373,5 +373,43 @@ describe("artifact-store — pruneStaleFiles", () => {
   test("missing dir returns []", async () => {
     const stale = await pruneStaleFiles(join(tmpdir(), "cc-artifact-psf-missing"), /.*/, 7);
     expect(stale).toEqual([]);
+  });
+
+  test("parallel stat prunes 220+ stale files accurately in pruneStaleFiles and pruneArtifacts", async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), "cc-artifact-psf-many-"));
+    try {
+      const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      const freshTime = new Date(Date.now() - 60_000);
+      const staleExpected: string[] = [];
+
+      await Promise.all(
+        Array.from({ length: 220 }, async (_, i) => {
+          const file = join(sandbox, `tool-failure-counts-${String(i).padStart(3, "0")}`);
+          await writeFile(file, "{}");
+          if (i < 200) {
+            await utimes(file, oldTime, oldTime);
+            staleExpected.push(file);
+          } else {
+            await utimes(file, freshTime, freshTime);
+          }
+        }),
+      );
+      await writeFile(join(sandbox, "other-file.json"), "{}");
+
+      const stale = await pruneStaleFiles(sandbox, /^tool-failure-counts-/, 7);
+      expect(stale.sort()).toEqual(staleExpected.sort());
+
+      const prunedByCount = await pruneArtifacts(sandbox, /^tool-failure-counts-/, 20);
+      expect(prunedByCount).toHaveLength(200);
+      // Every fresh file (indices 200..219) must be kept.
+      const prunedSet = new Set(prunedByCount);
+      for (let i = 200; i < 220; i++) {
+        expect(
+          prunedSet.has(join(sandbox, `tool-failure-counts-${String(i).padStart(3, "0")}`)),
+        ).toBe(false);
+      }
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
   });
 });

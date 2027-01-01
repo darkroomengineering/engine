@@ -712,3 +712,208 @@ describe("isDecisionDump", () => {
     expect(isDecisionDump("my decisions: none")).toBe(false);
   });
 });
+
+describe("parallel projectConsent and senderHold", () => {
+  test("projectConsent with 2 ms simulated host IPC cuts wave depth while preserving precedence, denial, and fail-closed", async () => {
+    const IPC_MS = 2;
+    const makeSlowHost = (opts: {
+      loadedLocal?: unknown;
+      loadedProject?: unknown;
+      files: Record<string, unknown>;
+      projectThrows?: boolean;
+      moves?: boolean;
+    }) => {
+      let rootCalls = 0;
+      let inFlight = 0;
+      const metrics = { waves: 0, totalCalls: 0, maxConcurrency: 0 };
+      const ipc = async <T>(fn: () => T): Promise<T> => {
+        metrics.totalCalls += 1;
+        inFlight += 1;
+        if (inFlight === 1) metrics.waves += 1;
+        if (inFlight > metrics.maxConcurrency) metrics.maxConcurrency = inFlight;
+        try {
+          await Bun.sleep(IPC_MS);
+          return fn();
+        } finally {
+          inFlight -= 1;
+        }
+      };
+      const $ = {
+        session: {
+          root: () => ipc(() => (opts.moves && rootCalls++ > 0 ? "/wt/other" : "/wt/root")),
+          repo: () => ipc(() => ({ root: "/repo/main" })),
+          info: () => ipc(() => ({ configRoot: "/cfg/root" })),
+        },
+        settings: {
+          read: (args?: { source?: "project" | "local" }) =>
+            ipc(() => {
+              if (args?.source === "project" && opts.projectThrows) throw new Error("boom");
+              return args?.source === "local"
+                ? (opts.loadedLocal ?? {})
+                : (opts.loadedProject ?? {});
+            }),
+        },
+        fs: {
+          stat: (path: string) =>
+            ipc(() => {
+              if (path.endsWith("/.claude")) return { kind: "dir" };
+              if (!(path in opts.files)) throw new Error(`stat ${path} failed: ENOENT`);
+              const v = opts.files[path];
+              if (v === "pipe") return { kind: "other" };
+              return { kind: "file" };
+            }),
+          read: (path: string) =>
+            ipc(() => {
+              const v = opts.files[path];
+              if (v instanceof Error) throw v;
+              return JSON.stringify(v);
+            }),
+        },
+      };
+      return { $, metrics };
+    };
+
+    const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
+    const other = { env: { OTHER: "x" } };
+
+    // Unconsented (no files, 3 folders): 2 parallel waves vs 12+ serial IPCs (>5x reduction).
+    const unconsented = makeSlowHost({ files: {} });
+    const resUn = await projectConsent(unconsented.$);
+    expect(resUn.kind).toBe("declined");
+    expect(unconsented.metrics.waves).toBeLessThanOrEqual(2);
+    expect(unconsented.metrics.totalCalls).toBeGreaterThanOrEqual(11);
+    expect(unconsented.metrics.maxConcurrency).toBeGreaterThanOrEqual(4);
+
+    // Consented in project with 3 existing local files: 4 parallel waves vs 17+ serial IPCs.
+    const consented = makeSlowHost({
+      loadedProject: grant,
+      files: {
+        "/cfg/root/.claude/settings.json": grant,
+        "/cfg/root/.claude/settings.local.json": other,
+        "/wt/root/.claude/settings.local.json": other,
+        "/repo/main/.claude/settings.local.json": other,
+      },
+    });
+    const resGr = await projectConsent(consented.$);
+    expect(resGr).toEqual({ kind: "granted", root: "/wt/root" });
+    expect(consented.metrics.waves).toBeLessThanOrEqual(4);
+    expect(consented.metrics.totalCalls).toBeGreaterThanOrEqual(16);
+    expect(consented.metrics.maxConcurrency).toBeGreaterThanOrEqual(4);
+
+    // Precedence: local denial in main working tree beats project grant.
+    expect(
+      (
+        await projectConsent(
+          makeSlowHost({
+            loadedProject: grant,
+            files: {
+              "/cfg/root/.claude/settings.json": grant,
+              "/repo/main/.claude/settings.local.json": { env: { CC_TYPESAFE_PROJECT: "0" } },
+            },
+          }).$,
+        )
+      ).kind,
+    ).toBe("declined");
+
+    // Fail-closed: unusable local pipe blocks even with project grant.
+    expect(
+      (
+        await projectConsent(
+          makeSlowHost({
+            loadedProject: grant,
+            files: {
+              "/cfg/root/.claude/settings.json": grant,
+              "/wt/root/.claude/settings.local.json": "pipe",
+            },
+          }).$,
+        )
+      ).kind,
+    ).toBe("blocked");
+
+    // Local grant short-circuits throwing project settings.read.
+    expect(
+      await projectConsent(
+        makeSlowHost({
+          loadedLocal: grant,
+          projectThrows: true,
+          files: { "/wt/root/.claude/settings.local.json": grant },
+        }).$,
+      ),
+    ).toEqual({ kind: "granted", root: "/wt/root" });
+
+    // TOCTOU: session moving mid-check is blocked.
+    expect(
+      await projectConsent(
+        makeSlowHost({
+          loadedProject: grant,
+          moves: true,
+          files: { "/cfg/root/.claude/settings.json": grant },
+        }).$,
+      ),
+    ).toEqual({
+      kind: "blocked",
+      reason: "the session moved to another folder during the check",
+    });
+  });
+
+  test("withdrawal mid-batch stops concurrent projectConsent calls that release after withdrawal", async () => {
+    const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
+    let layer: Record<string, unknown> = grant;
+    let park: (release: () => void) => void = () => {};
+    const engine = {
+      settings: {
+        read: async (args?: { source?: "project" | "local" }) => {
+          if (args?.source === "local") await new Promise<void>((release) => park(release));
+          return args?.source === "project" ? layer : {};
+        },
+      },
+      session: {
+        root: async () => "/fixtures/alpha",
+        repo: async () => null,
+        info: async () => ({}),
+      },
+      fs: {
+        stat: async (path: string) => {
+          if (path === "/fixtures/alpha/.claude") return { kind: "dir" };
+          if (path === "/fixtures/alpha/.claude/settings.json") return { kind: "file" };
+          throw new Error(`stat ${path} failed: ENOENT`);
+        },
+        read: async () => JSON.stringify(layer),
+      },
+    };
+
+    const granted: string[] = [];
+    const batch: { done: Promise<void>; release: () => void }[] = [];
+    for (const label of ["manual", "auto", "plugin", "precompute"] as const) {
+      const held = new Promise<() => void>((resolve) => {
+        park = resolve;
+      });
+      const done = projectConsent(engine).then((consent) => {
+        if (consent.kind === "granted") granted.push(label);
+      });
+      const release = await Promise.race([held, done.then(() => undefined)]);
+      if (!release) throw new Error(`${label} never read local settings`);
+      batch.push({ done, release });
+    }
+    for (const { release } of batch.slice(0, 2)) release();
+    await Promise.all(batch.slice(0, 2).map(({ done }) => done));
+    layer = {};
+    for (const { release } of batch.slice(2)) release();
+    await Promise.all(batch.map(({ done }) => done));
+    expect(granted.sort()).toEqual(["auto", "manual"]);
+  });
+
+  test("senderHold reports enabledPlugins hit even if state.get rejects", async () => {
+    const ID = "fast-jev-compaction@fast-jev-compaction";
+    expect(
+      await senderHold({
+        settings: { read: async () => ({ enabledPlugins: { [ID]: true } }) },
+        state: {
+          get: async () => {
+            throw new Error("state unavailable");
+          },
+        },
+      }),
+    ).toBe("fast-jev-compaction is on and would send the conversation");
+  });
+});

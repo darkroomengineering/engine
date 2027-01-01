@@ -18,27 +18,33 @@ async function countMd(dir: string): Promise<number> {
   }
 }
 
+const CLAUDE_SUBDIRS = ["agents", "skills", "hooks", "commands", "rules"] as const;
+
 async function localClaudeSubdirs(gitDir: string): Promise<string[]> {
   const base = join(gitDir, ".claude");
-  const found: string[] = [];
-  for (const sub of ["agents", "skills", "hooks", "commands", "rules"]) {
-    try {
-      const st = await stat(join(base, sub));
-      if (st.isDirectory()) found.push(sub);
-    } catch {
-      // absent — skip
-    }
-  }
-  return found;
+  const checks = await Promise.all(
+    CLAUDE_SUBDIRS.map(async (sub) => {
+      try {
+        return (await stat(join(base, sub))).isDirectory() ? sub : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return checks.filter((sub): sub is (typeof CLAUDE_SUBDIRS)[number] => sub !== null);
 }
 
 export async function projectAwareness(cwd: string): Promise<string[]> {
-  const root = await gitRoot(cwd);
+  // Launch all three git queries concurrently from cwd instead of gating
+  // branch/log behind rev-parse.
+  const [root, branch, log] = await Promise.all([
+    gitRoot(cwd),
+    runGit(["branch", "--show-current"], { cwd }),
+    runGit(["log", "--oneline", "-3"], { cwd }),
+  ]);
   if (!root) return [];
 
-  const [branch, log, rulesCount, localSubdirs] = await Promise.all([
-    runGit(["branch", "--show-current"], { cwd: root }),
-    runGit(["log", "--oneline", "-3"], { cwd: root }),
+  const [rulesCount, localSubdirs] = await Promise.all([
     countMd(join(root, "rules")),
     localClaudeSubdirs(root),
   ]);

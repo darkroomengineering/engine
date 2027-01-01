@@ -10,76 +10,306 @@
 // write only happens when the entry is new or the model actually changed —
 // never on every render.
 
-import { open, readdir, readFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { readValidatedState } from "./hook-runtime.ts";
+import { claudePath } from "./platform.ts";
 import { z } from "./schema.ts";
 
-const SubagentMetaSchema = z.object({
-  finished: z.boolean().nullable().optional(),
-  model: z.string().nullable().optional(),
+const SUBAGENT_TAIL_BYTES = 64 * 1024;
+const SUBAGENT_STALE_MS = 30 * 60 * 1000;
+const SUBAGENT_CACHE_SUBDIR = "subagent-models";
+
+interface SubagentMeta {
+  finished?: boolean | null;
+  model?: string | null;
   // The session model the subagent inherits when `model` is unset.
-  pickedEffortModel: z.string().nullable().optional(),
-});
-const AssistantModelSchema = z.object({
-  type: z.string(),
-  message: z.object({ model: z.string().nullable().optional() }).optional(),
-});
+  pickedEffortModel?: string | null;
+}
+
+interface CachedSubagentEntry {
+  metaMtimeNs: string;
+  metaSize: number;
+  finished: boolean;
+  jsonlMtimeNs?: string;
+  jsonlSize?: number;
+  model: string | null;
+}
+
+interface SubagentDirCache {
+  dir: string;
+  entries: Record<string, CachedSubagentEntry>;
+}
+
+const subagentDirCacheMemory = new Map<string, SubagentDirCache>();
+let subagentCacheWrites = 0;
+
+function parseSubagentMeta(raw: unknown): SubagentMeta | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const { finished, model, pickedEffortModel } = obj;
+  if (finished !== undefined && finished !== null && typeof finished !== "boolean") return null;
+  if (model !== undefined && model !== null && typeof model !== "string") return null;
+  if (
+    pickedEffortModel !== undefined &&
+    pickedEffortModel !== null &&
+    typeof pickedEffortModel !== "string"
+  ) {
+    return null;
+  }
+  return { finished, model, pickedEffortModel };
+}
+
+function parseAssistantModel(
+  raw: unknown,
+): { type: string; model: string | null | undefined } | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.type !== "string") return null;
+  if (obj.message !== undefined) {
+    if (typeof obj.message !== "object" || obj.message === null || Array.isArray(obj.message)) {
+      return null;
+    }
+    const msgModel = (obj.message as Record<string, unknown>).model;
+    if (msgModel !== undefined && msgModel !== null && typeof msgModel !== "string") {
+      return null;
+    }
+    return { type: obj.type, model: msgModel };
+  }
+  return { type: obj.type, model: undefined };
+}
+
+function normalizeModelName(model: string | null | undefined): string | null {
+  return model ? model.replace(/^claude-(.+?)-\d.*$/, "$1") : null;
+}
+
+function bigintMtimeMs(mtimeNs: bigint): number {
+  return Number(mtimeNs / 1_000_000n) + Number(mtimeNs % 1_000_000n) / 1_000_000;
+}
+
+function isSubagentDirCache(raw: unknown, dir: string): raw is SubagentDirCache {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    obj.dir === dir &&
+    typeof obj.entries === "object" &&
+    obj.entries !== null &&
+    !Array.isArray(obj.entries)
+  );
+}
+
+async function readSubagentDirCache(
+  cachePath: string,
+  dir: string,
+): Promise<Record<string, CachedSubagentEntry>> {
+  const mem = subagentDirCacheMemory.get(cachePath);
+  if (mem && mem.dir === dir) return { ...mem.entries };
+  try {
+    const parsed = JSON.parse(await readFile(cachePath, "utf8")) as unknown;
+    if (isSubagentDirCache(parsed, dir)) {
+      subagentDirCacheMemory.set(cachePath, parsed);
+      return { ...parsed.entries };
+    }
+  } catch {
+    // Missing or corrupt cache degrades to a fresh scan.
+  }
+  return {};
+}
+
+async function writeSubagentDirCache(
+  cachePath: string,
+  cacheDir: string,
+  cache: SubagentDirCache,
+): Promise<void> {
+  subagentDirCacheMemory.set(cachePath, cache);
+  try {
+    await mkdir(cacheDir, { recursive: true });
+    const tmp = join(cacheDir, `.${process.pid}-${++subagentCacheWrites}.tmp`);
+    await writeFile(tmp, JSON.stringify(cache));
+    await rename(tmp, cachePath);
+  } catch {
+    // Cache writes are best-effort; never fail statusline rendering.
+  }
+}
+
+async function parseSubagentTailModel(
+  jsonlPath: string,
+  fallback: string | null | undefined,
+  now: number,
+): Promise<{
+  stale: boolean;
+  jsonlMtimeNs: string;
+  jsonlSize: number;
+  model: string | null;
+} | null> {
+  const file = await open(jsonlPath, "r");
+  try {
+    const info = await file.stat({ bigint: true });
+    const mtimeMs = bigintMtimeMs(info.mtimeNs);
+    const jsonlMtimeNs = info.mtimeNs.toString();
+    const jsonlSize = Number(info.size);
+    // SHORTCUT: infer liveness from mtime.
+    // ceiling: a subagent blocked on one tool call for longer than 30 minutes drops out of the count.
+    // upgrade: when Claude Code writes a completion field for a killed subagent, read that field.
+    if (now - mtimeMs >= SUBAGENT_STALE_MS) {
+      return { stale: true, jsonlMtimeNs, jsonlSize, model: null };
+    }
+    const readSize = Math.min(jsonlSize, SUBAGENT_TAIL_BYTES);
+    const start = Math.max(0, jsonlSize - SUBAGENT_TAIL_BYTES);
+    let model = fallback;
+    if (readSize > 0) {
+      const buffer = Buffer.allocUnsafe(readSize);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+      const text = buffer.subarray(0, bytesRead).toString("utf8");
+      let minIndex = 0;
+      if (start > 0) {
+        const firstNl = text.indexOf("\n");
+        if (firstNl === -1) {
+          return {
+            stale: false,
+            jsonlMtimeNs,
+            jsonlSize,
+            model: normalizeModelName(fallback),
+          };
+        }
+        minIndex = firstNl + 1;
+      }
+      let end = text.length;
+      while (end > minIndex) {
+        const nl = text.lastIndexOf("\n", end - 1);
+        const lineStart = nl < minIndex ? minIndex : nl + 1;
+        const line = text.slice(lineStart, end);
+        end = nl < minIndex ? minIndex : nl;
+        if (!line.trim()) continue;
+        // Fast prefilter before JSON.parse: only assistant records can resolve or
+        // terminate the model lookup. Preserve lines containing `\u` escapes.
+        if (!line.includes('"assistant"') && !line.includes("\\u")) continue;
+        // The last line can be half-written while the subagent runs.
+        let raw: unknown;
+        try {
+          raw = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const record = parseAssistantModel(raw);
+        if (!record) continue;
+        if (record.type === "assistant") {
+          model = record.model || fallback;
+          break;
+        }
+      }
+    }
+    return { stale: false, jsonlMtimeNs, jsonlSize, model: normalizeModelName(model) };
+  } catch {
+    return null;
+  } finally {
+    await file.close();
+  }
+}
 
 export async function runningSubagentModels(
   transcriptPath?: string,
   now = Date.now(),
+  cacheDir?: string,
 ): Promise<string> {
   if (!transcriptPath) return "";
   try {
     const dir = `${transcriptPath.replace(/\.jsonl$/, "")}/subagents`;
     const names = await readdir(dir);
+    const metaNames = names.filter((name) => /^agent-.+\.meta\.json$/.test(name));
+    if (metaNames.length === 0) return "";
+
+    const effectiveCacheDir = cacheDir ?? join(claudePath("tmp"), SUBAGENT_CACHE_SUBDIR);
+    const cachePath = join(effectiveCacheDir, `${Bun.hash(dir).toString(36)}.json`);
+    const cachedEntries = await readSubagentDirCache(cachePath, dir);
+    const nextEntries: Record<string, CachedSubagentEntry> = {};
+    let cacheDirty = false;
+
     const models = await Promise.all(
-      names
-        .filter((name) => /^agent-.+\.meta\.json$/.test(name))
-        .map(async (name) => {
-          try {
-            const meta = SubagentMetaSchema.parse(
-              JSON.parse(await readFile(join(dir, name), "utf8")),
-            );
-            if (meta.finished === true) return null;
-            const file = await open(join(dir, name.replace(/\.meta\.json$/, ".jsonl")), "r");
-            try {
-              const info = await file.stat();
-              // SHORTCUT: infer liveness from mtime.
-              // ceiling: a subagent blocked on one tool call for longer than 30 minutes drops out of the count.
-              // upgrade: when Claude Code writes a completion field for a killed subagent, read that field.
-              if (now - info.mtimeMs >= 30 * 60 * 1000) return null;
-              const start = Math.max(0, info.size - 64 * 1024);
-              const buffer = Buffer.alloc(Math.min(info.size, 64 * 1024));
-              const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-              const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
-              if (start > 0) lines.shift();
-              const fallback = meta.model || meta.pickedEffortModel;
-              let model = fallback;
-              for (const line of lines.reverse()) {
-                if (!line.trim()) continue;
-                // The last line can be half-written while the subagent runs.
-                let record: z.infer<typeof AssistantModelSchema>;
-                try {
-                  record = AssistantModelSchema.parse(JSON.parse(line));
-                } catch {
-                  continue;
-                }
-                if (record.type === "assistant") {
-                  model = record.message?.model || fallback;
-                  break;
-                }
-              }
-              return model ? model.replace(/^claude-(.+?)-\d.*$/, "$1") : null;
-            } finally {
-              await file.close();
-            }
-          } catch {
+      metaNames.map(async (name): Promise<string | null> => {
+        try {
+          const metaPath = join(dir, name);
+          const metaStat = await stat(metaPath, { bigint: true });
+          const metaMtimeNs = metaStat.mtimeNs.toString();
+          const metaSize = Number(metaStat.size);
+          const cached = cachedEntries[name];
+          const metaUnchanged =
+            cached !== undefined &&
+            cached.metaMtimeNs === metaMtimeNs &&
+            cached.metaSize === metaSize;
+
+          if (metaUnchanged && cached.finished) {
+            nextEntries[name] = cached;
             return null;
           }
-        }),
+
+          const jsonlPath = join(dir, name.replace(/\.meta\.json$/, ".jsonl"));
+          if (metaUnchanged && !cached.finished) {
+            const jsonlStat = await stat(jsonlPath, { bigint: true }).catch(() => null);
+            if (!jsonlStat) {
+              cacheDirty = true;
+              return null;
+            }
+            if (now - bigintMtimeMs(jsonlStat.mtimeNs) >= SUBAGENT_STALE_MS) {
+              nextEntries[name] = cached;
+              return null;
+            }
+            const jsonlMtimeNs = jsonlStat.mtimeNs.toString();
+            const jsonlSize = Number(jsonlStat.size);
+            if (cached.jsonlMtimeNs === jsonlMtimeNs && cached.jsonlSize === jsonlSize) {
+              nextEntries[name] = cached;
+              return cached.model;
+            }
+          }
+
+          cacheDirty = true;
+          const meta = parseSubagentMeta(JSON.parse(await readFile(metaPath, "utf8")));
+          if (!meta || meta.finished === true) {
+            nextEntries[name] = {
+              metaMtimeNs,
+              metaSize,
+              finished: true,
+              model: null,
+            };
+            return null;
+          }
+
+          const fallback = meta.model || meta.pickedEffortModel;
+          const parsed = await parseSubagentTailModel(jsonlPath, fallback, now);
+          if (!parsed) return null;
+          if (parsed.stale) {
+            // Preserve unfinished state without caching a stale null model, so a
+            // caller passing an earlier `now` still parses the tail.
+            nextEntries[name] = {
+              metaMtimeNs,
+              metaSize,
+              finished: false,
+              model: null,
+            };
+            return null;
+          }
+          nextEntries[name] = {
+            metaMtimeNs,
+            metaSize,
+            finished: false,
+            jsonlMtimeNs: parsed.jsonlMtimeNs,
+            jsonlSize: parsed.jsonlSize,
+            model: parsed.model,
+          };
+          return parsed.model;
+        } catch {
+          return null;
+        }
+      }),
     );
+
+    if (!cacheDirty && Object.keys(cachedEntries).length !== Object.keys(nextEntries).length) {
+      cacheDirty = true;
+    }
+    if (cacheDirty) {
+      await writeSubagentDirCache(cachePath, effectiveCacheDir, { dir, entries: nextEntries });
+    }
+
     const counts = new Map<string, number>();
     for (const model of models) if (model) counts.set(model, (counts.get(model) ?? 0) + 1);
     return [...counts]

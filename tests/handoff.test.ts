@@ -12,11 +12,23 @@
 // HOME is sandboxed to a tmp dir, and each test runs inside its own tmp git
 // repo — same pattern as tests/freeze.test.ts.
 
-import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pointLatest } from "../src/lib/artifact-store.ts";
+import { cmdList, readTreeState, type TreeState } from "../src/scripts/handoff.ts";
 import { git, GIT_ISOLATION_ENV, makeRepo as makeGitRepo } from "./support/git.ts";
 import { spawnCapture } from "./support/proc.ts";
 
@@ -332,6 +344,149 @@ describe("handoff.ts records HEAD and a tree fingerprint, and resume compares ag
     } finally {
       await rm(home, { recursive: true, force: true });
       await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("handoff.ts readTreeState & cmdList parity and stress", () => {
+  async function gitRawBytes(root: string, args: string[]): Promise<Buffer> {
+    const proc = Bun.spawn(["git", "-C", root, ...args], {
+      stdout: "pipe",
+      stderr: "ignore",
+      stdin: "ignore",
+    });
+    const buf = Buffer.from(await new Response(proc.stdout).arrayBuffer());
+    expect(await proc.exited).toBe(0);
+    return buf;
+  }
+
+  async function referenceReadTreeState(root: string): Promise<TreeState> {
+    const [headOut, staged, unstaged, untrackedOut, stagedNames, unstagedNames, index] =
+      await Promise.all([
+        gitRawBytes(root, ["rev-parse", "--verify", "HEAD"]),
+        gitRawBytes(root, ["diff", "--binary", "--cached"]),
+        gitRawBytes(root, ["diff", "--binary"]),
+        gitRawBytes(root, ["ls-files", "--others", "--exclude-standard", "-z"]),
+        gitRawBytes(root, ["diff", "--cached", "--name-only", "-z"]),
+        gitRawBytes(root, ["diff", "--name-only", "-z"]),
+        gitRawBytes(root, ["ls-files", "--stage", "-z"]),
+      ]);
+    const nul = (b: Buffer) => b.toString("utf8").split("\0").filter(Boolean);
+    const untracked = nul(untrackedOut).sort();
+    const indexEntry = new Map<string, string>();
+    for (const line of nul(index)) {
+      const tab = line.indexOf("\t");
+      if (tab > 0) indexEntry.set(line.slice(tab + 1), line.slice(0, tab));
+    }
+    const contents = new Map<string, Buffer>();
+    for (const p of new Set([...nul(stagedNames), ...nul(unstagedNames), ...untracked])) {
+      let work: Buffer;
+      try {
+        const st = await lstat(join(root, p));
+        if (st.isSymbolicLink()) work = Buffer.from(`symlink:${await readlink(join(root, p))}`);
+        else if (st.isFile()) work = await readFile(join(root, p));
+        else work = Buffer.from(st.isDirectory() ? "directory" : "special");
+      } catch {
+        work = Buffer.from("missing");
+      }
+      contents.set(p, Buffer.concat([Buffer.from(`${indexEntry.get(p) ?? "unindexed"}\0`), work]));
+    }
+    const hash = createHash("sha256").update(staged).update("\0staged-end\0").update(unstaged);
+    for (const p of untracked) {
+      hash.update(`\0${p}\0`);
+      hash.update(contents.get(p) ?? "");
+    }
+    const paths: Record<string, string> = {};
+    for (const [p, content] of [...contents].sort(([a], [b]) => a.localeCompare(b))) {
+      paths[p] = createHash("sha256").update(content).digest("hex");
+    }
+    return { head: headOut.toString("utf8").trim(), fingerprint: hash.digest("hex"), paths };
+  }
+
+  test("readTreeState matches full-index reference on clean repo and 50+ dirty/staged/untracked/special-char files", async () => {
+    const repo = await makeGitRepo("cc-handoff-parity");
+    try {
+      // 1) Clean repo parity.
+      const cleanActual = await readTreeState(repo);
+      const cleanRef = await referenceReadTreeState(repo);
+      expect(cleanActual).toEqual(cleanRef);
+
+      // 2) Seed 60 tracked files (including glob metacharacters in filename) and commit.
+      await mkdir(join(repo, "src"), { recursive: true });
+      for (let i = 0; i < 30; i++) {
+        await writeFile(join(repo, "src", `tracked-${i}.ts`), `export const t${i} = ${i};\n`);
+      }
+      await writeFile(join(repo, "src", "[glob]*special?.txt"), "initial\n");
+      await writeFile(join(repo, "src", "to-rename.txt"), "rename me\n");
+      await git(repo, ["add", "-A"]);
+      await git(repo, ["commit", "-q", "-m", "seed tracked files"]);
+
+      // 3) Create mixed dirty state: 20 unstaged edits, 10 staged edits (5 also restored in worktree),
+      //    1 staged rename, 1 special-char edit, 20 untracked files (including 1 symlink).
+      for (let i = 0; i < 20; i++) {
+        await writeFile(join(repo, "src", `tracked-${i}.ts`), `export const t${i} = ${i + 100};\n`);
+      }
+      for (let i = 20; i < 30; i++) {
+        await writeFile(join(repo, "src", `tracked-${i}.ts`), `export const t${i} = ${i + 200};\n`);
+      }
+      await git(repo, ["add", ...Array.from({ length: 10 }, (_, k) => `src/tracked-${20 + k}.ts`)]);
+      for (let i = 20; i < 25; i++) {
+        await writeFile(join(repo, "src", `tracked-${i}.ts`), `export const t${i} = ${i};\n`);
+      }
+      await writeFile(join(repo, "src", "[glob]*special?.txt"), "edited glob file\n");
+      await git(repo, ["add", "src/[glob]*special?.txt"]);
+      await git(repo, ["mv", "src/to-rename.txt", "src/renamed.txt"]);
+      for (let i = 0; i < 19; i++) {
+        await writeFile(join(repo, `untracked-${i}.txt`), `untracked payload ${i}\n`);
+      }
+      await symlink("README.md", join(repo, "untracked-link.txt"));
+
+      const dirtyActual = await readTreeState(repo);
+      const dirtyRef = await referenceReadTreeState(repo);
+      expect(dirtyActual).toEqual(dirtyRef);
+      expect(Object.keys(dirtyActual?.paths ?? {}).length).toBeGreaterThanOrEqual(50);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("cmdList lists 50 handoff files in sorted order with (latest) marker and skips symlinks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-handoff-list-50-"));
+    const outside = join(tmpdir(), `cc-handoff-outside-${Date.now()}.md`);
+    try {
+      for (let i = 0; i < 50; i++) {
+        const id = `20260101_${String(i).padStart(6, "0")}`;
+        await writeFile(
+          join(dir, `handoff_${id}.md`),
+          `# Session Handoff - ${id}\n\n## Project\n- **Name:** proj-${i}\n`,
+        );
+      }
+      await pointLatest(dir, join(dir, "handoff_20260101_000049.md"), "latest.md");
+      await writeFile(outside, "# Outside\n- **Name:** secret\n");
+      await symlink(outside, join(dir, "handoff_20260101_999999.md"));
+
+      const lines: string[] = [];
+      const logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      });
+      try {
+        await cmdList(dir);
+      } finally {
+        logSpy.mockRestore();
+      }
+
+      const itemLines = lines.filter((line) => line.startsWith("  20260101_"));
+      expect(itemLines).toHaveLength(50);
+      expect(itemLines[0]).toContain("20260101_000000");
+      expect(itemLines[0]).toContain("proj-0");
+      expect(itemLines[49]).toContain("20260101_000049");
+      expect(itemLines[49]).toContain("proj-49");
+      expect(itemLines[49]).toContain("(latest)");
+      expect(lines.join("\n")).not.toContain("999999");
+      expect(lines.join("\n")).not.toContain("secret");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(outside, { force: true });
     }
   });
 });

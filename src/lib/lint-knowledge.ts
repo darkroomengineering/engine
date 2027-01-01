@@ -16,6 +16,7 @@ import {
   lintFrontmatterCore,
   type LintSeverity,
 } from "./lint-frontmatter.ts";
+import { mapConcurrent } from "./platform.ts";
 
 export type KnowledgeSeverity = LintSeverity;
 
@@ -153,8 +154,11 @@ export async function lintKnowledgeDir(dir: string): Promise<KnowledgeLintResult
   // Build a set of all note stems for supersedes cross-reference checks.
   const allNames = new Set(mdFiles.map((f) => basename(f, ".md")));
 
-  for (const filename of mdFiles) {
-    findings.push(...(await lintOne(dir, filename, allNames)));
+  const perFileFindings = await mapConcurrent(mdFiles, 32, (filename) =>
+    lintOne(dir, filename, allNames),
+  );
+  for (const fileFindings of perFileFindings) {
+    findings.push(...fileFindings);
   }
 
   return { findings, noteCount: mdFiles.length };
