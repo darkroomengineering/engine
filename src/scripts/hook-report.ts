@@ -10,13 +10,15 @@
 // needs different transcript fields and a different default scope (all
 // projects, since hooks fire everywhere).
 
-import { readdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   countTranscript,
   emptyCounts,
   firingsFor,
+  firingsForTool,
   type HookEntry,
   hooksConfigPath,
   loadHookEntries,
@@ -26,7 +28,12 @@ import {
   type SessionCounts,
   STEERING_HANDLERS,
 } from "../lib/hook-frequency.ts";
-import { claudePath } from "../lib/platform.ts";
+import {
+  claudePath,
+  type ConcurrencyLimiter,
+  createConcurrencyLimiter,
+  mapConcurrent,
+} from "../lib/platform.ts";
 import { projectSlug } from "../lib/token-usage.ts";
 
 const USAGE = `Usage: hook-report [--days N] [--project <path> | --all] [--bench <bench.json>] [--json]
@@ -64,29 +71,211 @@ function parseArgs(argv: string[]): Args | "invalid" {
   return args;
 }
 
-async function loadSession(dir: string, id: string): Promise<SessionCounts> {
-  const counts = emptyCounts(id);
-  countTranscript(await readFile(join(dir, `${id}.jsonl`), "utf8"), counts, true);
-  const subDir = join(dir, id, "subagents");
-  const names = await readdir(subDir).catch(() => [] as string[]);
-  for (const name of names.filter((n) => n.endsWith(".jsonl"))) {
-    countTranscript(await readFile(join(subDir, name), "utf8"), counts, false);
-  }
-  return counts;
+const CONCURRENCY = 16;
+const STAT_CONCURRENCY = 32;
+const CACHE_VERSION = 1;
+const MAX_CACHE_ENTRIES = 2000;
+
+interface SubagentMeta {
+  name: string;
+  mtimeMs: number;
+  size: number;
 }
 
-async function loadSessions(projectDirs: string[], days: number): Promise<SessionCounts[]> {
-  const cutoff = Date.now() - days * 86_400_000;
-  const picked: { dir: string; id: string }[] = [];
-  for (const dir of projectDirs) {
-    const names = await readdir(dir).catch(() => [] as string[]);
-    for (const name of names.filter((n) => n.endsWith(".jsonl"))) {
-      const s = await stat(join(dir, name)).catch(() => null);
-      if (s && s.mtimeMs >= cutoff) picked.push({ dir, id: name.replace(/\.jsonl$/, "") });
+interface CachedSessionEntry {
+  mainMtimeMs: number;
+  mainSize: number;
+  subagents: SubagentMeta[];
+  counts: SessionCounts;
+}
+
+function cacheFilePath(): string {
+  const base = process.env.CC_SETTINGS_HOME
+    ? resolve(process.env.CC_SETTINGS_HOME)
+    : join(homedir(), ".claude");
+  return join(base, "tmp", "hook-report-cache.v1.json");
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function isValidSessionCounts(v: unknown): v is SessionCounts {
+  if (!isPlainObject(v)) return false;
+  return (
+    typeof v.id === "string" &&
+    Array.isArray(v.calls) &&
+    typeof v.prompts === "number" &&
+    Number.isFinite(v.prompts) &&
+    typeof v.turns === "number" &&
+    Number.isFinite(v.turns) &&
+    typeof v.compactions === "number" &&
+    Number.isFinite(v.compactions) &&
+    typeof v.subagentSpawns === "number" &&
+    Number.isFinite(v.subagentSpawns) &&
+    typeof v.activeMs === "number" &&
+    Number.isFinite(v.activeMs) &&
+    typeof v.spanMs === "number" &&
+    Number.isFinite(v.spanMs) &&
+    Array.isArray(v.stopHooks) &&
+    Array.isArray(v.stopWallMs) &&
+    isPlainObject(v.steeringOutputs)
+  );
+}
+
+function subagentsMatch(cached: unknown, current: SubagentMeta[]): boolean {
+  if (!Array.isArray(cached) || cached.length !== current.length) return false;
+  for (let i = 0; i < current.length; i++) {
+    const a = cached[i];
+    const b = current[i];
+    if (
+      !isPlainObject(a) ||
+      !b ||
+      a.name !== b.name ||
+      a.mtimeMs !== b.mtimeMs ||
+      a.size !== b.size
+    ) {
+      return false;
     }
   }
-  const sessions = await Promise.all(picked.map((p) => loadSession(p.dir, p.id)));
-  return sessions.filter((s) => s.calls.length > 0 || s.prompts > 0);
+  return true;
+}
+
+async function loadCache(path: string): Promise<Record<string, CachedSessionEntry>> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (
+      !isPlainObject(parsed) ||
+      parsed.version !== CACHE_VERSION ||
+      !isPlainObject(parsed.entries)
+    ) {
+      return {};
+    }
+    return parsed.entries as Record<string, CachedSessionEntry>;
+  } catch {
+    return {};
+  }
+}
+
+async function saveCache(path: string, entries: Record<string, CachedSessionEntry>): Promise<void> {
+  const keys = Object.keys(entries);
+  let toWrite = entries;
+  if (keys.length > MAX_CACHE_ENTRIES) {
+    keys.sort((a, b) => (entries[b]?.mainMtimeMs ?? 0) - (entries[a]?.mainMtimeMs ?? 0));
+    toWrite = {};
+    for (const k of keys.slice(0, MAX_CACHE_ENTRIES)) {
+      const entry = entries[k];
+      if (entry) toWrite[k] = entry;
+    }
+  }
+  const tmpPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(tmpPath, JSON.stringify({ version: CACHE_VERSION, entries: toWrite }), "utf8");
+    await rename(tmpPath, path);
+  } catch {
+    await rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
+interface PickedSession {
+  dir: string;
+  id: string;
+  path: string;
+  mtimeMs: number;
+  size: number;
+}
+
+async function loadSession(
+  picked: PickedSession,
+  cache: Record<string, CachedSessionEntry>,
+  ioLimit: ConcurrencyLimiter,
+): Promise<{ counts: SessionCounts; dirty: boolean }> {
+  const subDir = join(picked.dir, picked.id, "subagents");
+  const rawSubNames = await readdir(subDir).catch(() => [] as string[]);
+  const subNames = rawSubNames.filter((n) => n.endsWith(".jsonl")).sort();
+  const subMetas: SubagentMeta[] = [];
+  if (subNames.length > 0) {
+    const subStats = await mapConcurrent(subNames, CONCURRENCY, async (name) => {
+      const s = await stat(join(subDir, name)).catch(() => null);
+      return s ? { name, mtimeMs: s.mtimeMs, size: s.size } : null;
+    });
+    for (const m of subStats) {
+      if (m) subMetas.push(m);
+    }
+  }
+
+  const cached = cache[picked.path];
+  if (
+    isPlainObject(cached) &&
+    cached.mainMtimeMs === picked.mtimeMs &&
+    cached.mainSize === picked.size &&
+    subagentsMatch(cached.subagents, subMetas) &&
+    isValidSessionCounts(cached.counts)
+  ) {
+    return { counts: cached.counts, dirty: false };
+  }
+
+  const counts = emptyCounts(picked.id);
+  const mainText = await ioLimit.run(() => readFile(picked.path, "utf8"));
+  countTranscript(mainText, counts, true);
+  if (subMetas.length > 0) {
+    const SUB_WAVE = 4;
+    for (let i = 0; i < subMetas.length; i += SUB_WAVE) {
+      const wave = subMetas.slice(i, i + SUB_WAVE);
+      const waveTexts = await Promise.all(
+        wave.map((meta) =>
+          ioLimit.run(() => readFile(join(subDir, meta.name), "utf8").catch(() => "")),
+        ),
+      );
+      for (const subText of waveTexts) {
+        if (subText) countTranscript(subText, counts, false);
+      }
+    }
+  }
+
+  cache[picked.path] = {
+    mainMtimeMs: picked.mtimeMs,
+    mainSize: picked.size,
+    subagents: subMetas,
+    counts,
+  };
+  return { counts, dirty: true };
+}
+
+export async function loadSessions(projectDirs: string[], days: number): Promise<SessionCounts[]> {
+  const cutoff = Date.now() - days * 86_400_000;
+  const perDir = await mapConcurrent(projectDirs, CONCURRENCY, async (dir) => {
+    const names = await readdir(dir).catch(() => [] as string[]);
+    return names.filter((n) => n.endsWith(".jsonl")).map((name) => ({ dir, name }));
+  });
+  const candidates = perDir.flat();
+  const statted = await mapConcurrent(candidates, STAT_CONCURRENCY, async ({ dir, name }) => {
+    const path = join(dir, name);
+    const s = await stat(path).catch(() => null);
+    if (!s || s.mtimeMs < cutoff) return null;
+    return {
+      dir,
+      id: name.replace(/\.jsonl$/, ""),
+      path,
+      mtimeMs: s.mtimeMs,
+      size: s.size,
+    };
+  });
+  const picked = statted.filter((item): item is PickedSession => item !== null);
+  if (picked.length === 0) return [];
+
+  const cachePath = cacheFilePath();
+  const cache = await loadCache(cachePath);
+  const ioLimit = createConcurrencyLimiter(CONCURRENCY);
+  let dirty = false;
+  const loaded = await mapConcurrent(picked, CONCURRENCY, async (p) => {
+    const res = await loadSession(p, cache, ioLimit);
+    if (res.dirty) dirty = true;
+    return res.counts;
+  });
+  if (dirty) await saveCache(cachePath, cache);
+  return loaded.filter((s) => s.calls.length > 0 || s.prompts > 0);
 }
 
 // ── Report ───────────────────────────────────────────────────────────────────
@@ -130,10 +319,17 @@ interface StopRow {
   p95: number;
 }
 
-function stopRows(sessions: SessionCounts[]): StopRow[] {
+export function stopRows(sessions: SessionCounts[]): StopRow[] {
   const by = new Map<string, number[]>();
   for (const s of sessions) {
-    for (const h of s.stopHooks) by.set(h.command, [...(by.get(h.command) ?? []), h.durationMs]);
+    for (const h of s.stopHooks) {
+      let list = by.get(h.command);
+      if (!list) {
+        list = [];
+        by.set(h.command, list);
+      }
+      list.push(h.durationMs);
+    }
   }
   return [...by]
     .map(([command, v]) => ({
@@ -175,6 +371,14 @@ interface EntryCost {
   missing: string[];
 }
 
+function collectDistinctTools(sessions: SessionCounts[]): string[] {
+  const seen = new Set<string>();
+  for (const s of sessions) {
+    for (const c of s.calls) seen.add(c.tool);
+  }
+  return [...seen];
+}
+
 /** Prices each tool's calls with that tool's own bench row, so a group
  *  spanning Edit and Write never bills Write calls at Edit's latency. */
 function entryCost(
@@ -182,10 +386,11 @@ function entryCost(
   sessions: SessionCounts[],
   bench: Bench,
   tools: string[] | null,
+  allTools?: readonly string[],
 ): EntryCost {
   const matchesGroup = (t: string) => matchesTool(e.matcher, t) && (!tools || tools.includes(t));
   const seen = TOOL_EVENTS.has(e.event)
-    ? [...new Set(sessions.flatMap((s) => s.calls.map((c) => c.tool)))].filter(matchesGroup)
+    ? (allTools ?? collectDistinctTools(sessions)).filter(matchesGroup)
     : [null];
   const priced: { tool: string | null; row: BenchRow }[] = [];
   const missing: string[] = [];
@@ -200,8 +405,7 @@ function entryCost(
     let f = 0;
     let t = 0;
     for (const { tool, row } of priced) {
-      const scoped = tool === null ? s : { ...s, calls: s.calls.filter((c) => c.tool === tool) };
-      const n = firingsFor(e, scoped) ?? 0;
+      const n = (tool === null ? firingsFor(e, s) : firingsForTool(e, s, tool)) ?? 0;
       f += n;
       t += n * row.p50;
     }
@@ -266,13 +470,14 @@ function combineGroup(
   bench: Bench,
   activeMs: number,
   meanActiveMs: number,
+  allTools: readonly string[],
 ): GroupLine {
   const hooks: GroupLine["hooks"] = [];
   const unbenched: string[] = [];
   for (const e of entries) {
     if (e.event !== g.event || e.async) continue;
     if (g.tools && !g.tools.some((t) => matchesTool(e.matcher, t))) continue;
-    const cost = entryCost(e, sessions, bench, g.tools);
+    const cost = entryCost(e, sessions, bench, g.tools, allTools);
     for (const t of cost.missing) unbenched.push(`${e.id}@${t}`);
     const first = cost.rows[0];
     if (!first) {
@@ -362,7 +567,14 @@ async function main(): Promise<void> {
   for (const s of sessions) {
     const per = new Map<string, number>();
     for (const c of s.calls) per.set(c.tool, (per.get(c.tool) ?? 0) + 1);
-    for (const [tool, n] of per) toolTotals.set(tool, [...(toolTotals.get(tool) ?? []), n]);
+    for (const [tool, n] of per) {
+      let list = toolTotals.get(tool);
+      if (!list) {
+        list = [];
+        toolTotals.set(tool, list);
+      }
+      list.push(n);
+    }
   }
   const perSession = {
     toolCalls: median(sessions.map((s) => s.calls.length)),
@@ -405,14 +617,15 @@ async function main(): Promise<void> {
   } | null = null;
   if (args.bench) {
     const bench = JSON.parse(await readFile(args.bench, "utf8")) as Bench;
+    const allTools = [...toolTotals.keys()];
     const groups = GROUPS.map((g) =>
-      combineGroup(g, entries, sessions, bench, perSession.activeMs, meanActiveMs),
+      combineGroup(g, entries, sessions, bench, perSession.activeMs, meanActiveMs, allTools),
     );
     let pilotMs = 0;
     let pilotMsMean = 0;
     for (const e of entries) {
       if (e.event !== "PreToolUse" || !PILOT.includes(e.id)) continue;
-      const cost = entryCost(e, sessions, bench, null);
+      const cost = entryCost(e, sessions, bench, null, allTools);
       pilotMs += median(cost.ms);
       pilotMsMean += mean(cost.ms);
     }
@@ -514,4 +727,4 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+if (import.meta.main) await main();
