@@ -236,4 +236,55 @@ describe("sync reminder handler", () => {
     expect(contexts[0]).toContain("Worktree settings");
     expect(sameWorktree).toEqual(contexts);
   });
+
+  test("batches 25-file git add && git commit into constant git calls with exact parity", async () => {
+    const options = { cwd, throwOnFailure: true };
+    await writeMapping();
+    await runGit(["init"], options);
+    await mkdir(join(cwd, "src/features"), { recursive: true });
+    await mkdir(join(cwd, "src/settings"), { recursive: true });
+
+    // Seed an unchanged tracked target so it must NOT suppress the reminder,
+    // plus tracked modified sources and untracked sources across 25 paths.
+    await writeFile(join(cwd, TARGET), "export const unchanged = true;\n");
+    const paths: string[] = [TARGET];
+    for (let i = 1; i <= 12; i++) {
+      const p = `src/features/tracked-${i}.ts`;
+      await writeFile(join(cwd, p), `export const v = ${i};\n`);
+      paths.push(p);
+    }
+    await runGit(["add", "--", ...paths], options);
+    await commitFixture();
+
+    // Modify the 12 tracked sources (leaving TARGET unchanged) and add 12 untracked sources.
+    for (let i = 1; i <= 12; i++) {
+      const p = `src/features/tracked-${i}.ts`;
+      await writeFile(join(cwd, p), `export const v = ${i * 10};\n`);
+    }
+    for (let i = 1; i <= 12; i++) {
+      const p = `src/features/untracked-${i}.ts`;
+      await writeFile(join(cwd, p), `export const u = ${i};\n`);
+      paths.push(p);
+    }
+    expect(paths).toHaveLength(25);
+
+    const calls: string[][] = [];
+    const spyingDeps: SyncReminderDeps = {
+      readTargets: readSyncTargets,
+      git: async (args, opts) => {
+        calls.push(args);
+        return runGit(args, opts);
+      },
+    };
+
+    const cmd = `git add -- ${paths.join(" ")} && git commit -m 'Batch test'`;
+    const contexts = await run(cmd, spyingDeps);
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toContain("src/features/tracked-1.ts");
+    expect(contexts[0]).toContain("src/features/tracked-12.ts");
+    expect(contexts[0]).toContain("src/features/untracked-1.ts");
+    expect(contexts[0]).toContain("src/features/untracked-12.ts");
+    // Batched: rev-parse + diff --cached + 1 ls-files + 1 diff HEAD = 4 git calls (not 52).
+    expect(calls).toHaveLength(4);
+  });
 });

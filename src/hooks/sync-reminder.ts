@@ -122,14 +122,26 @@ async function commitReminders(
   } else if (all) {
     lists.push(diff([]));
   }
+  const GIT_PATH_BATCH_SIZE = 200;
+  const pathsByCwd = new Map<string, Set<string>>();
   for (const add of pending) {
-    if (!add || add.all) continue;
-    for (const path of add.paths) {
+    if (!add || add.all || add.paths.length === 0) continue;
+    let bucket = pathsByCwd.get(add.cwd);
+    if (!bucket) {
+      bucket = new Set();
+      pathsByCwd.set(add.cwd, bucket);
+    }
+    for (const path of add.paths) bucket.add(path);
+  }
+  for (const [addCwd, pathSet] of pathsByCwd) {
+    const addPaths = [...pathSet];
+    for (let i = 0; i < addPaths.length; i += GIT_PATH_BATCH_SIZE) {
+      const chunk = addPaths.slice(i, i + GIT_PATH_BATCH_SIZE);
       // Only paths with changes: a tracked but unchanged target must not count as updated.
       lists.push(
-        lsFiles(add.cwd, ["--full-name", "--", path]),
-        git(["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", path], {
-          cwd: add.cwd,
+        lsFiles(addCwd, ["--full-name", "--", ...chunk]),
+        git(["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", ...chunk], {
+          cwd: addCwd,
           trim: false,
         }),
       );

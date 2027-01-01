@@ -111,4 +111,31 @@ describe("ask-gate", () => {
     const r = await run(null);
     expect(r).toEqual({ out: "", code: 0 });
   });
+
+  test("non-question last_assistant_message skips reading unreadable or huge transcript", async () => {
+    // Nonexistent transcript path with a statement last_assistant_message.
+    const missing = await run(null, { last_assistant_message: "Done." });
+    expect(missing).toEqual({ out: "", code: 0 });
+
+    // Huge 512KB transcript with a question inside transcript but statement last_assistant_message.
+    const filler = "x".repeat(512 * 1024);
+    const huge = await run(
+      [user("go"), assistant(text(filler)), assistant(text("Should we do this?"))],
+      { last_assistant_message: "All checks passed." },
+    );
+    expect(huge).toEqual({ out: "", code: 0 });
+  });
+
+  test("prose-question last_assistant_message still reads transcript and honors AskUserQuestion", async () => {
+    const blocked = await run([user("go"), assistant(text("Working on it."))], {
+      last_assistant_message: "Which option should I use?",
+    });
+    expect(blocked.code).toBe(0);
+    expect(JSON.parse(blocked.out).decision).toBe("block");
+
+    const allowed = await run([user("go"), assistant(text("Checking."), askTool), toolResult], {
+      last_assistant_message: "Which option should I use?",
+    });
+    expect(allowed).toEqual({ out: "", code: 0 });
+  });
 });
