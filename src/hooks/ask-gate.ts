@@ -82,16 +82,18 @@ async function main(): Promise<void> {
   if (input.stop_hook_active === true) return;
   if (typeof input.transcript_path !== "string" || !input.transcript_path) return;
 
+  const lastMessage =
+    typeof input.last_assistant_message === "string" && input.last_assistant_message
+      ? input.last_assistant_message
+      : null;
+  if (lastMessage !== null && !endsWithProseQuestion(lastMessage)) return;
+
   const tail = await readTail(input.transcript_path);
   const turn = finalTurn(tail.text);
   if (turn.asksViaTool) return;
   // The turn began before the tail window, so an earlier AskUserQuestion may be cut off.
   if (tail.truncated && !turn.complete) return;
-  const text =
-    typeof input.last_assistant_message === "string" && input.last_assistant_message
-      ? input.last_assistant_message
-      : turn.text;
-  if (endsWithProseQuestion(text)) {
+  if (lastMessage !== null || endsWithProseQuestion(turn.text)) {
     console.log(JSON.stringify({ decision: "block", reason: REASON }));
   }
 }

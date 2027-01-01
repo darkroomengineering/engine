@@ -35,7 +35,8 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { writeState } from "../lib/hook-runtime.ts";
+import { readState, writeState } from "../lib/hook-runtime.ts";
+import { isPlainObject } from "../lib/merge-keyed.ts";
 import { CLAUDE_DIR, isoNow, sha256 } from "../lib/platform.ts";
 import {
   autoUpdateLogPath,
@@ -207,6 +208,7 @@ async function runIsolatedGit(
   args: string[],
   extraEnv: Record<string, string> = {},
   input?: Buffer,
+  timeout = 120_000,
 ): Promise<GitResult> {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -230,7 +232,7 @@ async function runIsolatedGit(
     stdin: input ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 120_000,
+    timeout,
     killSignal: "SIGKILL",
   });
   const [stdout, stderr, exit] = await Promise.all([
@@ -239,6 +241,48 @@ async function runIsolatedGit(
     proc.exited,
   ]);
   return { exit, stdout: stdout.trim(), stderr: stderr.trim() };
+}
+
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const LS_REMOTE_MAIN_RE = /^([0-9a-f]{40})\trefs\/heads\/main$/i;
+const LS_REMOTE_TIMEOUT_MS = 30_000;
+
+export function parseLsRemoteMainSha(stdout: string): string | null {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length !== 1) return null;
+  const match = LS_REMOTE_MAIN_RE.exec(lines[0] ?? "");
+  return match?.[1] ?? null;
+}
+
+interface VerifiedCheck {
+  checkedCommit: string;
+  checkedSource: string;
+  checkedVersion: string;
+}
+
+function readVerifiedCheck(
+  raw: unknown,
+  pullSource: string,
+  fromVersion: string | null,
+): VerifiedCheck | null {
+  if (!fromVersion || !isPlainObject(raw)) return null;
+  if (raw.status !== "up-to-date" && raw.status !== "updated") return null;
+  if (
+    typeof raw.checkedCommit !== "string" ||
+    !COMMIT_SHA_RE.test(raw.checkedCommit) ||
+    raw.checkedSource !== pullSource ||
+    raw.checkedVersion !== fromVersion
+  ) {
+    return null;
+  }
+  return {
+    checkedCommit: raw.checkedCommit,
+    checkedSource: pullSource,
+    checkedVersion: fromVersion,
+  };
 }
 
 // A maintenance command can repin the on-disk pair. The unattended updater
@@ -452,6 +496,8 @@ async function userEditBackups(claudeDir: string): Promise<Set<string>> {
 
 export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<void> {
   let run: UpdateRun = { kind: "checking", fromVersion: null };
+  const stateDir = join(claudeDir, "tmp");
+  let verifiedCheck: VerifiedCheck | null = null;
 
   try {
     await log("starting");
@@ -521,10 +567,40 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
       return;
     }
 
+    // Fast path: when the previous verified run recorded the same official
+    // pullSource and installed version, check refs/heads/main via ls-remote
+    // before cloning so an unchanged remote skips the full checkout entirely.
+    const previousCheck = readVerifiedCheck(
+      await readState<unknown>("auto-update-last-run.json", null, stateDir),
+      pullSource,
+      fromVersion,
+    );
+    if (previousCheck) {
+      const lsRemote = await runIsolatedGit(
+        ["ls-remote", "--heads", pullSource, "refs/heads/main"],
+        {},
+        undefined,
+        LS_REMOTE_TIMEOUT_MS,
+      );
+      const remoteSha = lsRemote.exit === 0 ? parseLsRemoteMainSha(lsRemote.stdout) : null;
+      if (remoteSha && remoteSha.toLowerCase() === previousCheck.checkedCommit.toLowerCase()) {
+        verifiedCheck = {
+          checkedCommit: remoteSha,
+          checkedSource: pullSource,
+          checkedVersion: previousCheck.checkedVersion,
+        };
+        run = transitionUpdate(run, { kind: "finish", status: "up-to-date" });
+        await log(`already up to date with official main ${remoteSha} (ls-remote)`);
+        return;
+      }
+    }
+
     const stagingPath = await mkdtemp(join(dirname(repoPath), ".source-update-"));
     run = transitionUpdate(run, { kind: "stage", path: stagingPath });
     const clone = await runIsolatedGit([
       "clone",
+      "--depth",
+      "1",
       "--branch",
       "main",
       "--single-branch",
@@ -542,7 +618,7 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
     }
 
     const official = await runIsolatedGit(["-C", stagingPath, "rev-parse", "HEAD"]);
-    if (official.exit !== 0 || !/^[0-9a-f]{40}$/i.test(official.stdout)) {
+    if (official.exit !== 0 || !COMMIT_SHA_RE.test(official.stdout)) {
       run = transitionUpdate(run, { kind: "finish", status: "pull-failed" });
       await log(`blocked — cloned official HEAD could not be verified: ${official.stderr}`);
       await sendNotification("auto-update blocked — official checkout verification failed");
@@ -559,6 +635,13 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
     const packaged = await readPackagedVersion(stagingPath);
 
     if (!computeDrift(fromVersion, packaged)) {
+      if (fromVersion !== null) {
+        verifiedCheck = {
+          checkedCommit: official.stdout,
+          checkedSource: pullSource,
+          checkedVersion: fromVersion,
+        };
+      }
       run = transitionUpdate(run, { kind: "finish", status: "up-to-date" });
       await log(`already up to date with official main ${official.stdout}`);
       return;
@@ -616,6 +699,13 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
       toVersion: await readInstalledVersion(claudeDir),
     });
     const { result } = run;
+    if (result.kind === "updated") {
+      verifiedCheck = {
+        checkedCommit: official.stdout,
+        checkedSource: pullSource,
+        checkedVersion: result.toVersion,
+      };
+    }
     await log(
       result.kind === "updated"
         ? `setup.sh succeeded — installed v${result.toVersion}`
@@ -646,12 +736,17 @@ export async function runAutoUpdate(claudeDir: string = CLAUDE_DIR): Promise<voi
       await rm(run.path, { recursive: true, force: true }).catch(() => {});
     }
     const result: UpdateResult = run.kind === "finished" ? run.result : { kind: "error" };
-    await writeState("auto-update-last-run.json", {
-      at: isoNow(),
-      status: result.kind,
-      fromVersion: run.fromVersion,
-      toVersion: result.kind === "updated" ? result.toVersion : null,
-    });
+    await writeState(
+      "auto-update-last-run.json",
+      {
+        at: isoNow(),
+        status: result.kind,
+        fromVersion: run.fromVersion,
+        toVersion: result.kind === "updated" ? result.toVersion : null,
+        ...(verifiedCheck ?? {}),
+      },
+      stateDir,
+    );
   }
 }
 

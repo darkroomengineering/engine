@@ -9,7 +9,7 @@
 //   handoff.ts clean [keep]
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, type Stats } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -32,7 +32,7 @@ import {
 import { getProjectName, runGit, runProcessFull } from "../lib/git.ts";
 import { parseIntArg } from "../lib/hook-config.ts";
 import { readHookInput } from "../lib/hook-runtime.ts";
-import { claudePath, isoNow } from "../lib/platform.ts";
+import { claudePath, isoNow, mapConcurrent } from "../lib/platform.ts";
 import { readDigest, toProjectRelative } from "../lib/session-ledger.ts";
 
 /** Value of a `--flag value` pair, or "" when absent. */
@@ -68,29 +68,58 @@ async function resolveHandoffDir(): Promise<string> {
   return existsSync(LEGACY_HANDOFF_DIR) ? LEGACY_HANDOFF_DIR : dir;
 }
 
+const IO_CONCURRENCY = 32;
+const MAX_STAGE_PATHSPECS = 500;
+const MAX_STAGE_ARGS_BYTES = 64 * 1024;
+const EMPTY_BUF = Buffer.alloc(0);
+const CLEAN_TREE_FINGERPRINT = createHash("sha256").update("\0staged-end\0").digest("hex");
+
 /**
  * True when `file` is a regular file (not a symlink) whose resolved path sits
  * inside `dir`. Handoff content is untrusted data on resume, so discovery and
  * loading refuse anything that could point outside the handoff directory.
  */
-async function isContainedRegularFile(dir: string, file: string): Promise<boolean> {
+async function isContainedRegularFile(
+  dir: string,
+  file: string,
+  cachedRoot?: string,
+): Promise<boolean> {
   try {
     if (!(await lstat(file)).isFile()) return false;
-    const root = await realpath(dir);
+    const root = cachedRoot ?? (await realpath(dir));
     return (await realpath(file)).startsWith(root + sep);
   } catch {
     return false;
   }
 }
 
-async function listSafeHandoffs(dir: string): Promise<string[]> {
+interface SafeHandoffEntry {
+  readonly name: string;
+  readonly mtimeMs: number;
+}
+
+async function listSafeHandoffsWithStat(dir: string): Promise<SafeHandoffEntry[]> {
   const names = await listArtifacts(dir, /^handoff_.*\.md$/);
-  const safe = await Promise.all(names.map((n) => isContainedRegularFile(dir, join(dir, n))));
-  return names.filter((_, i) => safe[i]);
+  if (names.length === 0) return [];
+  const root = await realpath(dir).catch(() => null);
+  if (!root) return [];
+  const prefix = root + sep;
+  const checked = await mapConcurrent(names, IO_CONCURRENCY, async (name) => {
+    const file = join(dir, name);
+    try {
+      const st = await lstat(file);
+      if (!st.isFile()) return null;
+      if (!(await realpath(file)).startsWith(prefix)) return null;
+      return { name, mtimeMs: st.mtimeMs };
+    } catch {
+      return null;
+    }
+  });
+  return checked.filter((entry): entry is SafeHandoffEntry => entry !== null);
 }
 
 /** HEAD plus a fingerprint of everything uncommitted, taken when a handoff is written. */
-interface TreeState {
+export interface TreeState {
   head: string;
   /** sha256 over the staged diff, the unstaged diff, then each untracked path and its content. */
   fingerprint: string;
@@ -123,9 +152,10 @@ const nulList = (buf: Buffer) => buf.toString("utf8").split("\0").filter(Boolean
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 
 /** Bytes that stand for `path` in the working tree; a symlink stands for its target. */
-async function pathContent(path: string): Promise<Buffer> {
+async function pathContent(path: string, preloadedStat?: Stats | null): Promise<Buffer> {
   try {
-    const st = await lstat(path);
+    const st = preloadedStat === undefined ? await lstat(path) : preloadedStat;
+    if (!st) return Buffer.from("missing");
     if (st.isSymbolicLink()) return Buffer.from(`symlink:${await readlink(path)}`);
     if (st.isFile()) return await readFile(path);
     return Buffer.from(st.isDirectory() ? "directory" : "special");
@@ -134,56 +164,183 @@ async function pathContent(path: string): Promise<Buffer> {
   }
 }
 
-/** Null outside a repo, before the first commit, or when the tree is too large to hash. */
-async function readTreeState(root: string): Promise<TreeState | null> {
-  if (!root) return null;
-  // Staged and unstaged diffs are hashed apart: `git diff HEAD` alone misses a staged
-  // change whose working file was restored to HEAD.
-  const [headOut, staged, unstaged, untrackedOut, stagedNames, unstagedNames, index] =
-    await Promise.all([
-      gitBytes(root, ["rev-parse", "--verify", "HEAD"]),
-      gitBytes(root, ["diff", "--binary", "--cached"]),
-      gitBytes(root, ["diff", "--binary"]),
-      gitBytes(root, ["ls-files", "--others", "--exclude-standard", "-z"]),
-      gitBytes(root, ["diff", "--cached", "--name-only", "-z"]),
-      gitBytes(root, ["diff", "--name-only", "-z"]),
-      gitBytes(root, ["ls-files", "--stage", "-z"]),
-    ]);
-  if (
-    !headOut ||
-    !staged ||
-    !unstaged ||
-    !untrackedOut ||
-    !stagedNames ||
-    !unstagedNames ||
-    !index
-  ) {
-    return null;
+interface ParsedStatus {
+  hasStaged: boolean;
+  hasUnstaged: boolean;
+  hasUntracked: boolean;
+  needsNameOnly: boolean;
+  needsLsOthers: boolean;
+  stagedPaths: string[];
+  unstagedPaths: string[];
+  untrackedPaths: string[];
+  trackedCandidates: Set<string>;
+}
+
+function parsePorcelainZ(buf: Buffer): ParsedStatus {
+  let hasStaged = false;
+  let hasUnstaged = false;
+  let hasUntracked = false;
+  let needsNameOnly = false;
+  let needsLsOthers = false;
+  const stagedPaths: string[] = [];
+  const unstagedPaths: string[] = [];
+  const untrackedPaths: string[] = [];
+  const trackedCandidates = new Set<string>();
+  const parts = buf.toString("utf8").split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const x = entry[0] ?? " ";
+    const y = entry[1] ?? " ";
+    const path = entry.slice(3);
+    if (x === "?" && y === "?") {
+      hasUntracked = true;
+      if (path.endsWith("/")) needsLsOthers = true;
+      else untrackedPaths.push(path);
+      continue;
+    }
+    if (x === "!" && y === "!") continue;
+    if (x !== " ") {
+      hasStaged = true;
+      stagedPaths.push(path);
+    }
+    if (y !== " ") {
+      hasUnstaged = true;
+      unstagedPaths.push(path);
+    }
+    if (
+      x === "R" ||
+      x === "C" ||
+      y === "R" ||
+      y === "C" ||
+      x === "U" ||
+      y === "U" ||
+      (x === "A" && y === "A") ||
+      (x === "D" && y === "D")
+    ) {
+      needsNameOnly = true;
+    }
+    trackedCandidates.add(path);
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      const origPath = parts[++i];
+      if (origPath) trackedCandidates.add(origPath);
+    }
   }
+  return {
+    hasStaged,
+    hasUnstaged,
+    hasUntracked,
+    needsNameOnly,
+    needsLsOthers,
+    stagedPaths,
+    unstagedPaths,
+    untrackedPaths,
+    trackedCandidates,
+  };
+}
+
+function parseIndexEntries(buf: Buffer, target: Map<string, string>): void {
+  for (const line of nulList(buf)) {
+    const tab = line.indexOf("\t");
+    if (tab > 0) target.set(line.slice(tab + 1), line.slice(0, tab));
+  }
+}
+
+async function readIndexStage(root: string, paths: string[]): Promise<Buffer | null> {
+  if (paths.length === 0) return EMPTY_BUF;
+  let totalBytes = 0;
+  for (const p of paths) totalBytes += Buffer.byteLength(p) + 1;
+  if (paths.length <= MAX_STAGE_PATHSPECS && totalBytes <= MAX_STAGE_ARGS_BYTES) {
+    return gitBytes(root, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...paths]);
+  }
+  return gitBytes(root, ["ls-files", "--stage", "-z"]);
+}
+
+/** Null outside a repo, before the first commit, or when the tree is too large to hash. */
+export async function readTreeState(root: string): Promise<TreeState | null> {
+  if (!root) return null;
+  // Probe HEAD and porcelain status first so clean trees skip all diff/index dumps
+  // and dirty trees only query git for the subsets that actually changed.
+  const [headOut, statusOut] = await Promise.all([
+    gitBytes(root, ["rev-parse", "--verify", "HEAD"]),
+    gitBytes(root, ["status", "--porcelain=v1", "-z", "-uall"]),
+  ]);
+  if (!headOut || !statusOut) return null;
   const head = headOut.toString("utf8").trim();
   if (!SHA1_RE.test(head)) return null;
 
-  const untracked = nulList(untrackedOut).sort();
-  const sizes = await Promise.all(
-    untracked.map((p) =>
-      lstat(join(root, p)).then(
-        (st) => st.size,
-        () => 0,
-      ),
-    ),
-  );
-  if (sizes.reduce((a, b) => a + b, 0) > MAX_UNTRACKED_BYTES) return null;
+  if (statusOut.length === 0) {
+    return { head, fingerprint: CLEAN_TREE_FINGERPRINT, paths: {} };
+  }
+
+  const parsed = parsePorcelainZ(statusOut);
+  const candidateList = [...parsed.trackedCandidates];
+  // Staged and unstaged diffs are hashed apart: `git diff HEAD` alone misses a staged
+  // change whose working file was restored to HEAD.
+  const [staged, unstaged, untrackedOut, stagedNames, unstagedNames, index] = await Promise.all([
+    parsed.hasStaged
+      ? gitBytes(root, ["diff", "--binary", "--cached"])
+      : Promise.resolve(EMPTY_BUF),
+    parsed.hasUnstaged ? gitBytes(root, ["diff", "--binary"]) : Promise.resolve(EMPTY_BUF),
+    parsed.hasUntracked && parsed.needsLsOthers
+      ? gitBytes(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+      : Promise.resolve(EMPTY_BUF),
+    parsed.hasStaged && parsed.needsNameOnly
+      ? gitBytes(root, ["diff", "--cached", "--name-only", "-z"])
+      : Promise.resolve(EMPTY_BUF),
+    parsed.hasUnstaged && parsed.needsNameOnly
+      ? gitBytes(root, ["diff", "--name-only", "-z"])
+      : Promise.resolve(EMPTY_BUF),
+    readIndexStage(root, candidateList),
+  ]);
+  if (!staged || !unstaged || !untrackedOut || !stagedNames || !unstagedNames || !index) {
+    return null;
+  }
+
+  const untracked = (
+    parsed.hasUntracked && parsed.needsLsOthers ? nulList(untrackedOut) : parsed.untrackedPaths
+  ).sort();
+  const untrackedStats = new Map<string, Stats | null>();
+  if (untracked.length > 0) {
+    const statResults = await mapConcurrent(untracked, IO_CONCURRENCY, (p) =>
+      lstat(join(root, p)).catch(() => null),
+    );
+    let totalUntrackedBytes = 0;
+    for (let i = 0; i < untracked.length; i++) {
+      const p = untracked[i] as string;
+      const st = statResults[i] ?? null;
+      untrackedStats.set(p, st);
+      totalUntrackedBytes += st ? st.size : 0;
+    }
+    if (totalUntrackedBytes > MAX_UNTRACKED_BYTES) return null;
+  }
 
   const indexEntry = new Map<string, string>();
-  for (const line of nulList(index)) {
-    const tab = line.indexOf("\t");
-    if (tab > 0) indexEntry.set(line.slice(tab + 1), line.slice(0, tab));
+  parseIndexEntries(index, indexEntry);
+
+  const stagedList =
+    parsed.hasStaged && parsed.needsNameOnly ? nulList(stagedNames) : parsed.stagedPaths;
+  const unstagedList =
+    parsed.hasUnstaged && parsed.needsNameOnly ? nulList(unstagedNames) : parsed.unstagedPaths;
+  const missingIndexPaths = [...new Set([...stagedList, ...unstagedList])].filter(
+    (p) => !parsed.trackedCandidates.has(p),
+  );
+  if (missingIndexPaths.length > 0) {
+    const extraIndex = await readIndexStage(root, missingIndexPaths);
+    if (!extraIndex) return null;
+    parseIndexEntries(extraIndex, indexEntry);
   }
-  const contents = new Map<string, Buffer>();
-  for (const p of new Set([...nulList(stagedNames), ...nulList(unstagedNames), ...untracked])) {
-    const work = await pathContent(join(root, p));
-    contents.set(p, Buffer.concat([Buffer.from(`${indexEntry.get(p) ?? "unindexed"}\0`), work]));
-  }
+
+  const allDirty = [...new Set([...stagedList, ...unstagedList, ...untracked])];
+  const contentEntries = await mapConcurrent(allDirty, IO_CONCURRENCY, async (p) => {
+    const work = await pathContent(join(root, p), untrackedStats.get(p));
+    return [
+      p,
+      Buffer.concat([Buffer.from(`${indexEntry.get(p) ?? "unindexed"}\0`), work]),
+    ] as const;
+  });
+  const contents = new Map<string, Buffer>(contentEntries);
+
   const hash = createHash("sha256").update(staged).update("\0staged-end\0").update(unstaged);
   for (const p of untracked) {
     hash.update(`\0${p}\0`);
@@ -250,7 +407,7 @@ async function compareWithHandoff(dir: string, mdFile: string): Promise<string[]
   return ["working tree changed since handoff", ...changed.map((p) => `  - ${p}`)];
 }
 
-async function cmdCreate(args: string[]): Promise<void> {
+export async function cmdCreate(args: string[]): Promise<void> {
   const flagIdx = args.findIndex((a) => a === "--summary" || a === "--message" || a === "-m");
   if (flagIdx !== -1 && args[flagIdx + 1] === undefined) {
     console.error(`Error: ${args[flagIdx]} requires a value`);
@@ -277,7 +434,12 @@ async function cmdCreate(args: string[]): Promise<void> {
     if (!trigger && typeof hook.trigger === "string") trigger = hook.trigger;
   }
 
-  const handoffDir = await projectHandoffDir();
+  const projectDir = process.cwd();
+  const projectName = basename(projectDir);
+  // Resolve repo toplevel once so project scoping, git probing, and tree
+  // fingerprinting share the same lookup without duplicate rev-parse spawns.
+  const repoRoot = await runGit(["rev-parse", "--show-toplevel"]);
+  const handoffDir = claudePath("handoffs", repoRoot ? basename(repoRoot) : projectName);
   await mkdir(handoffDir, { recursive: true });
 
   // 5-second cooldown to suppress duplicate fires.
@@ -302,28 +464,29 @@ async function cmdCreate(args: string[]): Promise<void> {
   const ts = timestampId("", "_");
   const handoffJson = join(handoffDir, `handoff_${ts}.json`);
   const handoffMd = join(handoffDir, `handoff_${ts}.md`);
-  const projectDir = process.cwd();
-  const projectName = basename(projectDir);
 
   let gitBranch = "";
   let gitStatus = "";
   let recentCommits: string[] = [];
-  // rev-parse gates the rest (not-a-repo early exit) — must run first. The
-  // three reads that only make sense once we know we're in a repo are
-  // independent of each other, so they run as one parallel wave instead of
-  // three sequential awaits on this PreCompact hot path.
-  const gitDir = await runGit(["rev-parse", "--git-dir"]);
-  if (gitDir) {
-    const [branchOut, statusRes, logOut] = await Promise.all([
-      runGit(["branch", "--show-current"]),
-      // runGit trims the WHOLE output, which would eat the leading space off
-      // the first porcelain line (format is `XY path`, and X is often a
-      // literal space) — that shifts every downstream fixed-offset slice by
-      // one character on just the first entry. runProcessFull leaves stdout
-      // untouched, so the two-char status prefix stays a stable width.
-      runProcessFull("git", ["status", "--porcelain"]),
-      runGit(["log", "-3", "--pretty=%s"]),
-    ]);
+  const inGitRepo = Boolean(repoRoot) || Boolean(await runGit(["rev-parse", "--git-dir"]));
+  const [gitDetails, digest, tree] = await Promise.all([
+    inGitRepo
+      ? Promise.all([
+          runGit(["branch", "--show-current"]),
+          // runGit trims the WHOLE output, which would eat the leading space off
+          // the first porcelain line (format is `XY path`, and X is often a
+          // literal space) — that shifts every downstream fixed-offset slice by
+          // one character on just the first entry. runProcessFull leaves stdout
+          // untouched, so the two-char status prefix stays a stable width.
+          runProcessFull("git", ["status", "--porcelain"]),
+          runGit(["log", "-3", "--pretty=%s"]),
+        ])
+      : Promise.resolve(null),
+    readDigest(sessionId),
+    readTreeState(repoRoot),
+  ]);
+  if (gitDetails) {
+    const [branchOut, statusRes, logOut] = gitDetails;
     gitBranch = branchOut;
     gitStatus = statusRes.stdout.split("\n").filter(Boolean).slice(0, 20).join("\n");
     recentCommits = logOut ? logOut.split("\n").filter(Boolean) : [];
@@ -340,12 +503,8 @@ async function cmdCreate(args: string[]): Promise<void> {
   // committed during this session — `git status` has already forgotten them.
   // Ledger paths are absolute; relativize against the repo toplevel so they
   // are directly comparable with porcelain output (always repo-root-relative).
-  const digest = await readDigest(sessionId);
-  const repoRoot = gitDir ? await runGit(["rev-parse", "--show-toplevel"]) : "";
   const ledgerChanged = toProjectRelative(digest.changes, repoRoot);
   const ledgerRead = toProjectRelative(digest.reads, repoRoot);
-  // Taken last, so it describes the tree exactly as this handoff leaves it.
-  const tree = await readTreeState(repoRoot);
 
   // Key Files is the union: what is dirty right now, plus what this session is
   // observed to have changed. Order puts still-dirty files first, since those
@@ -501,30 +660,33 @@ async function cmdResume(id: string): Promise<number> {
   return 0;
 }
 
-async function cmdList(): Promise<void> {
+export async function cmdList(dirOverride?: string): Promise<void> {
   console.log("");
   console.log("AVAILABLE HANDOFFS");
   console.log("------------------------------------");
   console.log("");
 
-  const dir = await resolveHandoffDir();
+  const dir = dirOverride ?? (await resolveHandoffDir());
   if (!existsSync(dir)) {
     console.log("  (no handoffs directory)");
     console.log("------------------------------------");
     return;
   }
-  const latestTarget = await readLatestTarget(dir, "latest.md");
-  const entries = await listSafeHandoffs(dir);
-  for (const entry of entries) {
-    const full = join(dir, entry);
-    const id = entry.replace(/^handoff_|\.md$/g, "");
-    const st = await stat(full).catch(() => null);
-    const created = st ? new Date(st.mtimeMs).toISOString().slice(0, 16).replace("T", " ") : "?";
-    const nameMatch = readFileSync(full, "utf8").match(/^\s*-\s*\*\*Name:\*\*\s*(.+)$/m);
+  const [latestTarget, entries] = await Promise.all([
+    readLatestTarget(dir, "latest.md"),
+    listSafeHandoffsWithStat(dir),
+  ]);
+  const rows = await mapConcurrent(entries, IO_CONCURRENCY, async ({ name, mtimeMs }) => {
+    const full = join(dir, name);
+    const id = name.replace(/^handoff_|\.md$/g, "");
+    const created = new Date(mtimeMs).toISOString().slice(0, 16).replace("T", " ");
+    const content = await readFile(full, "utf8").catch(() => "");
+    const nameMatch = content.match(/^\s*-\s*\*\*Name:\*\*\s*(.+)$/m);
     const project = nameMatch ? (nameMatch[1] ?? "").trim() : "unknown";
-    const marker = entry === latestTarget ? " (latest)" : "";
-    console.log(`  ${id.padEnd(20)}  ${project.padEnd(20)}  ${created}${marker}`);
-  }
+    const marker = name === latestTarget ? " (latest)" : "";
+    return `  ${id.padEnd(20)}  ${project.padEnd(20)}  ${created}${marker}`;
+  });
+  for (const row of rows) console.log(row);
   if (entries.length === 0) console.log("  (no handoffs found)");
   console.log("");
   console.log("------------------------------------");
@@ -577,27 +739,29 @@ function cmdHelp(): void {
   console.log("------------------------------------");
 }
 
-const [, , cmd = "help", ...args] = process.argv;
-switch (cmd) {
-  case "create":
-    await cmdCreate(args);
-    break;
-  case "resume":
-    process.exit(await cmdResume(args[0] ?? ""));
-    break;
-  case "list":
-    await cmdList();
-    break;
-  case "clean":
-    await cmdClean(args[0] ?? "");
-    break;
-  case "help":
-  case "--help":
-  case "-h":
-    cmdHelp();
-    break;
-  default:
-    console.log(`Unknown command: ${cmd}`);
-    console.log("Run 'handoff.ts help' for usage information.");
-    process.exit(1);
+if (import.meta.main) {
+  const [, , cmd = "help", ...args] = process.argv;
+  switch (cmd) {
+    case "create":
+      await cmdCreate(args);
+      break;
+    case "resume":
+      process.exit(await cmdResume(args[0] ?? ""));
+      break;
+    case "list":
+      await cmdList();
+      break;
+    case "clean":
+      await cmdClean(args[0] ?? "");
+      break;
+    case "help":
+    case "--help":
+    case "-h":
+      cmdHelp();
+      break;
+    default:
+      console.log(`Unknown command: ${cmd}`);
+      console.log("Run 'handoff.ts help' for usage information.");
+      process.exit(1);
+  }
 }

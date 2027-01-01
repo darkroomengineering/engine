@@ -351,4 +351,46 @@ describe("matchNeverEntries and formatNeverEntries", () => {
     expect(formatted).toContain("Why: Prevents schema drift.");
     expect(formatted).toContain("Evidence: CI failure #101");
   });
+
+  test("handles normalization (./, backslashes, trailing slash) and 1,000 files x 20 entries deterministically", () => {
+    const normalizedMatches = matchNeverEntries(entries, [
+      "./src\\hooks\\dispatch.ts",
+      ".//schemas/foo.json",
+    ]);
+    expect(normalizedMatches.map((e) => e.id)).toEqual(["z-schema-rule", "a-hook-rule"]);
+
+    const bulkEntries: NeverEntry[] = Array.from({ length: 20 }, (_, idx) => ({
+      id: `entry-${String(idx).padStart(2, "0")}`,
+      paths: [
+        `services/svc-${idx}/src/**/*.ts`,
+        `services/svc-${idx}/migrations/`,
+        `services/svc-${idx}/config/*.yml`,
+      ],
+      ...(idx === 19 ? { signature: "deadbeefcafe" } : {}),
+      rule: `Never break svc-${idx}.`,
+      instead: `Follow svc-${idx} guide.`,
+      reason: `Protects svc-${idx}.`,
+    }));
+
+    // Files only touch even services (0, 2, ..., 18); entry-19 matches via signature alone
+    const bulkFiles = Array.from({ length: 1000 }, (_, i) => {
+      const svc = (i % 10) * 2;
+      return `services/svc-${svc}/src/mod-${i}.ts`;
+    });
+
+    const matched = matchNeverEntries(bulkEntries, bulkFiles, { signature: "deadbeefcafe" });
+    expect(matched.map((e) => e.id)).toEqual([
+      "entry-00",
+      "entry-02",
+      "entry-04",
+      "entry-06",
+      "entry-08",
+      "entry-10",
+      "entry-12",
+      "entry-14",
+      "entry-16",
+      "entry-18",
+      "entry-19",
+    ]);
+  });
 });

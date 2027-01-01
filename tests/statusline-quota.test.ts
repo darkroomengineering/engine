@@ -14,7 +14,7 @@
 // clobbered with fixture numbers.
 
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -306,6 +306,62 @@ describe("statusline rate-limits cache — per-session map (multi-workspace fix)
     try {
       expect(await proc.exited).toBe(0);
       expect(out).toContain("Opus 5");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("unchanged rate_limits skips redundant write; changed values rewrite immediately", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-statusline-rl-noop-"));
+    const cachePath = join(home, ".claude", "tmp", "rate-limits.json");
+    const runOnce = async (input: Payload): Promise<void> => {
+      const childEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries({ ...process.env, HOME: home, USERPROFILE: home })) {
+        if (v !== undefined) childEnv[k] = v;
+      }
+      const proc = Bun.spawn(["bun", HOOK], {
+        env: childEnv,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.write(JSON.stringify(input));
+      proc.stdin.end();
+      await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+    };
+    try {
+      const resetsAt = inTwoHours();
+      const samePayload = {
+        session_id: "sess-stable",
+        model: { display_name: "Opus 5" },
+        workspace: { current_dir: "/tmp" },
+        rate_limits: {
+          five_hour: { used_percentage: 42, resets_at: resetsAt },
+          seven_day: { used_percentage: 19, resets_at: resetsAt + 86_400 },
+        },
+      };
+      await runOnce(samePayload);
+      const firstStat = await stat(cachePath, { bigint: true });
+      const firstJson = JSON.parse(await readFile(cachePath, "utf8"));
+
+      await Bun.sleep(25);
+      await runOnce(samePayload);
+      const secondStat = await stat(cachePath, { bigint: true });
+      expect(secondStat.mtimeNs).toBe(firstStat.mtimeNs);
+      expect(secondStat.ino).toBe(firstStat.ino);
+
+      // Changing five_hour percentage triggers an immediate rewrite.
+      await runOnce({
+        ...samePayload,
+        rate_limits: {
+          ...samePayload.rate_limits,
+          five_hour: { used_percentage: 43, resets_at: resetsAt },
+        },
+      });
+      const thirdJson = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(thirdJson.five_hour.used_percentage).toBe(43);
+      expect(thirdJson.updated_at).toBeGreaterThanOrEqual(firstJson.updated_at);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

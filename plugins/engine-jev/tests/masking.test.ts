@@ -25,6 +25,8 @@ test("masking: secrets in texts and tool inputs stay here, and the kept conversa
   expect(request?.body).not.toContain("SECRET");
   // Nested text is masked as itself, not only inside JSON.
   expect(claude.masked).toContain("a\nSECRET-nested");
+  // Non-string primitives do not trigger standalone maskBeside IPC calls.
+  expect(claude.masked).not.toContain('{"n":1}');
   expect(result.messages?.[1]).toEqual(messages[1]);
 });
 

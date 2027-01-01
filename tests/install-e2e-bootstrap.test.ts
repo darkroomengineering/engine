@@ -192,6 +192,145 @@ exit $rc
   );
 
   test.skipIf(process.platform === "win32")(
+    "up-to-date repeat bootstrap skips clone via ls-remote; updates use --reference-if-able --dissociate; dirty or ls-remote errors fall back cleanly",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "cc-bootstrap-fastpath-"));
+      try {
+        const fixture = join(root, "fixture");
+        const bin = join(root, "bin");
+        const home = join(root, "home");
+        const gitLog = join(root, "git-calls.log");
+        await Promise.all([
+          mkdir(fixture, { recursive: true }),
+          mkdir(bin, { recursive: true }),
+          mkdir(home, { recursive: true }),
+        ]);
+        const fixtureGit = (...args: string[]) => {
+          const result = Bun.spawnSync(["git", ...args], {
+            cwd: fixture,
+            env: { ...process.env, ...GIT_ISOLATION_ENV },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          if (result.exitCode !== 0) throw new Error(`fixture git ${args[0]}: ${result.stderr}`);
+          return result.stdout.toString().trim();
+        };
+        await writeFile(join(fixture, "setup.sh"), '#!/bin/sh\necho "STUB-V1:[$*]"\n', {
+          mode: 0o755,
+        });
+        await mkdir(join(fixture, "src"), { recursive: true });
+        await Promise.all([
+          writeFile(join(fixture, "src", "setup.ts"), ""),
+          writeFile(join(fixture, "package.json"), "{}\n"),
+        ]);
+        for (const args of [
+          ["-c", "init.defaultBranch=main", "init", "."],
+          ["config", "user.email", "t@t"],
+          ["config", "user.name", "t"],
+          ["add", "-A"],
+          ["commit", "-qm", "init"],
+        ]) {
+          fixtureGit(...args);
+        }
+
+        const realGit = Bun.which("git");
+        if (!realGit) throw new Error("git not on PATH");
+        await writeFile(
+          join(bin, "git"),
+          `#!/bin/bash
+URL="${OFFICIAL_URL}"
+printf '%s\\n' "$*" >> "${gitLog}"
+if [[ "\${FAIL_LS_REMOTE:-0}" == "1" ]]; then
+  for a in "$@"; do
+    [[ "$a" == "ls-remote" ]] && exit 128
+  done
+fi
+is_clone=0; dest=""
+args=(); for a in "$@"; do
+  [[ "$a" == "clone" ]] && is_clone=1
+  [[ "$a" == "$URL" ]] && a="${fixture}"
+  args+=("$a"); dest="$a"
+done
+"${realGit}" "\${args[@]}"; rc=$?
+if [[ $rc -eq 0 && $is_clone -eq 1 && -d "$dest/.git" ]]; then
+  "${realGit}" -C "$dest" remote set-url origin "$URL"
+fi
+exit $rc
+`,
+          { mode: 0o755 },
+        );
+        const env: Record<string, string> = {
+          ...process.env,
+          ...GIT_ISOLATION_ENV,
+          HOME: home,
+          USERPROFILE: home,
+          PATH: prependTestPath(bin),
+        };
+        const cloneDir = join(home, ".local", "share", "cc-settings", "source");
+
+        // 1. Initial bootstrap performs a full clone.
+        const first = await runBootstrap(env, "pipe", ["--dry-run"]);
+        expect(first.exitCode, `${first.stdout}\n${first.stderr}`).toBe(0);
+        expect(first.stdout).toContain("STUB-V1:[--dry-run]");
+
+        // 2. Up-to-date repeat run uses ls-remote and skips git clone completely.
+        await writeFile(gitLog, "");
+        const second = await runBootstrap(env, "pipe", ["--status"]);
+        expect(second.exitCode, `${second.stdout}\n${second.stderr}`).toBe(0);
+        expect(second.stdout).toContain("STUB-V1:[--status]");
+        const fastPathCalls = await readFile(gitLog, "utf8");
+        expect(fastPathCalls).toContain("ls-remote");
+        expect(fastPathCalls).not.toContain(" clone ");
+
+        // 3. ls-remote failure falls back seamlessly to isolated clone.
+        await writeFile(gitLog, "");
+        const lsRemoteFail = await runBootstrap({ ...env, FAIL_LS_REMOTE: "1" }, "pipe", [
+          "--status",
+        ]);
+        expect(lsRemoteFail.exitCode, `${lsRemoteFail.stdout}\n${lsRemoteFail.stderr}`).toBe(0);
+        expect(lsRemoteFail.stdout).toContain("STUB-V1:[--status]");
+        const fallbackCalls = await readFile(gitLog, "utf8");
+        expect(fallbackCalls).toContain(" clone ");
+
+        // 4. Dirty managed checkout (untracked file) falls back cleanly and refuses.
+        const untrackedPath = join(cloneDir, "local-note.txt");
+        await writeFile(untrackedPath, "untracked\n");
+        const dirtyUntracked = await runBootstrap(env, "pipe", []);
+        expect(dirtyUntracked.exitCode).not.toBe(0);
+        expect(`${dirtyUntracked.stdout}\n${dirtyUntracked.stderr}`).toContain("has local changes");
+        await rm(untrackedPath);
+
+        // 5. Updated remote uses --reference-if-able --dissociate and leaves no alternates.
+        await writeFile(join(fixture, "setup.sh"), '#!/bin/sh\necho "STUB-V2:[$*]"\n', {
+          mode: 0o755,
+        });
+        fixtureGit("add", "setup.sh");
+        fixtureGit("commit", "-qm", "update setup stub");
+        const newRemoteHead = fixtureGit("rev-parse", "HEAD");
+        await writeFile(gitLog, "");
+        const updated = await runBootstrap(env, "pipe", ["--light"]);
+        expect(updated.exitCode, `${updated.stdout}\n${updated.stderr}`).toBe(0);
+        expect(updated.stdout).toContain("STUB-V2:[--light]");
+        const updateCalls = await readFile(gitLog, "utf8");
+        expect(updateCalls).toContain("--reference-if-able");
+        expect(updateCalls).toContain("--dissociate");
+        expect(existsSync(join(cloneDir, ".git", "objects", "info", "alternates"))).toBe(false);
+        const cloneHead = Bun.spawnSync(["git", "-C", cloneDir, "rev-parse", "HEAD"], {
+          env: { ...process.env, ...GIT_ISOLATION_ENV },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+          .stdout.toString()
+          .trim();
+        expect(cloneHead).toBe(newRemoteHead);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { timeout: 60_000 },
+  );
+
+  test.skipIf(process.platform === "win32")(
     "a lone downloaded setup.sh (no checkout next to it) bootstraps instead of failing on deps",
     async () => {
       const root = await mkdtemp(join(tmpdir(), "cc-bootstrap-lone-"));

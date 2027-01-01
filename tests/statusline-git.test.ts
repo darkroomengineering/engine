@@ -4,9 +4,9 @@
 // unborn branch, and non-repo directories.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { buildGitStatus } from "../src/hooks/statusline.ts";
+import { buildGitStatus, GIT_STATUS_CACHE_TTL_MS } from "../src/hooks/statusline.ts";
 import { git, makeRepo } from "./support/git.ts";
 import { cleanup, sandbox } from "./support/tmp.ts";
 
@@ -151,5 +151,79 @@ describe("buildGitStatus", () => {
     // Detached HEAD in a bare repo -> null segment, inRepo=true.
     await writeFile(join(bare, "HEAD"), "0123456789abcdef0123456789abcdef01234567\n");
     expect(await buildGitStatus(bare)).toEqual({ segment: null, inRepo: true });
+  });
+
+  test("cache hits within TTL and invalidates immediately on .git/index or .git/HEAD change", async () => {
+    const repo = await track(await makeRepo("cc-statusline-git-cache"));
+    const cacheDir = await track(await sandbox("cc-statusline-git-cache-dir"));
+    await git(repo, ["checkout", "-q", "-B", "main"]);
+
+    const t0 = 1_700_000_000_000;
+    const first = await buildGitStatus(repo, { cacheDir, now: t0 });
+    expect(stripAnsi(first.segment)).toBe("main");
+    expect((await readdir(cacheDir)).filter((f) => f.endsWith(".json"))).toHaveLength(1);
+
+    // Edit a tracked file without staging: within TTL and unchanged .git/HEAD+.git/index,
+    // cache serves the cached clean status without spawning git.
+    await writeFile(join(repo, "README.md"), "unstaged change\n");
+    const cachedHit = await buildGitStatus(repo, { cacheDir, now: t0 + 500 });
+    expect(stripAnsi(cachedHit.segment)).toBe("main");
+
+    // Once TTL expires, buildGitStatus re-runs git and observes the unstaged change.
+    const afterTtl = await buildGitStatus(repo, {
+      cacheDir,
+      now: t0 + GIT_STATUS_CACHE_TTL_MS + 1,
+    });
+    expect(stripAnsi(afterTtl.segment)).toBe("main✱");
+
+    // Stage a new file (changes .git/index) -> invalidates immediately even within TTL.
+    await git(repo, ["checkout", "--", "README.md"]);
+    const cleanAgain = await buildGitStatus(repo, {
+      cacheDir,
+      now: t0 + GIT_STATUS_CACHE_TTL_MS + 100,
+    });
+    expect(stripAnsi(cleanAgain.segment)).toBe("main");
+
+    await writeFile(join(repo, "staged-now.txt"), "staged\n");
+    await git(repo, ["add", "staged-now.txt"]);
+    const afterIndexChange = await buildGitStatus(repo, {
+      cacheDir,
+      now: t0 + GIT_STATUS_CACHE_TTL_MS + 200,
+    });
+    expect(stripAnsi(afterIndexChange.segment)).toBe("main✱");
+
+    // Switch branch (changes .git/HEAD) -> invalidates immediately even within TTL.
+    await git(repo, ["checkout", "-q", "-b", "feature/cache-check"]);
+    const afterHeadChange = await buildGitStatus(repo, {
+      cacheDir,
+      now: t0 + GIT_STATUS_CACHE_TTL_MS + 300,
+    });
+    expect(stripAnsi(afterHeadChange.segment)).toBe("feature/cache-check✱");
+  });
+
+  test("linked worktree (.git file) caches cleanly and invalidates on worktree HEAD/index change", async () => {
+    const repo = await track(await makeRepo("cc-statusline-git-wt-main"));
+    const wtRoot = await track(await sandbox("cc-statusline-git-wt-linked"));
+    const cacheDir = await track(await sandbox("cc-statusline-git-wt-cache"));
+    const wtPath = join(wtRoot, "linked-wt");
+    await git(repo, ["checkout", "-q", "-B", "main"]);
+    await git(repo, ["worktree", "add", "-q", "-b", "wt-branch", wtPath]);
+
+    const t0 = 1_700_000_000_000;
+    const initial = await buildGitStatus(wtPath, { cacheDir, now: t0 });
+    expect(initial.inRepo).toBe(true);
+    expect(stripAnsi(initial.segment)).toBe("wt-branch");
+    expect((await readdir(cacheDir)).filter((f) => f.endsWith(".json"))).toHaveLength(1);
+
+    // Stage a file in the linked worktree -> worktree's index changes -> immediate invalidation.
+    await writeFile(join(wtPath, "wt-file.txt"), "hello\n");
+    await git(wtPath, ["add", "wt-file.txt"]);
+    const dirtyWt = await buildGitStatus(wtPath, { cacheDir, now: t0 + 100 });
+    expect(stripAnsi(dirtyWt.segment)).toBe("wt-branch✱");
+
+    // Detach HEAD in linked worktree -> worktree's HEAD changes -> immediate invalidation.
+    await git(wtPath, ["checkout", "-q", "--detach"]);
+    const detachedWt = await buildGitStatus(wtPath, { cacheDir, now: t0 + 200 });
+    expect(detachedWt).toEqual({ segment: null, inRepo: true });
   });
 });

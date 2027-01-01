@@ -13,7 +13,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { drive, driveStatePath } from "../src/scripts/drive.ts";
+import {
+  defaultCommandTimeout,
+  drive,
+  driveStatePath,
+  inputFingerprint,
+  selectIosDevice,
+} from "../src/scripts/drive.ts";
 
 const udid = "12345678-1234-1234-1234-123456789abc";
 const phoneUdid = "00008003-012301230123ABCD";
@@ -1300,4 +1306,127 @@ test("Android logs produce empty output when the installed package has no matchi
   const now = Math.floor(Date.now() / 1000);
   const run = androidHistoryLogs(`${now}.123 10124  1234  1256 I Record  : unrelated`);
   expect(cli(["logs", "android", "--since", "5m"], run).join("\n")).toBe("");
+});
+
+test("inputFingerprint skips heavy dependency/build dirs with identical hash and <30ms on 5,000 ignored files", () => {
+  file("project.yml", "name: Camera\n");
+  for (let i = 0; i < 50; i++) {
+    file(`Sources/File${i}.swift`, `let value${i} = ${i}\n`);
+  }
+  const config = { spec: "project.yml", scheme: "Camera", bundleId: "dev.test.Camera" };
+  const baselineHash = inputFingerprint(cwd, config);
+
+  const ignoredRoots = [
+    "node_modules",
+    "Pods",
+    ".build",
+    "target",
+    ".gradle",
+    ".next",
+    "dist",
+    ".worktrees",
+  ];
+  // Seed 5,000 ignored files across heavy dependency/build directories (4,000 in node_modules + 1,000 across the rest).
+  for (let pkg = 0; pkg < 40; pkg++) {
+    const dir = join(cwd, "node_modules", `pkg-${pkg}`);
+    mkdirSync(dir, { recursive: true });
+    for (let f = 0; f < 100; f++) {
+      writeFileSync(join(dir, `mod-${f}.js`), `export const x = ${f};\n`);
+    }
+  }
+  for (const ignoredDir of ignoredRoots.slice(1)) {
+    const dir = join(cwd, ignoredDir, "nested");
+    mkdirSync(dir, { recursive: true });
+    for (let f = 0; f < 150; f++) {
+      writeFileSync(join(dir, `artifact-${f}.o`), "ignored");
+    }
+  }
+
+  const t0 = performance.now();
+  const withIgnoredHash = inputFingerprint(cwd, config);
+  const elapsedMs = performance.now() - t0;
+
+  expect(withIgnoredHash).toBe(baselineHash);
+  expect(elapsedMs).toBeLessThan(30);
+
+  // Real source edits still invalidate the fingerprint immediately.
+  file("Sources/File0.swift", "let value0 = 999\n");
+  expect(inputFingerprint(cwd, config)).not.toBe(baselineHash);
+});
+
+test("selectIosDevice skips physicalDevices when 1 simulator is booted or pinned, and calls it when listing or ambiguous", () => {
+  const trackedRun = (states: string[], phones: unknown[] = [corePhone()]) => {
+    const base = iosInventory(states, phones);
+    const devicectlCalls: string[][] = [];
+    const simctlCalls: string[][] = [];
+    const run = (argv: string[]) => {
+      if (argv[1] === "devicectl") devicectlCalls.push(argv);
+      if (argv[1] === "simctl") simctlCalls.push(argv);
+      return base(argv);
+    };
+    return { run, devicectlCalls, simctlCalls };
+  };
+
+  // 1) Pinned device with showList=false skips both simctl and devicectl.
+  const pinned = { kind: "simulator" as const, udid, state: "Booted" };
+  const pinnedProbe = trackedRun(["Booted"]);
+  expect(selectIosDevice(pinnedProbe.run, cwd, () => {}, false, pinned)).toEqual(pinned);
+  expect(pinnedProbe.simctlCalls).toHaveLength(0);
+  expect(pinnedProbe.devicectlCalls).toHaveLength(0);
+
+  // 2) Single booted simulator with showList=false skips devicectl completely.
+  const bootedProbe = trackedRun(["Booted", "Shutdown"]);
+  expect(selectIosDevice(bootedProbe.run, cwd, () => {}, false)).toEqual({
+    kind: "simulator",
+    udid,
+    state: "Booted",
+  });
+  expect(bootedProbe.simctlCalls).toHaveLength(1);
+  expect(bootedProbe.devicectlCalls).toHaveLength(0);
+
+  // 3) showList=true still calls devicectl even with a booted simulator or pinned device.
+  const listProbe = trackedRun(["Booted"]);
+  const printed: string[] = [];
+  selectIosDevice(listProbe.run, cwd, (line) => printed.push(line), true, pinned);
+  expect(listProbe.devicectlCalls).toHaveLength(1);
+  expect(printed[0]).toContain("(physical, USB)");
+
+  // 4) 0 booted simulators falls through to devicectl to pick the sole USB phone.
+  const zeroBootedProbe = trackedRun(["Shutdown"]);
+  expect(selectIosDevice(zeroBootedProbe.run, cwd, () => {}, false)).toEqual({
+    kind: "physical",
+    udid: phoneUdid,
+    name: "USB iPhone",
+  });
+  expect(zeroBootedProbe.devicectlCalls).toHaveLength(1);
+
+  // 5) 2+ booted simulators calls devicectl to print full inventory before throwing.
+  const twoBootedProbe = trackedRun(["Booted", "Booted"]);
+  expect(() => selectIosDevice(twoBootedProbe.run, cwd, () => {}, false)).toThrow(
+    "choose a device with drive device ios <UDID>",
+  );
+  expect(twoBootedProbe.devicectlCalls).toHaveLength(1);
+});
+
+test("defaultCommandTimeout bounds discovery at 30s, device actions at 120s, and builds at 15m", () => {
+  expect(
+    defaultCommandTimeout(["xcrun", "devicectl", "list", "devices", "--json-output", "/tmp/a"]),
+  ).toBe(30_000);
+  expect(defaultCommandTimeout(["xcrun", "simctl", "list", "devices", "available", "-j"])).toBe(
+    30_000,
+  );
+  expect(defaultCommandTimeout(["/opt/homebrew/bin/adb", "devices"])).toBe(30_000);
+  expect(defaultCommandTimeout(["xcrun", "devicectl", "device", "install", "app"])).toBe(120_000);
+  expect(defaultCommandTimeout(["xcrun", "simctl", "boot", udid])).toBe(120_000);
+  expect(
+    defaultCommandTimeout(["xcodebuild", "-project", "A.xcodeproj", "-showBuildSettings", "-json"]),
+  ).toBe(120_000);
+  expect(defaultCommandTimeout(["/usr/bin/log", "collect", "--device-udid", phoneUdid])).toBe(
+    120_000,
+  );
+  expect(defaultCommandTimeout(["xcodebuild", "-project", "A.xcodeproj", "-quiet", "build"])).toBe(
+    900_000,
+  );
+  expect(defaultCommandTimeout(["xcodegen", "generate", "--spec", "project.yml"])).toBe(900_000);
+  expect(defaultCommandTimeout(["/tmp/android/gradlew", ":app:assembleDebug"])).toBe(900_000);
 });

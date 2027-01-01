@@ -171,6 +171,95 @@ describe("buildFailurePacket — extraction, redaction, signatures", () => {
     expect(packet.output).not.toContain("THISSECRETVALUE");
   });
 
+  test("10 MiB log + 10 MiB diff redacts secrets straddling the 8 KiB cap boundary and preserves exact signature & affectedFiles", () => {
+    const cap = 8_192;
+    const fillerLine = `${"a".repeat(99)}\n`; // 100 bytes per line
+    const bigPrefix = fillerLine.repeat(105_000); // ~10.5 MiB
+
+    // Place a secret token and a multi-line PEM private key right across the 8 KiB tail cap boundary.
+    const boundaryToken = ["sk", "BOUNDARYSECRETTOKEN9876543210ZYXWVU"].join("-");
+    const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQBOUNDARYPEMBODY";
+    const boundaryPem = [
+      ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" "),
+      pemBody,
+      ["-----END", "RSA PRIVATE KEY-----"].join(" "),
+    ].join("\n");
+    const tailAfterBoundary = [
+      ...Array.from(
+        { length: 78 },
+        (_, i) => `tail-line-${String(i).padStart(2, "0")}: ${"z".repeat(82)}`,
+      ),
+      "2026-12-14T10:11:12.123Z FAIL tests/huge.test.ts:42:9",
+      "AssertionError: expected 1 to equal 2 [18.40ms]",
+    ].join("\n");
+    const hugeOutput = `${bigPrefix}prefix-leak ${boundaryToken}\n${boundaryPem}\n${tailAfterBoundary}`;
+
+    // Build a 10 MiB multi-file diff with a secret right across the 8 KiB head cap boundary
+    // and a second file near the end of the 10 MiB diff.
+    const diffSecret = ["ghp", "DIFFBOUNDARYSECRET1234567890ABCDEF"].join("_");
+    const diffHeadLines = Array.from(
+      { length: 80 },
+      (_, i) => `+const headLine${i} = "${"h".repeat(80)}";`,
+    ).join("\n");
+    const diffTailFiller = `+const pad = "${"p".repeat(84)}";\n`.repeat(105_000); // ~10.5 MiB
+    const hugeDiff = [
+      "diff --git a/src/first.ts b/src/first.ts",
+      "+++ b/src/first.ts",
+      diffHeadLines,
+      `+const leaked = "${diffSecret}";`,
+      diffTailFiller,
+      "diff --git a/src/last-in-10mb.ts b/src/last-in-10mb.ts",
+      "+++ b/src/last-in-10mb.ts",
+      "+export const tail = true;",
+    ].join("\n");
+
+    const packet = buildFailurePacket({
+      command: "bun test",
+      checkName: "huge-suite",
+      exitCode: 1,
+      output: hugeOutput,
+      diff: hugeDiff,
+      outputByteCap: cap,
+      diffByteCap: cap,
+    });
+
+    expect(packet.outputTruncated).toBe(true);
+    expect(packet.outputBytes).toBeLessThanOrEqual(cap);
+    expect(packet.diffTruncated).toBe(true);
+    expect(packet.diffBytes).toBeLessThanOrEqual(cap);
+
+    // Zero secret fragments survive across the 8 KiB cap boundary in either output or diff.
+    const serialized = JSON.stringify(packet);
+    expect(serialized).not.toContain("BOUNDARYSECRETTOKEN");
+    expect(serialized).not.toContain("BOUNDARYPEMBODY");
+    expect(serialized).not.toContain("DIFFBOUNDARYSECRET");
+
+    // Affected files include files from both start and end of the 10 MiB diff.
+    expect(packet.affectedFiles).toEqual(["src/first.ts", "src/last-in-10mb.ts"]);
+
+    // Exact signature parity against the last 20 lines directly.
+    const expectedSig = computeFailureSignature({
+      command: "bun test",
+      checkName: "huge-suite",
+      exitCode: 1,
+      output: tailAfterBoundary,
+    });
+    expect(packet.signature).toBe(expectedSig);
+  });
+
+  test("redacts an unclosed PEM private key that began megabytes before the tail cap", () => {
+    const pemHeader = ["-----BEGIN", "EC PRIVATE KEY-----"].join(" ");
+    const unclosedBody = `${"SUPERSECRETBASE64KEYMATERIAL".repeat(3)}\n`.repeat(30_000); // ~2.5 MiB
+    const packet = buildFailurePacket({
+      command: "bun test",
+      exitCode: 1,
+      output: `prelude\n${pemHeader}\n${unclosedBody}`,
+      outputByteCap: 8_192,
+    });
+    expect(packet.output).not.toContain("SUPERSECRETBASE64KEYMATERIAL");
+    expect(packet.output).toContain("[redacted private key]");
+  });
+
   test("produces deterministic signatures across varying paths, timestamps, and durations", () => {
     const sig1 = computeFailureSignature({
       command: "bun test",

@@ -7,7 +7,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { readHookInput, readState, writeState } from "../lib/hook-runtime.ts";
 import { acquireInstallLock, InstallLockError } from "../lib/install-lock.ts";
-import { claudePath } from "../lib/platform.ts";
+import { claudePath, mapConcurrent } from "../lib/platform.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 const GIB = 1024 ** 3;
@@ -15,6 +15,8 @@ const DEFAULT_DAYS = 14;
 const HINT_BYTES = 5 * GIB;
 const CACHE_TTL = 15 * 60 * 1000;
 const ROOT_DEPTH = 4;
+const MEASURE_CONCURRENCY = 64;
+const SCAN_CONCURRENCY = 8;
 const BUILD_DIRS = new Set(["node_modules", ".next", "dist", "build", "target", ".turbo"]);
 const DISPOSABLE_IGNORED_DIRS = new Set([
   ...BUILD_DIRS,
@@ -171,9 +173,11 @@ async function defaultRef(repo: string, signal?: AbortSignal): Promise<string | 
         "refs/heads/main",
         "refs/heads/master",
       ];
+  const found = await git(repo, ["for-each-ref", "--format=%(refname)", ...candidates], signal);
+  if (found.exit !== 0) return undefined;
+  const present = new Set(found.stdout.trim().split("\n").filter(Boolean));
   for (const ref of candidates) {
-    const found = await git(repo, ["show-ref", "--verify", "--quiet", ref], signal);
-    if (found.exit === 0) return ref;
+    if (present.has(ref)) return ref;
   }
 }
 
@@ -314,31 +318,123 @@ async function cleanPath(entry: Worktree, common: string, cwds: string[], signal
   return path;
 }
 
-async function measure(path: string, signal?: AbortSignal) {
-  const buildOutput = new Map<string, number>();
-  let nestedCheckout = false;
+interface MeasureBucket {
+  bytes: number;
+  parent: MeasureBucket | null;
+}
 
-  async function size(dir: string, dirBytes: number): Promise<number> {
-    let bytes = dirBytes;
-    for await (const entry of await opendir(dir)) {
-      signal?.throwIfAborted();
-      if (entry.name === ".git" && dir !== path) nestedCheckout = true;
-      const child = join(dir, entry.name);
-      const info = await statIfPresent(child);
-      if (!info) continue;
-      const childBytes = info.isDirectory() ? await size(child, info.size) : info.size;
-      bytes += childBytes;
-      if (info.isDirectory() && BUILD_DIRS.has(entry.name)) {
-        buildOutput.set(relative(path, child), childBytes);
-      }
-    }
-    return bytes;
+type MeasureTask =
+  | { kind: "dir"; dir: string; bucket: MeasureBucket }
+  | { kind: "stat"; child: string; name: string; bucket: MeasureBucket };
+
+export async function measure(path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const info = await statIfPresent(path);
+  if (!info) {
+    return { apparentBytes: 0, buildOutput: {} as Record<string, number>, nestedCheckout: false };
+  }
+  if (!info.isDirectory()) {
+    return {
+      apparentBytes: info.size,
+      buildOutput: {} as Record<string, number>,
+      nestedCheckout: false,
+    };
   }
 
-  const info = await statIfPresent(path);
+  const rootBucket: MeasureBucket = { bytes: info.size, parent: null };
+  const buildOutputBuckets: Array<[string, MeasureBucket]> = [];
+  let nestedCheckout = false;
+
+  const stack: MeasureTask[] = [{ kind: "dir", dir: path, bucket: rootBucket }];
+  let inFlight = 0;
+  let failure: { error: unknown } | null = null;
+
+  await new Promise<void>((resolveAll, rejectAll) => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      if (err !== undefined) rejectAll(err);
+      else resolveAll();
+    };
+    const onAbort = () => {
+      failure ??= { error: signal?.reason ?? new DOMException("Aborted", "AbortError") };
+      finish(failure.error);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const pump = () => {
+      if (failure !== null) {
+        if (inFlight === 0) finish(failure.error);
+        return;
+      }
+      while (inFlight < MEASURE_CONCURRENCY && stack.length > 0 && failure === null) {
+        const task = stack.pop() as MeasureTask;
+        inFlight++;
+        void runTask(task);
+      }
+      if (inFlight === 0 && stack.length === 0) {
+        finish();
+      }
+    };
+
+    const runTask = async (task: MeasureTask) => {
+      try {
+        if (failure !== null) return;
+        signal?.throwIfAborted();
+        if (task.kind === "dir") {
+          const names = await readdir(task.dir);
+          if (failure !== null) return;
+          for (let i = names.length - 1; i >= 0; i--) {
+            const name = names[i] as string;
+            if (name === ".git" && task.dir !== path) nestedCheckout = true;
+            stack.push({
+              kind: "stat",
+              child: join(task.dir, name),
+              name,
+              bucket: task.bucket,
+            });
+          }
+        } else {
+          const childInfo = await statIfPresent(task.child);
+          if (failure !== null || !childInfo) return;
+          if (childInfo.isDirectory()) {
+            if (BUILD_DIRS.has(task.name)) {
+              const childBucket: MeasureBucket = { bytes: childInfo.size, parent: task.bucket };
+              buildOutputBuckets.push([relative(path, task.child), childBucket]);
+              stack.push({ kind: "dir", dir: task.child, bucket: childBucket });
+            } else {
+              task.bucket.bytes += childInfo.size;
+              stack.push({ kind: "dir", dir: task.child, bucket: task.bucket });
+            }
+          } else {
+            task.bucket.bytes += childInfo.size;
+          }
+        }
+      } catch (error) {
+        failure ??= { error };
+      } finally {
+        inFlight--;
+        pump();
+      }
+    };
+
+    pump();
+  });
+
+  // Roll up nested build-output buckets deepest-first into their parent bucket.
+  // A child directory is only pushed after its parent's bucket exists, so
+  // reverse insertion order is guaranteed topological bottom-up.
+  for (let i = buildOutputBuckets.length - 1; i >= 0; i--) {
+    const [, bucket] = buildOutputBuckets[i] as [string, MeasureBucket];
+    if (bucket.parent) bucket.parent.bytes += bucket.bytes;
+  }
+  buildOutputBuckets.sort(([a], [b]) => a.localeCompare(b));
+
   return {
-    apparentBytes: info ? await size(path, info.size) : 0,
-    buildOutput: Object.fromEntries(buildOutput),
+    apparentBytes: rootBucket.bytes,
+    buildOutput: Object.fromEntries(buildOutputBuckets.map(([key, bucket]) => [key, bucket.bytes])),
     nestedCheckout,
   };
 }
@@ -347,7 +443,84 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function* scan(
+interface ScanCandidate {
+  row: StaleWorktree;
+  entry: Worktree;
+  base: string | undefined;
+}
+
+type WorktreeInspectOutcome =
+  | { kind: "skip" }
+  | { kind: "match"; candidate: ScanCandidate }
+  | { kind: "error"; message: string };
+
+async function inspectRepoWorktrees(
+  repo: string,
+  linked: Worktree[],
+  startDir: string,
+  cutoff: number,
+  getCwds: () => Promise<string[]>,
+  signal?: AbortSignal,
+): Promise<{ candidates: ScanCandidate[]; errors: string[] }> {
+  const [[base, merged], gone, spare, common] = await Promise.all([
+    defaultRef(repo, signal).then(
+      async (resolved) => [resolved, await mergedBranches(repo, resolved, signal)] as const,
+    ),
+    goneBranches(repo, signal),
+    sparePath(repo, signal),
+    commonDir(repo, signal),
+  ]);
+
+  const eligible = linked.filter(
+    (entry) =>
+      !(
+        entry.locked ||
+        entry.path === spare ||
+        entry.path.split(sep).includes(".git-cow") ||
+        within(entry.path, startDir) ||
+        linked.some((other) => other !== entry && within(entry.path, other.path))
+      ),
+  );
+
+  const outcomes = await mapConcurrent(
+    eligible,
+    SCAN_CONCURRENCY,
+    async (entry): Promise<WorktreeInspectOutcome> => {
+      try {
+        const reason = await staleReason(repo, entry, merged, gone, cutoff, signal);
+        if (!reason) return { kind: "skip" };
+        const path = await cleanPath(entry, common, await getCwds(), signal);
+        if (!path || path === spare) return { kind: "skip" };
+        const { apparentBytes, buildOutput, nestedCheckout } = await measure(path, signal);
+        if (nestedCheckout) return { kind: "skip" };
+        const row: StaleWorktree = {
+          repo,
+          path: entry.path,
+          branch: entry.branch?.slice(LOCAL_BRANCH.length) ?? null,
+          reason,
+          apparentBytes,
+          buildOutput,
+          removed: false,
+          branchDeleted: false,
+        };
+        return { kind: "match", candidate: { row, entry, base } };
+      } catch (error) {
+        signal?.throwIfAborted();
+        return { kind: "error", message: `${JSON.stringify(entry.path)}: ${errorMessage(error)}` };
+      }
+    },
+  );
+
+  const candidates: ScanCandidate[] = [];
+  const repoErrors: string[] = [];
+  for (const outcome of outcomes) {
+    if (outcome.kind === "match") candidates.push(outcome.candidate);
+    else if (outcome.kind === "error") repoErrors.push(outcome.message);
+  }
+  return { candidates, errors: repoErrors };
+}
+
+export async function* scan(
   repos: Iterable<string> | AsyncIterable<string>,
   cwd: string,
   days: number,
@@ -357,60 +530,163 @@ async function* scan(
   const seen = new Set<string>();
   const cutoff = Date.now() - days * DAY;
   let cwds: Promise<string[]> | undefined;
+  const getCwds = () => (cwds ??= processCwds(signal));
   const startDir = await realpath(cwd);
-  for await (const start of repos) {
-    try {
-      const [main, ...linked] = await listWorktrees(start, signal);
-      if (!main || !linked.length || seen.has(main.path)) continue;
-      const repo = main.path;
-      seen.add(repo);
-      const base = await defaultRef(repo, signal);
-      const merged = await mergedBranches(repo, base, signal);
-      const gone = await goneBranches(repo, signal);
-      const spare = await sparePath(repo, signal);
-      const common = await commonDir(repo, signal);
-      for (const entry of linked) {
-        if (
-          entry.locked ||
-          entry.path === spare ||
-          entry.path.split(sep).includes(".git-cow") ||
-          within(entry.path, startDir) ||
-          linked.some((other) => other !== entry && within(entry.path, other.path))
-        )
-          continue;
+
+  const batch: string[] = [];
+  async function* flushBatch(): AsyncGenerator<ScanCandidate> {
+    if (batch.length === 0) return;
+    const starts = batch.splice(0, batch.length);
+
+    type ListOutcome =
+      | { kind: "ok"; start: string; main: Worktree; linked: Worktree[] }
+      | { kind: "skip" }
+      | { kind: "error"; message: string };
+
+    const listed = await mapConcurrent(
+      starts,
+      SCAN_CONCURRENCY,
+      async (start): Promise<ListOutcome> => {
         try {
-          const reason = await staleReason(repo, entry, merged, gone, cutoff, signal);
-          if (!reason) continue;
-          cwds ??= processCwds(signal);
-          const path = await cleanPath(entry, common, await cwds, signal);
-          if (!path || path === spare) continue;
-          const { apparentBytes, buildOutput, nestedCheckout } = await measure(path, signal);
-          if (nestedCheckout) continue;
-          const row: StaleWorktree = {
-            repo,
-            path: entry.path,
-            branch: entry.branch?.slice(LOCAL_BRANCH.length) ?? null,
-            reason,
-            apparentBytes,
-            buildOutput,
-            removed: false,
-            branchDeleted: false,
-          };
-          yield { row, entry, base };
+          const [main, ...linked] = await listWorktrees(start, signal);
+          if (!main || !linked.length) return { kind: "skip" };
+          return { kind: "ok", start, main, linked };
         } catch (error) {
           signal?.throwIfAborted();
-          errors.push(`${JSON.stringify(entry.path)}: ${errorMessage(error)}`);
+          return { kind: "error", message: `${JSON.stringify(start)}: ${errorMessage(error)}` };
         }
+      },
+    );
+
+    const uniqueRepos: Array<{ start: string; repo: string; linked: Worktree[] }> = [];
+    const listErrors: Array<{ index: number; message: string }> = [];
+    for (let i = 0; i < listed.length; i++) {
+      const item = listed[i] as ListOutcome;
+      if (item.kind === "error") {
+        listErrors.push({ index: i, message: item.message });
+      } else if (item.kind === "ok" && !seen.has(item.main.path)) {
+        seen.add(item.main.path);
+        uniqueRepos.push({ start: item.start, repo: item.main.path, linked: item.linked });
       }
-    } catch (error) {
-      signal?.throwIfAborted();
-      errors.push(`${JSON.stringify(start)}: ${errorMessage(error)}`);
+    }
+    for (const err of listErrors) errors.push(err.message);
+
+    // Single-repo fast path: chunk linked worktrees by SCAN_CONCURRENCY so
+    // SessionStart's 5 GiB threshold can stop early without measuring every tree.
+    if (uniqueRepos.length === 1) {
+      const target = uniqueRepos[0] as { start: string; repo: string; linked: Worktree[] };
+      try {
+        const [[base, merged], gone, spare, common] = await Promise.all([
+          defaultRef(target.repo, signal).then(
+            async (resolved) =>
+              [resolved, await mergedBranches(target.repo, resolved, signal)] as const,
+          ),
+          goneBranches(target.repo, signal),
+          sparePath(target.repo, signal),
+          commonDir(target.repo, signal),
+        ]);
+        const eligible = target.linked.filter(
+          (entry) =>
+            !(
+              entry.locked ||
+              entry.path === spare ||
+              entry.path.split(sep).includes(".git-cow") ||
+              within(entry.path, startDir) ||
+              target.linked.some((other) => other !== entry && within(entry.path, other.path))
+            ),
+        );
+        for (let offset = 0; offset < eligible.length; offset += SCAN_CONCURRENCY) {
+          const chunk = eligible.slice(offset, offset + SCAN_CONCURRENCY);
+          const outcomes = await mapConcurrent(
+            chunk,
+            SCAN_CONCURRENCY,
+            async (entry): Promise<WorktreeInspectOutcome> => {
+              try {
+                const reason = await staleReason(target.repo, entry, merged, gone, cutoff, signal);
+                if (!reason) return { kind: "skip" };
+                const path = await cleanPath(entry, common, await getCwds(), signal);
+                if (!path || path === spare) return { kind: "skip" };
+                const { apparentBytes, buildOutput, nestedCheckout } = await measure(path, signal);
+                if (nestedCheckout) return { kind: "skip" };
+                const row: StaleWorktree = {
+                  repo: target.repo,
+                  path: entry.path,
+                  branch: entry.branch?.slice(LOCAL_BRANCH.length) ?? null,
+                  reason,
+                  apparentBytes,
+                  buildOutput,
+                  removed: false,
+                  branchDeleted: false,
+                };
+                return { kind: "match", candidate: { row, entry, base } };
+              } catch (error) {
+                signal?.throwIfAborted();
+                return {
+                  kind: "error",
+                  message: `${JSON.stringify(entry.path)}: ${errorMessage(error)}`,
+                };
+              }
+            },
+          );
+          for (const outcome of outcomes) {
+            if (outcome.kind === "match") yield outcome.candidate;
+            else if (outcome.kind === "error") errors.push(outcome.message);
+          }
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        errors.push(`${JSON.stringify(target.start)}: ${errorMessage(error)}`);
+      }
+      return;
+    }
+
+    const repoResults = await mapConcurrent(uniqueRepos, SCAN_CONCURRENCY, async (target) => {
+      try {
+        return await inspectRepoWorktrees(
+          target.repo,
+          target.linked,
+          startDir,
+          cutoff,
+          getCwds,
+          signal,
+        );
+      } catch (error) {
+        signal?.throwIfAborted();
+        return {
+          candidates: [] as ScanCandidate[],
+          errors: [`${JSON.stringify(target.start)}: ${errorMessage(error)}`],
+        };
+      }
+    });
+
+    for (const result of repoResults) {
+      for (const message of result.errors) errors.push(message);
+      for (const candidate of result.candidates) yield candidate;
     }
   }
+
+  for await (const start of repos) {
+    batch.push(start);
+    if (batch.length >= SCAN_CONCURRENCY) {
+      yield* flushBatch();
+    }
+  }
+  yield* flushBatch();
 }
 
-async function remove(row: StaleWorktree, entry: Worktree, base: string | undefined) {
-  const latest = (await listWorktrees(row.repo)).slice(1).find((tree) => tree.path === entry.path);
+async function remove(
+  row: StaleWorktree,
+  entry: Worktree,
+  base: string | undefined,
+  precomputedCwds?: string[],
+  precomputedCommon?: string,
+) {
+  const [latestList, common, cwds] = await Promise.all([
+    listWorktrees(row.repo),
+    precomputedCommon ?? commonDir(row.repo),
+    precomputedCwds ?? processCwds(),
+  ]);
+  const latest = latestList.slice(1).find((tree) => tree.path === entry.path);
   if (
     !latest ||
     latest.locked ||
@@ -418,7 +694,7 @@ async function remove(row: StaleWorktree, entry: Worktree, base: string | undefi
     latest.branch !== entry.branch ||
     latest.detached !== entry.detached ||
     latest.prunable !== entry.prunable ||
-    !(await cleanPath(latest, await commonDir(row.repo), await processCwds())) ||
+    !(await cleanPath(latest, common, cwds)) ||
     (latest.detached && !(await headReachable(row.repo, latest.head)))
   )
     throw new Error("worktree changed or became busy during the scan");
@@ -454,6 +730,30 @@ async function remove(row: StaleWorktree, entry: Worktree, base: string | undefi
   env.GIT_CONFIG_COUNT = String(index);
   checked(await git(row.repo, ["branch", "-d", "--", row.branch], undefined, env), "git branch -d");
   row.branchDeleted = true;
+}
+
+export async function removeBatch(
+  candidates: ScanCandidate[],
+  errors: string[],
+  getProcessCwds: () => Promise<string[]> = processCwds,
+): Promise<void> {
+  if (candidates.length === 0) return;
+  let sharedCwds: Promise<string[]> | undefined;
+  const commonDirs = new Map<string, Promise<string>>();
+  for (const { row, entry, base } of candidates) {
+    try {
+      sharedCwds ??= getProcessCwds();
+      let common = commonDirs.get(row.repo);
+      if (!common) {
+        common = commonDir(row.repo);
+        commonDirs.set(row.repo, common);
+      }
+      const [cwds, resolvedCommon] = await Promise.all([sharedCwds, common]);
+      await remove(row, entry, base, cwds, resolvedCommon);
+    } catch (error) {
+      errors.push(`${JSON.stringify(row.path)}: ${errorMessage(error)}`);
+    }
+  }
 }
 
 function formatSize(bytes: number): string {
@@ -575,13 +875,7 @@ async function main() {
   } catch (error) {
     errors.push(errorMessage(error));
   }
-  for (const { row, entry, base } of candidates) {
-    try {
-      await remove(row, entry, base);
-    } catch (error) {
-      errors.push(`${JSON.stringify(row.path)}: ${errorMessage(error)}`);
-    }
-  }
+  await removeBatch(candidates, errors);
   const totalApparentBytes = rows.reduce((total, row) => total + row.apparentBytes, 0);
   if (values.json) {
     console.log(JSON.stringify({ worktrees: rows, totalApparentBytes, errors }));

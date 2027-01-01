@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   appendEvent,
+  appendEvents,
   gate,
+  type Ledger,
+  LedgerError,
   type LedgerEvent,
   programaExport,
   readLedger,
@@ -336,3 +339,102 @@ test("local CLI survives a worktree handoff, a verified fix and a regression", a
     await rm(home, { recursive: true, force: true });
   }
 }, 30000);
+
+test("appendEvents batch of 150 events matches 150 sequential appendEvent calls byte-for-byte", async () => {
+  const dirSeq = await mkdtemp(join(tmpdir(), "review-batch-seq-"));
+  const dirBatch = await mkdtemp(join(tmpdir(), "review-batch-one-"));
+  try {
+    const batch: LedgerEvent[] = [];
+    for (let i = 0; i < 50; i++) {
+      const id = i.toString(16).padStart(64, "0");
+      const obs: LedgerEvent = {
+        ...observed,
+        findingId: id,
+        line: i + 1,
+        at: `2026-12-17T12:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      };
+      const cl: LedgerEvent = {
+        ...claim,
+        findingId: id,
+        at: `2026-12-17T13:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      };
+      const ver: LedgerEvent = {
+        ...verified,
+        findingId: id,
+        at: `2026-12-17T14:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      };
+      batch.push(obs, cl, ver);
+    }
+    expect(batch.length).toBe(150);
+
+    for (const ev of batch) {
+      await appendEvent(ev, dirSeq);
+    }
+    const appended = await appendEvents(batch, dirBatch);
+    expect(appended).toEqual(batch);
+
+    const seqBytes = await readFile(join(dirSeq, `${ctx.project}.jsonl`));
+    const batchBytes = await readFile(join(dirBatch, `${ctx.project}.jsonl`));
+    expect(batchBytes.equals(seqBytes)).toBe(true);
+
+    expect(await readLedger(ctx.project, dirBatch)).toEqual(await readLedger(ctx.project, dirSeq));
+  } finally {
+    await rm(dirSeq, { recursive: true, force: true });
+    await rm(dirBatch, { recursive: true, force: true });
+  }
+});
+
+test("appendEvents rejects invalid schema or domain event atomically without partial writes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "review-batch-atomic-"));
+  const file = join(dir, `${ctx.project}.jsonl`);
+  try {
+    // Seed one valid observation without a trailing newline
+    await writeFile(file, JSON.stringify(observed));
+    const before = await readFile(file, "utf8");
+
+    // Schema error on item #2 leaves ledger untouched
+    await expect(appendEvents([claim, { kind: "observed" }], dir)).rejects.toBeInstanceOf(
+      LedgerError,
+    );
+    expect(await readFile(file, "utf8")).toBe(before);
+
+    // Domain error on item #2 (verify without claim on finding b) leaves ledger untouched
+    const obsB: LedgerEvent = { ...observed, findingId: b, line: 9 };
+    const badVerifyB: LedgerEvent = { ...verified, findingId: b };
+    await expect(appendEvents([obsB, badVerifyB], dir)).rejects.toThrow(
+      /exact fix revision and diff/i,
+    );
+    expect(await readFile(file, "utf8")).toBe(before);
+
+    // Mixed projects rejected before writing
+    await expect(
+      appendEvents([claim, { ...observed, project: "f".repeat(64) }], dir),
+    ).rejects.toThrow(/same project/i);
+    expect(await readFile(file, "utf8")).toBe(before);
+
+    // Valid batch appends cleanly with separator newline preserved
+    await appendEvents([claim, verified], dir);
+    expect(await readLedger(ctx.project, dir)).toEqual({
+      integrity: "ok",
+      events: [observed, claim, verified],
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("programaExport reads ledger.events once (single deriveFindings pass)", async () => {
+  const ledger = await replay(observed, claim, verified, { ...observed, line: 14 });
+  let reads = 0;
+  const tracked: Ledger = {
+    integrity: ledger.integrity,
+    get events() {
+      reads++;
+      return ledger.events;
+    },
+  };
+  const now = new Date(base.at);
+  const summary = programaExport(tracked, ctx, now);
+  expect(reads).toBe(1);
+  expect(summary).toEqual(programaExport(ledger, ctx, now));
+});

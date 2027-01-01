@@ -2065,4 +2065,66 @@ describe.skipIf(!POSIX)("executeSwarmBatch — E2E parallel cross-CLI worktree e
       await rm(binDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("swarm-run.ts plan skips a hanging agy binary when routing excludes agy", async () => {
+    const repo = await createTempRepo();
+    const binDir = await mkdtemp(join(tmpdir(), "swarm-cli-hang-agy-"));
+    const manifestDir = await mkdtemp(join(tmpdir(), "swarm-cli-hang-manifest-"));
+    const scriptPath = join(import.meta.dir, "..", "src", "scripts", "swarm-run.ts");
+    const bunfigPath = join(import.meta.dir, "..", "src", "bunfig.toml");
+    try {
+      const agyMarker = join(binDir, "agy-was-spawned");
+      await writeStub(binDir, "claude", "exit 0");
+      await writeStub(binDir, "codex", "exit 0");
+      await writeStub(binDir, "agy", `: > "${agyMarker}"\n/bin/sleep 30\n`);
+
+      const manifestPath = join(manifestDir, "claude-plan.json");
+      await writeFile(
+        manifestPath,
+        JSON.stringify({
+          lanes: [{ id: "p", role: "plan", prompt: "Design change" }],
+        }),
+      );
+
+      const baseEnv: Record<string, string | undefined> = {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        CLAUDECODE: "1",
+      };
+      delete baseEnv.ANTIGRAVITY_AGENT;
+      delete baseEnv.ANTIGRAVITY_CONVERSATION_ID;
+      delete baseEnv.CODEX_THREAD_ID;
+      delete baseEnv.CODEX_SANDBOX_NETWORK_DISABLED;
+
+      const started = performance.now();
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          "--no-env-file",
+          `--config=${bunfigPath}`,
+          scriptPath,
+          "plan",
+          "--file",
+          manifestPath,
+          "--json",
+        ],
+        { cwd: repo, env: baseEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(exitCode, stderr).toBe(0);
+      expect(performance.now() - started).toBeLessThan(4_000);
+      expect(existsSync(agyMarker)).toBe(false);
+      const plan = JSON.parse(stdout) as { ok: boolean; allowedHarnesses: string[] };
+      expect(plan.ok).toBe(true);
+      expect(plan.allowedHarnesses).toEqual(["claude"]);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      await rm(binDir, { recursive: true, force: true });
+      await rm(manifestDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

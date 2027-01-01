@@ -449,3 +449,75 @@ describe("buildCodexReport", () => {
     expect(r.cost).toBeNull();
   });
 });
+
+describe("prefiltering parity on tricky JSONL inputs", () => {
+  test("parseTranscript handles non-standard spacing, escaped quotes, reversed keys past 1 KiB, multi-byte UTF-8, corrupt mid-file & truncated trailing lines", () => {
+    const bigPad = "🚀日本語".repeat(400);
+    const lines = [
+      // Huge non-assistant progress line with nested fake `"type":"assistant"` + `"usage"`
+      JSON.stringify({
+        type: "progress",
+        data: { text: `escaped \\"assistant\\" \\"usage\\" ${bigPad}` },
+      }),
+      // Non-standard key spacing
+      '{ "type" : "assistant" , "requestId" : "r-spaced" , "message" : { "model" : "claude-opus-5-5" , "usage" : { "input_tokens" : 11 , "output_tokens" : 22 , "cache_read_input_tokens" : 33 } } }',
+      // Reversed keys where `"message"` (>1 KiB) precedes `"type"`
+      `{ "pad" : "${bigPad}" , "message" : { "model" : "claude-sonnet-5-6" , "usage" : { "input_tokens" : 5 , "output_tokens" : 7 } } , "requestId" : "r-late-type" , "type" : "assistant" }`,
+      // Mid-file corrupt JSON
+      '{"type":"assistant","message":{"usage":{BROKEN',
+      // Massive user tool_result with escaped quotes
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: `quoted "usage": {"input_tokens": 999} ${bigPad}` },
+      }),
+      // Valid line after corrupt line
+      line("r-after", "claude-haiku-5-5", { input_tokens: 3, output_tokens: 4 }),
+      // Truncated trailing line (no newline)
+      '{"type":"assistant","requestId":"r-trunc","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10',
+    ];
+    const parsed = parseTranscript(lines.join("\n"));
+    expect(parsed.map((r) => [r.id, r.model, r.tokens.input, r.tokens.output])).toEqual([
+      ["r-spaced", "claude-opus-5-5", 11, 22],
+      ["r-late-type", "claude-sonnet-5-6", 5, 7],
+      ["r-after", "claude-haiku-5-5", 3, 4],
+    ]);
+  });
+
+  test("parseCodexSession handles non-standard spacing, reversed keys past 1 KiB, multi-byte UTF-8, huge response_item, corrupt mid-file & truncated trailing lines", () => {
+    const bigPad = "🔥中文".repeat(500);
+    const lines = [
+      codexMeta("cx-tricky", "/repo/🚀"),
+      // Huge response_item that should be skipped without losing accuracy
+      JSON.stringify({
+        timestamp: "2026-12-30T10:00:00Z",
+        type: "response_item",
+        payload: { type: "message", content: `fake "token_usage_record" ${bigPad}` },
+      }),
+      // Non-token_count event_msg (must be ignored)
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "agent_message", text: bigPad },
+      }),
+      // Spaced turn_context
+      '{ "type" : "turn_context" , "payload" : { "turn_id" : "t1" , "model" : "gpt-6-astra" } }',
+      // Reversed keys past 1 KiB for token_usage_record
+      `{ "pad" : "${bigPad}" , "payload" : { "response_id" : "resp-1" , "turn_id" : "t1" , "usage" : { "input_tokens" : 400 , "cached_input_tokens" : 300 , "output_tokens" : 50 , "reasoning_output_tokens" : 10 } } , "type" : "token_usage_record" }`,
+      // Mid-file corrupt JSON
+      '{"type":"token_usage_record","payload":{BROKEN',
+      // event_msg token_count with spacing (updates peakContextShare)
+      '{ "type" : "event_msg" , "payload" : { "type" : "token_count" , "info" : { "model_context_window" : 1000 , "last_token_usage" : { "input_tokens" : 400 , "output_tokens" : 50 } , "total_token_usage" : { "total_tokens" : 450 } } } }',
+      // Truncated trailing line
+      '{"type":"token_usage_record","payload":{"response_id":"resp-2","turn_id":"t1","usage":{"input_tokens":',
+    ];
+    const parsed = parseCodexSession(lines.join("\n"));
+    expect(parsed?.cwd).toBe("/repo/🚀");
+    expect(parsed?.requests).toEqual([
+      {
+        id: "resp-1",
+        model: "gpt-6-astra",
+        tokens: { input: 400, cached: 300, cacheWrite: 0, output: 50, reasoning: 10 },
+      },
+    ]);
+    expect(parsed?.peakContextShare).toBeCloseTo(0.4);
+  });
+});

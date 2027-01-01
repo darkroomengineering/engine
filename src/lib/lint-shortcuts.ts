@@ -23,7 +23,9 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { relative } from "node:path";
 import { formatLintFindings, hasLintErrors, type LintSeverity } from "./lint-frontmatter.ts";
-import { walkFiles } from "./platform.ts";
+import { mapConcurrent, walkFiles } from "./platform.ts";
+
+const READ_CONCURRENCY = 32;
 
 export type ShortcutSeverity = LintSeverity;
 
@@ -109,6 +111,7 @@ const FIELD_LOOKAHEAD = 6;
 
 /** Parse one file's text into markers. Exported for tests. */
 export function parseShortcuts(file: string, text: string): ShortcutMarker[] {
+  if (!text.includes("SHORTCUT:")) return [];
   const lines = text.split(/\r?\n/);
   const markers: ShortcutMarker[] = [];
 
@@ -191,18 +194,23 @@ export async function lintShortcutsDir(root: string): Promise<ShortcutResult> {
     },
   });
 
+  const sorted = paths.sort();
+  const perFile = await mapConcurrent(sorted, READ_CONCURRENCY, async (path) => {
+    const text = await readFile(path, "utf8");
+    if (!text.includes("SHORTCUT:")) return null;
+    return parseShortcuts(relative(root, path) || path, text);
+  });
+
   const findings: ShortcutFinding[] = [];
   const markers: ShortcutMarker[] = [];
-  let fileCount = 0;
 
-  for (const path of paths.sort()) {
-    fileCount++;
-    const found = parseShortcuts(relative(root, path) || path, await readFile(path, "utf8"));
+  for (const found of perFile) {
+    if (!found || found.length === 0) continue;
     markers.push(...found);
     for (const marker of found) findings.push(...check(marker));
   }
 
-  return { findings, markers, fileCount };
+  return { findings, markers, fileCount: sorted.length };
 }
 
 export function formatFindings(result: ShortcutResult): string {

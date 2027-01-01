@@ -10,7 +10,9 @@
 import { existsSync } from "node:fs";
 import { readdir, readlink, rename, rm, stat, symlink } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { pad } from "./platform.ts";
+import { mapConcurrent, pad } from "./platform.ts";
+
+const STAT_CONCURRENCY = 32;
 
 /**
  * Timestamp-derived artifact id: `<prefix>YYYYMMDD<sep>HHMMSS`.
@@ -91,17 +93,18 @@ export async function pruneArtifacts(
   } catch {
     return [];
   }
-  const entries: Array<{ file: string; mtime: number }> = [];
-  for (const name of names) {
-    if (!matches(name)) continue;
+  const matched = names.filter(matches);
+  const stated = await mapConcurrent(matched, STAT_CONCURRENCY, async (name) => {
     const full = join(dir, name);
     try {
       const st = await stat(full);
-      entries.push({ file: full, mtime: st.mtimeMs });
+      return { file: full, mtime: st.mtimeMs };
     } catch {
       // vanished between readdir and stat — skip just this entry
+      return null;
     }
-  }
+  });
+  const entries = stated.filter((e): e is { file: string; mtime: number } => e !== null);
   entries.sort((a, b) => b.mtime - a.mtime);
   return entries.slice(keep).map((e) => e.file);
 }
@@ -125,18 +128,18 @@ export async function pruneStaleFiles(
     return [];
   }
   const cutoffMs = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
-  const stale: string[] = [];
-  for (const name of names) {
-    if (!pattern.test(name)) continue;
+  const matched = names.filter((name) => pattern.test(name));
+  const stated = await mapConcurrent(matched, STAT_CONCURRENCY, async (name) => {
     const full = join(dir, name);
     try {
       const st = await stat(full);
-      if (st.mtimeMs < cutoffMs) stale.push(full);
+      return st.mtimeMs < cutoffMs ? full : null;
     } catch {
       // vanished between readdir and stat — skip just this entry
+      return null;
     }
-  }
-  return stale;
+  });
+  return stated.filter((f): f is string => f !== null);
 }
 
 export interface ResolveSpec {

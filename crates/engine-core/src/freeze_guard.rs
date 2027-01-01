@@ -192,11 +192,8 @@ fn read_freeze_state(tmp_dir: &Path, session_id: Option<&str>) -> Option<(Option
     Some(state)
 }
 
-/// Evaluate freeze-guard on raw hook stdin JSON. Returns `Some(block_reason)` if blocked.
-pub fn evaluate_hook_stdin(raw: &str, cwd: &Path) -> Option<String> {
-    let parsed = json::parse(raw).ok();
+fn evaluate_opt(parsed: Option<&Value>, cwd: &Path) -> Option<String> {
     let file_path = parsed
-        .as_ref()
         .and_then(|v| v.get("tool_input"))
         .and_then(|v| v.get("file_path"))
         .and_then(Value::as_str)
@@ -208,7 +205,6 @@ pub fn evaluate_hook_stdin(raw: &str, cwd: &Path) -> Option<String> {
     }
 
     let session_id = parsed
-        .as_ref()
         .and_then(|v| v.get("session_id"))
         .and_then(Value::as_str)
         .map(|s| s.to_string())
@@ -234,6 +230,18 @@ pub fn evaluate_hook_stdin(raw: &str, cwd: &Path) -> Option<String> {
             "[Freeze] {file_path} is outside the freeze boundary ({root_str}). Only edits within the frozen directory are allowed. Lift it with: bun ~/.claude/src/scripts/freeze.ts off"
         ))
     }
+}
+
+/// Evaluate freeze-guard on an already-parsed hook stdin JSON value.
+/// Returns `Some(block_reason)` if blocked.
+pub fn evaluate_parsed(parsed: &Value, cwd: &Path) -> Option<String> {
+    evaluate_opt(Some(parsed), cwd)
+}
+
+/// Evaluate freeze-guard on raw hook stdin JSON. Returns `Some(block_reason)` if blocked.
+pub fn evaluate_hook_stdin(raw: &str, cwd: &Path) -> Option<String> {
+    let parsed = json::parse(raw).ok();
+    evaluate_opt(parsed.as_ref(), cwd)
 }
 
 pub fn format_block_json(reason: &str) -> String {
@@ -282,6 +290,29 @@ mod tests {
             Some(inside.to_str().unwrap()),
             &base
         ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evaluate_parsed_handles_large_payload_and_matches_evaluate_hook_stdin() {
+        let base = env::temp_dir().join(format!("engine-freeze-parsed-{}", std::process::id()));
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let big_content = "a".repeat(4 * 1024 * 1024);
+        let raw = format!(
+            r#"{{"session_id":"s1","tool_name":"Write","tool_input":{{"file_path":"{}","content":"{}"}}}}"#,
+            outside.join("big.ts").display(),
+            big_content
+        );
+        let parsed = json::parse(&raw).expect("valid large Write JSON");
+        assert_eq!(
+            evaluate_parsed(&parsed, &base),
+            evaluate_hook_stdin(&raw, &base)
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

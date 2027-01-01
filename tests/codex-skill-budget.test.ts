@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import {
@@ -437,5 +437,121 @@ describe("codex:skill-budget CLI", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("Usage");
+  });
+});
+
+describe("codex-skill-budget concurrent scale, symlinks, and determinism", () => {
+  const IS_WIN = process.platform === "win32";
+
+  test("measures 140+ skills across multiple plugins and user dirs with deterministic sorted output", async () => {
+    const home = await makeHome("cc-skill-budget-scale-");
+
+    const writes: Array<Promise<unknown>> = [];
+    // 30 user skills under ~/.codex/skills
+    for (let i = 0; i < 30; i++) {
+      const id = String(i).padStart(3, "0");
+      writes.push(
+        writeSkill(
+          join(home, ".codex", "skills", `user-skill-${id}`),
+          "u".repeat(20 + (i % 15)),
+          `user-skill-${id}`,
+        ),
+      );
+    }
+    // 20 skills under ~/.agents/skills (nested inside category dirs)
+    for (let i = 0; i < 20; i++) {
+      const id = String(i).padStart(3, "0");
+      writes.push(
+        writeSkill(
+          join(home, ".agents", "skills", `cat-${i % 4}`, `agent-skill-${id}`),
+          "a".repeat(30 + (i % 10)),
+          `agent-skill-${id}`,
+        ),
+      );
+    }
+    // 3 enabled plugins x 30 skills = 90 skills (total 140)
+    const pluginLines: string[] = [];
+    for (let p = 0; p < 3; p++) {
+      const pluginName = `plugin-${p}`;
+      const dir = pluginCacheDir(home, "mp-scale", pluginName, `1.${p + 1}.0`);
+      pluginLines.push(`[plugins."${pluginName}@mp-scale"]`, "enabled = true", "");
+      for (let i = 0; i < 30; i++) {
+        const id = String(i).padStart(3, "0");
+        writes.push(
+          writeSkill(
+            join(dir, "skills", `p${p}-skill-${id}`),
+            "p".repeat(40 + p * 5 + (i % 12)),
+            `p${p}-skill-${id}`,
+          ),
+        );
+      }
+    }
+    // Add one malformed SKILL.md (unclosed frontmatter) and one empty directory (no SKILL.md).
+    const malformedDir = join(home, ".codex", "skills", "z-malformed");
+    writes.push(
+      mkdir(malformedDir, { recursive: true }).then(() =>
+        writeFile(join(malformedDir, "SKILL.md"), "---\nname: broken\nno closing fence"),
+      ),
+    );
+    writes.push(mkdir(join(home, ".codex", "skills", "empty-dir"), { recursive: true }));
+    writes.push(writeConfig(home, pluginLines.join("\n")));
+    await Promise.all(writes);
+
+    const [reportA, reportB] = await Promise.all([
+      measureCodexSkillBudget({ home }),
+      measureCodexSkillBudget({ home }),
+    ]);
+
+    expect(reportA.totalSkills).toBe(141);
+    expect(reportA).toEqual(reportB);
+    // Verify descending descriptionChars order on both sources and entries.
+    const sourceChars = reportA.sources.map((s) => s.descriptionChars);
+    expect(sourceChars).toEqual([...sourceChars].sort((a, b) => b - a));
+    const entryChars = reportA.entries.map((e) => e.descriptionChars);
+    expect(entryChars).toEqual([...entryChars].sort((a, b) => b - a));
+    const malformedEntry = reportA.entries.find((e) => e.path === join(malformedDir, "SKILL.md"));
+    expect(malformedEntry).toMatchObject({ name: "z-malformed", descriptionChars: 0 });
+  });
+
+  test("findSkillFiles follows valid symlinked skill dirs and files, skips broken symlinks, and breaks symlink cycles", async () => {
+    if (IS_WIN) return;
+    const home = await makeHome("cc-skill-budget-symlinks-");
+    const root = join(home, "skills");
+    const externalSkill = join(home, "external", "linked-skill");
+    const externalFileDir = join(home, "external", "file-target");
+    await writeSkill(externalSkill, "external linked skill", "linked-skill");
+    await writeSkill(externalFileDir, "symlinked skill md", "file-linked");
+    await writeSkill(join(root, "regular-skill"), "regular skill", "regular-skill");
+
+    // Symlinked directory pointing to a valid external skill.
+    await symlink(externalSkill, join(root, "a-linked-dir"));
+
+    // Directory containing a symlinked SKILL.md pointing to a valid file.
+    const fileLinkDir = join(root, "b-linked-file");
+    await mkdir(fileLinkDir, { recursive: true });
+    await symlink(join(externalFileDir, "SKILL.md"), join(fileLinkDir, "SKILL.md"));
+
+    // Directory containing a broken SKILL.md symlink AND a valid child skill: must fall through to child.
+    const brokenSkillMdDir = join(root, "c-broken-skill-md");
+    await writeSkill(join(brokenSkillMdDir, "child-skill"), "child under broken link", "child");
+    await symlink(join(home, "does-not-exist.md"), join(brokenSkillMdDir, "SKILL.md"));
+
+    // Broken directory symlink and file symlink: must be silently ignored.
+    await symlink(join(home, "missing-dir"), join(root, "d-broken-dir-link"));
+    await symlink(join(externalFileDir, "SKILL.md"), join(root, "e-file-link"));
+
+    // Symlink cycle back to root and parent directory: must not loop or duplicate skills.
+    const cycleDir = join(root, "f-cycle-holder");
+    await mkdir(cycleDir, { recursive: true });
+    await symlink(root, join(cycleDir, "loop-to-root"));
+    await symlink(cycleDir, join(cycleDir, "loop-to-self"));
+
+    const found = await findSkillFiles(root);
+    expect(found).toEqual([
+      join(root, "a-linked-dir", "SKILL.md"),
+      join(root, "b-linked-file", "SKILL.md"),
+      join(root, "c-broken-skill-md", "child-skill", "SKILL.md"),
+      join(root, "regular-skill", "SKILL.md"),
+    ]);
   });
 });

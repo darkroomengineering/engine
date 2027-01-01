@@ -299,8 +299,9 @@ export function deriveFindings(events: LedgerEvent[], ctx: ReviewContext): Findi
 
 /** Whether the context may proceed: no open blocker, and a ledger that was
  *  read whole. A damaged or oversize ledger fails closed. */
-export function gate(ledger: Ledger, ctx: ReviewContext) {
-  const blockers = deriveFindings(ledger.events, ctx).filter((f) => f.blocking);
+export function gate(ledger: Ledger, ctx: ReviewContext, precomputed?: readonly FindingView[]) {
+  const findings = precomputed ?? deriveFindings(ledger.events, ctx);
+  const blockers = findings.filter((f) => f.blocking);
   return {
     pass: ledger.integrity === "ok" && blockers.length === 0,
     integrity: ledger.integrity,
@@ -388,7 +389,7 @@ const ledgerPath = (dir: string, project: string) => join(dir, `${project}.jsonl
 async function loadLedger(
   project: string,
   dir: string,
-  pending?: LedgerEvent,
+  pending?: readonly LedgerEvent[],
 ): Promise<Ledger & { size?: number; separator?: string }> {
   if (!HEX64.test(project)) throw new LedgerError("Invalid project id.");
   const path = ledgerPath(dir, project);
@@ -399,19 +400,30 @@ async function loadLedger(
     if (info.size > MAX_LEDGER_BYTES) return { integrity: "oversize", events: [] };
   } catch (error) {
     const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
-    if (missing && pending) validateAppend([], pending);
+    if (missing && pending && pending.length > 0) {
+      const accept = validationIndex();
+      for (const event of pending) accept(event);
+    }
     return { integrity: missing ? "ok" : "damaged", events: [], size: 0, separator: "" };
   }
+  let byteSize: number;
   try {
     text = await readFile(path, "utf8");
-    if (Buffer.byteLength(text) > MAX_LEDGER_BYTES) return { integrity: "oversize", events: [] };
+    byteSize = Buffer.byteLength(text);
+    if (byteSize > MAX_LEDGER_BYTES) return { integrity: "oversize", events: [] };
   } catch {
     return { integrity: "damaged", events: [] };
   }
   const events: LedgerEvent[] = [];
   const accept = validationIndex();
   let integrity: Integrity = "ok";
-  for (const line of text.split("\n")) {
+  let start = 0;
+  const len = text.length;
+  while (start < len) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = len;
+    const line = text.slice(start, end);
+    start = end + 1;
     if (!line.trim()) continue;
     try {
       const parsed = EventSchema.safeParse(JSON.parse(line));
@@ -425,11 +437,13 @@ async function loadLedger(
       integrity = "damaged";
     }
   }
-  if (integrity === "ok" && pending) accept(pending);
+  if (integrity === "ok" && pending && pending.length > 0) {
+    for (const event of pending) accept(event);
+  }
   return {
     integrity,
     events,
-    size: Buffer.byteLength(text),
+    size: byteSize,
     separator: text && !text.endsWith("\n") ? "\n" : "",
   };
 }
@@ -439,29 +453,52 @@ export async function readLedger(project: string, dir = ledgerDir()): Promise<Le
   return { integrity, events };
 }
 
-/** Validate and append one event under the ledger lock. Never rewrites. */
-export async function appendEvent(input: unknown, dir = ledgerDir()): Promise<LedgerEvent> {
-  const parsed = EventSchema.safeParse(input);
-  if (!parsed.success) throw new LedgerError(`Invalid event: ${parsed.error.issues[0]?.message}`);
-  const event = parsed.data;
+/** Validate and append a batch of events for one project atomically under a
+ *  single ledger lock, single load/validation pass, and single write. Never
+ *  partially writes if any event fails schema, domain, or size checks. */
+export async function appendEvents(
+  inputs: readonly unknown[],
+  dir = ledgerDir(),
+): Promise<LedgerEvent[]> {
+  if (inputs.length === 0) return [];
+  const events: LedgerEvent[] = [];
+  let project: string | undefined;
+  for (const input of inputs) {
+    const parsed = EventSchema.safeParse(input);
+    if (!parsed.success) throw new LedgerError(`Invalid event: ${parsed.error.issues[0]?.message}`);
+    if (project === undefined) project = parsed.data.project;
+    else if (parsed.data.project !== project) {
+      throw new LedgerError("All events in a batch must belong to the same project.");
+    }
+    events.push(parsed.data);
+  }
+  const targetProject = project;
+  if (targetProject === undefined) return [];
   await mkdir(dir, { recursive: true, mode: 0o700 });
   return withStateLock(
-    `review-findings-${event.project}`,
+    `review-findings-${targetProject}`,
     async () => {
-      const ledger = await loadLedger(event.project, dir, event);
+      const ledger = await loadLedger(targetProject, dir, events);
       if (ledger.integrity !== "ok" || ledger.size === undefined)
         throw new LedgerError(`The ledger is ${ledger.integrity}.`);
-      const path = ledgerPath(dir, event.project);
-      const line = `${ledger.separator}${JSON.stringify(event)}\n`;
-      if (ledger.size + Buffer.byteLength(line) > MAX_LEDGER_BYTES)
+      const path = ledgerPath(dir, targetProject);
+      const payload = `${ledger.separator}${events.map((event) => JSON.stringify(event)).join("\n")}\n`;
+      if (ledger.size + Buffer.byteLength(payload) > MAX_LEDGER_BYTES)
         throw new LedgerError("Review ledger size limit reached.");
-      await appendFile(path, line, {
+      await appendFile(path, payload, {
         mode: 0o600,
       });
-      return event;
+      return events;
     },
     dir,
   );
+}
+
+/** Validate and append one event under the ledger lock. Never rewrites. */
+export async function appendEvent(input: unknown, dir = ledgerDir()): Promise<LedgerEvent> {
+  const [event] = await appendEvents([input], dir);
+  if (event === undefined) throw new LedgerError("Invalid event.");
+  return event;
 }
 
 // ---------------------------------------------------------------------------
@@ -481,9 +518,20 @@ export function programaExport(
     ? Math.max(1, Math.min(EXPORT_CAP, Math.floor(limit)))
     : EXPORT_DEFAULT;
   const findings = deriveFindings(ledger.events, ctx).sort(
-    (a, b) => Number(b.blocking) - Number(a.blocking) || b.updatedAt.localeCompare(a.updatedAt),
+    (a, b) =>
+      Number(b.blocking) - Number(a.blocking) ||
+      (b.updatedAt < a.updatedAt ? -1 : b.updatedAt > a.updatedAt ? 1 : 0),
   );
-  const count = (status: FindingStatus) => findings.filter((f) => f.status === status).length;
+  let blocking = 0;
+  let regressions = 0;
+  let staleClearance = 0;
+  let conflicted = 0;
+  for (const f of findings) {
+    if (f.blocking) blocking++;
+    if (f.regression) regressions++;
+    if (f.status === "stale-clearance") staleClearance++;
+    else if (f.status === "conflicted") conflicted++;
+  }
   return {
     version: 1 as const,
     generatedAt: now.toISOString(),
@@ -491,13 +539,13 @@ export function programaExport(
     revision: ctx.revision,
     diffDigest: ctx.diffDigest,
     integrity: ledger.integrity,
-    pass: gate(ledger, ctx).pass,
+    pass: gate(ledger, ctx, findings).pass,
     totals: {
       findings: findings.length,
-      blocking: findings.filter((f) => f.blocking).length,
-      regressions: findings.filter((f) => f.regression).length,
-      staleClearance: count("stale-clearance"),
-      conflicted: count("conflicted"),
+      blocking,
+      regressions,
+      staleClearance,
+      conflicted,
     },
     findings: findings.slice(0, cap).map((f) => ({
       id: f.id,

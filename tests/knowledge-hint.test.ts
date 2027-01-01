@@ -145,6 +145,41 @@ describe("scoreNote", () => {
   test("a command containing only 'error' vs a note where it's a slug word only — does not qualify", () => {
     expect(scoreNote(API_ERROR, "some command failed with error")).toBeLessThan(3);
   });
+
+  test("whole-word matching handles plural stripping, boundaries, overlaps, regex metachars, and Unicode", () => {
+    const pluralNote: KnowledgeNote = {
+      name: "css-migrations-rules",
+      kind: "gotcha",
+      tags: ["css", "migrations", "c++", "a-a"],
+      hook: "Test edge cases.",
+    };
+    // Plural stripping (>3 chars): "migrations" matches "migration" (tag: 3)
+    expect(scoreNote(pluralNote, "run migration now")).toBe(3);
+    // 3-char "css" must NOT strip trailing 's' to match "cs"
+    expect(scoreNote(pluralNote, "use cs mode")).toBe(0);
+    // Substrings inside alphanumeric words do NOT match
+    expect(scoreNote(pluralNote, "emigrations xmigration2")).toBe(0);
+    // Punctuation and start/end boundaries DO match
+    expect(scoreNote(pluralNote, "migration")).toBe(3);
+    expect(scoreNote(pluralNote, "(migration)")).toBe(3);
+    expect(scoreNote(pluralNote, "src/migration_v2.ts")).toBe(3);
+    // Regex metacharacters in tags are matched literally
+    expect(scoreNote(pluralNote, "build c++ binary")).toBe(3);
+    expect(scoreNote(pluralNote, "build cccc binary")).toBe(0);
+    // Overlapping occurrences where first occurrence fails boundary check
+    expect(scoreNote(pluralNote, "ba-a-a ")).toBe(3);
+    expect(scoreNote(pluralNote, "ba-ab")).toBe(0);
+
+    // Non-ASCII tag preserves /i Unicode folding (final vs medial Greek sigma)
+    const unicodeNote: KnowledgeNote = {
+      name: "greek-note",
+      kind: "gotcha",
+      tags: ["café", "οδός"],
+      hook: "Unicode parity.",
+    };
+    expect(scoreNote(unicodeNote, "visit CAFÉ today")).toBe(3);
+    expect(scoreNote(unicodeNote, "visit οδόσ today")).toBe(3);
+  });
 });
 
 // ── rankNotes ────────────────────────────────────────────────────────────────

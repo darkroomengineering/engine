@@ -166,20 +166,81 @@ interface ActiveRule {
   readonly rule: UndoPolicyRule;
   readonly source: "builtin" | "policy";
   readonly caseInsensitive: boolean;
+  readonly compiledPaths: readonly CompiledPolicyPattern[];
 }
 
 export function maxUndoTier(a: UndoCostTier, b: UndoCostTier): UndoCostTier {
   return TIER_ORDER[a] >= TIER_ORDER[b] ? a : b;
 }
 
-function normalizePolicyPath(raw: string): string {
-  return raw
-    .replaceAll("\\", "/")
-    .replace(/\/+/g, "/")
-    .replace(/^(?:\.\/)+/, "");
+export function normalizePolicyPath(raw: string): string {
+  let out = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
+  if (out.includes("//")) out = out.replace(/\/+/g, "/");
+  if (out.startsWith("./")) out = out.replace(/^(?:\.\/)+/, "");
+  return out;
 }
 
 const GLOB_META_RE = /[*?[\]{}]/;
+
+export const MAX_POLICY_PATTERN_CACHE_SIZE = 2048;
+
+export type CompiledPolicyPattern =
+  | { readonly kind: "empty" }
+  | { readonly kind: "dir-prefix"; readonly prefix: string }
+  | { readonly kind: "exact-or-prefix"; readonly exact: string; readonly prefix: string }
+  | { readonly kind: "glob"; readonly glob: Bun.Glob };
+
+const compiledPatternCache = new Map<string, CompiledPolicyPattern>();
+
+export function compilePolicyPattern(
+  pattern: string,
+  caseInsensitive = false,
+): CompiledPolicyPattern {
+  const cacheKey = `${caseInsensitive ? "1:" : "0:"}${pattern}`;
+  const cached = compiledPatternCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let normPattern = normalizePolicyPath(pattern.trim());
+  if (caseInsensitive) {
+    normPattern = normPattern.toLowerCase();
+  }
+
+  let compiled: CompiledPolicyPattern;
+  if (normPattern.length === 0) {
+    compiled = { kind: "empty" };
+  } else if (normPattern.endsWith("/")) {
+    compiled = GLOB_META_RE.test(normPattern)
+      ? { kind: "glob", glob: new Bun.Glob(`${normPattern}**`) }
+      : { kind: "dir-prefix", prefix: normPattern };
+  } else if (!GLOB_META_RE.test(normPattern)) {
+    compiled = { kind: "exact-or-prefix", exact: normPattern, prefix: `${normPattern}/` };
+  } else {
+    compiled = { kind: "glob", glob: new Bun.Glob(normPattern) };
+  }
+
+  if (compiledPatternCache.size >= MAX_POLICY_PATTERN_CACHE_SIZE) {
+    const oldestKey = compiledPatternCache.keys().next().value;
+    if (oldestKey !== undefined) compiledPatternCache.delete(oldestKey);
+  }
+  compiledPatternCache.set(cacheKey, compiled);
+  return compiled;
+}
+
+export function matchNormalizedPolicyPath(
+  normPath: string,
+  compiled: CompiledPolicyPattern,
+): boolean {
+  switch (compiled.kind) {
+    case "empty":
+      return false;
+    case "dir-prefix":
+      return normPath.startsWith(compiled.prefix);
+    case "exact-or-prefix":
+      return normPath === compiled.exact || normPath.startsWith(compiled.prefix);
+    case "glob":
+      return compiled.glob.match(normPath);
+  }
+}
 
 export function matchPolicyPattern(
   filePath: string,
@@ -187,22 +248,10 @@ export function matchPolicyPattern(
   caseInsensitive = false,
 ): boolean {
   let normPath = normalizePolicyPath(filePath);
-  let normPattern = normalizePolicyPath(pattern.trim());
   if (caseInsensitive) {
     normPath = normPath.toLowerCase();
-    normPattern = normPattern.toLowerCase();
   }
-  if (normPattern.length === 0) return false;
-  if (normPattern.endsWith("/")) {
-    if (!GLOB_META_RE.test(normPattern)) {
-      return normPath.startsWith(normPattern);
-    }
-    return new Bun.Glob(`${normPattern}**`).match(normPath);
-  }
-  if (!GLOB_META_RE.test(normPattern)) {
-    return normPath === normPattern || normPath.startsWith(`${normPattern}/`);
-  }
-  return new Bun.Glob(normPattern).match(normPath);
+  return matchNormalizedPolicyPath(normPath, compilePolicyPattern(pattern, caseInsensitive));
 }
 
 function parseRawPolicyText(
@@ -604,24 +653,22 @@ export function evaluateUndoPolicyChanges(
   const hasWorkingTreeChanges = input.hasWorkingTreeChanges ?? false;
 
   const repoDefinesOneClick = policy.rules.some((rule) => rule.tier === "one-click");
+  const buildActiveRule = (
+    rule: UndoPolicyRule,
+    source: "builtin" | "policy",
+    caseInsensitive: boolean,
+  ): ActiveRule => ({
+    rule,
+    source,
+    caseInsensitive,
+    compiledPaths: rule.paths.map((pattern) => compilePolicyPattern(pattern, caseInsensitive)),
+  });
   const activeRules: ActiveRule[] = [
-    ...BUILTIN_NO_UNDO_RULES.map((rule) => ({
-      rule,
-      source: "builtin" as const,
-      caseInsensitive: true,
-    })),
-    ...policy.rules.map((rule) => ({
-      rule,
-      source: "policy" as const,
-      caseInsensitive: false,
-    })),
+    ...BUILTIN_NO_UNDO_RULES.map((rule) => buildActiveRule(rule, "builtin", true)),
+    ...policy.rules.map((rule) => buildActiveRule(rule, "policy", false)),
     ...(repoDefinesOneClick
       ? []
-      : BUILTIN_ONE_CLICK_RULES.map((rule) => ({
-          rule,
-          source: "builtin" as const,
-          caseInsensitive: false,
-        }))),
+      : BUILTIN_ONE_CLICK_RULES.map((rule) => buildActiveRule(rule, "builtin", false))),
   ];
 
   const deletedFiles = files.filter((file) => file.action === "deleted");
@@ -654,24 +701,33 @@ export function evaluateUndoPolicyChanges(
 
   for (const file of files) {
     const candidatePaths = file.previousPath ? [file.previousPath, file.path] : [file.path];
+    const normalizedCandidates = candidatePaths.map((candidate) => {
+      const norm = normalizePolicyPath(candidate);
+      return { raw: candidate, norm, lower: norm.toLowerCase() };
+    });
     const fileRuleIds = new Set<string>();
     let highestEscalatedTier: UndoCostTier | null = null;
     const oneClickMatchedPaths = new Set<string>();
 
     for (const active of activeRules) {
-      const { rule } = active;
+      const { rule, compiledPaths, caseInsensitive } = active;
       if (rule.actions && !rule.actions.includes(file.action)) continue;
 
       let matchedAnyCandidate = false;
-      for (const candidate of candidatePaths) {
-        const hit = rule.paths.some((pattern) =>
-          matchPolicyPattern(candidate, pattern, active.caseInsensitive),
-        );
+      for (const candidate of normalizedCandidates) {
+        const target = caseInsensitive ? candidate.lower : candidate.norm;
+        let hit = false;
+        for (const compiled of compiledPaths) {
+          if (matchNormalizedPolicyPath(target, compiled)) {
+            hit = true;
+            break;
+          }
+        }
         if (!hit) continue;
         matchedAnyCandidate = true;
-        recordMatch(active, candidate);
+        recordMatch(active, candidate.raw);
         if (rule.tier === "one-click") {
-          oneClickMatchedPaths.add(candidate);
+          oneClickMatchedPaths.add(candidate.raw);
         }
       }
 

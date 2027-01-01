@@ -777,6 +777,104 @@ describe("probeAgy — verified quota measurement and unknown fallback", () => {
       }
     },
   );
+
+  test.skipIf(!POSIX)(
+    "probeSwarmEnvironment skips excluded harnesses without spawning slow/hanging agy",
+    async () => {
+      const binDir = await mkdtemp(join(tmpdir(), "swarm-probe-skip-agy-"));
+      try {
+        const invokedMarker = join(binDir, "agy-invoked");
+        const agyPath = join(binDir, "agy");
+        const claudePath = join(binDir, "claude");
+        await writeFile(claudePath, "#!/bin/sh\nexit 0\n");
+        await chmod(claudePath, 0o755);
+        await writeFile(agyPath, `#!/bin/sh\n: > "${invokedMarker}"\n/bin/sleep 30\n`);
+        await chmod(agyPath, 0o755);
+
+        const startedAt = performance.now();
+        const env = await probeSwarmEnvironment({
+          env: { PATH: binDir, CLAUDECODE: "1" },
+          harnesses: ["claude"],
+        });
+        expect(performance.now() - startedAt).toBeLessThan(1_000);
+        expect(env.harnesses.claude.available).toBe(true);
+        expect(env.harnesses.agy.installed).toBe(false);
+        expect(env.harnesses.agy.available).toBe(false);
+        expect(env.harnesses.agy.quotaBand).toBe("unknown");
+        expect(env.harnesses.agy.reason).toContain("skipped");
+        expect(await Bun.file(invokedMarker).exists()).toBe(false);
+      } finally {
+        await rm(binDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(!POSIX)(
+    "probeSwarmEnvironment caches verified agy quota bands within TTL and refreshes on expiry",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "swarm-probe-agy-cache-"));
+      try {
+        const binDir = join(root, "bin");
+        const homeDir = join(root, "home");
+        await mkdir(binDir, { recursive: true });
+        await mkdir(homeDir, { recursive: true });
+        const countFile = join(root, "calls.log");
+        const agyPath = join(binDir, "agy");
+        const payload = JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.9 }],
+                },
+              ],
+            },
+          },
+        });
+        await writeFile(
+          agyPath,
+          `#!/bin/sh\necho x >> "${countFile}"\nprintf '%s\\n' '${payload}'\n`,
+        );
+        await chmod(agyPath, 0o755);
+
+        const baseEnv = { PATH: binDir, HOME: homeDir };
+        const t0 = 1_700_000_000_000;
+        const first = await probeSwarmEnvironment({
+          env: baseEnv,
+          harnesses: ["agy"],
+          now: t0,
+          agyUsageCacheTtlMs: 30_000,
+        });
+        expect(first.harnesses.agy.quotaBand).toBe("normal");
+        expect((await Bun.file(countFile).text()).trim().split("\n")).toHaveLength(1);
+
+        // Within 30s TTL -> hits disk cache without spawning agy again.
+        const second = await probeSwarmEnvironment({
+          env: baseEnv,
+          harnesses: ["agy"],
+          now: t0 + 10_000,
+          agyUsageCacheTtlMs: 30_000,
+        });
+        expect(second.harnesses.agy.quotaBand).toBe("normal");
+        expect((await Bun.file(countFile).text()).trim().split("\n")).toHaveLength(1);
+
+        // Past 30s TTL -> refreshes live.
+        const third = await probeSwarmEnvironment({
+          env: baseEnv,
+          harnesses: ["agy"],
+          now: t0 + 31_000,
+          agyUsageCacheTtlMs: 30_000,
+        });
+        expect(third.harnesses.agy.quotaBand).toBe("normal");
+        expect((await Bun.file(countFile).text()).trim().split("\n")).toHaveLength(2);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("planExecutionWaves & planSwarmBatch — DAG dependency waves", () => {

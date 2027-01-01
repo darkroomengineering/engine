@@ -611,3 +611,48 @@ context: fork
     }
   });
 });
+
+describe("lintSkillsDir — concurrency determinism and eval fork check", () => {
+  test("40+ skills with mixed findings and evals produce deterministic order across runs", async () => {
+    const root = await sandbox();
+    const skillsDir = join(root, "skills");
+    const evalsDir = join(root, "evals");
+    try {
+      await mkdir(skillsDir, { recursive: true });
+      await mkdir(evalsDir, { recursive: true });
+      for (let i = 0; i < 40; i++) {
+        const pad = String(i).padStart(2, "0");
+        const name = `skill-${pad}`;
+        if (i % 10 === 0) {
+          await writeSkill(
+            skillsDir,
+            name,
+            `---\nname: ${name}\ndescription: A reasonably long description for forked skill ${pad}. Triggers "fork-${pad}".\ncontext: fork\n---\n\n# Body\n`,
+          );
+          await mkdir(join(evalsDir, `case-${pad}`), { recursive: true });
+          await writeFile(
+            join(evalsDir, `case-${pad}`, "prompt.md"),
+            `---\ntags: [${name}]\n---\n\nRun ${name} bare without passing message.\n`,
+          );
+        } else if (i % 10 === 3) {
+          await writeSkill(skillsDir, name, goodFrontmatter(`mismatch-${pad}`));
+        } else if (i % 10 === 6) {
+          await writeSkill(skillsDir, name, goodFrontmatter(name));
+          await writeFile(join(skillsDir, name, "README.md"), "# readme");
+        } else {
+          await writeSkill(skillsDir, name, goodFrontmatter(name));
+        }
+      }
+
+      const first = await lintSkillsDir(skillsDir, { checkManaged: true, checkPortability: true });
+      const second = await lintSkillsDir(skillsDir, { checkManaged: true, checkPortability: true });
+      expect(first.skillCount).toBe(40);
+      expect(second).toEqual(first);
+      expect(first.findings.filter((f) => f.rule === "eval-fork-argument")).toHaveLength(4);
+      expect(first.findings.filter((f) => f.rule === "name-folder-mismatch")).toHaveLength(4);
+      expect(first.findings.filter((f) => f.rule === "no-readme-inside")).toHaveLength(4);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

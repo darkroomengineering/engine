@@ -1192,12 +1192,19 @@ export async function mergeSettings(
     const hook = group?.hooks[entry.hookIndex];
     if (!hook) continue;
 
-    if (entry.event === "PreToolUse" && /\/hooks\/dispatch\.ts"? PreToolUse$/.test(entry.command)) {
+    const dispatchMatch = /\/hooks\/dispatch\.ts"? (PreToolUse|PostToolUse|UserPromptSubmit)$/.exec(
+      entry.command,
+    );
+    if (dispatchMatch && dispatchMatch[1] === entry.event) {
       let cmd = entry.command;
-      if (useNativeDispatch && (group?.matcher === "Bash" || group?.matcher === "Edit|Write")) {
+      const eligibleNative =
+        entry.event === "PreToolUse"
+          ? group?.matcher === "Bash" || group?.matcher === "Edit|Write"
+          : true;
+      if (useNativeDispatch && eligibleNative) {
         cmd = withNativeDispatchPrefix(cmd);
       }
-      if (group?.matcher === "Bash" && allow) {
+      if (entry.event === "PreToolUse" && group?.matcher === "Bash" && allow) {
         cmd = `${cmd} --safety-net-allow=${allow}`;
       }
       hook.command = cmd;

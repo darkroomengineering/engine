@@ -3,9 +3,11 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  appendFile,
   chmod,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   realpath,
   rm,
@@ -15,8 +17,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
+  parseLedgerText,
   patchDigest,
   patchSha256,
+  replayRecords,
   RunEventConflictError,
   runEventId,
   RunLedgerDamagedError,
@@ -24,6 +28,7 @@ import {
 import {
   appendRun,
   getRun,
+  ledgerCheckpointPath,
   ledgerJsonlPath,
   ledgerSyncChain,
   listRuns,
@@ -614,4 +619,334 @@ describe("proof.ts attempt identity", () => {
     expect(malformed.stderr).toContain("ignoring ENGINE_RUN_ATTEMPT_ID");
     expect((await getRun("proof-attempts", ledgerDir))?.proofReceipts).toHaveLength(3);
   });
+});
+
+function makeSyntheticEventLine(
+  runId: string,
+  index: number,
+  extra?: Partial<RunLedgerEventPatch>,
+): string {
+  const ts = new Date(Date.parse("2026-12-20T00:00:00Z") + index * 1000).toISOString();
+  const patch: RunLedgerEventPatch = {
+    updatedAt: ts,
+    steps: [{ name: `step-${index}`, status: "succeeded", durationMs: 10 + (index % 50) }],
+    proofReceipts: [{ gate: "test", verdict: "pass", command: "bun test", recordedAt: ts }],
+    artifacts: [{ kind: "log", path: `logs/${runId}-${index}.log` }],
+    usage: {
+      inputTokens: 100,
+      outputTokens: 25,
+      cachedTokens: 50,
+      wallClockMs: 10,
+      costUsd: 0.001,
+      models: [
+        {
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          inputTokens: 100,
+          outputTokens: 25,
+          cachedTokens: 50,
+          costUsd: 0.001,
+        },
+      ],
+    },
+    ...extra,
+  };
+  const identity: RunEventIdentity = { attemptId: `${runId}:a-${index}:1`, type: "usage" };
+  return JSON.stringify({
+    record: "event",
+    schemaVersion: 2,
+    eventId: runEventId(runId, identity),
+    runId,
+    identity,
+    digest: patchDigest(patch),
+    patchSha256: patchSha256(patch),
+    patch,
+  });
+}
+
+describe("checkpoint integrity, tail replay, and scale", () => {
+  test("marathon run (400 events in 1 run) and large ledger (5,000 lines) match full byte-0 replay", async () => {
+    // 1. Marathon run: 400 events on a single run
+    const marathonDir = await makeTempDir("replay-marathon-");
+    const marathonLines = Array.from({ length: 400 }, (_, i) =>
+      makeSyntheticEventLine("marathon-1", i, {
+        ...(i === 0 ? { trigger: { kind: "issue", ref: "OSS-900" }, repo: "engine" } : {}),
+        ...(i === 399 ? { outcome: "succeeded" } : {}),
+        metadata: { [`k${i}`]: i },
+      }),
+    );
+    await writeFile(ledgerJsonlPath(marathonDir), `${marathonLines.join("\n")}\n`);
+
+    const marathonRun = await getRun("marathon-1", marathonDir);
+    expect(marathonRun).not.toBeNull();
+    expect(marathonRun?.steps).toHaveLength(400);
+    expect(marathonRun?.proofReceipts).toHaveLength(400);
+    expect(marathonRun?.artifacts).toHaveLength(400);
+    expect(marathonRun?.usage?.inputTokens).toBe(40_000);
+    expect(marathonRun?.usage?.outputTokens).toBe(10_000);
+    expect(marathonRun?.usage?.cachedTokens).toBe(20_000);
+    expect(marathonRun?.usage?.models).toHaveLength(1);
+    expect(marathonRun?.usage?.models[0]?.inputTokens).toBe(40_000);
+    expect(marathonRun?.outcome).toBe("succeeded");
+    expect(Object.keys(marathonRun?.metadata ?? {})).toHaveLength(400);
+
+    // Warm read via checkpoint matches full replay identically
+    const fullMarathon = replayRecords(
+      parseLedgerText(await readFile(ledgerJsonlPath(marathonDir), "utf8")).records,
+    );
+    expect(await getRun("marathon-1", marathonDir)).toEqual(
+      fullMarathon.runs.get("marathon-1") ?? null,
+    );
+
+    // 2. Large ledger: 500 runs x 10 events = 5,000 lines
+    const largeDir = await makeTempDir("replay-5k-");
+    const lines5k: string[] = [];
+    for (let r = 0; r < 500; r++) {
+      const id = `run-${String(r).padStart(4, "0")}`;
+      for (let e = 0; e < 10; e++) {
+        lines5k.push(
+          makeSyntheticEventLine(id, r * 10 + e, {
+            ...(e === 0 ? { trigger: { kind: "pr", ref: `#${r}` } } : {}),
+            ...(e === 9 ? { outcome: "succeeded" } : {}),
+          }),
+        );
+      }
+    }
+    await writeFile(ledgerJsonlPath(largeDir), `${lines5k.join("\n")}\n`);
+
+    const listed = await listRuns(largeDir);
+    expect(listed).toHaveLength(500);
+    expect(listed[0]?.runId).toBe("run-0499");
+    expect(listed.at(-1)?.runId).toBe("run-0000");
+
+    // Incremental append on top of 5,000-line checkpointed ledger
+    const appended = await appendRun(
+      "run-0250",
+      {
+        steps: [{ name: "extra", status: "succeeded" }],
+        usage: { inputTokens: 7, outputTokens: 3, cachedTokens: 0 },
+      },
+      largeDir,
+    );
+    expect(appended.steps).toHaveLength(11);
+    expect(appended.usage?.inputTokens).toBe(1007);
+
+    // Record a brand new run on top of 5,000-line checkpointed ledger
+    await recordRun(
+      { runId: "run-new-5001", trigger: { kind: "manual" }, outcome: "succeeded" },
+      largeDir,
+    );
+    expect(await listRuns(largeDir)).toHaveLength(501);
+    expect((await getRun("run-0250", largeDir))?.steps).toHaveLength(11);
+    expect((await getRun("run-new-5001", largeDir))?.outcome).toBe("succeeded");
+  });
+
+  test("same-length middle-byte tamper (writeFile and in-place pwrite) still throws RunLedgerDamagedError", async () => {
+    const dir = await makeTempDir("replay-tamper-same-len-");
+    await deliver(dir);
+    // Warm the checkpoint on disk and in memory
+    expect((await getRun(RUN_ID, dir))?.outcome).toBe("succeeded");
+
+    // 1. Overwrite with writeFile keeping the exact byte length (flip 1 byte inside line 2)
+    const original = await readFile(ledgerJsonlPath(dir));
+    const firstNl = original.indexOf(0x0a);
+    const secondNl = original.indexOf(0x0a, firstNl + 1);
+    const mid = Math.floor((firstNl + 1 + secondNl) / 2);
+    const tampered = Buffer.from(original);
+    tampered[mid] = tampered[mid] === 0x78 ? 0x79 : 0x78;
+    expect(tampered.length).toBe(original.length);
+    await writeFile(ledgerJsonlPath(dir), tampered);
+
+    await expect(getRun(RUN_ID, dir)).rejects.toBeInstanceOf(RunLedgerDamagedError);
+    await expect(listRuns(dir)).rejects.toBeInstanceOf(RunLedgerDamagedError);
+    await expect(appendRun(RUN_ID, { outcome: "failed" }, dir)).rejects.toBeInstanceOf(
+      RunLedgerDamagedError,
+    );
+
+    // 2. Restore clean ledger, warm checkpoint again, then tamper 1 byte in-place via pwrite
+    await writeFile(ledgerJsonlPath(dir), original);
+    expect((await getRun(RUN_ID, dir))?.outcome).toBe("succeeded");
+    const fh = await open(ledgerJsonlPath(dir), "r+");
+    try {
+      const replacement = Buffer.from([original[mid] === 0x7a ? 0x79 : 0x7a]);
+      await fh.write(replacement, 0, 1, mid);
+    } finally {
+      await fh.close();
+    }
+    await expect(getRun(RUN_ID, dir)).rejects.toBeInstanceOf(RunLedgerDamagedError);
+  });
+
+  test("prefix tamper combined with external append fails prefix digest check and throws RunLedgerDamagedError", async () => {
+    const dir = await makeTempDir("replay-tamper-plus-append-");
+    await deliver(dir);
+    expect((await getRun(RUN_ID, dir))?.outcome).toBe("succeeded");
+
+    const original = await readFile(ledgerJsonlPath(dir));
+    const tampered = Buffer.from(original);
+    const targetIdx = original.indexOf(Buffer.from('"verify"'));
+    expect(targetIdx).toBeGreaterThan(0);
+    tampered[targetIdx + 1] = 0x58; // 'v' -> 'X' inside committed prefix
+    const extraLine = `${makeSyntheticEventLine(RUN_ID, 999)}\n`;
+    await writeFile(ledgerJsonlPath(dir), Buffer.concat([tampered, Buffer.from(extraLine)]));
+
+    await expect(getRun(RUN_ID, dir)).rejects.toBeInstanceOf(RunLedgerDamagedError);
+    await expect(listRuns(dir)).rejects.toBeInstanceOf(RunLedgerDamagedError);
+  });
+
+  test("corrupted, truncated, or stale ledger.checkpoint.json falls back cleanly to full replay", async () => {
+    const dir = await makeTempDir("replay-bad-checkpoint-");
+    await deliver(dir);
+    const expected = await getRun(RUN_ID, dir);
+    const badCheckpoints = [
+      "{truncated json",
+      "null",
+      "[]",
+      JSON.stringify({ version: 999 }),
+      JSON.stringify({
+        version: 1,
+        dev: "1",
+        ino: "2",
+        mtimeNs: "3",
+        ctimeNs: "4",
+        byteOffset: 10,
+        lineCount: 1,
+        blockChainHash: "0".repeat(64),
+        tailBytes: "bad-length",
+        runs: [],
+        events: [],
+        migrated: [],
+      }),
+      JSON.stringify({
+        version: 1,
+        dev: "not-a-bigint",
+        ino: "2",
+        mtimeNs: "3",
+        ctimeNs: "4",
+        byteOffset: 0,
+        lineCount: 0,
+        blockChainHash: "0".repeat(64),
+        tailBytes: "",
+        runs: [],
+        events: [],
+        migrated: [],
+      }),
+    ];
+
+    const sourceLedger = await readFile(ledgerJsonlPath(dir));
+    for (const content of badCheckpoints) {
+      const freshDir = await makeTempDir("replay-bad-cp-disk-");
+      await writeFile(ledgerJsonlPath(freshDir), sourceLedger);
+      await writeFile(ledgerCheckpointPath(freshDir), content);
+      expect(await getRun(RUN_ID, freshDir)).toEqual(expected);
+      // Verify a valid checkpoint was rebuilt on disk after fallback
+      const rebuilt = JSON.parse(await readFile(ledgerCheckpointPath(freshDir), "utf8")) as {
+        version: number;
+        lineCount: number;
+      };
+      expect(rebuilt.version).toBe(1);
+      expect(rebuilt.lineCount).toBe(HISTORY.length);
+    }
+
+    // Stale checkpoint from an earlier shorter ledger (shrink simulation)
+    const dirShrink = await makeTempDir("replay-shrink-");
+    await deliver(dirShrink);
+    const fullLines = await logLines(dirShrink);
+    await writeFile(ledgerJsonlPath(dirShrink), `${fullLines.slice(0, 2).join("\n")}\n`);
+    const shrunk = await getRun(RUN_ID, dirShrink);
+    expect(shrunk?.steps).toHaveLength(2);
+    expect(shrunk?.outcome).toBe("in_progress");
+  });
+
+  test("external append without updating checkpoint replays only the tail and matches full replay", async () => {
+    const dir = await makeTempDir("replay-ext-append-");
+    // Write enough lines to cross multiple 4 KiB hash blocks
+    const initialLines = Array.from({ length: 25 }, (_, i) =>
+      makeSyntheticEventLine("ext-run", i, {
+        ...(i === 0
+          ? { trigger: { kind: "issue", ref: "OSS-901" }, summary: "utf8 — ✓ 日本語" }
+          : {}),
+      }),
+    );
+    await writeFile(ledgerJsonlPath(dir), `${initialLines.join("\n")}\n`);
+    const initial = await getRun("ext-run", dir);
+    expect(initial?.steps).toHaveLength(25);
+
+    const cpBefore = JSON.parse(await readFile(ledgerCheckpointPath(dir), "utf8")) as {
+      byteOffset: number;
+      lineCount: number;
+    };
+    expect(cpBefore.lineCount).toBe(25);
+    expect(cpBefore.byteOffset).toBeGreaterThan(8192);
+
+    // External writer appends 5 more lines + a truncated incomplete trailing fragment
+    const tailLines = Array.from({ length: 5 }, (_, i) =>
+      makeSyntheticEventLine("ext-run", 25 + i, {
+        summary: `tail-${i} — ✗`,
+        ...(i === 4 ? { outcome: "succeeded" } : {}),
+      }),
+    );
+    await appendFile(
+      ledgerJsonlPath(dir),
+      `${tailLines.join("\n")}\n{"record":"event","truncated":`,
+    );
+
+    const afterTail = await getRun("ext-run", dir);
+    const fullFromZero = replayRecords(
+      parseLedgerText(await readFile(ledgerJsonlPath(dir), "utf8")).records,
+    );
+    expect(afterTail).toEqual(fullFromZero.runs.get("ext-run") ?? null);
+    expect(afterTail?.steps).toHaveLength(30);
+    expect(afterTail?.outcome).toBe("succeeded");
+
+    // Next appendRun truncates the torn tail and advances the checkpoint cleanly
+    const appended = await appendRun(
+      "ext-run",
+      { steps: [{ name: "after-repair", status: "succeeded" }] },
+      dir,
+    );
+    expect(appended.steps).toHaveLength(31);
+    const rawAfterRepair = await readFile(ledgerJsonlPath(dir), "utf8");
+    expect(rawAfterRepair.endsWith("\n")).toBe(true);
+    expect(rawAfterRepair).not.toContain('"truncated"');
+
+    // External append of a damaged line in the tail reports the exact global line number
+    await appendFile(ledgerJsonlPath(dir), "{not valid json\n");
+    await expect(getRun("ext-run", dir)).rejects.toThrow(/damaged at line 32/);
+  });
+
+  test("caller mutations to returned runs do not corrupt the cached checkpoint state", async () => {
+    const dir = await makeTempDir("replay-immutability-");
+    await deliver(dir);
+    const got = await getRun(RUN_ID, dir);
+    expect(got).not.toBeNull();
+    got?.steps.push({ name: "mutated", status: "failed" });
+    if (got) got.outcome = "cancelled";
+
+    const state = await replayLedger(dir);
+    state.runs.delete(RUN_ID);
+    state.events.clear();
+
+    const listed = await listRuns(dir);
+    listed[0]?.steps.push({ name: "mutated-list", status: "failed" });
+
+    const clean = await getRun(RUN_ID, dir);
+    expect(clean?.steps).toHaveLength(3);
+    expect(clean?.outcome).toBe("succeeded");
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "reads succeed in a read-only ledger directory where no checkpoint can be written",
+    async () => {
+      const dir = await makeTempDir("replay-readonly-");
+      await deliver(dir);
+      await rm(ledgerCheckpointPath(dir), { force: true });
+      await chmod(dir, 0o500);
+      try {
+        expect((await getRun(RUN_ID, dir))?.outcome).toBe("succeeded");
+        expect(await listRuns(dir)).toHaveLength(1);
+      } finally {
+        await chmod(dir, 0o700);
+      }
+    },
+  );
 });

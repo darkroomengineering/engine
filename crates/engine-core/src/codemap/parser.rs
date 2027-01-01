@@ -59,19 +59,14 @@ pub struct IdentUse {
 pub struct ParsedFile {
     pub rel_path: String,
     pub abs_path: String,
-    pub lines: Vec<String>,
-    pub tokens: Vec<Token>,
     pub symbols: Vec<SymbolInfo>,
     pub imports: Vec<ImportDecl>,
     pub calls: Vec<CallSite>,
     pub uses: Vec<IdentUse>,
-    /// Local variable -> class name bindings (`const box = new Box<string>()`).
-    pub instance_types: HashMap<String, String>,
 }
 
 pub fn parse_file(rel_path: String, abs_path: String, src: &str) -> ParsedFile {
     let tokens = lex(src);
-    let lines: Vec<String> = src.lines().map(|l| l.trim().to_string()).collect();
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut instance_types: HashMap<String, String> = HashMap::new();
@@ -171,15 +166,14 @@ pub fn parse_file(rel_path: String, abs_path: String, src: &str) -> ParsedFile {
     ParsedFile {
         rel_path,
         abs_path,
-        lines,
-        tokens,
         symbols,
         imports,
         calls,
         uses,
-        instance_types,
     }
 }
+
+const MAX_INSTANCE_TYPE_LOOKAHEAD: usize = 128;
 
 fn scan_instance_binding(tokens: &[Token], start: usize, out: &mut HashMap<String, String>) {
     let Some(name_tok) = tokens.get(start) else {
@@ -196,7 +190,22 @@ fn scan_instance_binding(tokens: &[Token], start: usize, out: &mut HashMap<Strin
         if k < tokens.len() && tokens[k].kind == TokKind::Ident {
             out.insert(var_name.clone(), tokens[k].text.clone());
         }
-        while k < tokens.len() && tokens[k].kind != TokKind::Eq && tokens[k].kind != TokKind::Semi {
+        let limit = (k + MAX_INSTANCE_TYPE_LOOKAHEAD).min(tokens.len());
+        let mut depth = 0usize;
+        while k < limit {
+            match tokens[k].kind {
+                TokKind::LParen | TokKind::LBrace | TokKind::LBracket | TokKind::LAngle => {
+                    depth += 1;
+                }
+                TokKind::RParen | TokKind::RBrace | TokKind::RBracket | TokKind::RAngle => {
+                    if depth == 0 {
+                        return;
+                    }
+                    depth -= 1;
+                }
+                TokKind::Eq | TokKind::Semi if depth == 0 => break,
+                _ => {}
+            }
             k += 1;
         }
     }
@@ -719,20 +728,142 @@ fn extract_class_methods(
     }
 }
 
-fn skip_generics(tokens: &[Token], mut i: usize) -> usize {
-    if i < tokens.len() && tokens[i].kind == TokKind::LAngle {
-        let mut depth = 1usize;
-        i += 1;
-        while i < tokens.len() && depth > 0 {
-            match tokens[i].kind {
-                TokKind::LAngle => depth += 1,
-                TokKind::RAngle => depth -= 1,
-                _ => {}
-            }
-            i += 1;
-        }
+const MAX_GENERIC_LOOKAHEAD: usize = 128;
+
+fn is_generic_bailout_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "return"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "const"
+            | "let"
+            | "var"
+            | "function"
+            | "class"
+            | "switch"
+            | "case"
+            | "break"
+            | "continue"
+            | "throw"
+            | "try"
+            | "catch"
+            | "finally"
+            | "import"
+            | "export"
+    )
+}
+
+fn skip_generics(tokens: &[Token], start: usize) -> usize {
+    skip_generics_inner(tokens, start, true)
+}
+
+fn skip_call_generics(tokens: &[Token], start: usize) -> usize {
+    skip_generics_inner(tokens, start, false)
+}
+
+fn skip_generics_inner(tokens: &[Token], start: usize, allow_default_eq: bool) -> usize {
+    if start >= tokens.len() || tokens[start].kind != TokKind::LAngle {
+        return start;
     }
-    i
+    if start + 1 >= tokens.len() {
+        return start;
+    }
+    if matches!(
+        tokens[start + 1].kind,
+        TokKind::Eq
+            | TokKind::LAngle
+            | TokKind::RAngle
+            | TokKind::Semi
+            | TokKind::RParen
+            | TokKind::RBrace
+            | TokKind::RBracket
+    ) {
+        return start;
+    }
+
+    let mut angle_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let limit = (start + 1 + MAX_GENERIC_LOOKAHEAD).min(tokens.len());
+    let mut i = start + 1;
+
+    while i < limit && angle_depth > 0 {
+        let tok = &tokens[i];
+        match tok.kind {
+            TokKind::LAngle => angle_depth += 1,
+            TokKind::RAngle => angle_depth -= 1,
+            TokKind::LParen => paren_depth += 1,
+            TokKind::RParen => {
+                if paren_depth == 0 {
+                    return start;
+                }
+                paren_depth -= 1;
+            }
+            TokKind::LBrace => brace_depth += 1,
+            TokKind::RBrace => {
+                if brace_depth == 0 {
+                    return start;
+                }
+                brace_depth -= 1;
+            }
+            TokKind::LBracket => bracket_depth += 1,
+            TokKind::RBracket => {
+                if bracket_depth == 0 {
+                    return start;
+                }
+                bracket_depth -= 1;
+            }
+            TokKind::Semi => {
+                if brace_depth == 0 {
+                    return start;
+                }
+            }
+            TokKind::Eq => {
+                if !allow_default_eq && brace_depth == 0 {
+                    return start;
+                }
+            }
+            TokKind::Arrow => {
+                if angle_depth == 1
+                    && brace_depth == 0
+                    && paren_depth == 0
+                    && tokens[i - 1].kind != TokKind::RParen
+                {
+                    return start;
+                }
+            }
+            TokKind::Ident => {
+                if is_generic_bailout_keyword(&tok.text)
+                    && tokens[i - 1].kind != TokKind::Dot
+                    && (brace_depth == 0
+                        || tokens
+                            .get(i + 1)
+                            .map(|next| !matches!(next.kind, TokKind::Colon | TokKind::Question))
+                            .unwrap_or(true))
+                {
+                    return start;
+                }
+            }
+            TokKind::Other => {
+                if (tok.text == "&" || tok.text == "|") && tokens[i - 1].text == tok.text {
+                    return start;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if angle_depth == 0 && paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+        i
+    } else {
+        start
+    }
 }
 
 fn extract_fn_signature(tokens: &[Token], src: &str, name: &str, lparen: usize) -> (Option<String>, usize) {
@@ -831,30 +962,74 @@ fn skip_statement(tokens: &[Token], start: usize) -> usize {
     i
 }
 
-fn enclosing_symbol(tok_idx: usize, symbols: &[SymbolInfo]) -> String {
-    // Pick the innermost symbol whose [body_start, body_end) covers tok_idx.
-    let mut best: Option<&SymbolInfo> = None;
-    for sym in symbols {
-        if tok_idx >= sym.body_start && tok_idx < sym.body_end {
+struct EnclosingTracker<'a> {
+    symbols: &'a [SymbolInfo],
+    /// Indices into `symbols` for symbols with non-empty `[body_start, body_end)`,
+    /// sorted by `(body_start, original_idx)`.
+    order: Vec<usize>,
+    cursor: usize,
+    active: Vec<usize>,
+}
+
+impl<'a> EnclosingTracker<'a> {
+    fn new(symbols: &'a [SymbolInfo]) -> Self {
+        let mut order: Vec<usize> = symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.body_start < s.body_end).then_some(i))
+            .collect();
+        if !order.is_sorted_by_key(|&i| (symbols[i].body_start, i)) {
+            order.sort_unstable_by_key(|&i| (symbols[i].body_start, i));
+        }
+        Self {
+            symbols,
+            order,
+            cursor: 0,
+            active: Vec::with_capacity(4),
+        }
+    }
+
+    /// Return the innermost symbol covering `tok_idx` (must be called with
+    /// non-decreasing `tok_idx`). Matches exact tie-breaking: smallest
+    /// `body_end - body_start`, ties broken by later index in `symbols`.
+    fn enclosing(&mut self, tok_idx: usize) -> String {
+        while self.cursor < self.order.len() {
+            let si = self.order[self.cursor];
+            if self.symbols[si].body_start > tok_idx {
+                break;
+            }
+            self.cursor += 1;
+            if tok_idx < self.symbols[si].body_end {
+                self.active.push(si);
+            }
+        }
+        self.active
+            .retain(|&si| tok_idx < self.symbols[si].body_end);
+
+        let mut best: Option<(usize, usize)> = None; // (sym_idx, span_len)
+        for &si in &self.active {
+            let sym = &self.symbols[si];
+            let span = sym.body_end - sym.body_start;
             match best {
-                None => best = Some(sym),
-                Some(prev) => {
-                    if (sym.body_end - sym.body_start) <= (prev.body_end - prev.body_start) {
-                        best = Some(sym);
+                None => best = Some((si, span)),
+                Some((best_idx, best_span)) => {
+                    if span < best_span || (span == best_span && si > best_idx) {
+                        best = Some((si, span));
                     }
                 }
             }
         }
-    }
-    match best {
-        Some(sym) => {
-            if let Some(dot) = sym.name.rfind('.') {
-                sym.name[dot + 1..].to_string()
-            } else {
-                sym.name.clone()
+        match best {
+            Some((si, _)) => {
+                let name = &self.symbols[si].name;
+                if let Some(dot) = name.rfind('.') {
+                    name[dot + 1..].to_string()
+                } else {
+                    name.clone()
+                }
             }
+            None => "<module>".to_string(),
         }
-        None => "<module>".to_string(),
     }
 }
 
@@ -867,11 +1042,26 @@ fn collect_calls_and_uses(
     let mut uses = Vec::new();
     let mut in_import = false;
 
+    let mut decl_toks: Vec<usize> = symbols.iter().map(|s| s.name_tok).collect();
+    if !decl_toks.is_sorted() {
+        decl_toks.sort_unstable();
+    }
+    let mut decl_cursor = 0usize;
+    let mut tracker = EnclosingTracker::new(symbols);
+
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.kind == TokKind::Ident && tok.text == "import" && tokens.get(idx + 1).map(|t| &t.kind) != Some(&TokKind::LParen) {
+        if tok.kind == TokKind::Ident
+            && tok.text == "import"
+            && tokens.get(idx + 1).map(|t| &t.kind) != Some(&TokKind::LParen)
+        {
             in_import = true;
         }
-        if in_import && (tok.kind == TokKind::Semi || (idx > 0 && tokens[idx - 1].kind == TokKind::String && tok.line > tokens[idx - 1].line)) {
+        if in_import
+            && (tok.kind == TokKind::Semi
+                || (idx > 0
+                    && tokens[idx - 1].kind == TokKind::String
+                    && tok.line > tokens[idx - 1].line))
+        {
             in_import = false;
         }
         if tok.kind != TokKind::Ident {
@@ -881,7 +1071,10 @@ fn collect_calls_and_uses(
             continue;
         }
 
-        let receiver = if idx >= 2 && tokens[idx - 1].kind == TokKind::Dot && tokens[idx - 2].kind == TokKind::Ident {
+        let receiver = if idx >= 2
+            && tokens[idx - 1].kind == TokKind::Dot
+            && tokens[idx - 2].kind == TokKind::Ident
+        {
             Some(tokens[idx - 2].text.clone())
         } else {
             None
@@ -900,15 +1093,17 @@ fn collect_calls_and_uses(
             is_import_spec: in_import,
         });
 
-        // Call site: identifier (optionally followed by `<T>`) followed by `(`
-        // Exclude declarations (`function foo(` or class method definitions).
-        let is_decl_site = symbols.iter().any(|s| s.name_tok == idx);
-        let prev_is_new = idx > 0 && tokens[idx - 1].kind == TokKind::Ident && tokens[idx - 1].text == "new";
+        while decl_cursor < decl_toks.len() && decl_toks[decl_cursor] < idx {
+            decl_cursor += 1;
+        }
+        let is_decl_site = decl_cursor < decl_toks.len() && decl_toks[decl_cursor] == idx;
+        let prev_is_new =
+            idx > 0 && tokens[idx - 1].kind == TokKind::Ident && tokens[idx - 1].text == "new";
         if !is_decl_site && !prev_is_new && !in_import {
-            let next = skip_generics(tokens, idx + 1);
+            let next = skip_call_generics(tokens, idx + 1);
             if next < tokens.len() && tokens[next].kind == TokKind::LParen {
                 calls.push(CallSite {
-                    from: enclosing_symbol(idx, symbols),
+                    from: tracker.enclosing(idx),
                     callee: tok.text.clone(),
                     receiver,
                     receiver_class,
@@ -979,4 +1174,146 @@ fn is_js_keyword(s: &str) -> bool {
             | "this"
             | "super"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn brute_enclosing(tok_idx: usize, symbols: &[SymbolInfo]) -> String {
+        let mut best: Option<&SymbolInfo> = None;
+        for sym in symbols {
+            if tok_idx >= sym.body_start && tok_idx < sym.body_end {
+                match best {
+                    None => best = Some(sym),
+                    Some(prev) => {
+                        if (sym.body_end - sym.body_start) <= (prev.body_end - prev.body_start) {
+                            best = Some(sym);
+                        }
+                    }
+                }
+            }
+        }
+        match best {
+            Some(sym) => sym
+                .name
+                .rfind('.')
+                .map(|dot| sym.name[dot + 1..].to_string())
+                .unwrap_or_else(|| sym.name.clone()),
+            None => "<module>".to_string(),
+        }
+    }
+
+    #[test]
+    fn minified_single_line_with_thousands_of_comparisons_and_functions_finishes_fast() {
+        let mut src = String::with_capacity(300_000);
+        for i in 0..5_000 {
+            src.push_str(&format!(
+                "function f{i}(a,b){{if(a<b&&b<a)return g{i}(a,b);return a<=b?0:1;}}"
+            ));
+        }
+        assert!(src.len() >= 250_000);
+        assert!(!src.contains('\n'));
+
+        let started = Instant::now();
+        let parsed = parse_file("min.js".into(), "/tmp/min.js".into(), &src);
+        let elapsed = started.elapsed();
+
+        assert_eq!(parsed.symbols.len(), 5_000);
+        assert_eq!(parsed.calls.len(), 5_000);
+        assert_eq!(parsed.calls[0].from, "f0");
+        assert_eq!(parsed.calls[0].callee, "g0");
+        assert_eq!(parsed.calls[4_999].from, "f4999");
+        assert_eq!(parsed.calls[4_999].callee, "g4999");
+        assert!(
+            elapsed.as_millis() < 2_000,
+            "minified parse took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn generic_calls_and_declarations_preserved_while_comparisons_bail() {
+        let src = r#"
+export function dedupeBy<T extends { t: string }>(items: T[]): T[] {
+  return items;
+}
+export function withDefault<T = string>(x: T): T {
+  return x;
+}
+export function runner(a: number, b: number) {
+  const input = io.hookInput<{ prompt: string; session_id: string }>({ prompt: "hi" });
+  fn<(x: number) => void>(cb);
+  if (a < b && b < 10) {
+    realCall();
+  }
+  for (let i = 0; i < b; i++) {
+    step();
+  }
+  return a <= b ? leftFn() : rightFn();
+}
+"#;
+        let parsed = parse_file("sample.ts".into(), "/tmp/sample.ts".into(), src);
+        let dedupe = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == "dedupeBy")
+            .expect("dedupeBy symbol");
+        assert_eq!(
+            dedupe.signature.as_deref(),
+            Some("dedupeBy(items: T[]): T[]")
+        );
+        let with_def = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == "withDefault")
+            .expect("withDefault symbol");
+        assert_eq!(with_def.signature.as_deref(), Some("withDefault(x: T): T"));
+
+        let callees: Vec<&str> = parsed.calls.iter().map(|c| c.callee.as_str()).collect();
+        for expected in ["hookInput", "fn", "realCall", "step", "leftFn", "rightFn"] {
+            assert!(
+                callees.contains(&expected),
+                "expected callee {expected} in {callees:?}"
+            );
+        }
+        for not_call in ["a", "b", "i"] {
+            assert!(
+                !callees.contains(&not_call),
+                "comparison operand {not_call} misclassified as call in {callees:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enclosing_tracker_matches_bruteforce_tie_breaking() {
+        let make_sym = |name: &str, body_start: usize, body_end: usize| SymbolInfo {
+            name: name.into(),
+            kind: "function",
+            file: "a.ts".into(),
+            line: 1,
+            exported: false,
+            signature: None,
+            doc: None,
+            body_start,
+            body_end,
+            name_tok: body_start,
+        };
+        let symbols = vec![
+            make_sym("Outer", 5, 50),
+            make_sym("Outer.methodA", 10, 20),
+            make_sym("Outer.sameSpanWinner", 10, 20),
+            make_sym("Outer.methodB", 25, 45),
+            make_sym("emptyRange", 30, 30),
+            make_sym("standalone", 60, 70),
+        ];
+        let mut tracker = EnclosingTracker::new(&symbols);
+        for idx in 0..80 {
+            assert_eq!(
+                tracker.enclosing(idx),
+                brute_enclosing(idx, &symbols),
+                "mismatch at tok_idx={idx}"
+            );
+        }
+    }
 }

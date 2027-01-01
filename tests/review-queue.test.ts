@@ -254,10 +254,13 @@ describe("review-queue lib", () => {
       "git pull --ff-only",
       "git merge feat",
       "git rebase main",
+      "git rebase --abort",
       "git reset --hard HEAD~1",
       "git checkout main",
       "git switch -c feat",
       "git cherry-pick abc",
+      "git am patch.mbox",
+      "git revert HEAD",
     ]) {
       expect(movesHead(c)).toBe(true);
     }
@@ -271,6 +274,106 @@ describe("review-queue lib", () => {
     ]) {
       expect(movesHead(c)).toBe(false);
     }
+  });
+
+  test("git command matchers handle compound segments and boundary edge cases", () => {
+    const cases: Array<{
+      cmd: string;
+      commit: boolean;
+      push: boolean;
+      head: boolean;
+    }> = [
+      { cmd: "git commit", commit: true, push: false, head: false },
+      { cmd: "git -C dir commit", commit: true, push: false, head: false },
+      { cmd: "git --amend", commit: false, push: false, head: false },
+      { cmd: "git-commit", commit: true, push: false, head: false },
+      { cmd: "git-commit-graph", commit: false, push: false, head: false },
+      { cmd: "gitcommit", commit: false, push: false, head: false },
+      { cmd: "echo git; git commit -m ok", commit: true, push: false, head: false },
+      { cmd: "echo git && git commit -m ok", commit: true, push: false, head: false },
+      { cmd: "echo git || git commit -m ok", commit: true, push: false, head: false },
+      { cmd: "echo git | git commit -m ok", commit: true, push: false, head: false },
+      { cmd: "echo git; commit", commit: false, push: false, head: false },
+      { cmd: "echo git && commit", commit: false, push: false, head: false },
+      { cmd: "echo git || commit", commit: false, push: false, head: false },
+      { cmd: "echo git | commit", commit: false, push: false, head: false },
+      { cmd: "git status && git push origin main", commit: false, push: true, head: false },
+      { cmd: "git status; push origin main", commit: false, push: false, head: false },
+      { cmd: "git -C dir push --dry-run", commit: false, push: false, head: false },
+      { cmd: "git-push origin main", commit: false, push: true, head: false },
+      { cmd: "git status | rebase main", commit: false, push: false, head: false },
+      { cmd: "git status; git rebase --abort", commit: false, push: false, head: true },
+      {
+        cmd: "git status && git -C /repo cherry-pick abc1234",
+        commit: false,
+        push: false,
+        head: true,
+      },
+      { cmd: "git log || git revert HEAD", commit: false, push: false, head: true },
+      { cmd: "git status && git switch -c feat", commit: false, push: false, head: true },
+      { cmd: "git status && git checkout main", commit: false, push: false, head: true },
+      { cmd: "git status && git reset --soft HEAD~1", commit: false, push: false, head: true },
+      { cmd: "git status && git merge main", commit: false, push: false, head: true },
+      { cmd: "git status && git pull --rebase", commit: false, push: false, head: true },
+      { cmd: "git status && git am 0001.patch", commit: false, push: false, head: true },
+      {
+        cmd: "git status; echo git; git commit -m x && git push",
+        commit: true,
+        push: true,
+        head: false,
+      },
+      { cmd: "bun test && echo done", commit: false, push: false, head: false },
+    ];
+    for (const c of cases) {
+      expect(isGitCommit(c.cmd)).toBe(c.commit);
+      expect(isGitPush(c.cmd)).toBe(c.push);
+      expect(movesHead(c.cmd)).toBe(c.head);
+    }
+  });
+
+  test("commitSucceeded: handles branch formats and multi-bracket lines", () => {
+    expect(commitSucceeded({ stdout: "[feat/foo (root-commit) abcdef1] init" })).toBe(true);
+    expect(commitSucceeded({ stdout: "[detached HEAD 1234567] hotfix" })).toBe(true);
+    expect(
+      commitSucceeded({
+        stdout: "[pre-commit] ok\n[main 0123456789abcdef0123456789abcdef01234567] full sha",
+      }),
+    ).toBe(true);
+    expect(commitSucceeded({ stdout: "[hook] [main 1a2b3c4] subject" })).toBe(true);
+    expect(commitSucceeded({ stdout: "[hook] no sha [other] done" })).toBe(false);
+    expect(commitSucceeded({ stdout: "[main\nother 1a2b3c4]" })).toBe(false);
+    expect(commitSucceeded({ stdout: "[main] 1a2b3c4]" })).toBe(false);
+  });
+
+  test("adversarial inputs stay linear-time in commitSucceeded and git command matchers", () => {
+    // Warm up regex compilation before timing.
+    commitSucceeded({ stdout: "[main 1a2b3c4] warm" });
+    isGitCommit("git status");
+    isGitPush("git status");
+    movesHead("git status");
+
+    // 64 KB single-line JSON error array from a failed commit hook.
+    const jsonErr = `[${Array.from({ length: 5000 }, (_, i) => `[${i},"err"]`).join(",")}]`;
+    const tCommitStart = performance.now();
+    expect(commitSucceeded({ stdout: jsonErr, stderr: "" })).toBe(false);
+    expect(performance.now() - tCommitStart).toBeLessThan(5);
+
+    // 64 KB single-line unclosed brackets.
+    const openBrackets = "[".repeat(65_536);
+    const tOpenStart = performance.now();
+    expect(commitSucceeded({ stdout: openBrackets, stderr: "" })).toBe(false);
+    expect(performance.now() - tOpenStart).toBeLessThan(5);
+
+    // ~55 KB heredoc mentioning `git` 2,000 times with no commit/push/HEAD-moving subcommand.
+    const heredoc = `cat <<'EOF'\n${Array.from(
+      { length: 2000 },
+      (_, i) => `line ${i}: git status notes\n`,
+    ).join("")}EOF`;
+    const tCmdStart = performance.now();
+    expect(isGitCommit(heredoc)).toBe(false);
+    expect(isGitPush(heredoc)).toBe(false);
+    expect(movesHead(heredoc)).toBe(false);
+    expect(performance.now() - tCmdStart).toBeLessThan(5);
   });
 
   test("onHeadObserved: baseline first, drain on change, no-op when same/unreadable", () => {
