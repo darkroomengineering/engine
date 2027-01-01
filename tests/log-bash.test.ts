@@ -8,7 +8,7 @@
 // without touching the real ~/.claude tree.
 
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ymd } from "../src/lib/platform.ts";
@@ -88,6 +88,48 @@ describe("log-bash.ts — secret redaction on the highest-exposure logging path 
       const content = await readFile(logPath, "utf8");
       expect(content).not.toContain("hunter2");
       expect(content).toContain("password=[redacted]");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("log-bash.ts — daily prune gating", () => {
+  test("prunes stale logs when today's log is newly created and skips redundant pruning on same-day appends", async () => {
+    const home = await makeHome();
+    try {
+      const logDir = join(home, ".claude", "logs");
+      const oldDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      const stale1 = join(logDir, "bash-2000-01-01.log");
+      await writeFile(stale1, "[00:00:00] [proj] echo stale1\n");
+      await utimes(stale1, oldDate, oldDate);
+
+      // First run of the day: today's log does not exist yet → pruneOldLogs runs.
+      const r1 = await run(home, "echo first");
+      expect(r1.exit).toBe(0);
+      expect(await Bun.file(stale1).exists()).toBe(false);
+
+      const todayLog = join(logDir, `bash-${ymd()}.log`);
+      expect(await Bun.file(todayLog).exists()).toBe(true);
+
+      // Plant another old log while today's log already exists.
+      const stale2 = join(logDir, "bash-2000-01-02.log");
+      await writeFile(stale2, "[00:00:00] [proj] echo stale2\n");
+      await utimes(stale2, oldDate, oldDate);
+
+      // Second run same day with default retention: skips readdir/prune entirely.
+      const r2 = await run(home, "echo second");
+      expect(r2.exit).toBe(0);
+      expect(await Bun.file(stale2).exists()).toBe(true);
+
+      const content = await readFile(todayLog, "utf8");
+      expect(content).toContain("echo first");
+      expect(content).toContain("echo second");
+
+      // Explicit CLAUDE_LOG_RETENTION_DAYS=0 still prunes even when today's log exists.
+      const r3 = await run(home, "echo zero", { CLAUDE_LOG_RETENTION_DAYS: "0" });
+      expect(r3.exit).toBe(0);
+      expect(await Bun.file(stale2).exists()).toBe(false);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

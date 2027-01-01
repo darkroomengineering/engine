@@ -22,7 +22,7 @@
 // toplevel, keeps the two sources comparable.
 
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { claudePath } from "./platform.ts";
 import { redactSecrets } from "./redact.ts";
 
@@ -143,32 +143,129 @@ export async function appendEntries(
   }
 }
 
+interface TrimGate {
+  ino: number;
+  baseSize: number;
+  baseLines: number;
+  nextCheckBytes: number;
+}
+
+const trimGateCache = new Map<string, TrimGate>();
+
+/** Sidecar watermark file for a ledger. Dot-prefixed so it cannot collide with
+ *  valid session IDs (which reject leading dots) and does not match `.jsonl`
+ *  session pruning counts. */
+export function trimGatePath(file: string): string {
+  return join(dirname(file), `.${basename(file)}.trim-gate`);
+}
+
+function isGateValid(gate: TrimGate, size: number, ino: number): boolean {
+  return gate.ino === ino && size >= gate.baseSize && size < gate.nextCheckBytes;
+}
+
+function nextCheckThreshold(baseSize: number, baseLines: number): number {
+  const remaining = Math.max(1, LEDGER_MAX_LINES - baseLines + 1);
+  return baseSize + remaining * MIN_LINE_BYTES;
+}
+
+async function readTrimGate(file: string): Promise<TrimGate | null> {
+  try {
+    const raw = (await readFile(trimGatePath(file), "utf8")).trim();
+    const parts = raw.split(" ");
+    if (parts.length !== 4) return null;
+    const ino = Number(parts[0]);
+    const baseSize = Number(parts[1]);
+    const baseLines = Number(parts[2]);
+    const nextCheckBytes = Number(parts[3]);
+    if (
+      !Number.isFinite(ino) ||
+      !Number.isFinite(baseSize) ||
+      !Number.isFinite(baseLines) ||
+      !Number.isFinite(nextCheckBytes)
+    ) {
+      return null;
+    }
+    return { ino, baseSize, baseLines, nextCheckBytes };
+  } catch {
+    return null;
+  }
+}
+
+async function saveTrimGate(file: string, gate: TrimGate): Promise<void> {
+  trimGateCache.set(file, gate);
+  try {
+    await writeFile(
+      trimGatePath(file),
+      `${gate.ino} ${gate.baseSize} ${gate.baseLines} ${gate.nextCheckBytes}\n`,
+    );
+  } catch {
+    // Best effort: in-memory cache still holds the watermark for this process.
+  }
+}
+
+function countNonEmptyLines(buf: Buffer): number {
+  let count = 0;
+  let pos = 0;
+  const len = buf.length;
+  while (pos < len) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl === -1) {
+      count++;
+      break;
+    }
+    if (nl > pos) count++;
+    pos = nl + 1;
+  }
+  return count;
+}
+
 /** Rewrite the ledger to its newest LEDGER_TRIM_TO lines once it crosses
  *  LEDGER_MAX_LINES. Best-effort: if anything fails the oversized file is left
  *  alone, which still reads correctly — it is only ever bigger than needed.
  *
- *  Size-gated: this runs after EVERY batch append, so reading the whole file
- *  each time to count lines meant a session's every tool batch paid a full read
- *  of a file that grows all session long. A file under LEDGER_MAX_LINES *
+ *  Size-gated with a calibrated watermark: a file under LEDGER_MAX_LINES *
  *  MIN_LINE_BYTES cannot hold LEDGER_MAX_LINES lines, so `stat` alone rules out
- *  the common case and the read never happens.
- *
- *  The gate also shrinks a race it does not fully close. Two processes append to
- *  one session's ledger — ledger-record.ts (PostToolBatch) and post-failure.ts
- *  (PostToolUseFailure) — and the trim below is a read-modify-write, so an
- *  append landing between the read and the write is dropped by the overwrite.
- *  Gating means that window now opens only on the rare batch that actually
- *  trims, rather than on every batch. The residual loss is a few lines of a
- *  best-effort digest at the 4000-line mark; a lock would cost every append a
- *  file lease to protect data whose whole contract is "bounded and lossy". */
+ *  the small-session case. Once a file grows past that static floor (including
+ *  after trimming to LEDGER_TRIM_TO realistic lines, ~400 KB), we record the
+ *  exact `(ino, baseSize, baseLines)` and skip full reads until the file grows
+ *  by at least `(LEDGER_MAX_LINES - baseLines + 1) * MIN_LINE_BYTES` bytes —
+ *  preserving exact trimming while eliminating full-file reads on every append. */
 export async function trimLedger(file: string): Promise<void> {
   try {
-    const { size } = await stat(file);
-    if (size < LEDGER_MAX_LINES * MIN_LINE_BYTES) return;
-    const text = await readFile(file, "utf8");
-    const lines = text.split("\n").filter(Boolean);
-    if (lines.length <= LEDGER_MAX_LINES) return;
-    await writeFile(file, `${lines.slice(-LEDGER_TRIM_TO).join("\n")}\n`);
+    const st = await stat(file);
+    if (st.size < LEDGER_MAX_LINES * MIN_LINE_BYTES) return;
+
+    const memGate = trimGateCache.get(file);
+    if (memGate && isGateValid(memGate, st.size, st.ino)) return;
+
+    const diskGate = await readTrimGate(file);
+    if (diskGate && isGateValid(diskGate, st.size, st.ino)) {
+      trimGateCache.set(file, diskGate);
+      return;
+    }
+
+    const buf = await readFile(file);
+    const lineCount = countNonEmptyLines(buf);
+    if (lineCount <= LEDGER_MAX_LINES) {
+      await saveTrimGate(file, {
+        ino: st.ino,
+        baseSize: buf.length,
+        baseLines: lineCount,
+        nextCheckBytes: nextCheckThreshold(buf.length, lineCount),
+      });
+      return;
+    }
+
+    const lines = buf.toString("utf8").split("\n").filter(Boolean);
+    const trimmed = `${lines.slice(-LEDGER_TRIM_TO).join("\n")}\n`;
+    await writeFile(file, trimmed);
+    const after = await stat(file);
+    await saveTrimGate(file, {
+      ino: after.ino,
+      baseSize: after.size,
+      baseLines: LEDGER_TRIM_TO,
+      nextCheckBytes: nextCheckThreshold(after.size, LEDGER_TRIM_TO),
+    });
   } catch {
     // Fail open.
   }
