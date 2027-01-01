@@ -126,11 +126,14 @@ async function fileSays(
   $: Pick<ConsentEngine, "fs">,
   folder: string,
   name: string,
+  parentKind?: Promise<string | undefined>,
 ): Promise<"granted" | "refused" | "none" | "unusable"> {
-  const parent = await kindAt($, `${folder}/.claude`);
+  const [parent, kind] = await Promise.all([
+    parentKind ?? kindAt($, `${folder}/.claude`),
+    kindAt($, `${folder}/.claude/${name}`),
+  ]);
   if (parent === undefined) return "none";
   if (parent !== "dir") return "unusable";
-  const kind = await kindAt($, `${folder}/.claude/${name}`);
   if (kind === undefined) return "none";
   if (kind !== "file") return "unusable";
   try {
@@ -141,18 +144,18 @@ async function fileSays(
   }
 }
 
-/** The folder Claude Code reads the project's settings from: `configRoot` when
- *  it names another one, else the session's root. */
-async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): Promise<string> {
+/** The `configRoot` from `$.session.info()`, or undefined when the host has no
+ *  such call or does not set one. A call that exists and rejects propagates. */
+async function sessionConfigRoot($: Pick<ConsentEngine, "session">): Promise<string | undefined> {
   let info: Promise<{ configRoot?: string }>;
   try {
     info = $.session.info!();
   } catch (error) {
     // A call the host does not have throws here; one that fails rejects below.
-    if (error instanceof TypeError) return root;
+    if (error instanceof TypeError) return undefined;
     throw error;
   }
-  return (await info).configRoot ?? root;
+  return (await info).configRoot;
 }
 
 /**
@@ -176,28 +179,45 @@ async function settingsFolder($: Pick<ConsentEngine, "session">, root: string): 
  */
 export async function projectConsent($: ConsentEngine): Promise<Consent> {
   try {
-    const root = await $.session.root();
-    const repo = await $.session.repo();
-    const folder = await settingsFolder($, root);
-    const sources = [
-      { source: "local", name: "settings.local.json", folders: new Set([folder, root, repo?.root ?? root]) },
-      { source: "project", name: "settings.json", folders: new Set([folder]) },
-    ] as const;
-    // Sequential: the project file is read only when local has no value, so an
-    // unreadable project file cannot override an explicit local decision.
-    for (const { source, name, folders } of sources) {
-      const loaded = consentIn(await $.settings.read({ source }));
-      const files: Awaited<ReturnType<typeof fileSays>>[] = [];
-      for (const at of folders) files.push(await fileSays($, at, name));
-      if (files.includes("unusable")) {
-        return { kind: "blocked", reason: `.claude/${name} is there but cannot be read as settings` };
-      }
-      if (loaded === "refused" || files.includes("refused")) return UNSET;
-      if (loaded === "none") continue;
-      if (!files.includes("granted")) {
+    // Wave 1: read session identity and the local settings layer concurrently.
+    const [root, repo, configRoot, localSettings] = await Promise.all([
+      $.session.root(),
+      $.session.repo(),
+      sessionConfigRoot($),
+      $.settings.read({ source: "local" }),
+    ]);
+    const folder = configRoot ?? root;
+    const localFolders = [...new Set([folder, root, repo?.root ?? root])];
+    const localLoaded = consentIn(localSettings);
+
+    // Wave 2: inspect all local folders concurrently. Only when local has no
+    // loaded value do we speculatively read the project layer in the same wave,
+    // so an explicit local decision never touches project settings.
+    const folderDir = kindAt($, `${folder}/.claude`);
+    const localFilesPromise = Promise.all(
+      localFolders.map((at) => fileSays($, at, "settings.local.json", at === folder ? folderDir : undefined)),
+    );
+    const projectPromise =
+      localLoaded === "none"
+        ? Promise.all([
+            $.settings.read({ source: "project" }).then(
+              (value) => ({ ok: true as const, value }),
+              () => ({ ok: false as const }),
+            ),
+            fileSays($, folder, "settings.json", folderDir),
+          ])
+        : undefined;
+
+    const localFiles = await localFilesPromise;
+    if (localFiles.includes("unusable")) {
+      return { kind: "blocked", reason: ".claude/settings.local.json is there but cannot be read as settings" };
+    }
+    if (localLoaded === "refused" || localFiles.includes("refused")) return UNSET;
+    if (localLoaded === "granted") {
+      if (!localFiles.includes("granted")) {
         return {
           kind: "blocked",
-          reason: `CC_TYPESAFE_PROJECT=1 is loaded from .claude/${name}, but that file does not set it`,
+          reason: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.local.json, but that file does not set it",
         };
       }
       if ((await $.session.root()) !== root) {
@@ -205,7 +225,27 @@ export async function projectConsent($: ConsentEngine): Promise<Consent> {
       }
       return { kind: "granted", root };
     }
-    return UNSET;
+
+    const [projectRead, projectFile] = await projectPromise!;
+    if (!projectRead.ok) {
+      return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
+    }
+    const projectLoaded = consentIn(projectRead.value);
+    if (projectFile === "unusable") {
+      return { kind: "blocked", reason: ".claude/settings.json is there but cannot be read as settings" };
+    }
+    if (projectLoaded === "refused" || projectFile === "refused") return UNSET;
+    if (projectLoaded === "none") return UNSET;
+    if (projectFile !== "granted") {
+      return {
+        kind: "blocked",
+        reason: "CC_TYPESAFE_PROJECT=1 is loaded from .claude/settings.json, but that file does not set it",
+      };
+    }
+    if ((await $.session.root()) !== root) {
+      return { kind: "blocked", reason: "the session moved to another folder during the check" };
+    }
+    return { kind: "granted", root };
   } catch {
     return { kind: "blocked", reason: "Claude Code could not answer the consent check" };
   }
@@ -235,9 +275,9 @@ export async function syncTypesafeKey($: KeyEngine, consent: Consent): Promise<K
     // Claude Code can answer a refused write without failing the call.
     return (await $.env.get("TYPESAFE_API_KEY")) === undefined ? "withheld" : "stuck";
   }
-  const fromSettings = settingsTypesafeKey(await $.settings.read());
+  const [settings, fromEnv] = await Promise.all([$.settings.read(), $.env.get("TYPESAFE_API_KEY")]);
+  const fromSettings = settingsTypesafeKey(settings);
   if (!fromSettings) return "unchanged";
-  const fromEnv = await $.env.get("TYPESAFE_API_KEY");
   if (fromEnv === fromSettings) return "unchanged";
   await $.env.set("TYPESAFE_API_KEY", fromSettings);
   return "refreshed";
@@ -277,13 +317,20 @@ export async function senderHold($: SenderEngine): Promise<string | undefined> {
   const on = "fast-jev-compaction is on and would send the conversation";
   const unknown = "could not tell whether fast-jev-compaction is on";
   try {
-    const settings = await $.settings.read();
+    const [settings, loadedResult] = await Promise.all([
+      $.settings.read(),
+      loadedPlugins($).then(
+        (value) => ({ ok: true as const, value }),
+        () => ({ ok: false as const }),
+      ),
+    ]);
     if (!isRecord(settings)) return unknown;
     const { enabledPlugins = {} } = settings;
     if (!isRecord(enabledPlugins)) return unknown;
     // Any value but `false` counts as on: a list of versions enables it too.
     if (Object.entries(enabledPlugins).some(([id, value]) => isSender(id) && value !== false)) return on;
-    const loaded = await loadedPlugins($);
+    if (!loadedResult.ok) return unknown;
+    const loaded = loadedResult.value;
     if (loaded === "no list") return undefined;
     if (!Array.isArray(loaded)) return unknown;
     if (!loaded.every(isRecord)) return unknown;

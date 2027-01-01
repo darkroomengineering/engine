@@ -930,3 +930,371 @@ describe("queued prompts", () => {
     expect(bodies).toHaveLength(0);
   });
 });
+
+describe("detached turn.complete scoring and parallel projectConsent", () => {
+  test("500 ms delayed http.fetch does not block turn.complete (<5 ms) while next non-person prompt awaits and trips", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, { tripAfter: 2, onTrip: "redirect" });
+    const { $, logs } = fakeEngine(0.1, "k");
+    let fetchCalls = 0;
+    $.http.fetch = async () => {
+      fetchCalls += 1;
+      await Bun.sleep(500);
+      return { ok: true, text: JSON.stringify({ answers: { on_task: { noul: 0.1 } } }) };
+    };
+
+    await startTask(handlers, $);
+
+    // Turn 1: turn.complete must return immediately without awaiting the 500 ms fetch.
+    await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 1", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    await hook(handlers, "turn.start")($, { text: "tick 1", turnId: "t1" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    const t1Start = performance.now();
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "done 1", durationMs: 1, isAborted: false, turnId: "t1" },
+      passthrough,
+    );
+    const t1Ms = performance.now() - t1Start;
+    expect(t1Ms).toBeLessThan(5);
+
+    // Turn 2: prompt.submit drains turn 1's score, then turn 2's turn.complete
+    // again returns immediately without waiting for its 500 ms fetch.
+    const secondPrompt = await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 2", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    expect(secondPrompt.context).toBeUndefined();
+    await hook(handlers, "turn.start")($, { text: "tick 2", turnId: "t2" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    const t2Start = performance.now();
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "done 2", durationMs: 1, isAborted: false, turnId: "t2" },
+      passthrough,
+    );
+    const t2Ms = performance.now() - t2Start;
+    expect(t2Ms).toBeLessThan(5);
+
+    // Next non-person prompt.submit awaits turn 2's completed score and trips identically.
+    const thirdPrompt = await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 3", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    expect(fetchCalls).toBe(2);
+    expect(thirdPrompt.context).toHaveLength(1);
+    expect(thirdPrompt.context[0]).toContain("drift-fuse: the last 2 turns drifted");
+    expect(logs.some((l) => l.text.startsWith("drift-fuse: tripped after 2"))).toBe(true);
+  });
+
+  test("dropped/timed-out and failing fetches never block turn.complete or cause unhandled rejections", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, { tripAfter: 1 });
+    const { $ } = fakeEngine(0.1, "k");
+
+    // Case 1: fetch hangs forever, bounded by $.clock.sleep(2500) -> accelerated via mock clock.
+    const sleepSeen: number[] = [];
+    $.http.fetch = () => new Promise<never>(() => {});
+    $.clock.sleep = async (ms: number) => {
+      sleepSeen.push(ms);
+      await Bun.sleep(40);
+    };
+
+    await startTask(handlers, $);
+    await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    await hook(handlers, "turn.start")($, { text: "tick", turnId: "t1" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    const tStart = performance.now();
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "done", durationMs: 1, isAborted: false, turnId: "t1" },
+      passthrough,
+    );
+    expect(performance.now() - tStart).toBeLessThan(5);
+
+    const afterTimeout = await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 2", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    expect(sleepSeen).toEqual([2500]);
+    expect(afterTimeout.context).toBeUndefined();
+
+    // Case 2: delayed network rejection.
+    $.http.fetch = async () => {
+      await Bun.sleep(40);
+      throw new Error("connection reset");
+    };
+    $.clock.sleep = () => new Promise<void>(() => {});
+    await hook(handlers, "turn.start")($, { text: "tick 2", turnId: "t2" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    const tFailStart = performance.now();
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "done", durationMs: 1, isAborted: false, turnId: "t2" },
+      passthrough,
+    );
+    expect(performance.now() - tFailStart).toBeLessThan(5);
+
+    const afterReject = await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 3", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    expect(afterReject.context).toBeUndefined();
+  });
+
+  test("generation cancellation: human prompt while score is in flight discards stale score and never trips new task", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, { tripAfter: 1, onTrip: "pause" });
+    const { $, logs } = fakeEngine(0.05, "k");
+
+    const deferred = Promise.withResolvers<{ ok: boolean; text: string }>();
+    let fetchStarted = false;
+    $.http.fetch = () => {
+      fetchStarted = true;
+      return deferred.promise;
+    };
+
+    await startTask(handlers, $);
+    await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    await hook(handlers, "turn.start")($, { text: "tick", turnId: "t1" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    const completeStart = performance.now();
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "done", durationMs: 1, isAborted: false, turnId: "t1" },
+      passthrough,
+    );
+    expect(performance.now() - completeStart).toBeLessThan(5);
+    expect(fetchStarted).toBe(true);
+
+    // Person interrupts while the score is still in flight: must not block.
+    const humanPrompt = {
+      text: "switch to implementing the billing export instead",
+      origin: { kind: "composer" },
+      wait: false,
+    };
+    const humanStart = performance.now();
+    const humanResult = await hook(handlers, "prompt.submit")($, humanPrompt, passthrough);
+    expect(performance.now() - humanStart).toBeLessThan(5);
+    expect(humanResult).toBe(humanPrompt);
+
+    // Stale score resolves with heavy drift after the person moved on.
+    deferred.resolve({ ok: true, text: JSON.stringify({ answers: { on_task: { noul: 0.01 } } }) });
+    await Bun.sleep(10);
+
+    // Subsequent autonomous prompt under the new task must NOT be paused/tripped.
+    const nextAuto = await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick under new task", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    expect(nextAuto.drop).toBeUndefined();
+    expect(nextAuto.context).toBeUndefined();
+    expect(logs.some((l) => l.text.includes("tripped"))).toBe(false);
+  });
+
+  test("out-of-order async fetch completions fold in strict turn order", async () => {
+    const { on, handlers } = fakeOn();
+    register(on, { tripAfter: 2, onTrip: "redirect" });
+    const { $ } = fakeEngine(0.1, "k");
+
+    const score1 = Promise.withResolvers<{ ok: boolean; text: string }>();
+    const score2 = Promise.withResolvers<{ ok: boolean; text: string }>();
+    let n = 0;
+    $.http.fetch = () => (++n === 1 ? score1.promise : score2.promise);
+
+    await startTask(handlers, $);
+    // Queue two autonomous prompts before either turn scores.
+    await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 1", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 2", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+
+    // Turn 1 completes (will resolve as drift 0.1 LAST).
+    await hook(handlers, "turn.start")($, { text: "tick 1", turnId: "t1" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "d1", durationMs: 1, isAborted: false, turnId: "t1" },
+      passthrough,
+    );
+
+    // Turn 2 completes (will resolve as on-task 0.9 FIRST).
+    await hook(handlers, "turn.start")($, { text: "tick 2", turnId: "t2" }, passthrough);
+    await hook(handlers, "tool.call")($, EDIT, passthrough);
+    await hook(handlers, "turn.complete")(
+      $,
+      { answer: "d2", durationMs: 1, isAborted: false, turnId: "t2" },
+      passthrough,
+    );
+
+    // Resolve turn 2 (on-task) BEFORE turn 1 (drift). Strict turn order means
+    // turn 1 folds first (1 strike) and turn 2 folds second (clears strikes to 0).
+    score2.resolve({ ok: true, text: JSON.stringify({ answers: { on_task: { noul: 0.95 } } }) });
+    await Bun.sleep(5);
+    score1.resolve({ ok: true, text: JSON.stringify({ answers: { on_task: { noul: 0.05 } } }) });
+
+    // Wait for both scores to fold via next prompt, then one more drift turn
+    // must only be strike 1/2 (not trip!).
+    $.http.fetch = async () => ({
+      ok: true,
+      text: JSON.stringify({ answers: { on_task: { noul: 0.05 } } }),
+    });
+    const p3 = await runTurn(handlers, $, SCHEDULED, [EDIT]);
+    expect(p3.context).toBeUndefined();
+    const p4 = await hook(handlers, "prompt.submit")(
+      $,
+      { text: "tick 4", origin: SCHEDULED, wait: false },
+      passthrough,
+    );
+    expect(p4.context).toBeUndefined();
+  });
+
+  test("parallel projectConsent with 2 ms simulated host IPC cuts wave depth while preserving precedence and fail-closed", async () => {
+    const IPC_MS = 2;
+    const makeSlowHost = (opts: {
+      loadedLocal?: unknown;
+      loadedProject?: unknown;
+      files: Record<string, unknown>;
+      projectThrows?: boolean;
+      moves?: boolean;
+    }) => {
+      let rootCalls = 0;
+      let inFlight = 0;
+      const metrics = { waves: 0, totalCalls: 0, maxConcurrency: 0 };
+      const ipc = async <T>(fn: () => T): Promise<T> => {
+        metrics.totalCalls += 1;
+        inFlight += 1;
+        if (inFlight === 1) metrics.waves += 1;
+        if (inFlight > metrics.maxConcurrency) metrics.maxConcurrency = inFlight;
+        try {
+          await Bun.sleep(IPC_MS);
+          return fn();
+        } finally {
+          inFlight -= 1;
+        }
+      };
+      const $ = {
+        session: {
+          root: () => ipc(() => (opts.moves && rootCalls++ > 0 ? "/wt/other" : "/wt/root")),
+          repo: () => ipc(() => ({ root: "/repo/main" })),
+          info: () => ipc(() => ({ configRoot: "/cfg/root" })),
+        },
+        settings: {
+          read: (args?: { source?: "project" | "local" }) =>
+            ipc(() => {
+              if (args?.source === "project" && opts.projectThrows) throw new Error("boom");
+              return args?.source === "local"
+                ? (opts.loadedLocal ?? {})
+                : (opts.loadedProject ?? {});
+            }),
+        },
+        fs: {
+          stat: (path: string) =>
+            ipc(() => {
+              if (path.endsWith("/.claude")) return { kind: "dir" };
+              if (!(path in opts.files)) throw new Error(`stat ${path} failed: ENOENT`);
+              const v = opts.files[path];
+              if (v === "pipe") return { kind: "other" };
+              return { kind: "file" };
+            }),
+          read: (path: string) =>
+            ipc(() => {
+              const v = opts.files[path];
+              if (v instanceof Error) throw v;
+              return JSON.stringify(v);
+            }),
+        },
+      };
+      return { $, metrics };
+    };
+
+    // Unconsented (no files, 3 folders): 2 parallel waves vs 12+ serial IPCs (>5x reduction).
+    const unconsented = makeSlowHost({ files: {} });
+    const resUn = await projectConsent(unconsented.$);
+    expect(resUn.kind).toBe("declined");
+    expect(unconsented.metrics.waves).toBeLessThanOrEqual(2);
+    expect(unconsented.metrics.totalCalls).toBeGreaterThanOrEqual(11);
+    expect(unconsented.metrics.maxConcurrency).toBeGreaterThanOrEqual(4);
+
+    // Consented in project with 3 existing local files (unrelated env): 4 parallel waves
+    // vs 17+ serial IPCs (>4x reduction, information-theoretic minimum with stat-before-read + TOCTOU).
+    const grant = { env: { CC_TYPESAFE_PROJECT: "1" } };
+    const other = { env: { OTHER: "x" } };
+    const consented = makeSlowHost({
+      loadedProject: grant,
+      files: {
+        "/cfg/root/.claude/settings.json": grant,
+        "/cfg/root/.claude/settings.local.json": other,
+        "/wt/root/.claude/settings.local.json": other,
+        "/repo/main/.claude/settings.local.json": other,
+      },
+    });
+    const resGr = await projectConsent(consented.$);
+    expect(resGr).toEqual({ kind: "granted", root: "/wt/root" });
+    expect(consented.metrics.waves).toBeLessThanOrEqual(4);
+    expect(consented.metrics.totalCalls).toBeGreaterThanOrEqual(16);
+    expect(consented.metrics.maxConcurrency).toBeGreaterThanOrEqual(4);
+
+    // Precedence: local denial in repo main beats project grant.
+    const denied = makeSlowHost({
+      loadedProject: grant,
+      files: {
+        "/cfg/root/.claude/settings.json": grant,
+        "/repo/main/.claude/settings.local.json": { env: { CC_TYPESAFE_PROJECT: "0" } },
+      },
+    });
+    expect((await projectConsent(denied.$)).kind).toBe("declined");
+
+    // Fail-closed: unusable local pipe beats project grant.
+    const pipe = makeSlowHost({
+      loadedProject: grant,
+      files: {
+        "/cfg/root/.claude/settings.json": grant,
+        "/wt/root/.claude/settings.local.json": "pipe",
+      },
+    });
+    expect((await projectConsent(pipe.$)).kind).toBe("blocked");
+
+    // Local grant short-circuits throwing project settings.read.
+    const localGrant = makeSlowHost({
+      loadedLocal: grant,
+      projectThrows: true,
+      files: { "/wt/root/.claude/settings.local.json": grant },
+    });
+    expect(await projectConsent(localGrant.$)).toEqual({ kind: "granted", root: "/wt/root" });
+
+    // TOCTOU: session moving during check is blocked.
+    const moved = makeSlowHost({
+      loadedProject: grant,
+      moves: true,
+      files: { "/cfg/root/.claude/settings.json": grant },
+    });
+    expect(await projectConsent(moved.$)).toEqual({
+      kind: "blocked",
+      reason: "the session moved to another folder during the check",
+    });
+  });
+});
