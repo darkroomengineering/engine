@@ -15,8 +15,13 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
+import {
+  assertSafeStagedPath,
+  validateStagedRestore,
+} from "../src/lib/claude-rollback-validation.ts";
 import { BACKUP_ONLY_PATHS } from "../src/lib/managed-paths.ts";
+import { sha256 } from "../src/lib/platform.ts";
 
 const REPO = resolve(import.meta.dir, "..");
 const SETUP_TS = join(REPO, "src", "setup.ts");
@@ -663,4 +668,324 @@ console.log(JSON.stringify({
       ]);
     }
   }, 180_000);
+});
+
+describe("installer happy-path backup reuse & parallel rollback validation", () => {
+  test.skipIf(process.platform === "win32")(
+    "happy-path reinstall runs at most one tar -czf, zero tar -xzf, and rollback restores exact tree",
+    async () => {
+      const home = await mkdtemp(join(tmpdir(), "cc-reinstall-tar-count-"));
+      const shimDir = join(home, "tar-shim");
+      const tarLog = join(home, "tar-calls.log");
+      try {
+        const realTar = Bun.which("tar");
+        expect(realTar).toBeTruthy();
+        await mkdir(shimDir, { recursive: true });
+        await writeFile(
+          join(shimDir, "tar"),
+          `#!/bin/sh\nprintf '%s\\n' "$1" >> "${tarLog}"\nexec "${realTar}" "$@"\n`,
+        );
+        await chmod(join(shimDir, "tar"), 0o755);
+
+        const first = await run(home, ["--darkroom"]);
+        expect(first.exitCode, `${first.stdout}\n${first.stderr}`).toBe(0);
+
+        const claudeDir = join(home, ".claude");
+        const trackedPaths = [
+          join(claudeDir, ".cc-settings-version"),
+          join(claudeDir, "settings.json"),
+          join(claudeDir, "CLAUDE.md"),
+          join(claudeDir, "agents", "implementer.md"),
+          join(claudeDir, "src", "setup.ts"),
+        ];
+        const beforeReinstall = new Map(
+          await Promise.all(
+            trackedPaths.map(async (p) => [p, (await readFile(p)).toString("base64")] as const),
+          ),
+        );
+
+        const proc = Bun.spawn(
+          [process.execPath, SETUP_TS, `--source=${REPO}`, "--target=claude", "--darkroom"],
+          {
+            env: {
+              ...process.env,
+              HOME: home,
+              USERPROFILE: home,
+              PATH: `${shimDir}${delimiter}${process.env.PATH ?? ""}`,
+              CC_SKIP_DEPS: "1",
+              CC_SKIP_SCHEDULE: "1",
+              CC_SKIP_CODEX_CLI: "1",
+              NO_COLOR: "1",
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        const [reinstallExit, reinstallOut, reinstallErr] = await Promise.all([
+          proc.exited,
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+        expect(reinstallExit, `${reinstallOut}\n${reinstallErr}`).toBe(0);
+
+        const calls = (await readFile(tarLog, "utf8")).trim().split("\n").filter(Boolean);
+        expect(calls.filter((flag) => flag === "-czf")).toHaveLength(1);
+        expect(calls.filter((flag) => flag === "-xzf")).toHaveLength(0);
+
+        const backups = (await readdir(join(claudeDir, "backups"))).filter((f) =>
+          /^backup-.*\.tar\.gz$/.test(f),
+        );
+        expect(backups).toHaveLength(1);
+        const backupArchive = join(claudeDir, "backups", backups[0] as string);
+        expect(statSync(backupArchive).mode & 0o777).toBe(0o600);
+        expect(existsSync(`${backupArchive}.schedule.json`)).toBe(true);
+        expect(existsSync(`${backupArchive}.state.json`)).toBe(true);
+
+        const tmpEntries = await readdir(join(claudeDir, "tmp")).catch(() => []);
+        expect(tmpEntries.filter((e) => e.startsWith("rollback-"))).toHaveLength(0);
+        expect(tmpEntries.filter((e) => e.startsWith("compensation-"))).toHaveLength(0);
+
+        const rollback = await run(home, ["--rollback"]);
+        expect(rollback.exitCode, `${rollback.stdout}\n${rollback.stderr}`).toBe(0);
+        for (const [p, bytes] of beforeReinstall) {
+          expect((await readFile(p)).toString("base64"), p).toBe(bytes);
+        }
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+    180_000,
+  );
+
+  test("deferred compensation skips eager staging, rejects corrupt archives upfront, and restores exact state on execute", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-deferred-comp-"));
+    const runner = join(home, "runner.ts");
+    try {
+      const installed = await run(home);
+      expect(installed.exitCode, `${installed.stdout}\n${installed.stderr}`).toBe(0);
+
+      await writeFile(
+        runner,
+        `import { existsSync } from "node:fs";
+import { readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createBackup } from ${JSON.stringify(join(REPO, "src/lib/install-fs.ts"))};
+import { prepareClaudeCompensation } from ${JSON.stringify(join(REPO, "src/lib/install-cmds.ts"))};
+
+const home = process.env.HOME as string;
+const claude = join(home, ".claude");
+const tmpDir = join(claude, "tmp");
+const agentPath = join(claude, "agents", "implementer.md");
+const originalAgent = await readFile(agentPath, "utf8");
+
+// 1. Happy path: no rollback-* staging dir created during prepare; cleanup removes archive.
+const snap1 = await createBackup({ temporary: true });
+const comp1 = await prepareClaudeCompensation(snap1, [], { deferExtraction: true });
+const stagingAfterPrepare = (await readdir(tmpDir)).filter((n) => n.startsWith("rollback-"));
+await comp1.cleanup();
+const archiveExistsAfterCleanup = snap1.archivePath ? existsSync(snap1.archivePath) : false;
+
+// 2. Corrupt archive rejected upfront before execute().
+const snap2 = await createBackup({ temporary: true });
+if (!snap2.archivePath) throw new Error("expected archivePath");
+await writeFile(snap2.archivePath, "not a gzip tar archive\\n");
+let corruptUpfrontError: string | null = null;
+try {
+  await prepareClaudeCompensation(snap2, [], { deferExtraction: true });
+} catch (err) {
+  corruptUpfrontError = err instanceof Error ? err.message : String(err);
+} finally {
+  await rm(snap2.archivePath, { force: true });
+}
+
+// 3. Deferred execute() restores exact pre-install bytes after live mutation.
+const snap3 = await createBackup({ temporary: true });
+const comp3 = await prepareClaudeCompensation(snap3, [], { deferExtraction: true });
+await writeFile(agentPath, "mutated during failed install\\n");
+const execCode = await comp3.execute();
+const restoredAgent = await readFile(agentPath, "utf8");
+await comp3.cleanup();
+const stagingAfterCleanup3 = (await readdir(tmpDir)).filter((n) => n.startsWith("rollback-"));
+
+// 4. Archive tampered after prepare fails closed on execute() without mutating live files and memoizes error.
+const snap4 = await createBackup({ temporary: true });
+const comp4 = await prepareClaudeCompensation(snap4, [], { deferExtraction: true });
+if (!snap4.archivePath) throw new Error("expected archivePath");
+await writeFile(snap4.archivePath, "corrupted after prepare\\n");
+await writeFile(agentPath, "live state preserved\\n");
+let tamperFirst: unknown = null;
+let tamperSecond: unknown = null;
+try { await comp4.execute(); } catch (err) { tamperFirst = err; }
+try { await comp4.execute(); } catch (err) { tamperSecond = err; }
+const liveAfterTamper = await readFile(agentPath, "utf8");
+await comp4.cleanup();
+
+console.log(JSON.stringify({
+  stagingAfterPrepare,
+  archiveExistsAfterCleanup,
+  corruptUpfrontError,
+  execCode,
+  restoredMatchesOriginal: restoredAgent === originalAgent,
+  stagingAfterCleanup3,
+  tamperSameError: tamperFirst !== null && tamperFirst === tamperSecond,
+  tamperMessage: tamperFirst instanceof Error ? tamperFirst.message : null,
+  liveAfterTamper,
+}));
+`,
+      );
+      const proc = Bun.spawn([process.execPath, runner], {
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          CC_SKIP_SCHEDULE: "1",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      expect(exitCode, stderr).toBe(0);
+      const res = JSON.parse(stdout) as {
+        stagingAfterPrepare: string[];
+        archiveExistsAfterCleanup: boolean;
+        corruptUpfrontError: string | null;
+        execCode: number;
+        restoredMatchesOriginal: boolean;
+        stagingAfterCleanup3: string[];
+        tamperSameError: boolean;
+        tamperMessage: string | null;
+        liveAfterTamper: string;
+      };
+      expect(res.stagingAfterPrepare).toEqual([]);
+      expect(res.archiveExistsAfterCleanup).toBe(false);
+      expect(res.corruptUpfrontError).toContain("Could not prepare Claude compensation");
+      expect(res.execCode).toBe(0);
+      expect(res.restoredMatchesOriginal).toBe(true);
+      expect(res.stagingAfterCleanup3).toEqual([]);
+      expect(res.tamperSameError).toBe(true);
+      expect(res.tamperMessage).toContain("Could not prepare Claude compensation");
+      expect(res.liveAfterTamper).toBe("live state preserved\n");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test("parallel rollback validation preserves symlink rejection and ancestor cache safety", async () => {
+    const staging = await mkdtemp(join(tmpdir(), "cc-rollback-val-stress-"));
+    try {
+      const claude = join(staging, ".claude");
+      await Promise.all([
+        mkdir(join(claude, "agents"), { recursive: true }),
+        mkdir(join(claude, "skills", "demo"), { recursive: true }),
+        mkdir(join(claude, "src", "lib"), { recursive: true }),
+      ]);
+      await writeFile(join(staging, "outside.txt"), "outside\n");
+      const expectedHashes: Record<string, string> = {};
+      for (let i = 0; i < 64; i++) {
+        const rel = `src/lib/f${i}.ts`;
+        const body = `export const n = ${i};\n`;
+        await writeFile(join(claude, rel), body);
+        expectedHashes[rel] = sha256(body);
+      }
+      await writeFile(join(claude, "agents", "ok.md"), "# ok\n");
+      expectedHashes["agents/ok.md"] = sha256("# ok\n");
+
+      // 1. verifiedDirs cache passes valid files and still rejects leaf symlink, ancestor symlink, and missing leaf.
+      const verifiedDirs = new Set<string>();
+      await assertSafeStagedPath(claude, "src/lib/f0.ts", verifiedDirs);
+      await assertSafeStagedPath(claude, "src/lib/f1.ts", verifiedDirs);
+      expect(verifiedDirs.has(join(claude, "src", "lib"))).toBe(true);
+
+      await symlink(join(staging, "outside.txt"), join(claude, "src", "lib", "sym.ts"));
+      await expect(assertSafeStagedPath(claude, "src/lib/sym.ts", verifiedDirs)).rejects.toThrow(
+        /Missing or unsafe Claude backup payload/,
+      );
+      await rm(join(claude, "src", "lib", "sym.ts"));
+
+      await expect(
+        assertSafeStagedPath(claude, "src/lib/does-not-exist.ts", verifiedDirs),
+      ).rejects.toThrow(/Missing or unsafe Claude backup payload/);
+
+      await symlink(join(staging, "outside.txt"), join(claude, "linked-dir"));
+      await expect(
+        assertSafeStagedPath(claude, "linked-dir/file.ts", verifiedDirs),
+      ).rejects.toThrow(/Missing or unsafe Claude backup payload/);
+      await rm(join(claude, "linked-dir"));
+
+      // 2. Valid parallel staged restore passes across 65 files.
+      const ok = await validateStagedRestore(
+        staging,
+        [".claude/agents", ".claude/skills", ".claude/src"],
+        true,
+        false,
+        undefined,
+        null,
+        expectedHashes,
+      );
+      expect(Object.keys(ok?.managedFiles ?? {})).toHaveLength(65);
+
+      // 3. Nested symlink to regular file, symlink to dir, and broken symlink are all rejected fail-closed.
+      await symlink(join(staging, "outside.txt"), join(claude, "agents", "escape.md"));
+      await expect(
+        validateStagedRestore(
+          staging,
+          [".claude/agents", ".claude/src"],
+          true,
+          false,
+          undefined,
+          null,
+          expectedHashes,
+        ),
+      ).rejects.toThrow(/Unsafe symlink in Claude backup/);
+      await rm(join(claude, "agents", "escape.md"));
+
+      await symlink(join(claude, "agents"), join(claude, "skills", "demo", "dir-link"));
+      await expect(
+        validateStagedRestore(
+          staging,
+          [".claude/skills", ".claude/src"],
+          true,
+          false,
+          undefined,
+          null,
+          expectedHashes,
+        ),
+      ).rejects.toThrow(/Unsafe symlink in Claude backup/);
+      await rm(join(claude, "skills", "demo", "dir-link"));
+
+      await symlink(join(staging, "missing-target"), join(claude, "src", "lib", "broken.ts"));
+      await expect(
+        validateStagedRestore(
+          staging,
+          [".claude/src"],
+          true,
+          false,
+          undefined,
+          null,
+          expectedHashes,
+        ),
+      ).rejects.toThrow(/Unsafe symlink in Claude backup/);
+      await rm(join(claude, "src", "lib", "broken.ts"));
+
+      // 4. Single-file hash mismatch among 65 parallel files fails closed.
+      await writeFile(join(claude, "src", "lib", "f42.ts"), "tampered\n");
+      await expect(
+        validateStagedRestore(
+          staging,
+          [".claude/agents", ".claude/src"],
+          true,
+          false,
+          undefined,
+          null,
+          expectedHashes,
+        ),
+      ).rejects.toThrow(/Claude compensation payload hash mismatch: src\/lib\/f42\.ts/);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  });
 });

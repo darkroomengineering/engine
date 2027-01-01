@@ -28,7 +28,9 @@ import {
 } from "./install-fs.ts";
 import { atomicWriteJson } from "./json-io.ts";
 import { BACKUP_ONLY_PATHS, sharedDirOwnedFiles } from "./managed-paths.ts";
-import { CLAUDE_DIR } from "./platform.ts";
+import { CLAUDE_DIR, mapConcurrent } from "./platform.ts";
+
+const IO_CONCURRENCY = 32;
 import {
   parseAutoUpdateState,
   restoreAutoUpdateState,
@@ -139,6 +141,7 @@ interface PrepareClaudeRollbackOptions {
 
 interface PrepareClaudeCompensationOptions {
   afterManagedRemoval?: () => void | Promise<void>;
+  deferExtraction?: boolean;
 }
 
 class StagedClaudeBackupChangedError extends Error {
@@ -203,12 +206,24 @@ interface PrepareArchiveOptions {
   afterManagedRemoval?: () => void | Promise<void>;
 }
 
-async function prepareClaudeArchive(
+async function inspectClaudeArchiveListing(
   archivePath: string | null,
-  options: PrepareArchiveOptions,
-): Promise<PreparedClaudeRollback | number> {
+  options: { requireOwnershipState: boolean; exactSnapshot?: ClaudeBackupSnapshot },
+): Promise<
+  | {
+      ok: true;
+      homeRelative: boolean;
+      archiveUnits: string[];
+    }
+  | { ok: false; exitCode: number }
+> {
   const rawEntries: string[] = [];
   if (archivePath) {
+    const archiveMeta = await lstat(archivePath).catch(() => null);
+    if (!archiveMeta?.isFile() || archiveMeta.isSymbolicLink()) {
+      error(`Refusing to restore: backup archive is missing or unsafe: ${archivePath}`);
+      return { ok: false, exitCode: 1 };
+    }
     const listing = Bun.spawn(["tar", "-tzf", archivePath], { stdout: "pipe", stderr: "ignore" });
     rawEntries.push(...(await new Response(listing.stdout).text()).trim().split("\n"));
     const listingCode = await listing.exited;
@@ -217,7 +232,7 @@ async function prepareClaudeArchive(
         `Refusing to restore: could not read archive listing (tar -tzf exited ${listingCode}). ` +
           "The backup may be corrupt — pick another with --rollback=<timestamp>.",
       );
-      return 1;
+      return { ok: false, exitCode: 1 };
     }
   }
   const archiveEntries = rawEntries
@@ -226,7 +241,7 @@ async function prepareClaudeArchive(
   const unsafeEntry = archiveEntries.find(isUnsafeTarEntry);
   if (unsafeEntry) {
     error(`Refusing to restore: archive contains an unsafe path entry: ${unsafeEntry}`);
-    return 1;
+    return { ok: false, exitCode: 1 };
   }
   const homeRelative = options.exactSnapshot
     ? true
@@ -241,27 +256,54 @@ async function prepareClaudeArchive(
         "Refusing to restore this legacy or partial backup because it lacks complete Claude ownership metadata. " +
           "The live install was not changed.",
       );
-      return 1;
+      return { ok: false, exitCode: 1 };
     }
   }
+  const archiveUnits = restoreUnitsFromArchive(archiveEntries, homeRelative);
+  if (options.exactSnapshot) {
+    const declared = new Set(options.exactSnapshot.present);
+    const staged = new Set(archiveUnits);
+    if (
+      [...declared].some((unit) => !staged.has(unit)) ||
+      [...staged].some((unit) => !declared.has(unit))
+    ) {
+      throw new Error(
+        "Claude backup validation failed: Claude backup archive does not match its exact ownership-state metadata",
+      );
+    }
+  }
+  return { ok: true, homeRelative, archiveUnits };
+}
+
+async function prepareClaudeArchive(
+  archivePath: string | null,
+  options: PrepareArchiveOptions,
+): Promise<PreparedClaudeRollback | number> {
+  const inspected = await inspectClaudeArchiveListing(archivePath, options);
+  if (!inspected.ok) return inspected.exitCode;
+  const { homeRelative, archiveUnits } = inspected;
 
   const extractCwd = homeRelative ? homedir() : CLAUDE_DIR;
-  const archiveUnits = restoreUnitsFromArchive(archiveEntries, homeRelative);
   const restoreUnits = options.exactSnapshot ? [...managedRestoreAllowset(true)] : archiveUnits;
   await mkdir(join(CLAUDE_DIR, "tmp"), { recursive: true });
   const staging = await mkdtemp(join(CLAUDE_DIR, "tmp", "rollback-"));
   let validationUnits = archiveUnits;
   const validatePreparedStage = async (): Promise<StagedClaudeOwnership | null> => {
     if (options.exactSnapshot) {
-      for (const ownedFile of options.exactSnapshot.sharedOwnedFilesPresent) {
-        const stagedOwnedFile = join(staging, ownedFile);
-        assertContained(staging, stagedOwnedFile);
-        await assertSafeStagedPath(staging, ownedFile);
-        const metadata = await lstat(stagedOwnedFile);
-        if (!metadata.isFile() || metadata.isSymbolicLink()) {
-          throw new Error(`Invalid Claude shared owned file in backup: ${ownedFile}`);
-        }
-      }
+      const verifiedSharedDirs = new Set<string>();
+      await mapConcurrent(
+        options.exactSnapshot.sharedOwnedFilesPresent,
+        IO_CONCURRENCY,
+        async (ownedFile) => {
+          const stagedOwnedFile = join(staging, ownedFile);
+          assertContained(staging, stagedOwnedFile);
+          await assertSafeStagedPath(staging, ownedFile, verifiedSharedDirs);
+          const metadata = await lstat(stagedOwnedFile);
+          if (!metadata.isFile() || metadata.isSymbolicLink()) {
+            throw new Error(`Invalid Claude shared owned file in backup: ${ownedFile}`);
+          }
+        },
+      );
     }
     return await validateStagedRestore(
       staging,
@@ -289,14 +331,6 @@ async function prepareClaudeArchive(
       }
     }
     if (options.exactSnapshot) {
-      const declared = new Set(options.exactSnapshot.present);
-      const staged = new Set(archiveUnits);
-      if (
-        [...declared].some((unit) => !staged.has(unit)) ||
-        [...staged].some((unit) => !declared.has(unit))
-      ) {
-        throw new Error("Claude backup archive does not match its exact ownership-state metadata");
-      }
       validationUnits = options.exactSnapshot.present;
     }
     initialTargetOwnership = await validatePreparedStage();
@@ -335,11 +369,27 @@ async function prepareClaudeArchive(
     removeCurrentNodeModules: boolean,
     target: StagedClaudeOwnership | null,
   ): Promise<void> => {
-    for (const relativePath of currentManagedPaths) {
-      if (relativePath === "src/node_modules") continue;
-      const live = join(CLAUDE_DIR, relativePath);
-      await rm(live, { recursive: true, force: true });
-      await pruneEmptyParents(live);
+    const pathsToRemove = currentManagedPaths.filter(
+      (relativePath) => relativePath !== "src/node_modules",
+    );
+    await mapConcurrent(pathsToRemove, IO_CONCURRENCY, async (relativePath) => {
+      await rm(join(CLAUDE_DIR, relativePath), { recursive: true, force: true });
+    });
+    const pruneDirs = new Set<string>();
+    for (const relativePath of pathsToRemove) {
+      let directory = dirname(join(CLAUDE_DIR, relativePath));
+      while (directory !== CLAUDE_DIR) {
+        pruneDirs.add(directory);
+        directory = dirname(directory);
+      }
+    }
+    for (const directory of [...pruneDirs].sort((a, b) => b.length - a.length)) {
+      try {
+        await rmdir(directory);
+      } catch (cause) {
+        const code = (cause as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTEMPTY") throw cause;
+      }
     }
     const liveNodeModules = join(CLAUDE_DIR, "src", "node_modules");
     if (removeCurrentNodeModules) {
@@ -347,17 +397,22 @@ async function prepareClaudeArchive(
       await pruneEmptyParents(liveNodeModules);
     }
     await options.afterManagedRemoval?.();
-    for (const relativePath of Object.keys(target?.managedFiles ?? {})) {
-      const staged = join(staging, ".claude", relativePath);
-      const live = join(CLAUDE_DIR, relativePath);
-      const parent = dirname(live);
+    const targetPaths = Object.keys(target?.managedFiles ?? {});
+    const uniqueParents = [
+      ...new Set(targetPaths.map((relativePath) => dirname(join(CLAUDE_DIR, relativePath)))),
+    ].sort((a, b) => a.length - b.length);
+    for (const parent of uniqueParents) {
       const parentMetadata = await lstat(parent).catch(() => null);
       if (parentMetadata && !parentMetadata.isDirectory()) {
         await rm(parent, { recursive: true, force: true });
       }
       await mkdir(parent, { recursive: true });
-      await rename(staged, live);
     }
+    await mapConcurrent(targetPaths, IO_CONCURRENCY, async (relativePath) => {
+      const staged = join(staging, ".claude", relativePath);
+      const live = join(CLAUDE_DIR, relativePath);
+      await rename(staged, live);
+    });
     if (target?.nodeModulesTarget !== null && target?.nodeModulesTarget !== undefined) {
       const staged = join(staging, ".claude", "src", "node_modules");
       const stagedMetadata = await lstat(staged).catch(() => null);
@@ -717,6 +772,41 @@ export async function prepareClaudeCompensation(
         : []),
     ]),
   ];
+  if (options.deferExtraction) {
+    const inspected = await inspectClaudeArchiveListing(snapshot.archivePath, {
+      requireOwnershipState: false,
+      exactSnapshot: snapshot,
+    });
+    if (!inspected.ok) {
+      throw new Error(`Could not prepare Claude compensation (exit ${inspected.exitCode})`);
+    }
+    let prepared: PreparedClaudeRollback | null = null;
+    let execution: Promise<number> | null = null;
+    return {
+      targetManagedPaths: Object.keys(snapshot.managedFiles ?? {}),
+      execute: () => {
+        execution ??= (async () => {
+          const materialized = await prepareClaudeArchive(snapshot.archivePath, {
+            requireOwnershipState: false,
+            exactSnapshot: snapshot,
+            announce: false,
+            managedScope,
+            afterManagedRemoval: options.afterManagedRemoval,
+          });
+          if (typeof materialized === "number") {
+            throw new Error(`Could not prepare Claude compensation (exit ${materialized})`);
+          }
+          prepared = materialized;
+          return await materialized.execute();
+        })();
+        return execution;
+      },
+      cleanup: async () => {
+        await prepared?.cleanup();
+        if (snapshot.archivePath) await rm(snapshot.archivePath, { force: true });
+      },
+    };
+  }
   const initialPrepared = await prepareClaudeArchive(snapshot.archivePath, {
     requireOwnershipState: false,
     exactSnapshot: snapshot,
