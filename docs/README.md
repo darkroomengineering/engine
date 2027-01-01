@@ -11,11 +11,11 @@ Start with [the repository README](../README.md) to install and learn the daily 
 
 | Document | Audience | Status | Use it for |
 |---|---|---|---|
+| [Skill guide](./skills.md#all-27-skills-at-a-glance) | All users | Canonical | Every shipped skill, its parameters, modes, examples, effects, approvals, and host support |
 | [Installation](./install.md) | New users and administrators | Canonical | Requirements, targets, tiers, flags, side effects, ownership, rollback, and uninstall |
 | [Audit routing](./engine-routing.md) | Developers and reviewers | Pilot | Preview model choices locally and run approved public packets |
 | [Your first session](./first-session.md) | New users | Canonical | A harmless first task, expected behavior, setup inspection, and recovery |
 | [Claude Code and Codex](./claude-vs-codex.md) | All users | Canonical | Invocation syntax, feature parity, host limits, and prerequisites |
-| [Skill guide](./skills.md) | All users | Canonical | What every skill is worth, what it changes, what it returns, and when it asks |
 | [Troubleshooting](./troubleshooting.md) | Installed users | Canonical | Health checks, hook trust, missing tools, host boundaries, rollback, and uninstall |
 | [What is shaping Claude](./whats-on.md) | Claude Code users | Canonical | Read-only inspection of installed user-scope behavior |
 | [Codex support](./codex.md) | Codex users | Supporting | Codex-native installation and lifecycle details |

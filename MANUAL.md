@@ -5,10 +5,13 @@
 > **Status:** canonical task-oriented manual
 
 You do not need to memorize commands. Describe the outcome and let the host choose. Pin a shared
-skill as `/skill-name` in Claude Code and Antigravity, or `$skill-name` in standalone Codex
-when you need an exact workflow. Fresh installs ship **Core** (20 generic workflows); workflows
-marked *(Darkroom layer)* install with `--darkroom` (and stay enabled on bare upgrades of
-pre-split installs). See [Core vs. Darkroom layer](./docs/install.md#core-vs-darkroom-layer).
+skill with its parameters as `/skill-name [args]` in Claude Code and Antigravity (or
+`/darkroom:skill-name [args]` in an Antigravity plugin install), or `$skill-name [args]` in
+standalone Codex. Fresh installs ship **Core** (20 generic workflows); workflows marked
+*(Darkroom layer)* install with `--darkroom` (and stay enabled on bare upgrades of pre-split
+installs). For every skill's exact parameters, modes, and examples, jump straight to
+[All 27 skills at a glance](./docs/skills.md#all-27-skills-at-a-glance). See
+[Core vs. Darkroom layer](./docs/install.md#core-vs-darkroom-layer).
 
 ## Contents
 
@@ -167,7 +170,12 @@ The substantive modes use stable finding IDs, concrete failure scenarios, and a 
 
 ### Hunt wins and ship ranked PRs
 
-`hunt` has nine campaign modes (`compute`, `tools`, `10x`, `evals`, `slop`, `cost`, `backlog`, `tests`, `ci`) that keep short, high-conviction mission briefs intact, mine agent session history and CI failures where applicable, verify candidates through a disprover or defender pass, and open ranked PRs in isolated worktrees. `slop` stops after reporting, `backlog` stops with a dry-run review before closing anything, and `cost`/`ci` require explicit approval before sensitive or automatic merges.
+Run `/hunt <mode>` with one of nine campaign modes (`compute`, `tools`, `10x`, `cost`, `ci`,
+`tests`, `evals`, `backlog`, `slop`) — or omit the mode to be asked. Each mode keeps its mission
+brief intact, mines agent session history and CI failures where applicable, verifies candidates
+through a disprover or defender pass, and opens ranked PRs in isolated worktrees. `slop` stops
+after reporting, `backlog` stops with a dry-run review before closing anything, and `cost`/`ci`
+require explicit approval before sensitive or automatic merges. See [`hunt` parameters and modes](./docs/skills.md#hunt).
 
 ## Coordinate and preserve work
 
@@ -274,7 +282,7 @@ warnings, run `bun ~/.claude/src/scripts/audit-hooks.ts`. Follow
 
 ## Reference routes
 
-- [All 27 skills, effects, approvals, output, prerequisites, and host behavior](./docs/skills.md)
+- [All 27 skills, parameters, examples, effects, approvals, and host behavior](./docs/skills.md#all-27-skills-at-a-glance)
 - [Installation flags, tiers, paths, side effects, rollback, and uninstall](./docs/install.md)
 - [Claude Code and Codex parity](./docs/claude-vs-codex.md)
 - [Antigravity installation, skill invocation, and hook coverage](./docs/antigravity.md)
