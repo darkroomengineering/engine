@@ -28,6 +28,7 @@ import {
   type LintSeverity,
 } from "./lint-frontmatter.ts";
 import { isPlainObject } from "./merge-keyed.ts";
+import { mapConcurrent } from "./platform.ts";
 
 export type AgentSeverity = LintSeverity;
 
@@ -133,14 +134,21 @@ export async function lintAgentsDir(
     .filter((e) => e.isFile() && e.name.endsWith(".md") && e.name !== "README.md")
     .map((e) => e.name);
 
+  const perFileResults = await mapConcurrent(files, 32, (filename) => lintOne(agentsDir, filename));
+
   const findings: AgentFinding[] = [];
   const descriptionBytesByAgent: Array<{ name: string; bytes: number }> = [];
   let totalDescriptionBytes = 0;
-  for (const filename of files) {
-    const { findings: agentFindings, descriptionBytes } = await lintOne(agentsDir, filename);
-    findings.push(...agentFindings);
-    descriptionBytesByAgent.push({ name: filename.replace(/\.md$/, ""), bytes: descriptionBytes });
-    totalDescriptionBytes += descriptionBytes;
+  for (let i = 0; i < files.length; i++) {
+    const filename = files[i];
+    const result = perFileResults[i];
+    if (filename === undefined || result === undefined) continue;
+    findings.push(...result.findings);
+    descriptionBytesByAgent.push({
+      name: filename.replace(/\.md$/, ""),
+      bytes: result.descriptionBytes,
+    });
+    totalDescriptionBytes += result.descriptionBytes;
   }
 
   const budget = opts.descriptionByteBudget ?? AGENT_DESCRIPTION_BYTE_BUDGET;

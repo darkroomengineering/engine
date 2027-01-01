@@ -525,3 +525,52 @@ describe("formatKnowledgeFindings", () => {
     }
   });
 });
+
+describe("lintKnowledgeDir — large directory determinism", () => {
+  test("225 notes with mixed findings produce identical deterministic order across runs", async () => {
+    const dir = await sandbox();
+    try {
+      const writes: Promise<void>[] = [];
+      for (let i = 0; i < 225; i++) {
+        const pad = String(i).padStart(3, "0");
+        const name = `note-${pad}`;
+        if (i % 15 === 0) {
+          writes.push(writeNote(dir, `${name}.md`, goodNote(`wrong-${pad}`)));
+        } else if (i % 15 === 5) {
+          writes.push(
+            writeNote(
+              dir,
+              `${name}.md`,
+              `---\nname: ${name}\nkind: convention\nsummary: "Supersedes missing."\nsupersedes: missing-${pad}\nadded-by: test-user\n---\n\nBody.\n`,
+            ),
+          );
+        } else if (i % 15 === 10) {
+          writes.push(
+            writeNote(
+              dir,
+              `${name}.md`,
+              `---\nname: ${name}\nkind: gotcha\nsummary: "Empty body."\nadded-by: test-user\n---\n`,
+            ),
+          );
+        } else {
+          writes.push(writeNote(dir, `${name}.md`, goodNote(name)));
+        }
+      }
+      await Promise.all(writes);
+
+      const first = await lintKnowledgeDir(dir);
+      const second = await lintKnowledgeDir(dir);
+      const third = await lintKnowledgeDir(dir);
+
+      expect(first.noteCount).toBe(225);
+      expect(first.findings.length).toBe(45);
+      expect(second).toEqual(first);
+      expect(third).toEqual(first);
+      expect(first.findings.filter((f) => f.rule === "name-filename-mismatch")).toHaveLength(15);
+      expect(first.findings.filter((f) => f.rule === "supersedes-unknown")).toHaveLength(15);
+      expect(first.findings.filter((f) => f.rule === "empty-body")).toHaveLength(15);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

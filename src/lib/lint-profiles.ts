@@ -21,6 +21,7 @@ import {
   lintFrontmatterCore,
   type LintSeverity,
 } from "./lint-frontmatter.ts";
+import { mapConcurrent } from "./platform.ts";
 
 export type ProfileSeverity = LintSeverity;
 
@@ -102,9 +103,12 @@ export async function lintProfilesDir(profilesDir: string): Promise<ProfileLintR
     .filter((e) => e.isFile() && e.name.endsWith(".md") && e.name !== "README.md")
     .map((e) => e.name);
 
+  const perFileFindings = await mapConcurrent(files, 32, (filename) =>
+    lintOne(profilesDir, filename),
+  );
   const findings: ProfileFinding[] = [];
-  for (const filename of files) {
-    findings.push(...(await lintOne(profilesDir, filename)));
+  for (const fileFindings of perFileFindings) {
+    findings.push(...fileFindings);
   }
 
   return { findings, profileCount: files.length };

@@ -17,6 +17,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { formatLintFindings, hasLintErrors, type LintSeverity } from "./lint-frontmatter.ts";
+import { mapConcurrent } from "./platform.ts";
 
 export type ResearchSeverity = LintSeverity;
 
@@ -149,22 +150,40 @@ export function lintResearchText(label: string, text: string): ResearchFinding[]
   return findings;
 }
 
+async function readOptionalResearchFile(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 /** Lint an explicit list of RESEARCH.md file paths. */
 export async function lintResearchFiles(paths: string[]): Promise<ResearchResult> {
+  const results = await mapConcurrent(paths, 32, async (path) => {
+    const text = await readOptionalResearchFile(path);
+    if (text === null) {
+      return {
+        found: false,
+        findings: [
+          {
+            file: path,
+            severity: "error" as const,
+            rule: "not-found",
+            message: "file does not exist",
+          },
+        ],
+      };
+    }
+    return { found: true, findings: lintResearchText(path, text) };
+  });
+
   const findings: ResearchFinding[] = [];
   let fileCount = 0;
-  for (const path of paths) {
-    if (!existsSync(path)) {
-      findings.push({
-        file: path,
-        severity: "error",
-        rule: "not-found",
-        message: "file does not exist",
-      });
-      continue;
-    }
-    fileCount++;
-    findings.push(...lintResearchText(path, await readFile(path, "utf8")));
+  for (const result of results) {
+    if (result.found) fileCount++;
+    findings.push(...result.findings);
   }
   return { findings, fileCount };
 }
@@ -174,13 +193,21 @@ export async function lintResearchFiles(paths: string[]): Promise<ResearchResult
 export async function lintResearchDir(skillsDir: string): Promise<ResearchResult> {
   if (!existsSync(skillsDir)) return { findings: [], fileCount: 0 };
   const entries = await readdir(skillsDir, { withFileTypes: true });
-  const paths: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
+  const dirs = entries.filter((entry) => entry.isDirectory());
+  const results = await mapConcurrent(dirs, 32, async (entry) => {
     const candidate = join(skillsDir, entry.name, "RESEARCH.md");
-    if (existsSync(candidate)) paths.push(candidate);
+    const text = await readOptionalResearchFile(candidate);
+    return text === null ? null : lintResearchText(candidate, text);
+  });
+
+  const findings: ResearchFinding[] = [];
+  let fileCount = 0;
+  for (const fileFindings of results) {
+    if (fileFindings === null) continue;
+    fileCount++;
+    findings.push(...fileFindings);
   }
-  return lintResearchFiles(paths);
+  return { findings, fileCount };
 }
 
 export function formatFindings(result: ResearchResult): string {
