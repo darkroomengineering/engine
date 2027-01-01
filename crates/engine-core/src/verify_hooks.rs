@@ -201,7 +201,7 @@ fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
             target_os = "linux",
             any(target_arch = "aarch64", target_arch = "arm")
         ))]
-        const FLAGS: i32 = 0x0800 | 0x10000; // O_NONBLOCK | O_NOFOLLOW
+        const FLAGS: i32 = 0o4000 | 0o100000; // O_NONBLOCK (0x0800) | O_NOFOLLOW (0x8000)
 
         #[cfg(not(any(
             target_os = "macos",

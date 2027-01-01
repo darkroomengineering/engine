@@ -6,6 +6,14 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [18.0.1] — 2027-01-01
+
+Fixes cross-platform `engine-core` builds so Linux ARM64 and Windows prebuilt binaries pass release tests and publish alongside macOS and Linux x64.
+
+**Fixed:**
+- **Linux ARM64 native hook verification.** Corrected the `O_NOFOLLOW` open flag constant on `aarch64`/`arm` Linux (`0o100000` / `0x8000` instead of `0x10000`, which mapped to `O_DIRECT` and rejected regular reads).
+- **Windows release test suite.** JSON-escaped temporary paths in the `freeze_guard` large-payload test so Windows backslashes parse cleanly during cross-platform release builds.
+
 ## [18.0.0] — 2027-01-01
 
 Engine v18.0.0 delivers a runtime-wide performance overhaul across hooks, native Rust dispatch, codemap analysis, installers, plugins, and reports, adds a complete parameter-level skill quick reference across the docs, and adds measured `Nx` / `%` scoreboards to `/hunt`.
