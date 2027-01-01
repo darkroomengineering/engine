@@ -13,7 +13,146 @@
 // tools/list and tools/call dispatch both derive from the shared registry in
 // tools.ts — see that file for the full tool table.
 
+import { resolveEngineCoreBin } from "./program.ts";
 import { type Args, findToolByName, objSchema, TOOLS, UNSUPPORTED } from "./tools.ts";
+
+const DEFAULT_PROJECT_ARG = (() => {
+  const i = process.argv.indexOf("--project");
+  const v = i >= 0 ? process.argv[i + 1] : undefined;
+  return v && !v.startsWith("--") ? v : undefined;
+})();
+
+interface NativeRpcReply {
+  result?: unknown;
+  error?: { code: number; message: string };
+}
+
+interface NativeChild {
+  proc: Bun.Subprocess<"pipe", "pipe", "ignore">;
+  iter: AsyncIterator<Uint8Array>;
+  decoder: TextDecoder;
+  buf: string;
+}
+
+class NativeMcpProxy {
+  private child: NativeChild | null = null;
+  private nextId = 1;
+
+  private start(bin: string): NativeChild | null {
+    try {
+      const cmd = DEFAULT_PROJECT_ARG
+        ? [bin, "mcp", "--project", DEFAULT_PROJECT_ARG]
+        : [bin, "mcp"];
+      const proc = Bun.spawn(cmd, {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      return {
+        proc,
+        iter: proc.stdout[Symbol.asyncIterator](),
+        decoder: new TextDecoder(),
+        buf: "",
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  dispose(): void {
+    const c = this.child;
+    this.child = null;
+    if (!c) return;
+    try {
+      c.iter.return?.().catch(() => {});
+    } catch {
+      // ignore stream cleanup error
+    }
+    try {
+      void c.proc.stdin.end();
+    } catch {
+      // ignore stdin cleanup error
+    }
+    try {
+      c.proc.kill();
+    } catch {
+      // ignore kill error on already-exited process
+    }
+  }
+
+  private async readLine(c: NativeChild): Promise<string | null> {
+    for (;;) {
+      const nl = c.buf.indexOf("\n");
+      if (nl >= 0) {
+        const line = c.buf.slice(0, nl).trim();
+        c.buf = c.buf.slice(nl + 1);
+        if (line) return line;
+        continue;
+      }
+      const { value, done } = await c.iter.next();
+      if (done) {
+        const tail = c.buf.trim();
+        c.buf = "";
+        return tail || null;
+      }
+      if (value) {
+        c.buf += c.decoder.decode(value, { stream: true });
+      }
+    }
+  }
+
+  async callTool(name: string, args: Args): Promise<NativeRpcReply | null> {
+    const bin = resolveEngineCoreBin();
+    if (!bin) return null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!this.child || this.child.proc.exitCode !== null) {
+        this.dispose();
+        this.child = this.start(bin);
+        if (!this.child) return null;
+      }
+      const c = this.child;
+      const reqId = this.nextId++;
+      try {
+        const frame = `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name, arguments: args },
+        })}\n`;
+        await c.proc.stdin.write(frame);
+        await c.proc.stdin.flush();
+        const line = await this.readLine(c);
+        if (!line) {
+          this.dispose();
+          continue;
+        }
+        const parsed = JSON.parse(line) as NativeRpcReply & { id?: unknown };
+        if (parsed.result !== undefined || parsed.error !== undefined) {
+          return { result: parsed.result, error: parsed.error };
+        }
+        this.dispose();
+      } catch {
+        this.dispose();
+      }
+    }
+    return null;
+  }
+}
+
+const nativeProxy = new NativeMcpProxy();
+const cleanupNativeProxy = (): void => {
+  nativeProxy.dispose();
+};
+process.on("exit", cleanupNativeProxy);
+process.on("SIGINT", () => {
+  cleanupNativeProxy();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  cleanupNativeProxy();
+  process.exit(0);
+});
 
 function toolList(): Array<{
   name: string;
@@ -64,6 +203,11 @@ async function callTool(id: RpcMessage["id"], params: RpcMessage["params"]): Pro
   const args: Args = params?.arguments ?? {};
   const tool = findToolByName(name);
   if (tool) {
+    const proxied = await nativeProxy.callTool(name, args);
+    if (proxied) {
+      reply(id, proxied.result, proxied.error);
+      return;
+    }
     try {
       const result = await tool.handler(args);
       const payload =
@@ -129,27 +273,31 @@ async function handle(msg: RpcMessage): Promise<void> {
 // line is skipped, and a handler that throws never takes the server down.
 const decoder = new TextDecoder();
 let buf = "";
-for await (const chunk of Bun.stdin.stream()) {
-  buf += decoder.decode(chunk as Uint8Array);
-  let nl = buf.indexOf("\n");
-  while (nl >= 0) {
-    const line = buf.slice(0, nl).trim();
-    buf = buf.slice(nl + 1);
-    if (line) {
-      let msg: RpcMessage | null = null;
-      try {
-        msg = JSON.parse(line) as RpcMessage;
-      } catch {
-        msg = null;
-      }
-      if (msg) {
+try {
+  for await (const chunk of Bun.stdin.stream()) {
+    buf += decoder.decode(chunk as Uint8Array);
+    let nl = buf.indexOf("\n");
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) {
+        let msg: RpcMessage | null = null;
         try {
-          await handle(msg);
+          msg = JSON.parse(line) as RpcMessage;
         } catch {
-          // never crash the server on a single bad message
+          msg = null;
+        }
+        if (msg) {
+          try {
+            await handle(msg);
+          } catch {
+            // never crash the server on a single bad message
+          }
         }
       }
+      nl = buf.indexOf("\n");
     }
-    nl = buf.indexOf("\n");
   }
+} finally {
+  cleanupNativeProxy();
 }
