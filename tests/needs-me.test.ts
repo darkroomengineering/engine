@@ -11,6 +11,7 @@ import {
   pendingQuestion,
   prCacheName,
   readLiveSessions,
+  readTranscriptTail,
   summarizePrs,
 } from "../src/lib/needs-me.ts";
 import { formatReport, gatherReport, type Sources } from "../src/scripts/needs-me.ts";
@@ -236,6 +237,87 @@ describe("pendingQuestion", () => {
     expect(pendingQuestion("")).toBeNull();
     expect(pendingQuestion('{"type":"assistant","mess\nnot json')).toBeNull();
   });
+
+  test("256 KiB noisy transcript with truncated final line matches forward-scan oracle", async () => {
+    const noiseLine = JSON.stringify({
+      type: "progress",
+      data: { detail: "x".repeat(400) },
+    });
+    const fillerCount = Math.ceil((256 * 1024) / (noiseLine.length + 1));
+    const noisePrefix = Array.from({ length: fillerCount }, () => noiseLine);
+
+    const cases: Array<{
+      name: string;
+      tail: string[];
+      expected: ReturnType<typeof pendingQuestion>;
+    }> = [
+      {
+        name: "unanswered ask followed by noisy lines and truncated final line",
+        tail: [
+          JSON.stringify(user("start")),
+          JSON.stringify(assistant(ask("ask-1", "Deploy to staging?"), bash("b-1"))),
+          JSON.stringify(result("b-1")),
+          noiseLine,
+          JSON.stringify(assistant(text("Waiting for your confirmation."))),
+          '{"type":"assistant","message":{"content":[{"type":"text","text":"half',
+        ],
+        expected: { kind: "ask", text: "Deploy to staging?" },
+      },
+      {
+        name: "answered ask followed by prose question and truncated final line",
+        tail: [
+          JSON.stringify(user("start")),
+          JSON.stringify(assistant(ask("ask-1", "Old question?"))),
+          JSON.stringify(result("ask-1")),
+          noiseLine,
+          JSON.stringify(assistant(text("All checks passed.\n\nReady to merge?"))),
+          '{"type":"progress","truncated',
+        ],
+        expected: { kind: "prose", text: "Ready to merge?" },
+      },
+      {
+        name: "ask cleared by later human turn",
+        tail: [
+          JSON.stringify(user("start")),
+          JSON.stringify(assistant(ask("ask-1", "Old question?"))),
+          noiseLine,
+          JSON.stringify(user("Never mind, continue.")),
+          JSON.stringify(assistant(text("Continuing now."))),
+          '{"broken',
+        ],
+        expected: null,
+      },
+      {
+        name: "prose question cleared by trailing tool_use",
+        tail: [
+          JSON.stringify(user("start")),
+          JSON.stringify(assistant(text("Should I run tests?"))),
+          noiseLine,
+          JSON.stringify(assistant(bash("b-2"))),
+        ],
+        expected: null,
+      },
+      {
+        name: "unicode-escaped AskUserQuestion in earlier line still detected",
+        tail: [
+          JSON.stringify(user("start")),
+          '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"\\u0041skUserQuestion","input":{"questions":[{"question":"Unicode ask?"}]}}]}}',
+          JSON.stringify(assistant(text("Still waiting."))),
+        ],
+        expected: { kind: "ask", text: "Unicode ask?" },
+      },
+    ];
+
+    const dir = await tempDir("needs-me-256k");
+    for (const [i, c] of cases.entries()) {
+      const filePath = join(dir, `case-${i}.jsonl`);
+      const content = [...noisePrefix, ...c.tail].join("\n");
+      expect(Buffer.byteLength(content, "utf8")).toBeGreaterThan(256 * 1024);
+      await writeFile(filePath, content);
+      const tail = await readTranscriptTail(filePath);
+      expect(pendingQuestion(tail), c.name).toEqual(c.expected);
+    }
+  });
 });
 
 describe("readLiveSessions", () => {
@@ -255,6 +337,41 @@ describe("readLiveSessions", () => {
     const live = await readLiveSessions(dir, (pid) => pid !== 33);
     expect(live.map((s) => s.name)).toEqual(["alive", "waiting"]);
     expect(live[1]?.waitingFor).toBe("permission prompt");
+  });
+
+  test("skips 100 dead pid session files without reading them", async () => {
+    const dir = await tempDir("needs-me-100-dead");
+    const livePids = new Set([9001, 9002]);
+    await Promise.all([
+      ...Array.from({ length: 100 }, (_, i) =>
+        writeFile(join(dir, `${10_000 + i}.json`), session(10_000 + i, { name: `dead-${i}` })),
+      ),
+      writeFile(join(dir, "9001.json"), session(9001, { name: "live-a" })),
+      writeFile(join(dir, "9002.json"), session(9002, { name: "live-b" })),
+    ]);
+
+    const script = `
+      import { mock } from "bun:test";
+      const real = { ...(await import("node:fs/promises")) };
+      const readFiles = [];
+      mock.module("node:fs/promises", () => ({
+        ...real,
+        readFile: async (path, ...rest) => {
+          readFiles.push(String(path));
+          return real.readFile(path, ...rest);
+        },
+      }));
+      const { readLiveSessions } = await import(${JSON.stringify(LIB)});
+      const liveSet = new Set([9001, 9002]);
+      const live = await readLiveSessions(${JSON.stringify(dir)}, (pid) => liveSet.has(pid));
+      console.log(JSON.stringify({ names: live.map((s) => s.name), readCount: readFiles.length }));
+    `;
+    const { stdout, exit } = await spawnCapture(["bun", "-e", script]);
+    expect(exit).toBe(0);
+    expect(JSON.parse(stdout.trim())).toEqual({
+      names: ["live-a", "live-b"],
+      readCount: livePids.size,
+    });
   });
 
   test("a missing directory throws so the section reports unavailable", async () => {

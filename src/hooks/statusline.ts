@@ -9,8 +9,8 @@
 // statusline (model/cwd only) and exits 0, never a blank line.
 
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { lstat, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { antigravityPaths } from "../lib/antigravity-state.ts";
 import { readCodexVerdict } from "../lib/codex.ts";
 import { RAW_SEQUENCES } from "../lib/colors.ts";
@@ -54,7 +54,6 @@ import {
 } from "../lib/session-model.ts";
 import {
   computeDrift,
-  readInstalledVersion,
   readPackagedVersion,
   refreshSessionInstallMap,
   SESSION_INSTALL_STATE,
@@ -155,12 +154,203 @@ function formatTokens(n: number): string {
 // surface, so the chip is the only signal and it renders.
 const IN_PROGRAMA = Boolean(process.env.PROGRAMA_SURFACE_ID);
 
+export const GIT_STATUS_CACHE_TTL_MS = 2_000;
+const GIT_STATUS_CACHE_SUBDIR = "git-status";
+const RATE_LIMITS_REFRESH_MS = 60_000;
+
+export interface GitStatusCacheOptions {
+  cacheDir?: string;
+  now?: number;
+  ttlMs?: number;
+}
+
+interface FileStamp {
+  mtimeNs: string;
+  size: number;
+}
+
+interface CachedGitStatus {
+  gitdir: string;
+  at: number;
+  head: FileStamp;
+  index: FileStamp;
+  branchRef: string | null;
+  branchRefStamp: FileStamp | null;
+  upstreamRef: string | null;
+  upstreamRefStamp: FileStamp | null;
+  packedRefs: FileStamp | null;
+  fetchHead: FileStamp | null;
+  branch: string;
+  isDirty: boolean;
+  upstream: string;
+}
+
+let gitCacheWrites = 0;
+
+function formatGitSegment(
+  branch: string,
+  isDirty: boolean,
+  upstream: string,
+): { segment: string | null; inRepo: boolean } {
+  if (!branch || branch === "(detached)") return { segment: null, inRepo: true };
+  const dirty = isDirty ? `${palette.yellow}✱${palette.reset}` : "";
+  return { segment: `${palette.cyan}${branch}${palette.reset}${dirty}${upstream}`, inRepo: true };
+}
+
+function stampEq(a: FileStamp | null, b: FileStamp | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.mtimeNs === b.mtimeNs && a.size === b.size;
+}
+
+async function statStamp(path: string): Promise<FileStamp | null> {
+  try {
+    const info = await stat(path, { bigint: true });
+    return { mtimeNs: info.mtimeNs.toString(), size: Number(info.size) };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveGitDirs(cwd: string): Promise<{ gitdir: string; commondir: string } | null> {
+  let dir = resolve(cwd);
+  for (;;) {
+    const dotGit = join(dir, ".git");
+    try {
+      const info = await lstat(dotGit);
+      if (info.isDirectory()) {
+        return { gitdir: dotGit, commondir: dotGit };
+      }
+      if (info.isFile()) {
+        const content = await readFile(dotGit, "utf8");
+        const match = /^gitdir:\s*(.+)$/m.exec(content);
+        if (!match?.[1]) return null;
+        const gitdir = resolve(dir, match[1].trim());
+        let commondir = gitdir;
+        try {
+          const commonRaw = (await readFile(join(gitdir, "commondir"), "utf8")).trim();
+          if (commonRaw) commondir = resolve(gitdir, commonRaw);
+        } catch {
+          // Non-worktree gitfile (e.g. submodule) uses gitdir as commondir.
+        }
+        return { gitdir, commondir };
+      }
+      return null;
+    } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  }
+}
+
+async function readHeadRefPath(gitdir: string): Promise<string | null> {
+  try {
+    const raw = (await readFile(join(gitdir, "HEAD"), "utf8")).trim();
+    if (raw.startsWith("ref: ")) {
+      const ref = raw.slice(5).trim();
+      return ref || null;
+    }
+  } catch {
+    // Missing or unreadable HEAD falls back to null.
+  }
+  return null;
+}
+
+async function readGitStatusCache(
+  cachePath: string,
+  gitdir: string,
+): Promise<CachedGitStatus | null> {
+  try {
+    const parsed = JSON.parse(await readFile(cachePath, "utf8")) as Partial<CachedGitStatus>;
+    if (
+      parsed &&
+      parsed.gitdir === gitdir &&
+      typeof parsed.at === "number" &&
+      parsed.head &&
+      typeof parsed.head.mtimeNs === "string" &&
+      typeof parsed.head.size === "number" &&
+      parsed.index &&
+      typeof parsed.index.mtimeNs === "string" &&
+      typeof parsed.index.size === "number" &&
+      typeof parsed.branch === "string" &&
+      typeof parsed.isDirty === "boolean" &&
+      typeof parsed.upstream === "string"
+    ) {
+      return parsed as CachedGitStatus;
+    }
+  } catch {
+    // Missing or corrupt cache degrades to live git status.
+  }
+  return null;
+}
+
+async function writeGitStatusCache(
+  cacheDir: string,
+  cachePath: string,
+  entry: CachedGitStatus,
+): Promise<void> {
+  try {
+    await mkdir(cacheDir, { recursive: true });
+    const tmp = join(cacheDir, `.${process.pid}-${++gitCacheWrites}.tmp`);
+    await writeFile(tmp, JSON.stringify(entry));
+    await rename(tmp, cachePath);
+  } catch {
+    // Cache writes are best-effort; never fail statusline rendering.
+  }
+}
+
 /** `segment` is null outside a repo and on a detached HEAD; `inRepo` still
  *  tells those two apart. */
 export async function buildGitStatus(
   cwd: string,
+  opts?: GitStatusCacheOptions,
 ): Promise<{ segment: string | null; inRepo: boolean }> {
   if (!existsSync(cwd)) return { segment: null, inRepo: false };
+
+  const now = opts?.now ?? Date.now();
+  const ttlMs = opts?.ttlMs ?? GIT_STATUS_CACHE_TTL_MS;
+  const cacheDir = opts?.cacheDir ?? claudePath("tmp", GIT_STATUS_CACHE_SUBDIR);
+
+  const gitDirs = await resolveGitDirs(cwd);
+  let cachePath: string | null = null;
+  let headStamp: FileStamp | null = null;
+  let indexStamp: FileStamp | null = null;
+
+  if (gitDirs) {
+    cachePath = join(cacheDir, `${Bun.hash(gitDirs.gitdir).toString(36)}.json`);
+    const [head, index, cached] = await Promise.all([
+      statStamp(join(gitDirs.gitdir, "HEAD")),
+      statStamp(join(gitDirs.gitdir, "index")),
+      readGitStatusCache(cachePath, gitDirs.gitdir),
+    ]);
+    headStamp = head;
+    indexStamp = index;
+    if (
+      head &&
+      index &&
+      cached &&
+      now - cached.at >= 0 &&
+      now - cached.at < ttlMs &&
+      stampEq(cached.head, head) &&
+      stampEq(cached.index, index)
+    ) {
+      const [packedRefs, fetchHead, branchRefStamp, upstreamRefStamp] = await Promise.all([
+        statStamp(join(gitDirs.commondir, "packed-refs")),
+        statStamp(join(gitDirs.gitdir, "FETCH_HEAD")),
+        cached.branchRef ? statStamp(join(gitDirs.commondir, cached.branchRef)) : null,
+        cached.upstreamRef ? statStamp(join(gitDirs.commondir, cached.upstreamRef)) : null,
+      ]);
+      if (
+        stampEq(cached.packedRefs, packedRefs) &&
+        stampEq(cached.fetchHead, fetchHead) &&
+        stampEq(cached.branchRefStamp, branchRefStamp) &&
+        stampEq(cached.upstreamRefStamp, upstreamRefStamp)
+      ) {
+        return formatGitSegment(cached.branch, cached.isDirty, cached.upstream);
+      }
+    }
+  }
 
   // Single git spawn on the normal path: `--porcelain=v2 --branch
   // --untracked-files=no` returns branch name (including unborn branches),
@@ -199,12 +389,15 @@ export async function buildGitStatus(
 
   let branch = "";
   let upstream = "";
+  let upstreamName = "";
   let isDirty = false;
   for (const line of res.stdout.split(/\r?\n/)) {
     if (!line) continue;
     if (line.startsWith("#")) {
       if (line.startsWith("# branch.head ")) {
         branch = line.slice("# branch.head ".length);
+      } else if (line.startsWith("# branch.upstream ")) {
+        upstreamName = line.slice("# branch.upstream ".length);
       } else if (line.startsWith("# branch.ab ")) {
         const match = /^# branch\.ab \+(\d+) -(\d+)$/.exec(line);
         if (match) {
@@ -216,10 +409,38 @@ export async function buildGitStatus(
       isDirty = true;
     }
   }
-  if (!branch || branch === "(detached)") return { segment: null, inRepo: true };
 
-  const dirty = isDirty ? `${palette.yellow}✱${palette.reset}` : "";
-  return { segment: `${palette.cyan}${branch}${palette.reset}${dirty}${upstream}`, inRepo: true };
+  if (gitDirs && cachePath && headStamp && indexStamp) {
+    const branchRef = await readHeadRefPath(gitDirs.gitdir);
+    const upstreamRef = upstreamName
+      ? upstreamName.includes("/")
+        ? `refs/remotes/${upstreamName}`
+        : `refs/heads/${upstreamName}`
+      : null;
+    const [packedRefs, fetchHead, branchRefStamp, upstreamRefStamp] = await Promise.all([
+      statStamp(join(gitDirs.commondir, "packed-refs")),
+      statStamp(join(gitDirs.gitdir, "FETCH_HEAD")),
+      branchRef ? statStamp(join(gitDirs.commondir, branchRef)) : null,
+      upstreamRef ? statStamp(join(gitDirs.commondir, upstreamRef)) : null,
+    ]);
+    await writeGitStatusCache(cacheDir, cachePath, {
+      gitdir: gitDirs.gitdir,
+      at: now,
+      head: headStamp,
+      index: indexStamp,
+      branchRef,
+      branchRefStamp,
+      upstreamRef,
+      upstreamRefStamp,
+      packedRefs,
+      fetchHead,
+      branch,
+      isDirty,
+      upstream,
+    });
+  }
+
+  return formatGitSegment(branch, isDirty, upstream);
 }
 
 const dimSep = `${palette.dim} | ${palette.reset}`;
@@ -253,6 +474,31 @@ async function readAntigravitySentinel(): Promise<{
   }
 }
 
+// Fast sentinel version reader for the per-turn statusline path: reads only
+// the top-level `version` string without Zod-validating the 500-entry
+// `managed_files` SHA-256 map on every render.
+async function readInstalledVersionFast(claudeDir: string): Promise<string | null> {
+  try {
+    const raw = JSON.parse(
+      await readFile(join(claudeDir, ".cc-settings-version"), "utf8"),
+    ) as unknown;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    const version = (raw as { version?: unknown }).version;
+    return typeof version === "string" ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+function rateLimitWindowEqual(
+  a: { used_percentage?: number; resets_at?: number | string } | undefined,
+  b: { used_percentage?: number; resets_at?: number | string } | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.used_percentage === b.used_percentage && a.resets_at === b.resets_at;
+}
+
 // Per-session write: this hot path renders from EVERY concurrent workspace,
 // and each one only ever sees its OWN rate_limits reading in the payload.
 // A flat single-object overwrite here is a last-writer-wins clobber across
@@ -267,6 +513,7 @@ async function refreshRateLimitsCache(
   rateLimits: NonNullable<Payload["rate_limits"]>,
 ): Promise<void> {
   try {
+    const now = Date.now();
     const sessionEntry: SessionRateLimits = {
       five_hour: rateLimits.five_hour
         ? {
@@ -282,12 +529,24 @@ async function refreshRateLimitsCache(
             resets_at: cacheResetValue(rateLimits.seven_day.resets_at),
           }
         : undefined,
-      updated_at: Date.now(),
+      updated_at: now,
     };
     const existing = await readRateLimitsCache();
     const sessions = mergeSessionRateLimits(existing?.sessions ?? {}, sessionId, sessionEntry);
-    const now = Date.now();
     const derived = resolveRateLimits(sessions, now) ?? { updated_at: now };
+    const prev = existing?.sessions?.[sessionId];
+    if (
+      existing !== null &&
+      prev !== undefined &&
+      now - prev.updated_at >= 0 &&
+      now - prev.updated_at < RATE_LIMITS_REFRESH_MS &&
+      rateLimitWindowEqual(prev.five_hour, sessionEntry.five_hour) &&
+      rateLimitWindowEqual(prev.seven_day, sessionEntry.seven_day) &&
+      rateLimitWindowEqual(existing.five_hour, derived.five_hour) &&
+      rateLimitWindowEqual(existing.seven_day, derived.seven_day)
+    ) {
+      return;
+    }
     const cache: RateLimitsCache = {
       five_hour: derived.five_hour,
       seven_day: derived.seven_day,
@@ -308,24 +567,22 @@ async function main(): Promise<void> {
   dirName = currentDir ? basename(currentDir) : "";
   const sessionId = input.session_id ?? input.conversation_id;
 
-  // Launch independent async I/O in one parallel wave: git status, rate-limits
-  // cache update, running subagent models, codex verdict, review queue, and
-  // version/session state reads. `needsMeCounts` chains off `git.inRepo` so it
-  // starts as soon as git finishes without waiting on the other reads.
+  // Launch independent async I/O in one parallel wave: git status, needs-me
+  // live sessions + transcript tail, rate-limits cache update, running
+  // subagent models, codex verdict, review queue, and version/session state
+  // reads. Only cachedPrCount waits on `git.inRepo`.
   const gitPromise = currentDir
     ? buildGitStatus(currentDir)
     : Promise.resolve({ segment: null, inRepo: false });
 
   // What needs the user (same sources as `bun run needs-me`). PRs come from a
   // 60 s cache refreshed in the background, so this never waits on `gh`.
-  const needsMePromise = gitPromise.then((git) =>
-    needsMeCounts({
-      sessionId,
-      cwd: currentDir,
-      inRepo: git.inRepo,
-      transcriptPath: input.transcript_path,
-    }),
-  );
+  const needsMePromise = needsMeCounts({
+    sessionId,
+    cwd: currentDir,
+    inRepo: gitPromise.then((git) => git.inRepo),
+    transcriptPath: input.transcript_path,
+  });
 
   // Gated on sessionId, same as the SESSION_MODEL_STATE/SESSION_INSTALL_STATE
   // writes below — a payload without one can't be keyed per-session.
@@ -355,7 +612,7 @@ async function main(): Promise<void> {
     const claudeStatePromise = !IS_ANTIGRAVITY
       ? Promise.all([
           readState<unknown>("review-queue.json", null),
-          readInstalledVersion(claudePath()),
+          readInstalledVersionFast(claudePath()),
           readValidatedState("version-drift.json", VersionDriftSchema, {}),
           sessionId
             ? readValidatedState(SESSION_INSTALL_STATE, SessionInstallMapSchema, {})
