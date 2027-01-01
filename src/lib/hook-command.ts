@@ -64,13 +64,21 @@ export function validSafetyNetSuffix(command: string): boolean {
 export const MANAGED_HOOK_CMD: RegExp =
   /^bun(?:[ \t]+--no-env-file(?<config>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)?)?[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<rel>(?:scripts|hooks)\/[a-zA-Z0-9_-]+\.ts)"?(?:[ \t]+[A-Za-z0-9_.:=/-]+)*[ \t]*$/;
 
-/** Strictly anchored native Rust + SIMD dispatcher command installed when `~/.claude/bin/engine-core` is present. */
+/** Strictly anchored native Rust + SIMD hook commands installed when `~/.claude/bin/engine-core` is present. */
 export const MANAGED_NATIVE_HOOK_CMD: RegExp =
-  /^"?\$\{?HOME\}?\/\.claude\/bin\/engine-core(?:\.exe)?"?[ \t]+dispatch(?<config>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<rel>hooks\/dispatch\.ts)"?[ \t]+(?:PreToolUse|PostToolUse|UserPromptSubmit)[ \t]*$/;
+  /^"?\$\{?HOME\}?\/\.claude\/bin\/engine-core(?:\.exe)?"?[ \t]+(?:dispatch(?<config>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<rel>hooks\/dispatch\.ts)"?[ \t]+(?:PreToolUse|PostToolUse|UserPromptSubmit)|verify-hooks(?<vhConfig>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<vhRel>hooks\/verify-hooks\.ts)"?|agent-priority(?<apConfig>[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?)[ \t]+"?\$\{?HOME\}?\/\.claude\/src\/(?<apRel>hooks\/agent-priority\.ts)"?[ \t]+(?:priority|cap))[ \t]*$/;
 
 /** Native runtime prefix for hot hooks when `~/.claude/bin/engine-core` is installed. */
 export const MANAGED_NATIVE_DISPATCH_PREFIX =
   '"$HOME/.claude/bin/engine-core" dispatch --config="$HOME/.claude/src/bunfig.toml" ';
+
+/** Native runtime prefix for SessionStart `verify-hooks.ts` when `~/.claude/bin/engine-core` is installed. */
+export const MANAGED_NATIVE_VERIFY_HOOKS_PREFIX =
+  '"$HOME/.claude/bin/engine-core" verify-hooks --config="$HOME/.claude/src/bunfig.toml" ';
+
+/** Native runtime prefix for `agent-priority.ts` when `~/.claude/bin/engine-core` is installed. */
+export const MANAGED_NATIVE_AGENT_PRIORITY_PREFIX =
+  '"$HOME/.claude/bin/engine-core" agent-priority --config="$HOME/.claude/src/bunfig.toml" ';
 
 /** Install-manifest key of the bunfig every shipped hook command passes. */
 export const MANAGED_BUNFIG_REL = "bunfig.toml";
@@ -106,12 +114,13 @@ export function parseHookCommand(command: string): ParsedHookCommand {
   const m = stripped
     ? (stripped.match(MANAGED_HOOK_CMD) ?? stripped.match(MANAGED_NATIVE_HOOK_CMD))
     : null;
-  const relPath = m?.groups?.rel;
+  const relPath = m?.groups?.rel ?? m?.groups?.vhRel ?? m?.groups?.apRel;
   if (!relPath) {
     return { raw: command, managed: false, dir: null, relPath: null, usesConfig: false };
   }
   const dir = relPath.startsWith("scripts/") ? "scripts" : "hooks";
-  return { raw: command, managed: true, dir, relPath, usesConfig: Boolean(m?.groups?.config) };
+  const usesConfig = Boolean(m?.groups?.config ?? m?.groups?.vhConfig ?? m?.groups?.apConfig);
+  return { raw: command, managed: true, dir, relPath, usesConfig };
 }
 
 /** Shorthand predicate — equivalent to parseHookCommand(command).managed */

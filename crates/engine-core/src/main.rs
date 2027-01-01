@@ -1,8 +1,10 @@
+use engine_core::agent_priority;
 use engine_core::codemap::mcp::{dispatch_tool, run_mcp_stdio};
 use engine_core::freeze_guard;
 use engine_core::json::Value;
 use engine_core::policy::{dispatch_outcome, DispatchOutcome, SafetyDecision};
 use engine_core::safety_net;
+use engine_core::verify_hooks;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -949,6 +951,92 @@ fn cmd_dispatch(args: &[String]) {
     }
 }
 
+fn delegate_advisory_to_bun(
+    config: Option<&str>,
+    script: &str,
+    extra_args: &[&str],
+    raw_stdin: &str,
+) -> ! {
+    let bun = env::var("CC_BUN_BIN").unwrap_or_else(|_| "bun".to_string());
+    let mut cmd = Command::new(&bun);
+    cmd.arg("--no-env-file");
+    if let Some(cfg) = config {
+        cmd.arg(format!("--config={cfg}"));
+    }
+    cmd.arg(script);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(raw_stdin.as_bytes());
+            }
+            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
+            process::exit(code);
+        }
+        Err(err) => {
+            eprintln!("[engine-core] failed to delegate advisory hook to {bun}: {err}");
+            process::exit(0);
+        }
+    }
+}
+
+fn cmd_verify_hooks(args: &[String]) {
+    let mut config: Option<String> = None;
+    let mut script: Option<String> = None;
+    for a in args {
+        if let Some(v) = a.strip_prefix("--config=") {
+            config = Some(v.to_string());
+        } else if a.ends_with(".ts") {
+            script = Some(a.clone());
+        }
+    }
+    let claude_dir = claude_home_dir();
+    if verify_hooks::is_clean_verify_hooks(&claude_dir) {
+        return;
+    }
+    if let Some(sc) = script.as_deref() {
+        delegate_advisory_to_bun(config.as_deref(), sc, &[], "");
+    }
+    process::exit(1);
+}
+
+fn cmd_agent_priority(args: &[String]) {
+    let mut config: Option<String> = None;
+    let mut script: Option<String> = None;
+    let mut action: Option<String> = None;
+    for a in args {
+        if let Some(v) = a.strip_prefix("--config=") {
+            config = Some(v.to_string());
+        } else if a.ends_with(".ts") {
+            script = Some(a.clone());
+        } else if action.is_none() {
+            action = Some(a.clone());
+        }
+    }
+    let action_str = action.as_deref().unwrap_or("");
+    let raw = if action_str == "cap" {
+        read_stdin_all()
+    } else {
+        String::new()
+    };
+    if agent_priority::is_fast_noop(action_str, &raw) {
+        return;
+    }
+    if let Some(sc) = script.as_deref() {
+        let extra: Vec<&str> = if action_str.is_empty() {
+            Vec::new()
+        } else {
+            vec![action_str]
+        };
+        delegate_advisory_to_bun(config.as_deref(), sc, &extra, &raw);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let sub = args.first().map(String::as_str).unwrap_or("--help");
@@ -965,12 +1053,14 @@ fn main() {
         "safety-net" => cmd_safety_net(),
         "freeze-guard" => cmd_freeze_guard(),
         "dispatch" => cmd_dispatch(&args[1..]),
+        "verify-hooks" => cmd_verify_hooks(&args[1..]),
+        "agent-priority" => cmd_agent_priority(&args[1..]),
         "--version" | "version" => {
             println!("engine-core {}", env!("CARGO_PKG_VERSION"));
         }
         _ => {
             eprintln!(
-                "Usage: engine-core <codemap|mcp|safety-net|freeze-guard|dispatch|version> [args]"
+                "Usage: engine-core <codemap|mcp|safety-net|freeze-guard|dispatch|verify-hooks|agent-priority|version> [args]"
             );
             process::exit(if sub == "--help" || sub == "-h" { 0 } else { 1 });
         }

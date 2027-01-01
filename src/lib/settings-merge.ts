@@ -29,7 +29,9 @@ import {
   isManagedHookCommand,
   knownSafetyNetIds,
   MANAGED_BUN_PREFIX,
+  MANAGED_NATIVE_AGENT_PRIORITY_PREFIX,
   MANAGED_NATIVE_DISPATCH_PREFIX,
+  MANAGED_NATIVE_VERIFY_HOOKS_PREFIX,
   parseHookCommand,
 } from "./hook-command.ts";
 import { iterCommandHooks } from "./hooks-block.ts";
@@ -885,18 +887,22 @@ function withManagedPrefix(command: string): string {
   return command.replace(/^bun[ \t]+(?:--no-env-file[ \t]+)?/, () => MANAGED_BUN_PREFIX);
 }
 
-function withNativeDispatchPrefix(command: string): string {
+function withNativePrefix(command: string, nativePrefix: string): string {
   return command.replace(
     /^bun[ \t]+--no-env-file[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?[ \t]+/,
-    () => MANAGED_NATIVE_DISPATCH_PREFIX,
+    () => nativePrefix,
   );
+}
+
+function withNativeDispatchPrefix(command: string): string {
+  return withNativePrefix(command, MANAGED_NATIVE_DISPATCH_PREFIX);
 }
 
 function normalizeDispatchCommand(command: string): string {
   return command
     .replace(/[ \t]+--safety-net-allow=[a-z,-]+$/, "")
     .replace(
-      /^"?\$\{?HOME\}?\/\.claude\/bin\/engine-core(?:\.exe)?"?[ \t]+dispatch[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?[ \t]+/,
+      /^"?\$\{?HOME\}?\/\.claude\/bin\/engine-core(?:\.exe)?"?[ \t]+(?:dispatch|verify-hooks|agent-priority)[ \t]+--config="?\$\{?HOME\}?\/\.claude\/src\/bunfig\.toml"?[ \t]+/,
       () => MANAGED_BUN_PREFIX,
     );
 }
@@ -1179,21 +1185,35 @@ export async function mergeSettings(
   const allow = knownSafetyNetIds(opts.personalOverrides?.safetyNet?.allow).join(",");
   const useNativeDispatch = isVerifiedEngineCoreInstalled();
   for (const entry of iterCommandHooks(teamSettings)) {
-    if (entry.event !== "PreToolUse" || !/\/hooks\/dispatch\.ts"? PreToolUse$/.test(entry.command))
-      continue;
     const hooks = asRecord(teamSettings.hooks);
-    const groups = hooks.PreToolUse as { matcher?: string; hooks: { command?: string }[] }[];
-    const group = groups[entry.groupIndex];
+    const groups = hooks[entry.event] as
+      { matcher?: string; hooks: { command?: string }[] }[] | undefined;
+    const group = groups?.[entry.groupIndex];
     const hook = group?.hooks[entry.hookIndex];
     if (!hook) continue;
-    let cmd = entry.command;
-    if (useNativeDispatch && (group?.matcher === "Bash" || group?.matcher === "Edit|Write")) {
-      cmd = withNativeDispatchPrefix(cmd);
+
+    if (entry.event === "PreToolUse" && /\/hooks\/dispatch\.ts"? PreToolUse$/.test(entry.command)) {
+      let cmd = entry.command;
+      if (useNativeDispatch && (group?.matcher === "Bash" || group?.matcher === "Edit|Write")) {
+        cmd = withNativeDispatchPrefix(cmd);
+      }
+      if (group?.matcher === "Bash" && allow) {
+        cmd = `${cmd} --safety-net-allow=${allow}`;
+      }
+      hook.command = cmd;
+      continue;
     }
-    if (group?.matcher === "Bash" && allow) {
-      cmd = `${cmd} --safety-net-allow=${allow}`;
+    if (!useNativeDispatch) continue;
+    if (entry.event === "SessionStart" && /\/hooks\/verify-hooks\.ts"?$/.test(entry.command)) {
+      hook.command = withNativePrefix(entry.command, MANAGED_NATIVE_VERIFY_HOOKS_PREFIX);
+      continue;
     }
-    hook.command = cmd;
+    if (
+      (entry.event === "PreToolUse" || entry.event === "SessionStart") &&
+      /\/hooks\/agent-priority\.ts"?[ \t]+(?:cap|priority)$/.test(entry.command)
+    ) {
+      hook.command = withNativePrefix(entry.command, MANAGED_NATIVE_AGENT_PRIORITY_PREFIX);
+    }
   }
   const existing = (await readJsonOrNull(existingPath)) as UnknownRecord | null;
 
