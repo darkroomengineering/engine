@@ -6,6 +6,23 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [18.0.0] — 2027-01-01
+
+Engine v18.0.0 delivers a runtime-wide performance overhaul across hooks, native Rust dispatch, codemap analysis, installers, plugins, and reports, adds a complete parameter-level skill quick reference across the docs, and adds measured `Nx` / `%` scoreboards to `/hunt`.
+
+**Added:**
+- **Skill quick-reference and parameter guide.** Every shipped skill now has an at-a-glance entry and dedicated section documenting invocation syntax across Claude Code, Codex, and Antigravity, all modes and flags, examples, effects, and host support, backed by an automated docs-drift check.
+- **Measured `Nx` / `%` scoreboards in `/hunt`.** Every `/hunt` campaign mode leads PR descriptions and ranked summaries with real measured speedup multipliers and percentage reductions alongside raw before/after medians and ranges.
+
+**Changed:**
+- **Native Rust fast paths on every turn and tool call.** Safe compound Bash commands, `UserPromptSubmit`, `PostToolUse`, `Stop`, `SessionStart` hook verification, and non-heavy `agent-priority` checks run directly in `engine-core` without spawning Bun (7.7x to 26.2x faster per turn), while keeping full safety-net, freeze-guard, and tamper checks intact.
+- **Faster codemap, MCP sessions, and lower memory use.** Minified JS extraction, import lookups, and change-impact queries run 23x to 109x faster with 57% lower peak RSS and persistent in-memory MCP project caching.
+- **Faster installs, rollbacks, startup, and worktree setup.** Repeat remote bootstraps skip redundant downloads (18.5x faster), fresh checkouts prefer verified prebuilt `engine-core` binaries before compiling from source, rollbacks and Codex/Antigravity reinstalls run up to 2.9x faster, copy-on-write worktree creation runs 4x+ faster, and stale-worktree sizing clears the 30-second abort cliff on large trees (28x faster).
+- **Non-blocking plugin turns and faster reports.** `drift-fuse` no longer stalls assistant turns during slow or dropped scoring requests (up to 1,789x faster under timeouts), and transcript reports, run-ledger replays, `pr-retro`, `upstream:scan`, linters, and `drive` iOS device selection run 5x to 1,500x faster on large histories.
+
+**Fixed:**
+- **Eliminated catastrophic stalls on large inputs and background processes.** Removed cubic and quadratic regex/tokenizer bottlenecks in permission checks, Codex error classification, `PostToolUse` review-queue detection, `delegation-detector`, `grade-findings`, and Rust safety-net tokenization (up to 89,000x faster on adversarial or oversized inputs), preserved quote-split `gh` detection in `visual-proof`, fixed multi-byte UTF-8 truncation inside double-quoted safety-net tokens, and replaced `/bin/ps` polling storms with direct process-group checks.
+
 ## [17.17.0] — 2027-01-01
 
 Engine updates `rsrc` to v0.8.1, sharpens gesture-release and hold-to-confirm motion rules, and syncs documentation and upstream manifests with Claude Code v2.1.358, Codex v0.180.0, and Antigravity CLI v1.6.7.

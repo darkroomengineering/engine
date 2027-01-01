@@ -1,6 +1,6 @@
 {
 	"name": "engine",
-	"version": "17.17.0",
+	"version": "18.0.0",
 	"private": true,
 	"packageManager": "bun@1.5.0",
 	"type": "module",
