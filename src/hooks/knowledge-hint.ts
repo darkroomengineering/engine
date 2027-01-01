@@ -14,17 +14,14 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { type HookIO, processIO, readState, runHook, writeState } from "../lib/hook-runtime.ts";
-import { followsNullaFrom, rankNotes, repoNamesFrom, scoreNote } from "../lib/knowledge-hint.ts";
+import { followsNullaFrom, MAX_SHOWN, repoNamesFrom, scoreNotes } from "../lib/knowledge-hint.ts";
 import { type KnowledgeNote, readKnowledgeIndex } from "../lib/knowledge-index.ts";
 import { isSafeSessionId } from "../lib/session-ledger.ts";
 
 const HINT_STATE_FILE = "knowledge-hints.json";
 const MAX_TRACKED_SESSIONS = 30;
 const GIT_TIMEOUT_MS = 500;
-// Must stay aligned with src/lib/knowledge-hint.ts so async pre-resolution only
-// spawns git for notes that actually qualify.
 const MAX_HAYSTACK_CHARS = 20_000;
-const QUALIFY_THRESHOLD = 3;
 
 interface HintState {
   sessions: Record<string, string[]>;
@@ -95,24 +92,25 @@ function readHead(path: string): string {
   }
 }
 
-/** Build the lowercase haystack for a tool call — the fields the hint should
+/** Build the capped haystack for a tool call — the fields the hint should
  *  search, concatenated. Unknown tool names produce an empty haystack. */
 function buildHaystack(toolName: string, input: ToolInput): string {
-  let parts: string[];
   switch (toolName) {
     case "Bash":
-      parts = [input.command ?? ""];
-      break;
-    case "Edit":
-      parts = [input.file_path ?? "", input.new_string ?? ""];
-      break;
-    case "Write":
-      parts = [input.file_path ?? "", input.content ?? ""];
-      break;
+      return (input.command ?? "").slice(0, MAX_HAYSTACK_CHARS);
+    case "Edit": {
+      const head = input.file_path ?? "";
+      if (head.length >= MAX_HAYSTACK_CHARS) return head.slice(0, MAX_HAYSTACK_CHARS);
+      return `${head} ${(input.new_string ?? "").slice(0, MAX_HAYSTACK_CHARS - head.length - 1)}`;
+    }
+    case "Write": {
+      const head = input.file_path ?? "";
+      if (head.length >= MAX_HAYSTACK_CHARS) return head.slice(0, MAX_HAYSTACK_CHARS);
+      return `${head} ${(input.content ?? "").slice(0, MAX_HAYSTACK_CHARS - head.length - 1)}`;
+    }
     default:
-      parts = [];
+      return "";
   }
-  return parts.join(" ").toLowerCase();
 }
 
 /** Append `notes` to the session's shown-list and prune the map to the
@@ -177,10 +175,7 @@ export async function main(io: HookIO = processIO): Promise<void> {
   const safeState: HintState = parseHintState(state);
   const shown = new Set(safeState.sessions[sessionId] ?? []);
 
-  const capped = haystack.slice(0, MAX_HAYSTACK_CHARS);
-  const qualifying = index.notes.filter(
-    (n) => !shown.has(n.name) && scoreNote(n, capped) >= QUALIFY_THRESHOLD,
-  );
+  const qualifying = scoreNotes(index.notes, haystack, shown);
   if (qualifying.length === 0) return;
 
   const cwd = input.cwd ?? process.cwd();
@@ -190,7 +185,7 @@ export async function main(io: HookIO = processIO): Promise<void> {
   // a qualifying note actually needs them — so git spawns never block the
   // event loop for sibling parallel handlers in dispatch.ts.
   let repoNames: ReadonlySet<string> = new Set();
-  if (qualifying.some((n) => (n.scope?.length ?? 0) > 0)) {
+  if (qualifying.some(({ note }) => (note.scope?.length ?? 0) > 0)) {
     const [originUrl, toplevel] = await Promise.all([
       gitOut(cwd, ["remote", "get-url", "origin"]),
       getToplevel(),
@@ -198,23 +193,21 @@ export async function main(io: HookIO = processIO): Promise<void> {
     repoNames = repoNamesFrom(originUrl, toplevel);
   }
   const afterScope = qualifying.filter(
-    (n) => !n.scope?.length || n.scope.some((repo) => repoNames.has(repo)),
+    ({ note }) => !note.scope?.length || note.scope.some((repo) => repoNames.has(repo)),
   );
   if (afterScope.length === 0) return;
 
   let isNulla = false;
-  if (afterScope.some((n) => (n.stack?.length ?? 0) > 0)) {
+  if (afterScope.some(({ note }) => (note.stack?.length ?? 0) > 0)) {
     const root = (await getToplevel()) || cwd;
     isNulla = followsNullaFrom(readHead(join(root, "AGENTS.md")));
   }
 
-  const matched = rankNotes(
-    afterScope,
-    capped,
-    shown,
-    () => repoNames,
-    () => isNulla,
-  );
+  const matched = afterScope
+    .filter(({ note }) => !note.stack?.length || !isNulla)
+    .sort((a, b) => b.score - a.score || a.note.name.localeCompare(b.note.name))
+    .slice(0, MAX_SHOWN)
+    .map(({ note }) => note);
   if (matched.length === 0) return;
 
   io.context("PreToolUse", formatMessage(matched));

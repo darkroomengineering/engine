@@ -4611,12 +4611,16 @@ function maskDataHeredocs(
   return out + cmd.slice(cursor);
 }
 
-function maskInlineReaderOperands(cmd: string): string {
+const INLINE_READER_HINT_RE =
+  /(?:^|[^A-Za-z0-9_])g?(?:grep|egrep|fgrep|rg|ag|ack|jq)(?:\.exe)?(?=$|[^A-Za-z0-9_])/i;
+
+function maskInlineReaderOperands(cmd: string, scan?: ShellScan): string {
+  if (!INLINE_READER_HINT_RE.test(cmd)) return cmd;
   // Keep unfamiliar shell syntax in the conservative flat scan.
   if (
     /<<|`|\$\(|\balias[ \t]/.test(cmd) ||
     FUNCTION_DEF_RE.test(cmd) ||
-    boundedShellScan(cmd).unterminated
+    (scan ? scan.unterminated : boundedShellScan(cmd).unterminated)
   )
     return cmd;
   const tokens = [
@@ -4661,17 +4665,21 @@ function maskInlineReaderOperands(cmd: string): string {
     }
   }
   maskStage();
-  let masked = cmd;
-  for (const i of [...blank].sort((a, b) => b - a)) {
+  if (blank.size === 0) return cmd;
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const i of [...blank].sort((a, b) => a - b)) {
     const token = tokens[i];
-    if (token)
-      masked =
-        masked.slice(0, token.index) +
-        " ".repeat(token[0].length) +
-        masked.slice(token.index + token[0].length);
+    if (!token) continue;
+    chunks.push(cmd.slice(cursor, token.index), " ".repeat(token[0].length));
+    cursor = token.index + token[0].length;
   }
-  return masked;
+  chunks.push(cmd.slice(cursor));
+  return chunks.join("");
 }
+
+const TRUSTED_INTERPRETER_HINT_RE =
+  /(?:^|[^A-Za-z0-9_])(?:python3?(?:\.\d+)?|node|bun|ruby|perl)(?:\.exe)?(?=$|[^A-Za-z0-9_])/i;
 
 const TRUSTED_INTERPRETER_RE =
   /^(?:(?:\/(?:usr\/(?:local\/)?|opt\/homebrew\/)?bin\/)?(?:python3?(?:\.\d+)?|node|bun|ruby|perl))(?:\.exe)?$/i;
@@ -5161,16 +5169,16 @@ function isSafeInterpreterHeredocOwner(clean: string, heredocs: ShellHeredoc[]):
 // words like `source`, `more`, `less`, `diff`, `.` inside a search or transcript-mining
 // script do not falsely trigger `.env` exfiltration blocks. Scripts that open a secret
 // file or invoke shell/subprocess/dynamic-exec APIs are never masked.
-function maskSafeInterpreterScripts(
-  cmd: string,
-  scan: ShellScan = boundedShellScan(cmd, SHELL_TABLE_OPTIONS),
-): string {
+function maskSafeInterpreterScripts(cmd: string, scan?: ShellScan): string {
+  const hasHeredoc = cmd.includes("<<");
+  if (!hasHeredoc && !TRUSTED_INTERPRETER_HINT_RE.test(cmd)) return cmd;
+  const resolvedScan = scan ?? boundedShellScan(cmd, SHELL_TABLE_OPTIONS);
   if (
-    scan.unterminated ||
-    scan.ambiguousForm ||
-    scan.readings !== undefined ||
-    scan.subshellBoundaries.length > 0 ||
-    scan.segments.length === 0 ||
+    resolvedScan.unterminated ||
+    resolvedScan.ambiguousForm ||
+    resolvedScan.readings !== undefined ||
+    resolvedScan.subshellBoundaries.length > 0 ||
+    resolvedScan.segments.length === 0 ||
     /\balias[ \t]|\b(?:eval|xargs|exec|ssh|hash|trap)\b|(?:^|[\s;|&])(?:PATH|path)=|\bdotenvx\b/i.test(
       cmd,
     ) ||
@@ -5180,9 +5188,9 @@ function maskSafeInterpreterScripts(
   }
 
   // Path A: heredoc interpreter scripts (`python3 - <<'EOF' ... EOF`).
-  if (/<</.test(cmd)) {
+  if (hasHeredoc) {
     const spans: Array<{ start: number; end: number }> = [];
-    for (const seg of scan.segments) {
+    for (const seg of resolvedScan.segments) {
       if (
         seg.scope !== 0 ||
         seg.captured ||
@@ -5320,17 +5328,16 @@ function maskSafeInterpreterScripts(
     }
   }
   if (blank.size === 0) return cmd;
-  let masked = cmd;
-  for (const idx of [...blank].sort((a, b) => b - a)) {
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const idx of [...blank].sort((a, b) => a - b)) {
     const token = tokens[idx];
-    if (token) {
-      masked =
-        masked.slice(0, token.index) +
-        " ".repeat(token[0].length) +
-        masked.slice(token.index + token[0].length);
-    }
+    if (!token) continue;
+    chunks.push(cmd.slice(cursor, token.index), " ".repeat(token[0].length));
+    cursor = token.index + token[0].length;
   }
-  return masked;
+  chunks.push(cmd.slice(cursor));
+  return chunks.join("");
 }
 
 const RAW_WORD_RE =
@@ -5551,7 +5558,9 @@ function isSecretEnvWord(word: string): boolean {
 }
 
 function checkFlatWords(cmd: string, scan?: ShellScan): void {
-  for (const words of [...flatWordLists(cmd), braceView(cmd).words]) {
+  const rawFlat = flatWordLists(cmd);
+  const rawBraced = braceView(cmd);
+  for (const words of [...rawFlat, rawBraced.words]) {
     for (const [i, word] of words.entries()) {
       if (!DOTENVX_TOKEN_RE.test(word) && !DOTENVX_TOKEN_RE.test(word.replace(/\\\./g, ".")))
         continue;
@@ -5574,11 +5583,14 @@ function checkFlatWords(cmd: string, scan?: ShellScan): void {
       }
     }
   }
+  const afterInterp = maskSafeInterpreterScripts(maskDataHeredocs(cmd, scan), scan);
   const masked = maskInlineReaderOperands(
-    maskSafeInterpreterScripts(maskDataHeredocs(cmd, scan), scan),
+    afterInterp,
+    afterInterp === cmd ? scan : undefined,
   ).replace(OUTPUT_REDIRECT_RE, " ");
-  const braced = braceView(masked);
-  for (const words of [...flatWordLists(masked), braced.words]) {
+  const braced = masked === cmd ? rawBraced : braceView(masked);
+  const lists = masked === cmd ? rawFlat : flatWordLists(masked);
+  for (const words of [...lists, braced.words]) {
     const reader = words.find((w) => SECRET_READERS.has(commandName(w)));
     const file = words.find(isSecretEnvWord);
     if (reader && file) block(`${basename(reader)} would expose the contents of ${file}`, cmd);

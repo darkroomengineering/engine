@@ -260,7 +260,7 @@ interface Shared {
  *  comments. `\\` before a newline is an escaped backslash, so the newline
  *  stays and ends the command. */
 export function joinContinuations(text: string): string {
-  if (!text.includes("\\")) return text;
+  if (!text.includes("\\\n")) return text;
   const n = text.length;
   let out = "";
   let from = 0;
@@ -514,6 +514,9 @@ export function readHeredocWord(
 const OPERATOR_START = new Set(["$", "<", ">", "&", "|", "(", "{"]);
 // Word characters that every scanner branch but the last passes over.
 const PLAIN_RUN = /[\w./:@%+,=-]+/y;
+// Plain runs inside double-quoted strings and expanded heredoc bodies.
+const DOUBLE_QUOTE_PLAIN = /[^\\"$`]+/y;
+const HEREDOC_EXPAND_PLAIN = /[^\\$`]+/y;
 
 // Scans `text` into shared.segments, starting in scope `startScope`. Returns
 // `text` with the line continuations it stepped over removed.
@@ -703,9 +706,16 @@ function run(text: string, shared: Shared, startScope: number, heredocBody = fal
   }
 
   function readExpandedText(subs: string[], heredoc: boolean): string {
+    const plain = heredoc ? HEREDOC_EXPAND_PLAIN : DOUBLE_QUOTE_PLAIN;
     let cur = heredoc ? "" : '"';
     if (!heredoc) i++;
     while (i < n) {
+      plain.lastIndex = i;
+      if (plain.test(cmd)) {
+        cur += cmd.slice(i, plain.lastIndex);
+        i = plain.lastIndex;
+        if (i >= n) break;
+      }
       if (cmd[i] === "\\") i = skip(i);
       if (i >= n) break;
       const c = cmd[i] as string;
@@ -1114,6 +1124,9 @@ function decodeAnsiC(body: string): string {
   );
 }
 
+const DOUBLE_QUOTE_WORD_PLAIN = /[^"\\$]+/y;
+const UNQUOTED_WORD_PLAIN = /[^ \t\n#\\'"$<>{}~]+/y;
+
 /** Splits a simple command into words: quotes removed, redirection operators
  *  separated and prefixed with OP. `quoted`, when given, gets one entry per
  *  word: whether a quote or a backslash was in it. `expanded` records whether
@@ -1220,6 +1233,12 @@ export function shellWords(
       quoting = true;
       i++;
       while (i < text.length && text[i] !== '"') {
+        DOUBLE_QUOTE_WORD_PLAIN.lastIndex = i;
+        if (DOUBLE_QUOTE_WORD_PLAIN.test(text)) {
+          add(text.slice(i, DOUBLE_QUOTE_WORD_PLAIN.lastIndex));
+          i = DOUBLE_QUOTE_WORD_PLAIN.lastIndex;
+          continue;
+        }
         const escaped = text[i] === "\\" && /["\\$`]/.test(text[i + 1] ?? "");
         if (escaped) i++;
         add(text[i] ?? "", !escaped && text[i] === "$", text[i + 1], true);
@@ -1246,6 +1265,14 @@ export function shellWords(
         positions = [0];
       if (ch === "{" && opensExpansion(text, i)) braces++;
       else if (ch === "}" && braces > 0) braces--;
+      if (ch !== "$" && ch !== "{" && ch !== "}" && ch !== "~") {
+        UNQUOTED_WORD_PLAIN.lastIndex = i;
+        if (UNQUOTED_WORD_PLAIN.test(text)) {
+          add(text.slice(i, UNQUOTED_WORD_PLAIN.lastIndex));
+          i = UNQUOTED_WORD_PLAIN.lastIndex - 1;
+          continue;
+        }
+      }
       add(ch, ch === "$", text[i + 1]);
     }
   }

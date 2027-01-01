@@ -271,6 +271,7 @@ const BRACE_CLOSE = /^\}(?:[ \t]|$)/;
 
 /** GitHub body writers and the working directory established by a literal `cd`. */
 export function ghBodyCommands(command: string, cwd: string): GhBodyCommand[] {
+  if (!command.includes("gh")) return [];
   return collectGhBodyCommands(command, cwd, { written: new Set(), directories: new Set() }, 0);
 }
 

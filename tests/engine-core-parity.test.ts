@@ -366,4 +366,256 @@ describe.skipIf(!existsSync(NATIVE))("native dispatch gives the Bun dispatcher's
       await rm(largePath, { force: true });
     }
   });
+
+  test("fast-safe Bash stays native with --safety-net-allow and overrides file while dangerous commands still delegate", async () => {
+    const overridesPath = join(home, ".claude", "safety-net-overrides.json");
+    await mkdir(join(home, ".claude"), { recursive: true });
+    await writeFile(overridesPath, JSON.stringify({ allow: ["rm-repo-target"] }));
+    const allowArgs = [...DISPATCH_ARGS, "--safety-net-allow=rm-repo-target"];
+    const baseEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      CC_SETTINGS_HOME: join(home, ".claude"),
+      CC_BUN_BIN: process.execPath,
+      GH_REPO: "darkroomengineering/engine",
+    };
+    try {
+      // Fast-safe Bash stays native even with --safety-net-allow and safety-net-overrides.json.
+      const nativeSafe = await spawnCapture([NATIVE, "dispatch", ...allowArgs], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "allow-fast-safe",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command: "git status -sb" },
+        }),
+        env: { ...baseEnv, CC_BUN_BIN: "/nonexistent/bun-must-not-run" },
+      });
+      expect(nativeSafe).toEqual({ exit: 0, stdout: "" });
+
+      // Dangerous Bash still delegates and blocks identically to Bun.
+      for (const command of ["rm -rf ~", "rm -rf ../outside"]) {
+        const stdin = JSON.stringify({
+          session_id: "allow-dangerous",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command },
+        });
+        const [bun, native] = await Promise.all([
+          spawnCapture([process.execPath, "--no-env-file", ...allowArgs], {
+            cwd: repo,
+            stdin,
+            env: baseEnv,
+          }),
+          spawnCapture([NATIVE, "dispatch", ...allowArgs], {
+            cwd: repo,
+            stdin,
+            env: baseEnv,
+          }),
+        ]);
+        expect(native).toEqual(bun);
+        expect(native.exit).toBe(2);
+      }
+    } finally {
+      await rm(overridesPath, { force: true });
+    }
+  });
+
+  test("Edit package.json and Cargo.toml stay native while package.test.ts still delegates", async () => {
+    const pkgPath = join(repo, "package.json");
+    const cargoPath = join(repo, "Cargo.toml");
+    const testPath = join(repo, "package.test.ts");
+    await writeFile(pkgPath, '{"name":"demo","version":"1.0.0"}\n');
+    await writeFile(cargoPath, '[package]\nname = "demo"\n');
+    await writeFile(testPath, 'test("works", () => {});\n');
+    const noBunEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      CC_SETTINGS_HOME: join(home, ".claude"),
+      CC_BUN_BIN: "/nonexistent/bun-must-not-run",
+      GH_REPO: "darkroomengineering/engine",
+    };
+    try {
+      for (const [file_path, old_string, new_string] of [
+        [pkgPath, '"1.0.0"', '"1.0.1"'],
+        [cargoPath, 'name = "demo"', 'name = "demo2"'],
+      ] as const) {
+        await expectSameAnswer("Edit", { file_path, old_string, new_string });
+        const nativeOnly = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+          cwd: repo,
+          stdin: JSON.stringify({
+            session_id: "json-toml-fast",
+            cwd: repo,
+            tool_name: "Edit",
+            tool_input: { file_path, old_string, new_string },
+          }),
+          env: noBunEnv,
+        });
+        expect(nativeOnly).toEqual({ exit: 0, stdout: "" });
+      }
+
+      // Test files still delegate to Bun so test-protect runs.
+      await expectSameAnswer("Edit", {
+        file_path: testPath,
+        old_string: 'test("works"',
+        new_string: 'test.skip("works"',
+      });
+    } finally {
+      await rm(pkgPath, { force: true });
+      await rm(cargoPath, { force: true });
+      await rm(testPath, { force: true });
+    }
+  });
+
+  test("knowledge-hints.json skips already-shown notes natively and falls back on corrupt hints or unshown notes", async () => {
+    const tmpDir = join(home, ".claude", "tmp");
+    const indexPath = join(tmpDir, "knowledge-index.json");
+    const hintsPath = join(tmpDir, "knowledge-hints.json");
+    const knowledgeRepo = "darkroomengineering/team-knowledge";
+    await mkdir(tmpDir, { recursive: true });
+    await writeFile(
+      indexPath,
+      JSON.stringify({
+        source: `github.com/${knowledgeRepo}`,
+        checkedAt: new Date().toISOString(),
+        notes: [
+          {
+            name: "isr-note",
+            kind: "gotcha",
+            tags: ["isr"],
+            hook: "Check ISR profile",
+          },
+          {
+            name: "turso-note",
+            kind: "gotcha",
+            tags: ["turso"],
+            hook: "Check Turso migrations",
+          },
+        ],
+      }),
+    );
+    const baseEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      CC_SETTINGS_HOME: join(home, ".claude"),
+      CC_BUN_BIN: process.execPath,
+      CC_DARKROOM: "1",
+      GH_REPO: "darkroomengineering/engine",
+      KNOWLEDGE_REPO: knowledgeRepo,
+    };
+    try {
+      await rm(hintsPath, { force: true });
+
+      // Turn 1: delegates to Bun, emits hint, writes knowledge-hints.json.
+      const turn1 = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "sess-shown-skip",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command: "bun test isr" },
+        }),
+        env: baseEnv,
+      });
+      expect(turn1.exit).toBe(0);
+      expect(turn1.stdout).toContain("isr-note");
+
+      // Turn 2: isr-note is already in knowledge-hints.json -> stays native (no Bun spawn!).
+      const turn2 = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "sess-shown-skip",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command: "bun test isr" },
+        }),
+        env: { ...baseEnv, CC_BUN_BIN: "/nonexistent/bun-must-not-run" },
+      });
+      expect(turn2).toEqual({ exit: 0, stdout: "" });
+
+      // Non-shown note in the same session still delegates and emits its hint.
+      const otherNote = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "sess-shown-skip",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command: "bun test turso" },
+        }),
+        env: baseEnv,
+      });
+      expect(otherNote.exit).toBe(0);
+      expect(otherNote.stdout).toContain("turso-note");
+
+      // Corrupted knowledge-hints.json conservatively delegates to Bun.
+      await writeFile(hintsPath, "{corrupt json");
+      const corrupt = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "sess-shown-skip",
+          cwd: repo,
+          tool_name: "Bash",
+          tool_input: { command: "bun test isr" },
+        }),
+        env: baseEnv,
+      });
+      expect(corrupt.exit).toBe(0);
+      expect(corrupt.stdout).toContain("isr-note");
+    } finally {
+      await rm(indexPath, { force: true });
+      await rm(hintsPath, { force: true });
+    }
+  });
+
+  test("4MB Write payload evaluates freeze boundary natively and malformed JSON fails closed", async () => {
+    const tmpDir = join(home, ".claude", "tmp");
+    const freezePath = join(tmpDir, "freeze.json");
+    await mkdir(tmpDir, { recursive: true });
+    await writeFile(freezePath, JSON.stringify({ root: join(repo, "src"), sessionId: "sess-4mb" }));
+    const noBunEnv = {
+      HOME: home,
+      USERPROFILE: home,
+      CC_SETTINGS_HOME: join(home, ".claude"),
+      CC_BUN_BIN: "/nonexistent/bun-must-not-run",
+      GH_REPO: "darkroomengineering/engine",
+    };
+    const bigContent = "x".repeat(4 * 1024 * 1024);
+    try {
+      const inside = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "sess-4mb",
+          cwd: repo,
+          tool_name: "Write",
+          tool_input: { file_path: join(repo, "src", "big.ts"), content: bigContent },
+        }),
+        env: noBunEnv,
+      });
+      expect(inside).toEqual({ exit: 0, stdout: "" });
+
+      const outside = await spawnCapture([NATIVE, "dispatch", ...DISPATCH_ARGS], {
+        cwd: repo,
+        stdin: JSON.stringify({
+          session_id: "sess-4mb",
+          cwd: repo,
+          tool_name: "Write",
+          tool_input: { file_path: join(repo, "outside-big.ts"), content: bigContent },
+        }),
+        env: noBunEnv,
+      });
+      expect(outside.exit).toBe(2);
+      expect(JSON.parse(outside.stdout).decision).toBe("block");
+      expect(JSON.parse(outside.stdout).reason).toContain("[Freeze]");
+
+      const malformed = await spawnCapture([NATIVE, "dispatch", "PreToolUse"], {
+        cwd: repo,
+        stdin: "{broken",
+        env: noBunEnv,
+      });
+      expect(malformed.exit).toBe(2);
+      expect(JSON.parse(malformed.stdout).decision).toBe("block");
+    } finally {
+      await rm(freezePath, { force: true });
+    }
+  });
 });
