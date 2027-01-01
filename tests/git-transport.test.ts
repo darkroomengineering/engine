@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { gitTransportLines, type TransportProbe } from "../src/lib/git-transport.ts";
+import { rm } from "node:fs/promises";
+import {
+  gitTransportLines,
+  isGitBoolTrue,
+  parseGitConfigNull,
+  probeGitTransport,
+  type TransportProbe,
+} from "../src/lib/git-transport.ts";
+import { git, makeRepo } from "./support/git.ts";
 
 const base: TransportProbe = {
   origin: "ssh",
@@ -65,5 +73,52 @@ describe("gitTransportLines", () => {
       "Commits are signed through 1Password: ask the user to unlock it before committing.",
     );
     expect(lines({ signing1P: true, onePasswordUnlocked: true, ghLoggedIn: true })).toHaveLength(1);
+  });
+});
+
+describe("git-transport config parsing & single-spawn probe", () => {
+  test("parseGitConfigNull handles multi-key NUL output, last-wins precedence, and bare boolean keys", () => {
+    const raw = [
+      "commit.gpgsign\nfalse",
+      "gpg.format\nssh",
+      "gpg.ssh.program\n/Applications/1Password.app/Contents/MacOS/op-ssh-sign",
+      "commit.gpgsign\nyes",
+      "",
+    ].join("\0");
+    expect(parseGitConfigNull(raw)).toEqual({
+      "commit.gpgsign": "yes",
+      "gpg.format": "ssh",
+      "gpg.ssh.program": "/Applications/1Password.app/Contents/MacOS/op-ssh-sign",
+    });
+    expect(parseGitConfigNull("commit.gpgsign\0")).toEqual({ "commit.gpgsign": "true" });
+  });
+
+  test("isGitBoolTrue matches git --type=bool semantics", () => {
+    for (const truthy of ["true", "TRUE", "yes", "on", "1", "2", "-1"]) {
+      expect(isGitBoolTrue(truthy)).toBe(true);
+    }
+    for (const falsy of [undefined, "", "false", "no", "off", "0", "maybe"]) {
+      expect(isGitBoolTrue(falsy)).toBe(false);
+    }
+  });
+
+  test("probeGitTransport reads origin and signing config from a real repo in one config call", async () => {
+    const repo = await makeRepo("cc-gt-probe");
+    try {
+      await git(repo, ["remote", "add", "origin", "git@github.com:darkroomengineering/demo.git"]);
+      await git(repo, ["config", "commit.gpgsign", "yes"]);
+      await git(repo, ["config", "gpg.format", "ssh"]);
+      await git(repo, [
+        "config",
+        "gpg.ssh.program",
+        "/Applications/1Password.app/Contents/MacOS/op-ssh-sign",
+      ]);
+
+      const probe = await probeGitTransport(repo);
+      expect(probe.origin).toBe("ssh");
+      expect(probe.signing1P).toBe(process.platform === "darwin");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
   });
 });

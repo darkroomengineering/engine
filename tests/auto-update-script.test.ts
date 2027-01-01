@@ -81,6 +81,9 @@ async function readLastRun(fakeHome: string): Promise<{
   status: string;
   fromVersion: string | null;
   toVersion: string | null;
+  checkedCommit?: string;
+  checkedSource?: string;
+  checkedVersion?: string;
 } | null> {
   try {
     const raw = await readFile(
@@ -312,7 +315,7 @@ esac
         expect((await readLastRun(fakeHome))?.status).toBe("up-to-date");
         const commands = await readFile(gitLog, "utf8");
         expect(commands).toContain(
-          "clone --branch main --single-branch https://github.com/darkroomengineering/engine.git ",
+          "clone --depth 1 --branch main --single-branch https://github.com/darkroomengineering/engine.git ",
         );
         expect(commands).toContain("http.followRedirects=false");
         expect(commands).not.toContain("darkroomengineering/cc-settings");
@@ -559,6 +562,168 @@ esac
         await rm(fakeHome, { recursive: true, force: true });
         await rm(repoDir, { recursive: true, force: true });
         await rm(otherDir, { recursive: true, force: true });
+      }
+    },
+    { timeout: 30_000 },
+  );
+
+  test(
+    "ls-remote short-circuits unchanged main with 0 clones, clones when main advances, and falls back safely on ls-remote failure",
+    async () => {
+      const fakeHome = await mkdtemp(join(tmpdir(), "cc-autoupdate-lsremote-home-"));
+      const repoDir = await mkdtemp(join(tmpdir(), "cc-autoupdate-lsremote-repo-"));
+      const binDir = join(fakeHome, "bin");
+      const gitLog = join(fakeHome, "git.log");
+      const stagedSetup = join(fakeHome, "staged-setup.sh");
+      const sha1 = "a".repeat(40);
+      const sha2 = "b".repeat(40);
+      try {
+        await mkdir(join(repoDir, ".git"), { recursive: true });
+        await mkdir(binDir, { recursive: true });
+        await writeFile(
+          join(repoDir, ".git", "config"),
+          '[remote "origin"]\n  url = https://github.com/darkroomengineering/engine.git\n',
+        );
+        await writeFile(
+          stagedSetup,
+          `#!/bin/bash
+printf '{"version":"%s","repo_path":"%s"}\\n' "$FAKE_PACKAGED_VERSION" "$CC_SETTINGS_ENROLLED_REPO" > "$HOME/.claude/.cc-settings-version"
+`,
+        );
+        await writeFile(
+          join(binDir, "git"),
+          `#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_GIT_LOG"
+case " $* " in
+  *" config --file "*" remote.origin.url "*) printf 'https://github.com/darkroomengineering/engine.git\n' ;;
+  *" ls-remote "*)
+    if [ "$FAKE_LS_REMOTE_MODE" = "fail" ]; then
+      echo "fatal: unable to access remote" >&2
+      exit 128
+    fi
+    if [ "$FAKE_LS_REMOTE_MODE" = "malformed" ]; then
+      echo "not-a-sha refs/heads/main"
+      exit 0
+    fi
+    printf '%s\trefs/heads/main\n' "$FAKE_REMOTE_SHA"
+    ;;
+  *" clone "*)
+    if [ "$FAKE_CLONE_FAIL" = "1" ]; then
+      echo "fatal: clone failed" >&2
+      exit 128
+    fi
+    destination="\${!#}"
+    mkdir -p "$destination/.claude-plugin"
+    cp "$FAKE_SETUP" "$destination/setup.sh"
+    printf '{"version":"%s"}\n' "$FAKE_PACKAGED_VERSION" > "$destination/.claude-plugin/plugin.json"
+    ;;
+  *" rev-parse HEAD "*) printf '%s\n' "$FAKE_REMOTE_SHA" ;;
+  *) exit 2 ;;
+esac
+`,
+        );
+        await chmod(join(binDir, "git"), 0o755);
+        await writeSentinel(fakeHome, repoDir);
+
+        const baseEnv = {
+          PATH: prependTestPath(binDir),
+          CC_SETTINGS_TEST_GIT_COMMAND_JSON: shellFixtureCommand(join(binDir, "git")),
+          CC_SETTINGS_TEST_SETUP_COMMAND_JSON: shellFixtureCommand(stagedSetup),
+          FAKE_GIT_LOG: gitBashPath(gitLog),
+          FAKE_SETUP: gitBashPath(stagedSetup),
+        };
+
+        // Run 1 (cold): no previous checkedCommit -> clones once and records sha1.
+        const run1 = await runAutoUpdateScript(fakeHome, {
+          ...baseEnv,
+          FAKE_REMOTE_SHA: sha1,
+          FAKE_PACKAGED_VERSION: "1.0.0",
+        });
+        expect(run1.exit, run1.stderr).toBe(0);
+        expect(await readLastRun(fakeHome)).toMatchObject({
+          status: "up-to-date",
+          checkedCommit: sha1,
+          checkedSource: "https://github.com/darkroomengineering/engine.git",
+          checkedVersion: "1.0.0",
+        });
+        const run1Lines = (await readFile(gitLog, "utf8")).trim().split("\n");
+        expect(run1Lines.some((l) => l.includes(" clone --depth 1 "))).toBe(true);
+        expect(run1Lines.some((l) => l.includes(" ls-remote "))).toBe(false);
+
+        // Run 2 (warm, same remote SHA): ls-remote short-circuits with ZERO clones.
+        await writeFile(gitLog, "");
+        const run2 = await runAutoUpdateScript(fakeHome, {
+          ...baseEnv,
+          FAKE_REMOTE_SHA: sha1,
+          FAKE_PACKAGED_VERSION: "1.0.0",
+        });
+        expect(run2.exit, run2.stderr).toBe(0);
+        expect(await readLastRun(fakeHome)).toMatchObject({
+          status: "up-to-date",
+          checkedCommit: sha1,
+          checkedVersion: "1.0.0",
+        });
+        const run2Lines = (await readFile(gitLog, "utf8")).trim().split("\n");
+        expect(run2Lines.some((l) => l.includes(" ls-remote --heads "))).toBe(true);
+        expect(run2Lines.some((l) => l.includes(" clone "))).toBe(false);
+        expect(run2Lines.some((l) => l.includes(" rev-parse "))).toBe(false);
+        expect(
+          await readFile(join(fakeHome, ".claude", "logs", "auto-update.log"), "utf8"),
+        ).toContain(`already up to date with official main ${sha1} (ls-remote)`);
+
+        // Run 3 (ls-remote network failure): never assumes up-to-date; falls back to clone.
+        await writeFile(gitLog, "");
+        const run3 = await runAutoUpdateScript(fakeHome, {
+          ...baseEnv,
+          FAKE_REMOTE_SHA: sha1,
+          FAKE_PACKAGED_VERSION: "1.0.0",
+          FAKE_LS_REMOTE_MODE: "fail",
+          FAKE_CLONE_FAIL: "1",
+        });
+        expect(run3.exit).toBe(1);
+        expect((await readLastRun(fakeHome))?.status).toBe("pull-failed");
+
+        // Re-seed verified check so Run 4 tests remote SHA advancing.
+        const run3b = await runAutoUpdateScript(fakeHome, {
+          ...baseEnv,
+          FAKE_REMOTE_SHA: sha1,
+          FAKE_PACKAGED_VERSION: "1.0.0",
+        });
+        expect(run3b.exit, run3b.stderr).toBe(0);
+
+        // Run 4 (remote SHA advances to sha2 with v2.0.0): ls-remote detects drift -> clones & installs.
+        await writeFile(gitLog, "");
+        const run4 = await runAutoUpdateScript(fakeHome, {
+          ...baseEnv,
+          FAKE_REMOTE_SHA: sha2,
+          FAKE_PACKAGED_VERSION: "2.0.0",
+        });
+        expect(run4.exit, run4.stderr).toBe(0);
+        expect(await readLastRun(fakeHome)).toMatchObject({
+          status: "updated",
+          fromVersion: "1.0.0",
+          toVersion: "2.0.0",
+          checkedCommit: sha2,
+          checkedVersion: "2.0.0",
+        });
+        const run4Lines = (await readFile(gitLog, "utf8")).trim().split("\n");
+        expect(run4Lines.some((l) => l.includes(" ls-remote "))).toBe(true);
+        expect(run4Lines.some((l) => l.includes(" clone --depth 1 "))).toBe(true);
+
+        // Run 5 (malformed ls-remote output): never short-circuits; falls through to clone.
+        await writeFile(gitLog, "");
+        const run5 = await runAutoUpdateScript(fakeHome, {
+          ...baseEnv,
+          FAKE_REMOTE_SHA: sha2,
+          FAKE_PACKAGED_VERSION: "2.0.0",
+          FAKE_LS_REMOTE_MODE: "malformed",
+        });
+        expect(run5.exit, run5.stderr).toBe(0);
+        const run5Lines = (await readFile(gitLog, "utf8")).trim().split("\n");
+        expect(run5Lines.some((l) => l.includes(" clone --depth 1 "))).toBe(true);
+      } finally {
+        await rm(fakeHome, { recursive: true, force: true });
+        await rm(repoDir, { recursive: true, force: true });
       }
     },
     { timeout: 30_000 },

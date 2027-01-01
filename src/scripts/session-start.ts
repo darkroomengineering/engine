@@ -54,10 +54,19 @@ const PROJECT_DIR = process.cwd();
 const PROJECT_NAME = basename(PROJECT_DIR);
 const darkroomEnabled = isDarkroomLayerEnabled();
 
-// Resolve the active code-intel engine once (env > explicit sentinel >
-// default). Drives the daemon/warm helpers and the status line below. See
-// resolveEngine's precedence doc in code-intel-engine.ts.
-const { engine } = await resolveEngine(CLAUDE_DIR);
+// Resolve the active code-intel engine and read the one-shot stdin payload
+// concurrently (env > explicit sentinel > default for engine; stdin pipe is
+// already closed by the runtime).
+const [{ engine }, hookInput] = await Promise.all([
+  resolveEngine(CLAUDE_DIR),
+  readHookInput<{
+    session_id?: string;
+    source?: string;
+    transcript_path?: string;
+  }>(),
+]);
+const sessionId = hookInput.session_id;
+const startSource = hookInput.source ?? "";
 
 // --- Helpers --------------------------------------------------------------
 
@@ -175,19 +184,6 @@ async function autoWarmEngine(eng: EngineDescriptor): Promise<void> {
     }
   })();
 }
-
-// --- Hook payload ---------------------------------------------------------
-// Read ONCE, up front, and reused by every consumer below (the compact-recovery
-// block in phase 5 and the restart-banner refresh at the end). Stdin for a hook
-// is a pipe the runtime has already written and closed, so this does not block;
-// reading it twice, on the other hand, would return "" the second time.
-const hookInput = await readHookInput<{
-  session_id?: string;
-  source?: string;
-  transcript_path?: string;
-}>();
-const sessionId = hookInput.session_id;
-const startSource = hookInput.source ?? "";
 
 /** Recovery block for a session restarted by compaction.
  *
@@ -361,26 +357,12 @@ async function compactRecoveryLines(): Promise<string[]> {
   return out.slice(0, COMPACT_MAX_LINES);
 }
 
-// --- Phase 1: background tasks --------------------------------------------
+// --- Parallel startup wave ------------------------------------------------
+// Launch detached scripts immediately and run every independent probe,
+// awareness check, and housekeeping task in ONE concurrent wave, then emit
+// stdout lines in exact contract order.
 
-const projectLines = darkroomEnabled ? linearMapAwareness() : Promise.resolve<string[]>([]);
-
-// Remove retired per-session counters and markers left by older installs.
-// Keep the seven-day sweep so upgrades do not strand existing files.
 const tmpDir = join(CLAUDE_DIR, "tmp");
-const staleSessionFiles = (
-  await Promise.all(
-    [/^tool-failure-counts-/, /^heavy-skill-active-/].map((p) => pruneStaleFiles(tmpDir, p, 7)),
-  )
-).flat();
-await Promise.all([
-  // Older skills also wrote this marker without a session suffix.
-  unlink(join(tmpDir, "heavy-skill-active")).catch(() => {}),
-  // Keep private project mappings out of shared runtime storage.
-  ...(darkroomEnabled ? [unlink(join(tmpDir, "linear-map.json")).catch(() => {})] : []),
-  ...staleSessionFiles.map((f) => unlink(f).catch(() => {})),
-  sweepStaleWorktreeTmp(tmpDir, 7).catch(() => {}),
-]);
 
 // Prune stale entries from the MCP needs-auth cache so OAuth servers whose
 // tokens have since refreshed can reconnect. See prune-mcp-auth-cache.ts.
@@ -404,62 +386,182 @@ if (darkroomEnabled && KNOWLEDGE_REPO) {
   knowledgeRefresh.unref?.();
 }
 
-const logRotations = [
-  rotateLog(join(CLAUDE_DIR, "sessions.log")),
+const tmpCleanupTask = (async () => {
+  // Remove retired per-session counters and markers left by older installs.
+  // Keep the seven-day sweep so upgrades do not strand existing files.
+  const staleSessionFiles = (
+    await Promise.all(
+      [/^tool-failure-counts-/, /^heavy-skill-active-/].map((p) => pruneStaleFiles(tmpDir, p, 7)),
+    )
+  ).flat();
+  await Promise.all([
+    // Older skills also wrote this marker without a session suffix.
+    unlink(join(tmpDir, "heavy-skill-active")).catch(() => {}),
+    // Keep private project mappings out of shared runtime storage.
+    ...(darkroomEnabled ? [unlink(join(tmpDir, "linear-map.json")).catch(() => {})] : []),
+    ...staleSessionFiles.map((f) => unlink(f).catch(() => {})),
+    sweepStaleWorktreeTmp(tmpDir, 7).catch(() => {}),
+  ]);
+})();
+
+const sessionLogTask = rotateLog(join(CLAUDE_DIR, "sessions.log")).then(() =>
+  appendFile(
+    join(CLAUDE_DIR, "sessions.log"),
+    `${localDatetime()} - Session started in ${PROJECT_DIR}\n`,
+  ).catch(() => {}),
+);
+
+const housekeepingTask = Promise.all([
+  tmpCleanupTask,
+  sessionLogTask,
   rotateLog(join(CLAUDE_DIR, "hooks.log")),
   rotateLog(join(CLAUDE_DIR, "safety-net.log")),
   rotateLog(join(CLAUDE_DIR, "logs", "tool-failures.log")),
   rotateLog(join(CLAUDE_DIR, "swarm.log")),
-];
-const handoffCleanup = cleanupAllHandoffs(join(CLAUDE_DIR, "handoffs"), 20);
-// One ledger file per session accumulates forever otherwise. Same mtime-based
-// prune as handoffs, and deliberately more generous than the 20 handoffs kept:
-// a ledger is only useful while its session's handoff still exists.
-const ledgerPrune = (async () => {
-  const drop = await pruneArtifacts(LEDGER_DIR, /\.jsonl$/, 30);
-  await Promise.all(drop.map((f) => unlink(f).catch(() => {})));
-})().catch(() => {});
+  cleanupAllHandoffs(join(CLAUDE_DIR, "handoffs"), 20),
+  // One ledger file per session accumulates forever otherwise. Same mtime-based
+  // prune as handoffs, and deliberately more generous than the 20 handoffs kept:
+  // a ledger is only useful while its session's handoff still exists.
+  (async () => {
+    const drop = await pruneArtifacts(LEDGER_DIR, /\.jsonl$/, 30);
+    await Promise.all(drop.map((f) => unlink(f).catch(() => {})));
+  })().catch(() => {}),
+  autoWarmEngine(engine),
+]);
 
-// --- Phase 2: wait for sessions.log rotation, then log session start ------
+const consentLineTask = (async (): Promise<string | null> => {
+  // Third-party compaction: prints on every warning state (legacy
+  // fast-jev-compaction enabled globally, unconsented, or legacy-active;
+  // restart-required from overlapping legacy + engine-jev or still-loaded legacy;
+  // unknown from unreadable settings or missing main repo folder) and when
+  // engine-jev is approved for this project. Native compaction, the default,
+  // prints nothing. An unreadable project file counts as no consent.
+  try {
+    const consent = resolveCompactionConsent(
+      await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
+    );
+    const { line, warn } = describeCompactionConsent(consent);
+    return warn || consent.kind === "engine-jev" ? `Compaction: ${line}` : null;
+  } catch {
+    return "Compaction: unknown whether third-party compaction can send (consent check failed)";
+  }
+})();
 
-await logRotations[0];
-await appendFile(
-  join(CLAUDE_DIR, "sessions.log"),
-  `${localDatetime()} - Session started in ${PROJECT_DIR}\n`,
+const claudeMdWarningTask = (async (): Promise<string[]> => {
+  // CLAUDE.md size monitoring (thresholds read via hook-config lib).
+  const claudeMd = join(CLAUDE_DIR, "CLAUDE.md");
+  if (!existsSync(claudeMd)) return [];
+  const [monitor, text] = await Promise.all([
+    getClaudeMdMonitor(),
+    readFile(claudeMd, "utf8").catch(() => null),
+  ]);
+  if (!monitor.enabled || text === null) return [];
+  const lineCount = text.split("\n").length - 1; // bash `wc -l` counts newlines
+  if (lineCount > monitor.criticalLines) {
+    return [
+      "",
+      `WARNING: CLAUDE.md is ${lineCount} lines (critical threshold). Adherence may degrade. Run: wc -l ~/.claude/CLAUDE.md`,
+    ];
+  }
+  if (lineCount > monitor.warnLines) {
+    return [
+      "",
+      `WARNING: CLAUDE.md is ${lineCount} lines (recommended: <${monitor.warnLines}). Consider moving sections to rules/ or profiles/.`,
+    ];
+  }
+  return [];
+})();
+
+const versionDriftTask = (async () => {
+  // Cache the installed sentinel version and the repo's packaged version so the
+  // statusline can compare them without inspecting the repo on its hot path.
+  try {
+    const { version: installed, repoPath } = await readSentinelInfo(CLAUDE_DIR);
+    const [packaged, rawMap] = await Promise.all([
+      readDefaultBranchVersion(repoPath),
+      sessionId && installed ? readState<unknown>(SESSION_INSTALL_STATE, {}) : Promise.resolve({}),
+    ]);
+    const writes: Promise<void>[] = [writeState("version-drift.json", { installed, packaged })];
+
+    // Restart-pending banner reset: record that THIS process started on the
+    // currently installed version. SessionStart fires on fresh launches AND on
+    // resumes, and Claude Code keeps the same session_id across a resume — so
+    // without this refresh, a resumed session keeps the version recorded at its
+    // very first render (possibly days old) and the statusline's "restart Claude
+    // to apply" banner can never clear, no matter how many times you restart.
+    // sessionId comes from the single stdin read at the top of this file.
+    if (sessionId && installed) {
+      // Same shared schema as the statusline's read — a corrupted map degrades
+      // to {} instead of being spread into the next write.
+      const parsed = SessionInstallMapSchema.safeParse(rawMap);
+      const map: SessionInstallMap = parsed.success ? parsed.data : {};
+      writes.push(
+        writeState(
+          SESSION_INSTALL_STATE,
+          refreshSessionInstallMap(map, sessionId, installed, Date.now()),
+        ),
+      );
+    }
+    await Promise.all(writes);
+  } catch {
+    // never let the drift check disrupt session start
+  }
+})();
+
+// Review-queue HEAD reconcile: if committed work advanced since the queue was
+// last touched (a commit in another terminal, a fast-forward pull, a pulled-down
+// PR merge), drain it — the commit-based drain in tool-cadence.ts can't
+// see commits Claude didn't run. Only runs git when there's a non-empty queue to
+// avoid a rev-parse on every session start. Fail-soft: any problem ⇒ untouched.
+const reconcileQueueTask = reconcileReviewQueue(
+  async () => (await runGit(["rev-parse", "HEAD"], { cwd: PROJECT_DIR })).trim() || undefined,
+  true,
 ).catch(() => {});
 
-// --- Phase 3: fire-and-forget code-intel engine warming ------------------
+const [
+  compactLines,
+  resumeLines,
+  teamKnowledgeLines,
+  projectLines,
+  gitTransportLines,
+  onePasswordLines,
+  consentLine,
+  projectAwarenessLines,
+  claudeMdWarningLines,
+] = await Promise.all([
+  startSource === "compact"
+    ? compactRecoveryLines().catch(() => [] as string[])
+    : Promise.resolve<string[]>([]),
+  startSource === "resume"
+    ? consumeUpdateResume(tmpDir, PROJECT_DIR).catch(() => [] as string[])
+    : Promise.resolve<string[]>([]),
+  darkroomEnabled ? teamKnowledgeAwareness() : Promise.resolve<string[]>([]),
+  darkroomEnabled ? linearMapAwareness() : Promise.resolve<string[]>([]),
+  gitTransportAwareness().catch(() => [] as string[]),
+  darkroomEnabled ? onePasswordAwareness() : Promise.resolve<string[]>([]),
+  consentLineTask,
+  projectAwareness(PROJECT_DIR),
+  claudeMdWarningTask,
+  housekeepingTask,
+  versionDriftTask,
+  reconcileQueueTask,
+]);
 
-await autoWarmEngine(engine);
-
-// --- Phase 4: wait for remaining background tasks ------------------------
-
-await Promise.all([...logRotations.slice(1), handoffCleanup, ledgerPrune]);
-
-// --- Phase 5: display output ----------------------------------------------
+// --- Display output (exact contract order) --------------------------------
 
 // Compaction recovery goes first: on a compact start it is the highest-value
 // thing in this output, and everything below it is the same project context a
 // normal start prints. Fail-soft — a broken ledger must not cost the session
 // its normal startup banner.
-if (startSource === "compact") {
-  try {
-    for (const l of await compactRecoveryLines()) console.log(l);
-  } catch {
-    // Recovery digest unavailable — continue with the normal banner.
-  }
-}
+for (const l of compactLines) console.log(l);
 
 // `/restart` after `/cc update` comes back as a resume; the marker /cc update
 // left says what to carry on with.
-if (startSource === "resume") {
-  for (const l of await consumeUpdateResume(tmpDir, PROJECT_DIR).catch(() => [])) console.log(l);
-}
+for (const l of resumeLines) console.log(l);
 
 if (darkroomEnabled) {
-  // The project lookup runs alongside startup work. Note hints stay local.
-  for (const l of await teamKnowledgeAwareness()) console.log(l);
-  for (const l of await projectLines) console.log(l);
+  for (const l of teamKnowledgeLines) console.log(l);
+  for (const l of projectLines) console.log(l);
 
   // Fleet worker tier awareness — silent unless fleet is installed locally.
   if (
@@ -472,35 +574,9 @@ if (darkroomEnabled) {
   }
 }
 
-// Whether agents can load secrets from 1Password: CLI, app, Darkroom account.
-// Reads the account list only, never an item; silent off macOS and Windows.
-// Started first so its probe runs alongside the git one; it never rejects.
-const onePassword = darkroomEnabled ? onePasswordAwareness() : Promise.resolve<string[]>([]);
-
-// How an agent can push to this repo's GitHub origin (loaded SSH key or gh login).
-// Probes exit codes only, never a credential; silent outside a GitHub repo.
-try {
-  for (const l of await gitTransportAwareness()) console.log(l);
-} catch {
-  // Probe failed — skip the line.
-}
-for (const l of await onePassword) console.log(l);
-
-// Third-party compaction: prints on every warning state (legacy
-// fast-jev-compaction enabled globally, unconsented, or legacy-active;
-// restart-required from overlapping legacy + engine-jev or still-loaded legacy;
-// unknown from unreadable settings or missing main repo folder) and when
-// engine-jev is approved for this project. Native compaction, the default,
-// prints nothing. An unreadable project file counts as no consent.
-try {
-  const consent = resolveCompactionConsent(
-    await readConsentLayers(CLAUDE_DIR, process.env.CLAUDE_PROJECT_DIR ?? process.cwd()),
-  );
-  const { line, warn } = describeCompactionConsent(consent);
-  if (warn || consent.kind === "engine-jev") console.log(`Compaction: ${line}`);
-} catch {
-  console.log("Compaction: unknown whether third-party compaction can send (consent check failed)");
-}
+for (const l of gitTransportLines) console.log(l);
+for (const l of onePasswordLines) console.log(l);
+if (consentLine !== null) console.log(consentLine);
 
 // Code-intel engine status — engine-aware. The native engine has no index to
 // warm; a daemon-backed engine reports index/warming state as before.
@@ -515,72 +591,5 @@ if (engine.id !== "native-ts" && engine.cli.supportsDaemon && hasCommand(engine.
 
 // Project context — git branch, local standards (AGENTS.md / CLAUDE.md / rules/ / .claude/),
 // and recent commits. Surfaces local coding standards at session open.
-for (const l of await projectAwareness(PROJECT_DIR)) console.log(l);
-
-// CLAUDE.md size monitoring (thresholds read via hook-config lib).
-const claudeMd = join(CLAUDE_DIR, "CLAUDE.md");
-if (existsSync(claudeMd)) {
-  const monitor = await getClaudeMdMonitor();
-  if (monitor.enabled) {
-    try {
-      const text = await readFile(claudeMd, "utf8");
-      const lineCount = text.split("\n").length - 1; // bash `wc -l` counts newlines
-      if (lineCount > monitor.criticalLines) {
-        console.log("");
-        console.log(
-          `WARNING: CLAUDE.md is ${lineCount} lines (critical threshold). Adherence may degrade. Run: wc -l ~/.claude/CLAUDE.md`,
-        );
-      } else if (lineCount > monitor.warnLines) {
-        console.log("");
-        console.log(
-          `WARNING: CLAUDE.md is ${lineCount} lines (recommended: <${monitor.warnLines}). Consider moving sections to rules/ or profiles/.`,
-        );
-      }
-    } catch {
-      // unreadable CLAUDE.md — skip
-    }
-  }
-}
-
-// Cache the installed sentinel version and the repo's packaged version so the
-// statusline can compare them without inspecting the repo on its hot path.
-try {
-  const { version: installed, repoPath } = await readSentinelInfo(CLAUDE_DIR);
-  const packaged = await readDefaultBranchVersion(repoPath);
-  await writeState("version-drift.json", { installed, packaged });
-
-  // Restart-pending banner reset: record that THIS process started on the
-  // currently installed version. SessionStart fires on fresh launches AND on
-  // resumes, and Claude Code keeps the same session_id across a resume — so
-  // without this refresh, a resumed session keeps the version recorded at its
-  // very first render (possibly days old) and the statusline's "restart Claude
-  // to apply" banner can never clear, no matter how many times you restart.
-  // sessionId comes from the single stdin read at the top of this file.
-  if (sessionId && installed) {
-    // Same shared schema as the statusline's read — a corrupted map degrades
-    // to {} instead of being spread into the next write.
-    const rawMap = await readState<unknown>(SESSION_INSTALL_STATE, {});
-    const parsed = SessionInstallMapSchema.safeParse(rawMap);
-    const map: SessionInstallMap = parsed.success ? parsed.data : {};
-    await writeState(
-      SESSION_INSTALL_STATE,
-      refreshSessionInstallMap(map, sessionId, installed, Date.now()),
-    );
-  }
-} catch {
-  // never let the drift check disrupt session start
-}
-
-// Review-queue HEAD reconcile: if committed work advanced since the queue was
-// last touched (a commit in another terminal, a fast-forward pull, a pulled-down
-// PR merge), drain it — the commit-based drain in tool-cadence.ts can't
-// see commits Claude didn't run. Only runs git when there's a non-empty queue to
-// avoid a rev-parse on every session start. Fail-soft: any problem ⇒ untouched.
-try {
-  await reconcileReviewQueue(
-    async () => (await runGit(["rev-parse", "HEAD"], { cwd: PROJECT_DIR })).trim() || undefined,
-    true,
-  );
-} catch {
-  // never let the reconcile disrupt session start
-}
+for (const l of projectAwarenessLines) console.log(l);
+for (const l of claudeMdWarningLines) console.log(l);
