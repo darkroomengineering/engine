@@ -33,7 +33,7 @@ import { isSafeSessionId } from "../lib/session-ledger.ts";
 const BREADTH_PHRASES: RegExp[] = [
   /do all\b/i,
   /do everything\b/i,
-  /execute\s+(the|that|this)?\s*plan/i,
+  /execute\s+(?!\s)(?:plan|(?:the|that|this)\s*(?!\s)plan)/i,
   /now make it happen/i,
   /across the\s+(repo|codebase|repository|project)/i,
   /every\s+(file|skill|module|component)/i,
@@ -44,8 +44,22 @@ const BREADTH_PHRASES: RegExp[] = [
   /fan\s+out/i,
 ];
 
-// Rough path-shaped token: "dir/file.ext" or "file.ext" forms
-const PATH_TOKEN = /\b[\w-]+\/[\w./-]+|\b[\w-]+\.(ts|tsx|js|jsx|md|json|css|scss)\b/gi;
+// Rough path-shaped token: "dir/file.ext" or "file.ext" forms.
+// Consumes each maximal `[\w-]+` run in one pass with an optional path/ext
+// suffix so long kebab-case runs never backtrack quadratically.
+const PATH_SCAN = /(?:(?<=\w)-|\w)[\w-]*(\/[\w./-]+|\.(?:ts|tsx|js|jsx|md|json|css|scss)\b)?/gi;
+
+/** Extract path-shaped tokens in linear time. Exported for parity tests. */
+export function matchPathTokens(prompt: string): string[] {
+  const matches: string[] = [];
+  PATH_SCAN.lastIndex = 0;
+  let m = PATH_SCAN.exec(prompt);
+  while (m !== null) {
+    if (m[1] !== undefined) matches.push(m[0]);
+    m = PATH_SCAN.exec(prompt);
+  }
+  return matches;
+}
 
 // List item: "- item", "* item", "1. item"
 const LIST_ITEM = /^\s*(?:[-*]|\d+\.)\s+/gm;
@@ -67,7 +81,7 @@ export function breadthScore(prompt: string): { score: number; reasons: string[]
       reasons.push(`breadth phrase matched: "${matches[0] ?? ""}"`);
     }
   }
-  const pathMatches = prompt.match(PATH_TOKEN) ?? [];
+  const pathMatches = matchPathTokens(prompt);
   if (pathMatches.length >= 3) {
     score += 1;
     reasons.push(`${pathMatches.length} path-shaped tokens found`);

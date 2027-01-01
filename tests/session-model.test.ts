@@ -75,6 +75,67 @@ describe("running subagent models", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  test("handles 80 finished + 10 unfinished subagents with noisy tails, caches unchanged files, and invalidates on change", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-subagent-80-10-"));
+    const cacheDir = join(home, "cache");
+    try {
+      const transcript = join(home, "session.jsonl");
+      const dir = join(home, "session", "subagents");
+      await mkdir(dir, { recursive: true });
+      const now = Date.now();
+      const noise = Array.from({ length: 40 }, (_, i) =>
+        JSON.stringify({ type: "progress", step: i, payload: "x".repeat(300) }),
+      ).join("\n");
+
+      await Promise.all([
+        ...Array.from({ length: 80 }, async (_, i) => {
+          await writeFile(
+            join(dir, `agent-fin-${i}.meta.json`),
+            JSON.stringify({ finished: true, model: "claude-opus-4-6" }),
+          );
+          await writeFile(join(dir, `agent-fin-${i}.jsonl`), `${noise}\n`);
+        }),
+        ...Array.from({ length: 10 }, async (_, i) => {
+          const modelId = i < 6 ? "claude-opus-4-6" : "claude-sonnet-4-6";
+          await writeFile(
+            join(dir, `agent-run-${i}.meta.json`),
+            JSON.stringify({ finished: false, model: "claude-haiku-4-5" }),
+          );
+          await writeFile(
+            join(dir, `agent-run-${i}.jsonl`),
+            `${noise}\n${JSON.stringify({ type: "assistant", message: { model: modelId } })}\n${noise}\n{"truncated":`,
+          );
+        }),
+      ]);
+
+      expect(await runningSubagentModels(transcript, now, cacheDir)).toBe("6 opus · 4 sonnet");
+      // Second call hits per-file (mtimeNs, size) cache and produces identical output.
+      expect(await runningSubagentModels(transcript, now + 1000, cacheDir)).toBe(
+        "6 opus · 4 sonnet",
+      );
+
+      // Updating one running subagent's .jsonl invalidates its cached model immediately.
+      await writeFile(
+        join(dir, "agent-run-9.jsonl"),
+        `${JSON.stringify({ type: "assistant", message: { model: "claude-opus-4-6" } })}\n`,
+      );
+      expect(await runningSubagentModels(transcript, now + 2000, cacheDir)).toBe(
+        "7 opus · 3 sonnet",
+      );
+
+      // Marking one running subagent finished invalidates its cached meta immediately.
+      await writeFile(
+        join(dir, "agent-run-0.meta.json"),
+        JSON.stringify({ finished: true, model: "claude-opus-4-6" }),
+      );
+      expect(await runningSubagentModels(transcript, now + 3000, cacheDir)).toBe(
+        "6 opus · 3 sonnet",
+      );
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("refreshSessionModelMap", () => {

@@ -256,14 +256,12 @@ fn is_fast_safe_edit_path(path: &str) -> bool {
         || name.contains(".spec.")
         || name.contains("_test.")
         || name.starts_with("test_");
-    !(name.ends_with(".json")
-        || name.ends_with(".toml")
-        || is_test_name
-        || parts.any(|dir| matches!(dir, "__tests__" | "tests" | "test" | "e2e")))
+    !(is_test_name || parts.any(|dir| matches!(dir, "__tests__" | "tests" | "test" | "e2e")))
 }
 
 const MAX_EDIT_CHECK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_KNOWLEDGE_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_KNOWLEDGE_HINTS_BYTES: u64 = 2 * 1024 * 1024;
 const KNOWLEDGE_INDEX_TTL_MS: i128 = 6 * 60 * 60 * 1000;
 const KNOWLEDGE_QUALIFY_THRESHOLD: u32 = 3;
 const KNOWLEDGE_MAX_HAYSTACK_CHARS: usize = 20_000;
@@ -750,15 +748,65 @@ fn note_may_qualify(note: &Value, hay: &str) -> bool {
     false
 }
 
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Mirror of `parseHintState` in `src/hooks/knowledge-hint.ts`. Returns `None`
+/// on any unexpected shape so the caller conservatively delegates to Bun.
+fn parse_shown_knowledge_hints(value: &Value, session_id: &str) -> Option<HashSet<String>> {
+    let sessions = value.as_object()?.get("sessions")?.as_object()?;
+    for entry in sessions.values() {
+        if !is_string_array(entry) {
+            return None;
+        }
+    }
+    let mut shown = HashSet::new();
+    if let Some(arr) = sessions.get(session_id).and_then(Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.as_str() {
+                shown.insert(name.to_string());
+            }
+        }
+    }
+    Some(shown)
+}
+
+fn load_shown_knowledge_hints(hints_path: &Path, session_id: &str) -> Option<HashSet<String>> {
+    let (file, meta) = open_regular_file(hints_path)?;
+    if meta.len() > MAX_KNOWLEDGE_HINTS_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_KNOWLEDGE_HINTS_BYTES as usize));
+    file.take(MAX_KNOWLEDGE_HINTS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_KNOWLEDGE_HINTS_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    let value = engine_core::json::parse(text).ok()?;
+    parse_shown_knowledge_hints(&value, session_id)
+}
+
 /// Pure pre-filter over a parsed `knowledge-index.json` value. Returns `true`
 /// only when `knowledge-hint.ts` could emit a hint (delegate to Bun), and
 /// `false` when it is guaranteed to stay silent (stay on native fast path).
-fn knowledge_index_may_match(
+fn knowledge_index_may_match_with_shown<F>(
     value: &Value,
     expected_source: &str,
     now_ms: i128,
     parts: &[&str],
-) -> bool {
+    mut load_shown: F,
+) -> bool
+where
+    F: FnMut() -> Option<HashSet<String>>,
+{
     if value.get("source").and_then(Value::as_str) != Some(expected_source) {
         return false;
     }
@@ -784,11 +832,39 @@ fn knowledge_index_may_match(
         return false;
     }
 
-    notes.iter().any(|note| note_may_qualify(note, &hay))
+    let mut shown_cache: Option<Option<HashSet<String>>> = None;
+    for note in notes {
+        if !note_may_qualify(note, &hay) {
+            continue;
+        }
+        let shown = shown_cache.get_or_insert_with(&mut load_shown);
+        let Some(shown_set) = shown.as_ref() else {
+            return true;
+        };
+        let Some(name) = note.get("name").and_then(Value::as_str) else {
+            return true;
+        };
+        if !shown_set.contains(name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn knowledge_index_may_match(
+    value: &Value,
+    expected_source: &str,
+    now_ms: i128,
+    parts: &[&str],
+) -> bool {
+    knowledge_index_may_match_with_shown(value, expected_source, now_ms, parts, || None)
 }
 
 fn may_emit_knowledge_hint_for_source(
     index_path: &Path,
+    hints_path: &Path,
+    session_id: &str,
     expected_source: &str,
     now_ms: i128,
     parts: &[&str],
@@ -818,17 +894,31 @@ fn may_emit_knowledge_hint_for_source(
         // Matches JS `readState` returning `null` on invalid JSON.
         return false;
     };
-    knowledge_index_may_match(&value, expected_source, now_ms, parts)
+    knowledge_index_may_match_with_shown(&value, expected_source, now_ms, parts, || {
+        load_shown_knowledge_hints(hints_path, session_id)
+    })
 }
 
-fn may_emit_knowledge_hint(index_path: &Path, parts: &[&str]) -> bool {
+fn may_emit_knowledge_hint(
+    index_path: &Path,
+    hints_path: &Path,
+    session_id: &str,
+    parts: &[&str],
+) -> bool {
     let Some(expected_source) = expected_knowledge_source() else {
         return false;
     };
     let Some(now_ms) = now_unix_millis() else {
         return false;
     };
-    may_emit_knowledge_hint_for_source(index_path, &expected_source, now_ms, parts)
+    may_emit_knowledge_hint_for_source(
+        index_path,
+        hints_path,
+        session_id,
+        &expected_source,
+        now_ms,
+        parts,
+    )
 }
 
 /// Fast native PreToolUse dispatcher for hot Bash/Edit/Write paths.
@@ -865,44 +955,59 @@ fn cmd_dispatch(args: &[String]) {
         return;
     }
 
-    let parsed = engine_core::json::parse(&raw).ok();
-    if parsed.is_none() {
-        if let Some(sc) = script.as_deref() {
-            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+    let parsed = match engine_core::json::parse(&raw) {
+        Ok(v) => v,
+        Err(_) => {
+            if let Some(sc) = script.as_deref() {
+                delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+            }
+            println!(
+                "{}",
+                freeze_guard::format_block_json(
+                    "[Safety Net] Blocked: malformed JSON hook payload (fail-closed)."
+                )
+            );
+            process::exit(2);
         }
-        println!(
-            "{}",
-            freeze_guard::format_block_json(
-                "[Safety Net] Blocked: malformed JSON hook payload (fail-closed)."
-            )
-        );
-        process::exit(2);
-    }
+    };
     let tool_name = parsed
-        .as_ref()
-        .and_then(|v| v.get("tool_name").and_then(Value::as_str))
+        .get("tool_name")
+        .and_then(Value::as_str)
         .unwrap_or("");
+    let session_id = parsed
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_session_id(s))
+        .unwrap_or("unknown");
 
     let mut block_reason: Option<String> = None;
     let mut needs_bun_fallback = false;
 
     let input_str = |key: &str| {
         parsed
-            .as_ref()
-            .and_then(|v| v.get("tool_input"))
+            .get("tool_input")
             .and_then(|v| v.get(key))
             .and_then(Value::as_str)
     };
-    let knowledge_index_path = claude_home_dir().join("tmp").join("knowledge-index.json");
+    let claude_tmp = claude_home_dir().join("tmp");
+    let knowledge_index_path = claude_tmp.join("knowledge-index.json");
+    let knowledge_hints_path = claude_tmp.join("knowledge-hints.json");
 
     if tool_name == "Bash" {
         if script.is_some() {
             let command = input_str("command").unwrap_or("");
-            needs_bun_fallback = allow.is_some()
-                || env::var("CC_SAFETY_TEST_CRASH").is_ok()
-                || claude_home_dir().join("safety-net-overrides.json").exists()
-                || !input_str("command").is_some_and(is_fast_safe_bash)
-                || may_emit_knowledge_hint(&knowledge_index_path, &[command]);
+            // Commands accepted by `is_fast_safe_bash` are unconditionally safe
+            // and never blocked or altered by `--safety-net-allow` or override
+            // files, so check the fast path before delegating.
+            let fast_safe = input_str("command").is_some_and(is_fast_safe_bash);
+            needs_bun_fallback = env::var("CC_SAFETY_TEST_CRASH").is_ok()
+                || !fast_safe
+                || may_emit_knowledge_hint(
+                    &knowledge_index_path,
+                    &knowledge_hints_path,
+                    session_id,
+                    &[command],
+                );
         } else {
             let verdict = safety_net::evaluate_hook_stdin(&raw);
             if verdict.decision == SafetyDecision::Block {
@@ -910,7 +1015,7 @@ fn cmd_dispatch(args: &[String]) {
             }
         }
     } else if matches!(tool_name, "Edit" | "Write") {
-        block_reason = freeze_guard::evaluate_hook_stdin(&raw, &cwd);
+        block_reason = freeze_guard::evaluate_parsed(&parsed, &cwd);
         if block_reason.is_none() && script.is_some() {
             let file_path = input_str("file_path").unwrap_or("");
             let knowledge_parts: [&str; 2] = if tool_name == "Edit" {
@@ -927,7 +1032,12 @@ fn cmd_dispatch(args: &[String]) {
                     )
             };
             needs_bun_fallback = !is_fast_safe_edit_path(file_path)
-                || may_emit_knowledge_hint(&knowledge_index_path, &knowledge_parts)
+                || may_emit_knowledge_hint(
+                    &knowledge_index_path,
+                    &knowledge_hints_path,
+                    session_id,
+                    &knowledge_parts,
+                )
                 || edit_needs_check();
         }
     } else if script.is_some() {
@@ -1220,14 +1330,44 @@ mod tests {
     }
 
     #[test]
+    fn fast_safe_edit_path_allows_json_and_toml_outside_tests() {
+        assert!(is_fast_safe_edit_path("package.json"));
+        assert!(is_fast_safe_edit_path("Cargo.toml"));
+        assert!(is_fast_safe_edit_path("src/config/settings.json"));
+        assert!(is_fast_safe_edit_path("crates/engine-core/Cargo.toml"));
+        assert!(!is_fast_safe_edit_path("package.test.ts"));
+        assert!(!is_fast_safe_edit_path("package.test.json"));
+        assert!(!is_fast_safe_edit_path("foo.spec.toml"));
+        assert!(!is_fast_safe_edit_path("tests/fixture.json"));
+        assert!(!is_fast_safe_edit_path("__tests__/config.toml"));
+        assert!(!is_fast_safe_edit_path("e2e/data.json"));
+        assert!(!is_fast_safe_edit_path("test_utils.py"));
+        assert!(!is_fast_safe_edit_path("user_test.go"));
+    }
+
+    #[test]
+    fn safe_session_id_matches_ts_contract() {
+        assert!(is_safe_session_id("session-1_a.b"));
+        assert!(!is_safe_session_id(""));
+        assert!(!is_safe_session_id(".hidden"));
+        assert!(!is_safe_session_id("../escape"));
+        assert!(!is_safe_session_id("has space"));
+        assert!(!is_safe_session_id(&"a".repeat(129)));
+        assert!(is_safe_session_id(&"a".repeat(128)));
+    }
+
+    #[test]
     fn knowledge_index_file_loader_bounds_size_and_handles_corrupt_json() {
         let dir = make_temp_dir("kidx");
         let now_ms = parse_iso8601_millis("2026-12-26T14:00:00.000Z").unwrap();
         let src = "github.com/org/knowledge";
+        let missing_hints = dir.join("missing-hints.json");
 
         // Missing file -> false.
         assert!(!may_emit_knowledge_hint_for_source(
             &dir.join("missing.json"),
+            &missing_hints,
+            "sess-1",
             src,
             now_ms,
             &["isr"]
@@ -1236,15 +1376,31 @@ mod tests {
         // Malformed JSON -> false (matches JS readState returning null).
         let bad_json = dir.join("bad.json");
         fs::write(&bad_json, "{not valid json").expect("write bad json");
-        assert!(!may_emit_knowledge_hint_for_source(&bad_json, src, now_ms, &["isr"]));
+        assert!(!may_emit_knowledge_hint_for_source(
+            &bad_json,
+            &missing_hints,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr"]
+        ));
 
         // Oversized (> 2 MiB) -> true (delegates to Bun to preserve parity).
         let huge_json = dir.join("huge.json");
         fs::write(&huge_json, vec![b' '; (MAX_KNOWLEDGE_INDEX_BYTES as usize) + 32])
             .expect("write huge json");
-        assert!(may_emit_knowledge_hint_for_source(&huge_json, src, now_ms, &["isr"]));
         assert!(may_emit_knowledge_hint_for_source(
             &huge_json,
+            &missing_hints,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr"]
+        ));
+        assert!(may_emit_knowledge_hint_for_source(
+            &huge_json,
+            &missing_hints,
+            "sess-1",
             src,
             now_ms,
             &["git status -sb"]
@@ -1254,15 +1410,80 @@ mod tests {
         let good_json = dir.join("good.json");
         fs::write(
             &good_json,
-            r#"{"source":"github.com/org/knowledge","checkedAt":"2026-12-26T13:00:00.000Z","notes":[{"name":"isr-note","kind":"gotcha","tags":["isr"],"hook":"Watch ISR"}]}"#,
+            r#"{"source":"github.com/org/knowledge","checkedAt":"2026-12-26T13:00:00.000Z","notes":[{"name":"isr-note","kind":"gotcha","tags":["isr"],"hook":"Watch ISR"},{"name":"turso-note","kind":"gotcha","tags":["turso"],"hook":"Watch Turso"}]}"#,
         )
         .expect("write good json");
-        assert!(may_emit_knowledge_hint_for_source(&good_json, src, now_ms, &["isr"]));
+        assert!(may_emit_knowledge_hint_for_source(
+            &good_json,
+            &missing_hints,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr"]
+        ));
         assert!(!may_emit_knowledge_hint_for_source(
             &good_json,
+            &missing_hints,
+            "sess-1",
             src,
             now_ms,
             &["git status -sb"]
+        ));
+
+        // Shown hints in knowledge-hints.json skip already-shown notes for that session,
+        // while still delegating for other sessions or non-shown notes.
+        let hints_json = dir.join("knowledge-hints.json");
+        fs::write(&hints_json, r#"{"sessions":{"sess-1":["isr-note"]}}"#)
+            .expect("write hints json");
+        assert!(!may_emit_knowledge_hint_for_source(
+            &good_json,
+            &hints_json,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr"]
+        ));
+        assert!(may_emit_knowledge_hint_for_source(
+            &good_json,
+            &hints_json,
+            "sess-2",
+            src,
+            now_ms,
+            &["isr"]
+        ));
+        assert!(may_emit_knowledge_hint_for_source(
+            &good_json,
+            &hints_json,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr turso"]
+        ));
+
+        // Corrupted or invalid-shape hints JSON conservatively delegates to Bun.
+        let bad_hints = dir.join("bad-hints.json");
+        fs::write(&bad_hints, "{corrupt").expect("write bad hints");
+        assert!(may_emit_knowledge_hint_for_source(
+            &good_json,
+            &bad_hints,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr"]
+        ));
+        let bad_shape_hints = dir.join("bad-shape-hints.json");
+        fs::write(
+            &bad_shape_hints,
+            r#"{"sessions":{"sess-1":["isr-note"],"other":"not-an-array"}}"#,
+        )
+        .expect("write bad shape hints");
+        assert!(may_emit_knowledge_hint_for_source(
+            &good_json,
+            &bad_shape_hints,
+            "sess-1",
+            src,
+            now_ms,
+            &["isr"]
         ));
 
         let _ = fs::remove_dir_all(&dir);

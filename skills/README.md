@@ -1,18 +1,24 @@
 # Skills
 
-Skills turn ordinary requests into repeatable workflows. Claude Code and standalone Codex install
-the same active skill sources, but each host uses its own invocation, agent, hook, and tool
-mechanics.
+Skills turn ordinary requests into repeatable workflows across Claude Code, standalone Codex, and
+Google Antigravity.
 
-- Start with the [human skill guide](../docs/skills.md) for value, effects, approvals, output,
-  background behavior, prerequisites, host differences, and nearby alternatives.
-- Read a specific `skills/<name>/SKILL.md` for the executable procedure that the host follows.
-- Read [skill authoring](../docs/skill-authoring.md) before creating or changing a skill.
+| Host | Direct invocation | Example |
+|---|---|---|
+| Claude Code | `/<skill> [arguments]` | `/audit performance`, `/hunt 10x`, `/retro prs` |
+| Google Antigravity | `/<skill> [arguments]` or `/darkroom:<skill> [arguments]` | `/darkroom:hunt 10x` |
+| Standalone Codex | `$<skill> [arguments]` | `$codex review --base main` |
 
-Natural language works in both hosts. Pin a skill as `/skill-name` in Claude Code or `$skill-name`
-in standalone Codex. The canonical active-name registry is `ACTIVE_SKILLS` in
-[`src/lib/managed-skills.ts`](../src/lib/managed-skills.ts); this README does not maintain a second
-inventory.
+## Find a skill and its parameters
+
+- **[All 27 skills at a glance](../docs/skills.md#all-27-skills-at-a-glance)** — alphabetical table of every shipped skill, layer (`Core` vs `--darkroom`), parameters/modes, and one-line summary.
+- **By category:** [Build and change](../docs/skills.md#build-and-change) · [Understand, plan, and decide](../docs/skills.md#understand-plan-and-decide) · [Review, proof, and diagnosis](../docs/skills.md#review-proof-and-diagnosis) · [Coordinate and preserve work](../docs/skills.md#coordinate-and-preserve-work) · [Maintain Engine and team knowledge](../docs/skills.md#maintain-engine-and-team-knowledge)
+- **Executable procedures:** open any `skills/<name>/SKILL.md` in this folder.
+- **Authoring:** read [skill authoring](../docs/skill-authoring.md) before creating or changing a skill.
+
+The canonical active-name registry is `ACTIVE_SKILLS` in
+[`src/lib/managed-skills.ts`](../src/lib/managed-skills.ts); this README links to
+[`docs/skills.md`](../docs/skills.md) instead of duplicating the full table.
 
 Most Claude skills with `context: fork` run in the background and return by task notification.
 Standalone Codex keeps the same outcome and safety boundary through native agent controls, but its

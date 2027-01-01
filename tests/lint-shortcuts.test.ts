@@ -129,4 +129,31 @@ describe("lintShortcutsDir", () => {
     expect(formatLedger(await lintShortcutsDir(dir))).toBe("No SHORTCUT: debt. Clean ledger.");
     await rm(dir, { recursive: true, force: true });
   });
+
+  test("parallel scan preserves deterministic order, skips target/, and reports exact markers across 60+ files", async () => {
+    const files: Record<string, string> = {
+      "target/generated/a.rs": "// SHORTCUT: ignored rust artifact\n",
+    };
+    for (let i = 0; i < 60; i++) {
+      const name = `src/mod-${String(i).padStart(2, "0")}/item.ts`;
+      if (i === 5 || i === 33 || i === 58) {
+        files[name] = `// SHORTCUT: item ${i}\n// ceiling: limit ${i}\n// upgrade: trigger ${i}\n`;
+      } else {
+        files[name] = `export const v${i} = ${i};\n`;
+      }
+    }
+    const dir = await fixture(files);
+    try {
+      const result = await lintShortcutsDir(dir);
+      expect(result.fileCount).toBe(60);
+      expect(result.findings).toHaveLength(0);
+      expect(result.markers.map((m) => m.file)).toEqual([
+        "src/mod-05/item.ts",
+        "src/mod-33/item.ts",
+        "src/mod-58/item.ts",
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

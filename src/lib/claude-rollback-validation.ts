@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import { lstat, readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -9,8 +10,16 @@ import {
   MANAGED_TOP_LEVEL_PATHS,
   sharedDirOwnedFiles,
 } from "./managed-paths.ts";
-import { CLAUDE_DIR, sha256 } from "./platform.ts";
+import {
+  CLAUDE_DIR,
+  type ConcurrencyLimiter,
+  createConcurrencyLimiter,
+  mapConcurrent,
+  sha256,
+} from "./platform.ts";
 import { DestructiveSentinelSchema, readDestructiveSentinel } from "./version-delta.ts";
+
+const IO_CONCURRENCY = 32;
 
 /** True when a `tar -tzf` listing entry is unsafe to extract: an absolute
  *  path, or a path containing a ".." segment (path traversal). Pure/exported
@@ -227,45 +236,105 @@ export function assertContained(root: string, candidate: string): void {
   throw new Error(`Refusing to restore path outside staging: ${candidate}`);
 }
 
-export async function assertSafeStagedPath(staging: string, unit: string): Promise<void> {
+async function assertSafeStagedPathStat(
+  staging: string,
+  unit: string,
+  verifiedDirs?: Set<string>,
+): Promise<Stats> {
+  const segments = unit.split("/");
   let current = staging;
-  for (const segment of unit.split("/")) {
-    current = join(current, segment);
+  let leafMetadata: Stats | null = null;
+  for (let i = 0; i < segments.length; i++) {
+    current = join(current, segments[i] as string);
+    const isLeaf = i === segments.length - 1;
+    if (!isLeaf && verifiedDirs?.has(current)) continue;
     const metadata = await lstat(current).catch(() => null);
     if (!metadata || metadata.isSymbolicLink()) {
       throw new Error(`Missing or unsafe Claude backup payload: ${unit}`);
     }
+    if (!isLeaf && metadata.isDirectory()) {
+      verifiedDirs?.add(current);
+    }
+    if (isLeaf) leafMetadata = metadata;
   }
+  if (!leafMetadata) {
+    throw new Error(`Missing or unsafe Claude backup payload: ${unit}`);
+  }
+  return leafMetadata;
 }
 
-async function assertSafeStagedTree(
+export async function assertSafeStagedPath(
+  staging: string,
+  unit: string,
+  verifiedDirs?: Set<string>,
+): Promise<void> {
+  await assertSafeStagedPathStat(staging, unit, verifiedDirs);
+}
+
+async function assertSafeStagedSymlink(
   path: string,
   label: string,
   managedNodeModulesTarget: string | null,
 ): Promise<void> {
-  const metadata = await lstat(path);
-  if (metadata.isSymbolicLink()) {
-    const isManagedNodeModules = /^(?:\.claude\/)?src\/node_modules$/.test(label);
-    if (!isManagedNodeModules || !managedNodeModulesTarget) {
-      throw new Error(`Unsafe symlink in Claude backup: ${label}`);
-    }
-    const linkTarget = resolve(dirname(path), await readlink(path));
-    const canonicalTarget = await realpath(linkTarget).catch(() => null);
-    const targetMetadata = canonicalTarget ? await lstat(canonicalTarget).catch(() => null) : null;
-    if (
-      linkTarget !== managedNodeModulesTarget ||
-      canonicalTarget !== managedNodeModulesTarget ||
-      !targetMetadata?.isDirectory()
-    ) {
-      throw new Error(`Unsafe managed node_modules symlink in Claude backup: ${label}`);
-    }
-    return;
+  const isManagedNodeModules = /^(?:\.claude\/)?src\/node_modules$/.test(label);
+  if (!isManagedNodeModules || !managedNodeModulesTarget) {
+    throw new Error(`Unsafe symlink in Claude backup: ${label}`);
   }
-  if (metadata.isFile()) return;
-  if (!metadata.isDirectory()) throw new Error(`Unsupported entry in Claude backup: ${label}`);
-  for (const entry of await readdir(path)) {
-    await assertSafeStagedTree(join(path, entry), `${label}/${entry}`, managedNodeModulesTarget);
+  const linkTarget = resolve(dirname(path), await readlink(path));
+  const canonicalTarget = await realpath(linkTarget).catch(() => null);
+  const targetMetadata = canonicalTarget ? await lstat(canonicalTarget).catch(() => null) : null;
+  if (
+    linkTarget !== managedNodeModulesTarget ||
+    canonicalTarget !== managedNodeModulesTarget ||
+    !targetMetadata?.isDirectory()
+  ) {
+    throw new Error(`Unsafe managed node_modules symlink in Claude backup: ${label}`);
   }
+}
+
+async function assertSafeStagedTree(
+  rootPath: string,
+  rootLabel: string,
+  managedNodeModulesTarget: string | null,
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(IO_CONCURRENCY),
+): Promise<void> {
+  const walk = async (path: string, label: string, knownDirectory = false): Promise<void> => {
+    if (!knownDirectory) {
+      const metadata = await limiter.run(() => lstat(path));
+      if (metadata.isSymbolicLink()) {
+        await limiter.run(() => assertSafeStagedSymlink(path, label, managedNodeModulesTarget));
+        return;
+      }
+      if (metadata.isFile()) return;
+      if (!metadata.isDirectory()) throw new Error(`Unsupported entry in Claude backup: ${label}`);
+    }
+    const entries = await limiter.run(() => readdir(path, { withFileTypes: true }));
+    const childWork: Array<() => Promise<void>> = [];
+    for (const entry of entries) {
+      const childPath = join(path, entry.name);
+      const childLabel = `${label}/${entry.name}`;
+      if (entry.isSymbolicLink()) {
+        childWork.push(() =>
+          limiter.run(() =>
+            assertSafeStagedSymlink(childPath, childLabel, managedNodeModulesTarget),
+          ),
+        );
+      } else if (entry.isDirectory()) {
+        childWork.push(() => walk(childPath, childLabel, true));
+      } else if (entry.isFile()) {
+        // Regular non-symlink entry from d_type; safe without a second lstat.
+      } else {
+        // Unknown d_type or special entry (FIFO/socket/device): verify via lstat.
+        childWork.push(() => walk(childPath, childLabel, false));
+      }
+    }
+    if (childWork.length === 0) return;
+    const results = await Promise.allSettled(childWork.map((fn) => fn()));
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  };
+  await walk(rootPath, rootLabel, false);
 }
 
 async function parseStagedJson(path: string, label: string): Promise<unknown> {
@@ -324,13 +393,19 @@ async function nodeModulesMatches(path: string, expectedTarget: string): Promise
 }
 
 export async function captureCurrentClaudeOwnership(): Promise<CurrentClaudeOwnershipSnapshot> {
-  const sentinel = await readDestructiveSentinel(CLAUDE_DIR);
   const sentinelPath = join(CLAUDE_DIR, ".cc-settings-version");
-  const sentinelHash = await regularFileHash(sentinelPath);
-  const explicitFileHashes: Record<string, string | null> = {};
-  for (const path of [join(CLAUDE_DIR, "settings.json"), join(homedir(), ".claude.json")]) {
-    explicitFileHashes[path] = await regularFileHash(path);
-  }
+  const settingsPath = join(CLAUDE_DIR, "settings.json");
+  const claudeJsonPath = join(homedir(), ".claude.json");
+  const [sentinel, sentinelHash, settingsHash, claudeJsonHash] = await Promise.all([
+    readDestructiveSentinel(CLAUDE_DIR),
+    regularFileHash(sentinelPath),
+    regularFileHash(settingsPath),
+    regularFileHash(claudeJsonPath),
+  ]);
+  const explicitFileHashes: Record<string, string | null> = {
+    [settingsPath]: settingsHash,
+    [claudeJsonPath]: claudeJsonHash,
+  };
   if (!sentinel) {
     return { sentinelHash, managedFiles: {}, nodeModulesTarget: null, explicitFileHashes };
   }
@@ -356,15 +431,19 @@ export async function captureCurrentClaudeOwnership(): Promise<CurrentClaudeOwne
   const managedFiles = Object.fromEntries(
     Object.entries(sentinel.managed_files).map(([path, hash]) => [path, hash.toLowerCase()]),
   );
-  for (const [relativePath, expectedHash] of Object.entries(sentinel.managed_files)) {
-    const actualHash = await regularFileHash(join(CLAUDE_DIR, relativePath));
-    if (actualHash !== expectedHash.toLowerCase()) {
-      throw new Error(
-        `Claude rollback would overwrite modified managed content: ${relativePath}. ` +
-          "Restore the owned bytes or reinstall before rolling back.",
-      );
-    }
-  }
+  await mapConcurrent(
+    Object.entries(sentinel.managed_files),
+    IO_CONCURRENCY,
+    async ([relativePath, expectedHash]) => {
+      const actualHash = await regularFileHash(join(CLAUDE_DIR, relativePath));
+      if (actualHash !== expectedHash.toLowerCase()) {
+        throw new Error(
+          `Claude rollback would overwrite modified managed content: ${relativePath}. ` +
+            "Restore the owned bytes or reinstall before rolling back.",
+        );
+      }
+    },
+  );
   const installedNodeModules = join(CLAUDE_DIR, "src", "node_modules");
   const nodeModulesMetadata = await lstat(installedNodeModules).catch(() => null);
   let nodeModulesTarget: string | null = null;
@@ -392,19 +471,32 @@ export async function assertCurrentClaudeOwnershipMatches(
   snapshot: CurrentClaudeOwnershipSnapshot,
   targetManagedFiles: Record<string, string> = {},
 ): Promise<void> {
-  if ((await regularFileHash(join(CLAUDE_DIR, ".cc-settings-version"))) !== snapshot.sentinelHash) {
+  const [currentSentinelHash, explicitChecks] = await Promise.all([
+    regularFileHash(join(CLAUDE_DIR, ".cc-settings-version")),
+    Promise.all(
+      Object.entries(snapshot.explicitFileHashes).map(async ([path, expectedHash]) => ({
+        path,
+        matched: (await regularFileHash(path)) === expectedHash,
+      })),
+    ),
+  ]);
+  if (currentSentinelHash !== snapshot.sentinelHash) {
     throw new Error("Claude ownership sentinel changed after rollback preparation");
   }
-  for (const [path, expectedHash] of Object.entries(snapshot.explicitFileHashes)) {
-    if ((await regularFileHash(path)) !== expectedHash) {
-      throw new Error(`Claude rollback explicit state changed after preparation: ${path}`);
+  for (const check of explicitChecks) {
+    if (!check.matched) {
+      throw new Error(`Claude rollback explicit state changed after preparation: ${check.path}`);
     }
   }
-  for (const [relativePath, expectedHash] of Object.entries(snapshot.managedFiles)) {
-    if ((await regularFileHash(join(CLAUDE_DIR, relativePath))) !== expectedHash) {
-      throw new Error(`Claude managed file changed after rollback preparation: ${relativePath}`);
-    }
-  }
+  await mapConcurrent(
+    Object.entries(snapshot.managedFiles),
+    IO_CONCURRENCY,
+    async ([relativePath, expectedHash]) => {
+      if ((await regularFileHash(join(CLAUDE_DIR, relativePath))) !== expectedHash) {
+        throw new Error(`Claude managed file changed after rollback preparation: ${relativePath}`);
+      }
+    },
+  );
   const installedNodeModules = join(CLAUDE_DIR, "src", "node_modules");
   const nodeModulesMetadata = await lstat(installedNodeModules).catch(() => null);
   if (
@@ -414,13 +506,15 @@ export async function assertCurrentClaudeOwnershipMatches(
   ) {
     throw new Error("Claude src/node_modules changed after rollback preparation");
   }
-  for (const relativePath of Object.keys(targetManagedFiles)) {
-    if (relativePath in snapshot.managedFiles) continue;
+  const newTargetPaths = Object.keys(targetManagedFiles).filter(
+    (relativePath) => !(relativePath in snapshot.managedFiles),
+  );
+  await mapConcurrent(newTargetPaths, IO_CONCURRENCY, async (relativePath) => {
     const metadata = await lstat(join(CLAUDE_DIR, relativePath)).catch(() => null);
     if (metadata) {
       throw new Error(`Claude rollback target collides with unowned content: ${relativePath}`);
     }
-  }
+  });
 }
 
 export async function validateStagedRestore(
@@ -531,18 +625,26 @@ export async function validateStagedRestore(
           }
         }
       }
-      for (const [relativePath, expectedHash] of Object.entries(managedFiles)) {
-        const managedPath = join(managedRoot, relativePath);
-        assertContained(managedRoot, managedPath);
-        await assertSafeStagedPath(managedRoot, relativePath);
-        const metadata = await lstat(managedPath);
-        if (!metadata.isFile() || sha256(await readFile(managedPath)) !== expectedHash) {
-          throw new Error(
-            `Claude rollback archive has inconsistent managed-file ownership: ${relativePath}. ` +
-              "Reinstall cc-settings once before rolling back.",
+      const verifiedManagedDirs = new Set<string>();
+      await mapConcurrent(
+        Object.entries(managedFiles),
+        IO_CONCURRENCY,
+        async ([relativePath, expectedHash]) => {
+          const managedPath = join(managedRoot, relativePath);
+          assertContained(managedRoot, managedPath);
+          const metadata = await assertSafeStagedPathStat(
+            managedRoot,
+            relativePath,
+            verifiedManagedDirs,
           );
-        }
-      }
+          if (!metadata.isFile() || sha256(await readFile(managedPath)) !== expectedHash) {
+            throw new Error(
+              `Claude rollback archive has inconsistent managed-file ownership: ${relativePath}. ` +
+                "Reinstall cc-settings once before rolling back.",
+            );
+          }
+        },
+      );
       stagedOwnership = {
         managedFiles: Object.fromEntries(
           Object.entries(managedFiles).map(([path, hash]) => [path, hash.toLowerCase()]),
@@ -584,19 +686,27 @@ export async function validateStagedRestore(
   if (expectedNodeModulesTarget === null) managedNodeModulesTarget = null;
   if (!requireManagedOwnership && expectedManagedFiles !== undefined) {
     const managedRoot = homeRelative ? join(staging, ".claude") : staging;
-    for (const [relativePath, expectedHash] of Object.entries(expectedManagedFiles)) {
-      const managedPath = join(managedRoot, relativePath);
-      assertContained(managedRoot, managedPath);
-      await assertSafeStagedPath(managedRoot, relativePath);
-      const metadata = await lstat(managedPath).catch(() => null);
-      if (
-        !metadata?.isFile() ||
-        metadata.isSymbolicLink() ||
-        sha256(await readFile(managedPath)) !== expectedHash
-      ) {
-        throw new Error(`Claude compensation payload hash mismatch: ${relativePath}`);
-      }
-    }
+    const verifiedManagedDirs = new Set<string>();
+    await mapConcurrent(
+      Object.entries(expectedManagedFiles),
+      IO_CONCURRENCY,
+      async ([relativePath, expectedHash]) => {
+        const managedPath = join(managedRoot, relativePath);
+        assertContained(managedRoot, managedPath);
+        const metadata = await assertSafeStagedPathStat(
+          managedRoot,
+          relativePath,
+          verifiedManagedDirs,
+        );
+        if (
+          !metadata.isFile() ||
+          metadata.isSymbolicLink() ||
+          sha256(await readFile(managedPath)) !== expectedHash
+        ) {
+          throw new Error(`Claude compensation payload hash mismatch: ${relativePath}`);
+        }
+      },
+    );
     stagedOwnership = {
       managedFiles: Object.fromEntries(
         Object.entries(expectedManagedFiles).map(([path, hash]) => [path, hash.toLowerCase()]),
@@ -604,20 +714,20 @@ export async function validateStagedRestore(
       nodeModulesTarget: managedNodeModulesTarget,
     };
   }
-  for (const unit of units) {
+  const verifiedUnitDirs = new Set<string>();
+  const treeLimiter = createConcurrencyLimiter(IO_CONCURRENCY);
+  await mapConcurrent(units, IO_CONCURRENCY, async (unit) => {
     const path = join(staging, unit);
     assertContained(staging, path);
-    await assertSafeStagedPath(staging, unit);
+    const metadata = await assertSafeStagedPathStat(staging, unit, verifiedUnitDirs);
     const rel = homeRelative ? unit.replace(/^\.claude\//, "") : unit;
     const expectedFile = STAGED_FILE_UNITS.has(rel) || unit === ".claude.json";
-    const metadata = await lstat(path).catch(() => null);
-    if (!metadata || metadata.isSymbolicLink()) {
-      throw new Error(`Missing or unsafe Claude backup payload: ${unit}`);
-    }
     if (expectedFile ? !metadata.isFile() : !metadata.isDirectory()) {
       throw new Error(`Wrong Claude backup payload type: ${unit}`);
     }
-    if (metadata.isDirectory()) await assertSafeStagedTree(path, unit, managedNodeModulesTarget);
+    if (metadata.isDirectory()) {
+      await assertSafeStagedTree(path, unit, managedNodeModulesTarget, treeLimiter);
+    }
 
     if (rel === "settings.json") {
       const parsed = await parseStagedJson(path, "settings.json");
@@ -629,7 +739,7 @@ export async function validateStagedRestore(
         throw new Error("Invalid .claude.json in Claude backup");
       }
     }
-  }
+  });
   if (stagedOwnership) stagedOwnership.nodeModulesTarget = managedNodeModulesTarget;
   return stagedOwnership;
 }

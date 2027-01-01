@@ -7,7 +7,7 @@
 //   warning — surfaced but non-blocking
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { SkillFrontmatter } from "../schemas/skill.ts";
 import { ANTIGRAVITY_RULE_BYTES } from "./antigravity-package.ts";
@@ -19,6 +19,7 @@ import {
   type LintSeverity,
 } from "./lint-frontmatter.ts";
 import { ACTIVE_SKILLS } from "./managed-skills.ts";
+import { mapConcurrent } from "./platform.ts";
 
 export type SkillSeverity = LintSeverity;
 
@@ -121,6 +122,47 @@ interface LintOneResult {
   // Byte length of the frontmatter `description` field, or 0 when the
   // frontmatter doesn't parse (schema errors already cover that case).
   descriptionBytes: number;
+  isForked: boolean;
+}
+
+interface EvalCaseInfo {
+  dir: string;
+  tags: string[];
+  hasPrompt: boolean;
+  hasArgumentPhrase: boolean;
+}
+
+async function readOptionalFile(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+async function readEvalCases(evalsDir: string): Promise<EvalCaseInfo[]> {
+  if (!existsSync(evalsDir)) return [];
+  const entries = await readdir(evalsDir, { withFileTypes: true });
+  const dirs = entries.filter((d) => d.isDirectory());
+  const cases = await mapConcurrent(dirs, 32, async (d): Promise<EvalCaseInfo | null> => {
+    const [prompt, yaml] = await Promise.all([
+      readOptionalFile(join(evalsDir, d.name, "prompt.md")),
+      readOptionalFile(join(evalsDir, d.name, "case.yaml")),
+    ]);
+    if (prompt === null && yaml === null) return null;
+    const tags = new Set([
+      ...(prompt ? caseTags(prompt) : []),
+      ...(yaml ? caseYamlTags(yaml) : []),
+    ]);
+    return {
+      dir: d.name,
+      tags: [...tags],
+      hasPrompt: prompt !== null,
+      hasArgumentPhrase: prompt?.includes("as its argument") ?? false,
+    };
+  });
+  return cases.filter((c): c is EvalCaseInfo => c !== null);
 }
 
 async function lintOne(
@@ -155,7 +197,18 @@ async function lintOne(
 
   // The guide is explicit: no README.md inside a skill folder. All docs go in
   // SKILL.md or references/.
-  if (existsSync(join(dir, "README.md"))) {
+  const [hasReadme, contents] = await Promise.all([
+    access(join(dir, "README.md")).then(
+      () => true,
+      () => false,
+    ),
+    readFile(skillPath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    }),
+  ]);
+
+  if (hasReadme) {
     push(
       "error",
       "no-readme-inside",
@@ -163,13 +216,13 @@ async function lintOne(
     );
   }
 
-  if (!existsSync(skillPath)) {
+  if (contents === null) {
     push("error", "skill-md-missing", "SKILL.md not found (exact case required)");
-    return { findings, descriptionBytes };
+    return { findings, descriptionBytes, isForked: false };
   }
 
-  const contents = await readFile(skillPath);
   const text = contents.toString("utf8");
+  const isForked = checkManaged && /^context: fork$/m.test(text);
   if (checkManaged && contents.length > ANTIGRAVITY_RULE_BYTES) {
     push(
       "error",
@@ -179,7 +232,10 @@ async function lintOne(
   }
 
   // Same count as `wc -l`: newline characters, not split segments.
-  const lines = (text.match(/\n/g) ?? []).length;
+  let lines = 0;
+  for (let pos = contents.indexOf(0x0a); pos !== -1; pos = contents.indexOf(0x0a, pos + 1)) {
+    lines++;
+  }
   const exempt = SKILL_BODY_LINE_EXEMPTIONS[name];
   if (exempt === undefined && lines > SKILL_BODY_LINE_LIMIT) {
     push(
@@ -318,7 +374,7 @@ async function lintOne(
     findings.push({ skill: name, severity: f.severity, rule: f.rule, message: f.message });
   }
 
-  return { findings, descriptionBytes };
+  return { findings, descriptionBytes, isForked };
 }
 
 export async function lintSkillsDir(
@@ -353,30 +409,40 @@ export async function lintSkillsDir(
   const findings: LintFinding[] = [];
   const entries = await readdir(skillsDir, { withFileTypes: true });
   const skillNames: string[] = [];
+  const allEntryNames = new Set<string>();
 
   for (const entry of entries) {
+    allEntryNames.add(entry.name);
     if (!entry.isDirectory()) continue;
     skillNames.push(entry.name);
   }
 
+  const checkManaged = opts.checkManaged ?? false;
+  const checkPortability = opts.checkPortability ?? false;
+  const [skillResults, evalCases] = await Promise.all([
+    mapConcurrent(skillNames, 32, (name) =>
+      lintOne(skillsDir, name, checkManaged, checkPortability),
+    ),
+    checkManaged ? readEvalCases(join(skillsDir, "..", "evals")) : Promise.resolve([]),
+  ]);
+
   const descriptionBytesBySkill: Array<{ name: string; bytes: number }> = [];
+  const forkedSkills = new Set<string>();
   let totalDescriptionBytes = 0;
 
-  for (const name of skillNames) {
-    const { findings: skillFindings, descriptionBytes } = await lintOne(
-      skillsDir,
-      name,
-      opts.checkManaged ?? false,
-      opts.checkPortability ?? false,
-    );
-    findings.push(...skillFindings);
-    descriptionBytesBySkill.push({ name, bytes: descriptionBytes });
-    totalDescriptionBytes += descriptionBytes;
+  for (let i = 0; i < skillNames.length; i++) {
+    const name = skillNames[i];
+    const result = skillResults[i];
+    if (name === undefined || result === undefined) continue;
+    findings.push(...result.findings);
+    descriptionBytesBySkill.push({ name, bytes: result.descriptionBytes });
+    totalDescriptionBytes += result.descriptionBytes;
+    if (result.isForked) forkedSkills.add(name);
   }
 
   // Same opt-in as the count ratchet: index-byte totals are only meaningful
   // against the canonical skills/ dir, not a small test fixture.
-  if (opts.checkManaged) {
+  if (checkManaged) {
     const budget = opts.descriptionByteBudget ?? SKILL_DESCRIPTION_BYTE_BUDGET;
     if (totalDescriptionBytes > budget) {
       const topOffenders = [...descriptionBytesBySkill]
@@ -395,7 +461,7 @@ export async function lintSkillsDir(
 
   // Repo-level invariant, so it rides the same opt-in as the ACTIVE_SKILLS parity
   // check below: a baseline of 40 is meaningless against a 2-skill test fixture.
-  if (opts.checkManaged && skillNames.length !== SKILL_COUNT_BASELINE) {
+  if (checkManaged && skillNames.length !== SKILL_COUNT_BASELINE) {
     const count = skillNames.length;
     findings.push({
       skill: "(repo)",
@@ -413,7 +479,7 @@ export async function lintSkillsDir(
   // iterates ACTIVE_SKILLS); an ACTIVE_SKILLS entry with no directory is stale.
   // Repo-level invariant — only meaningful against the canonical skills/ dir, so
   // it is opt-in (the CLI enables it for the default repo run, not custom dirs).
-  if (opts.checkManaged) {
+  if (checkManaged) {
     const onDisk = new Set(skillNames);
     const active = new Set(ACTIVE_SKILLS);
     for (const name of skillNames) {
@@ -438,13 +504,14 @@ export async function lintSkillsDir(
         });
       }
     }
-  }
 
-  // Every managed skill needs at least one `claude plugin eval` case tagged
-  // with its name: the pre-push gate (src/scripts/eval-changed.ts) can only
-  // check a skill edit that has a case to run.
-  if (opts.checkManaged) {
-    const covered = new Set(evalCaseTags(join(skillsDir, "..", "evals")).flatMap(([, t]) => t));
+    // Every managed skill needs at least one `claude plugin eval` case tagged
+    // with its name: the pre-push gate (src/scripts/eval-changed.ts) can only
+    // check a skill edit that has a case to run.
+    const covered = new Set<string>();
+    for (const evalCase of evalCases) {
+      for (const tag of evalCase.tags) covered.add(tag);
+    }
     for (const name of skillNames) {
       if (!covered.has(name)) {
         findings.push({
@@ -458,18 +525,29 @@ export async function lintSkillsDir(
 
     // A forked skill sees only its argument. When the agent invokes it bare,
     // the case grades the agent's own answer, not the skill.
-    const evalsDir = join(skillsDir, "..", "evals");
-    for (const [dir, tags] of evalCaseTags(evalsDir)) {
-      const prompt = join(evalsDir, dir, "prompt.md");
-      if (!existsSync(prompt) || readFileSync(prompt, "utf8").includes("as its argument")) continue;
-      for (const name of tags) {
-        const skillMd = join(skillsDir, name, "SKILL.md");
-        if (existsSync(skillMd) && /^context: fork$/m.test(readFileSync(skillMd, "utf8"))) {
+    const forkedFallbackCache = new Map<string, boolean>();
+    const isSkillForked = (name: string): boolean => {
+      if (onDisk.has(name)) return forkedSkills.has(name);
+      if (!allEntryNames.has(name) && !name.includes("/") && !name.includes("\\")) {
+        return false;
+      }
+      const cached = forkedFallbackCache.get(name);
+      if (cached !== undefined) return cached;
+      const skillMd = join(skillsDir, name, "SKILL.md");
+      const forked = existsSync(skillMd) && /^context: fork$/m.test(readFileSync(skillMd, "utf8"));
+      forkedFallbackCache.set(name, forked);
+      return forked;
+    };
+
+    for (const evalCase of evalCases) {
+      if (!evalCase.hasPrompt || evalCase.hasArgumentPhrase) continue;
+      for (const name of evalCase.tags) {
+        if (isSkillForked(name)) {
           findings.push({
             skill: name,
             severity: "error",
             rule: "eval-fork-argument",
-            message: `evals/${dir}/prompt.md must tell the agent to pass the whole message to the forked skill "as its argument"`,
+            message: `evals/${evalCase.dir}/prompt.md must tell the agent to pass the whole message to the forked skill "as its argument"`,
           });
         }
       }

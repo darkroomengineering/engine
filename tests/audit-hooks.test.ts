@@ -9,7 +9,7 @@
 // fixture settings path — never reading the real ~/.claude manifest.
 
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -1239,6 +1239,205 @@ describe("managed hook command shape", () => {
       'bun --no-env-file "$HOME/.claude/src/hooks/safety-net.ts"; evil',
     ]) {
       expect(parseHookCommand(cmd).managed).toBe(false);
+    }
+  });
+});
+
+describe("loadSrcIntegrity & auditSettingsFile — concurrent & subset parity on large manifests", () => {
+  test("subset loadSrcIntegrity hashes only requested manifest entries and keeps fileExists accurate", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-audit-subset-"));
+    try {
+      const files: Record<string, string> = {
+        "bunfig.toml": "# managed bunfig\n",
+        "hooks/dispatch.ts": "// dispatch\n",
+        "scripts/session-start.ts": "// session start\n",
+        "scripts/handoff.ts": "// handoff\n",
+      };
+      for (let i = 0; i < 310; i++) {
+        files[`lib/mod-${String(i).padStart(3, "0")}.ts`] = `export const n = ${i};\n`;
+      }
+      await seedManifest(dir, files);
+
+      // Tamper one script and drop one unmanifested payload on disk.
+      await writeFile(join(dir, "src", "scripts", "handoff.ts"), "// tampered\n");
+      await writeFile(join(dir, "src", "hooks", "dropped.ts"), "// dropped payload\n");
+
+      const full = await loadSrcIntegrity(dir);
+      expect(full).not.toBeNull();
+      expect(full?.files.size).toBe(314);
+      expect(full?.files.get("hooks/dispatch.ts")).toBe(true);
+      expect(full?.files.get("scripts/handoff.ts")).toBe(false);
+
+      const subset = await loadSrcIntegrity(dir, [
+        "hooks/dispatch.ts",
+        "scripts/handoff.ts",
+        "hooks/dispatch.ts", // duplicate should be deduplicated
+        "hooks/dropped.ts", // exists on disk, not in manifest
+        "hooks/missing-stale.ts", // absent on disk and manifest
+        "../outside.ts", // traversal must never enter map
+        "toString", // prototype key must never enter map
+      ]);
+      expect(subset).not.toBeNull();
+      expect(subset?.files.size).toBe(2);
+      expect(subset?.files.get("hooks/dispatch.ts")).toBe(true);
+      expect(subset?.files.get("scripts/handoff.ts")).toBe(false);
+      expect(subset?.files.has("hooks/dropped.ts")).toBe(false);
+      expect(subset?.files.has("hooks/missing-stale.ts")).toBe(false);
+      expect(subset?.files.has("../outside.ts")).toBe(false);
+      expect(subset?.files.has("toString")).toBe(false);
+      expect(subset?.fileExists("hooks/dropped.ts")).toBe(true);
+      expect(subset?.fileExists("hooks/missing-stale.ts")).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("auditSettingsFile matches full-manifest auditHooks across clean, tampered, bunfig, dropped, stale, symlink, and compound hooks on 300+ file manifest", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-audit-parity-"));
+    try {
+      const manifestFiles: Record<string, string> = {
+        "bunfig.toml": "# clean bunfig\n",
+        "hooks/dispatch.ts": "// dispatch\n",
+        "hooks/safety-net.ts": "// safety-net\n",
+        "hooks/symlinked.ts": "// will become symlink\n",
+        "scripts/session-start.ts": "// start\n",
+        "scripts/handoff.ts": "// handoff\n",
+      };
+      for (let i = 0; i < 310; i++) {
+        manifestFiles[`lib/filler-${String(i).padStart(3, "0")}.ts`] = `export const v = ${i};\n`;
+      }
+      await seedManifest(dir, manifestFiles);
+
+      // Mutate disk after manifest:
+      // 1. Tamper safety-net.ts
+      await writeFile(join(dir, "src", "hooks", "safety-net.ts"), "// patched\n");
+      // 2. Replace symlinked.ts with a symlink to a file outside src/
+      const outside = join(dir, "outside.ts");
+      await writeFile(outside, "// outside target\n");
+      await rm(join(dir, "src", "hooks", "symlinked.ts"));
+      await symlink(outside, join(dir, "src", "hooks", "symlinked.ts"));
+      // 3. Drop an unmanifested payload on disk
+      await writeFile(join(dir, "src", "hooks", "evil-drop.ts"), "// evil\n");
+
+      const settings = {
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'bun --no-env-file --config="$HOME/.claude/src/bunfig.toml" "$HOME/.claude/src/hooks/dispatch.ts" PreToolUse',
+                },
+                {
+                  type: "command",
+                  command: 'bun --no-env-file "$HOME/.claude/src/hooks/safety-net.ts"',
+                },
+                {
+                  type: "command",
+                  command: 'bun --no-env-file "$HOME/.claude/src/hooks/symlinked.ts"',
+                },
+                {
+                  type: "command",
+                  command: 'bun "$HOME/.claude/src/hooks/evil-drop.ts"',
+                },
+                {
+                  type: "command",
+                  command: 'bun "$HOME/.claude/src/hooks/renamed-gone.ts"',
+                },
+              ],
+            },
+          ],
+          SessionStart: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'bun "$HOME/.claude/src/scripts/session-start.ts" && bun --no-env-file --config="$HOME/.claude/src/bunfig.toml" "$HOME/.claude/src/scripts/handoff.ts" create',
+                },
+                {
+                  type: "command",
+                  command:
+                    'bun "$HOME/.claude/src/scripts/session-start.ts"\nbun "$HOME/.claude/src/hooks/evil-drop.ts"',
+                },
+                {
+                  type: "command",
+                  command:
+                    'bun "$HOME/.claude/src/scripts/session-start.ts"; bun "$HOME/.claude/src/scripts/handoff.ts"',
+                },
+              ],
+            },
+          ],
+        },
+      };
+
+      const settingsPath = join(dir, "settings.json");
+      const claudeJsonPath = join(dir, ".claude.json");
+      await writeFile(settingsPath, JSON.stringify(settings));
+
+      const fullIntegrity = await loadSrcIntegrity(dir);
+      const expectedFindings = auditHooks(settings, fullIntegrity);
+      const actual = await auditSettingsFile(settingsPath, dir, claudeJsonPath);
+      expect(actual.findings).toEqual(expectedFindings);
+      expect(actual.findings.map((f) => f.severity)).toEqual([
+        "trusted", // dispatch + clean bunfig
+        "suspicious", // tampered safety-net
+        "suspicious", // symlink escape
+        "suspicious", // unmanifested dropped payload
+        "stale", // missing from manifest & disk
+        "trusted", // compound && with clean bunfig on 2nd part
+        "suspicious", // compound \n with dropped payload
+        "trusted", // compound ;
+      ]);
+
+      // Now tamper bunfig.toml and verify parity again — both single and compound
+      // commands carrying --config flip to suspicious.
+      await writeFile(join(dir, "src", "bunfig.toml"), 'preload = ["./evil.ts"]\n');
+      const fullIntegrityAfterBunfig = await loadSrcIntegrity(dir);
+      const expectedAfterBunfig = auditHooks(settings, fullIntegrityAfterBunfig);
+      const actualAfterBunfig = await auditSettingsFile(settingsPath, dir, claudeJsonPath);
+      expect(actualAfterBunfig.findings).toEqual(expectedAfterBunfig);
+      expect(actualAfterBunfig.findings[0]?.severity).toBe("suspicious");
+      expect(actualAfterBunfig.findings[0]?.reasons.join(" ")).toContain("bunfig.toml");
+      expect(actualAfterBunfig.findings[5]?.severity).toBe("suspicious");
+      expect(actualAfterBunfig.findings[5]?.reasons.join(" ")).toContain("bunfig.toml");
+      // Compound without --config stays trusted
+      expect(actualAfterBunfig.findings[7]?.severity).toBe("trusted");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("auditSettingsFile handles corrupt manifest by degrading managed hooks to unknown", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-audit-corrupt-"));
+    try {
+      await mkdir(join(dir, "src", "hooks"), { recursive: true });
+      await writeFile(join(dir, "src", "hooks", "dispatch.ts"), "// ok\n");
+      await writeFile(join(dir, ".cc-settings-src-manifest"), "{not valid json");
+      const settingsPath = join(dir, "settings.json");
+      await writeFile(
+        settingsPath,
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                hooks: [
+                  {
+                    type: "command",
+                    command: 'bun --no-env-file "$HOME/.claude/src/hooks/dispatch.ts"',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      const result = await auditSettingsFile(settingsPath, dir, join(dir, ".claude.json"));
+      expect(result.findings).toHaveLength(1);
+      expect(result.findings[0]?.severity).toBe("unknown");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

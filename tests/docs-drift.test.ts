@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDarkroomSkill } from "../src/lib/darkroom-layer.ts";
 import { parseFrontmatter } from "../src/lib/frontmatter.ts";
+import { ACTIVE_SKILLS } from "../src/lib/managed-skills.ts";
 import { HooksBlock } from "../src/schemas/hooks.ts";
 
 const root = join(import.meta.dir, "..");
@@ -125,5 +127,51 @@ test("Claude and Codex name the same agents for shared delegation routes", () =>
   expect(codex.get(security), security).toBe("security-reviewer");
   for (const [work, agent] of codex) {
     expect(claude.get(work), work).toBe(agent);
+  }
+});
+
+test("docs/skills.md lists every active skill, its layer, section heading, and argument-hint modes", () => {
+  const skillsDoc = read("docs/skills.md");
+  const quickTable =
+    skillsDoc.match(/^## All \d+ skills at a glance\n([\s\S]*?)(?=^## )/m)?.[1] ?? "";
+  const rows = [
+    ...quickTable.matchAll(/^\| \[`([\w-]+)`\]\(#([\w-]+)\) \| (`--darkroom`|Core) \|/gm),
+  ];
+
+  const documented = rows.map(([, name, anchor, layer]) => ({ name, anchor, layer }));
+  const expected = [...ACTIVE_SKILLS].sort().map((name) => ({
+    name,
+    anchor: name,
+    layer: isDarkroomSkill(name) ? "`--darkroom`" : "Core",
+  }));
+  expect(documented).toEqual(expected);
+
+  for (const skill of ACTIVE_SKILLS) {
+    expect(skillsDoc, `missing ### \`${skill}\` heading in docs/skills.md`).toContain(
+      `\n### \`${skill}\`\n`,
+    );
+
+    const fm = parseFrontmatter(read(`skills/${skill}/SKILL.md`));
+    const hint =
+      fm &&
+      typeof fm === "object" &&
+      "argument-hint" in fm &&
+      typeof fm["argument-hint"] === "string"
+        ? fm["argument-hint"]
+        : null;
+    if (!hint) continue;
+
+    // Extract pipe-delimited literal choices from bracket groups like "[sync|update|migrate]"
+    for (const [, group] of hint.matchAll(/\[([^\]]+\|[^\]]+)\]/g)) {
+      for (const rawChoice of (group ?? "").split("|")) {
+        const choice = rawChoice.trim();
+        if (/^[a-z0-9-]+$/i.test(choice)) {
+          expect(
+            skillsDoc,
+            `docs/skills.md missing documented parameter/mode "${choice}" from skills/${skill}/SKILL.md argument-hint`,
+          ).toContain(choice);
+        }
+      }
+    }
   }
 });

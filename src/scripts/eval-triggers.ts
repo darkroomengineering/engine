@@ -34,6 +34,7 @@ export const DEFAULT_RUNS = 3;
 // Measured $1.13 for 20 runs on claude-sonnet-5-5 with caching off
 // (2026-10-21), so 20 prompts x 3 runs is about $3.40 (est.).
 export const DEFAULT_MAX_COST = 5;
+export const DEFAULT_CONCURRENCY = 6;
 const RUN_TIMEOUT_MS = 180_000;
 const NO_MCP = JSON.stringify({ mcpServers: {} });
 
@@ -50,7 +51,7 @@ const BLOCK_TOOLS = JSON.stringify({
   },
 });
 
-export const HELP = `Usage: bun src/scripts/eval-triggers.ts <skill> [--runs <n>] [--max-cost-usd <n>] [--model <id>]
+export const HELP = `Usage: bun src/scripts/eval-triggers.ts <skill> [--runs <n>] [--max-cost-usd <n>] [--model <id>] [--concurrency <n>]
 
 Runs the prompts in evals/triggers/<skill>.json through \`claude -p\` and scores
 whether the installed skill loads: recall on "should", false-trigger rate on
@@ -59,8 +60,9 @@ servers. Run setup.sh first; it measures ~/.claude/skills/<skill>.
 
   --runs <n>           runs per prompt (default ${DEFAULT_RUNS})
   --max-cost-usd <n>   cost ceiling in USD (default ${DEFAULT_MAX_COST}); checked before each run, so the
-                       overrun is bounded to one run
+                       overrun is bounded to the in-flight runs
   --model <id>         model for the runs (default ${DEFAULT_MODEL})
+  --concurrency <n>    max concurrent \`claude -p\` runs (default ${DEFAULT_CONCURRENCY}; use 1 for serial)
   -h, --help           show this text`;
 
 export const TriggerSet = z.strictObject({
@@ -186,39 +188,27 @@ export interface TriggerOutcome {
   costUsd: number;
 }
 
+export interface PromptTask {
+  kind: PromptKind;
+  prompt: string;
+  remainingBudget: number;
+}
+
+export type PromptRunner = (task: PromptTask) => Promise<RunResult>;
+
 interface CheckOptions {
   skill: string;
   runs: number;
   maxCost: number;
   model: string;
+  concurrency?: number;
   root?: string;
   log?: (line: string) => void;
+  /** Optional async runner override for deterministic unit tests. */
+  runPrompt?: PromptRunner;
 }
 
-export function checkTriggers(opts: CheckOptions): TriggerOutcome {
-  const root = opts.root ?? ROOT;
-  const log = opts.log ?? ((line: string) => console.error(line));
-  const skip = (reason: string, costUsd = 0): TriggerOutcome => ({
-    status: "skipped",
-    reason,
-    costUsd,
-  });
-
-  const setPath = triggerSetPath(opts.skill, root);
-  if (!existsSync(setPath)) return skip(`no prompt set at evals/triggers/${opts.skill}.json`);
-  const set = loadTriggerSet(setPath);
-  if (typeof set === "string") return { status: "fail", reason: set, costUsd: 0 };
-
-  const branch = join(root, "skills", opts.skill, "SKILL.md");
-  if (!existsSync(branch)) return skip(`no skill named ${opts.skill} under skills/`);
-  const installed = join(homedir(), ".claude", "skills", opts.skill, "SKILL.md");
-  if (!existsSync(installed)) return skip(`${opts.skill} is not installed; run setup.sh`);
-  const branchDescription = descriptionOf(readFileSync(branch, "utf8"));
-  if (descriptionOf(readFileSync(installed, "utf8")) !== branchDescription) {
-    return skip("the installed description differs from the branch; run setup.sh, then rerun");
-  }
-  if (!Bun.which("claude")) return skip("claude CLI not found");
-
+function buildTriggerEnv(): Record<string, string | undefined> {
   const env = measurementEnv();
   // Claude Code refuses to start inside another session while this is set.
   delete env.CLAUDECODE;
@@ -227,70 +217,98 @@ export function checkTriggers(opts: CheckOptions): TriggerOutcome {
   // prompt rewrites ~23k tokens that are never read back. Uncached input costs
   // about 20% less per prompt set ($1.13 vs $1.42 per 20 runs, 2026-10-21).
   env.DISABLE_PROMPT_CACHING = "1";
-  const graded: Graded[] = [];
-  let spent = 0;
-  let errored = 0;
-  let cut = false;
-  const plan = interleave(set);
-  const cwd = mkdtempSync(join(tmpdir(), "cc-settings-triggers-"));
-  try {
-    outer: for (let r = 0; r < opts.runs; r++) {
-      for (const { kind, prompt } of plan) {
-        if (spent >= opts.maxCost) {
-          cut = true;
-          break outer;
-        }
-        const proc = Bun.spawnSync({
-          cmd: [
-            "claude",
-            "-p",
-            prompt,
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--max-turns",
-            "1",
-            "--no-session-persistence",
-            "--model",
-            opts.model,
-            "--settings",
-            BLOCK_TOOLS,
-            "--tools",
-            "Skill",
-            "--strict-mcp-config",
-            "--mcp-config",
-            NO_MCP,
-            "--max-budget-usd",
-            (opts.maxCost - spent).toFixed(4),
-          ],
-          cwd,
-          env,
-          stdout: "pipe",
-          stderr: "pipe",
-          timeout: RUN_TIMEOUT_MS,
-        });
-        const run = parseRun(new TextDecoder().decode(proc.stdout), opts.skill);
-        spent += run.costUsd ?? 0;
-        if (run.loaded === false) {
-          return skip(`claude -p did not list ${opts.skill} among its skills`, spent);
-        }
-        if (run.costUsd === null) {
-          errored++;
-          log(`  error  ${kind}  ${prompt.slice(0, 70)}`);
-          continue;
-        }
-        graded.push({ kind, prompt, triggered: run.triggered });
-        const hit = kind === "should" ? run.triggered : !run.triggered;
-        const what = run.called.length > 0 ? run.called.join(",") : "text only";
-        log(
-          `  ${hit ? "ok  " : "MISS"}  ${kind.padEnd(9)}  ${what.padEnd(16)}  ${prompt.slice(0, 60)}`,
-        );
-      }
-    }
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
+  return env;
+}
+
+function buildClaudeArgs(prompt: string, model: string, remainingBudget: number): string[] {
+  return [
+    "claude",
+    "-p",
+    prompt,
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--max-turns",
+    "1",
+    "--no-session-persistence",
+    "--model",
+    model,
+    "--settings",
+    BLOCK_TOOLS,
+    "--tools",
+    "Skill",
+    "--strict-mcp-config",
+    "--mcp-config",
+    NO_MCP,
+    "--max-budget-usd",
+    Math.max(0, remainingBudget).toFixed(4),
+  ];
+}
+
+function preflightTriggerCheck(
+  opts: CheckOptions,
+  skipInstallAndCli: boolean,
+): { kind: "done"; outcome: TriggerOutcome } | { kind: "ready"; set: TriggerSet } {
+  const root = opts.root ?? ROOT;
+  const skip = (reason: string): { kind: "done"; outcome: TriggerOutcome } => ({
+    kind: "done",
+    outcome: { status: "skipped", reason, costUsd: 0 },
+  });
+
+  const setPath = triggerSetPath(opts.skill, root);
+  if (!existsSync(setPath)) return skip(`no prompt set at evals/triggers/${opts.skill}.json`);
+  const set = loadTriggerSet(setPath);
+  if (typeof set === "string") {
+    return { kind: "done", outcome: { status: "fail", reason: set, costUsd: 0 } };
   }
 
+  if (!skipInstallAndCli) {
+    const branch = join(root, "skills", opts.skill, "SKILL.md");
+    if (!existsSync(branch)) return skip(`no skill named ${opts.skill} under skills/`);
+    const installed = join(homedir(), ".claude", "skills", opts.skill, "SKILL.md");
+    if (!existsSync(installed)) return skip(`${opts.skill} is not installed; run setup.sh`);
+    const branchDescription = descriptionOf(readFileSync(branch, "utf8"));
+    if (descriptionOf(readFileSync(installed, "utf8")) !== branchDescription) {
+      return skip("the installed description differs from the branch; run setup.sh, then rerun");
+    }
+    if (!Bun.which("claude")) return skip("claude CLI not found");
+  }
+
+  return { kind: "ready", set };
+}
+
+function logRunResult(
+  kind: PromptKind,
+  prompt: string,
+  run: RunResult,
+  graded: Graded[],
+  log: (line: string) => void,
+): boolean {
+  if (run.costUsd === null) {
+    log(`  error  ${kind}  ${prompt.slice(0, 70)}`);
+    return false;
+  }
+  graded.push({ kind, prompt, triggered: run.triggered });
+  const hit = kind === "should" ? run.triggered : !run.triggered;
+  const what = run.called.length > 0 ? run.called.join(",") : "text only";
+  log(`  ${hit ? "ok  " : "MISS"}  ${kind.padEnd(9)}  ${what.padEnd(16)}  ${prompt.slice(0, 60)}`);
+  return true;
+}
+
+function finalizeTriggerOutcome(
+  opts: CheckOptions,
+  set: TriggerSet,
+  graded: Graded[],
+  errored: number,
+  spent: number,
+  cut: boolean,
+  log: (line: string) => void,
+): TriggerOutcome {
+  const skip = (reason: string, costUsd = spent): TriggerOutcome => ({
+    status: "skipped",
+    reason,
+    costUsd,
+  });
   const { recall, falseTrigger } = scoreTriggers(graded);
   const pct = (n: number | null) => (n === null ? "n/a" : `${(n * 100).toFixed(0)}%`);
   log(
@@ -314,6 +332,180 @@ export function checkTriggers(opts: CheckOptions): TriggerOutcome {
     : { status: "pass", reason: "thresholds met", costUsd: spent };
 }
 
+export function checkTriggers(opts: CheckOptions): TriggerOutcome {
+  const log = opts.log ?? ((line: string) => console.error(line));
+  const preflight = preflightTriggerCheck(opts, false);
+  if (preflight.kind === "done") return preflight.outcome;
+  const { set } = preflight;
+
+  const env = buildTriggerEnv();
+  const graded: Graded[] = [];
+  let spent = 0;
+  let errored = 0;
+  let cut = false;
+  const plan = interleave(set);
+  const cwd = mkdtempSync(join(tmpdir(), "cc-settings-triggers-"));
+  try {
+    outer: for (let r = 0; r < opts.runs; r++) {
+      for (const { kind, prompt } of plan) {
+        if (spent >= opts.maxCost) {
+          cut = true;
+          break outer;
+        }
+        const proc = Bun.spawnSync({
+          cmd: buildClaudeArgs(prompt, opts.model, opts.maxCost - spent),
+          cwd,
+          env,
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: RUN_TIMEOUT_MS,
+        });
+        const run = parseRun(new TextDecoder().decode(proc.stdout), opts.skill);
+        spent += run.costUsd ?? 0;
+        if (run.loaded === false) {
+          return {
+            status: "skipped",
+            reason: `claude -p did not list ${opts.skill} among its skills`,
+            costUsd: spent,
+          };
+        }
+        if (!logRunResult(kind, prompt, run, graded, log)) errored++;
+      }
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+
+  return finalizeTriggerOutcome(opts, set, graded, errored, spent, cut, log);
+}
+
+/** Run trigger checks with bounded async concurrency (`Bun.spawn`) while
+ *  preserving deterministic result/log ordering, budget checks, and error
+ *  semantics. */
+export async function checkTriggersAsync(opts: CheckOptions): Promise<TriggerOutcome> {
+  const log = opts.log ?? ((line: string) => console.error(line));
+  const customRunner = opts.runPrompt;
+  const preflight = preflightTriggerCheck(opts, customRunner !== undefined);
+  if (preflight.kind === "done") return preflight.outcome;
+  const { set } = preflight;
+
+  const plan = interleave(set);
+  const tasks: { kind: PromptKind; prompt: string }[] = [];
+  for (let r = 0; r < opts.runs; r++) {
+    for (const item of plan) tasks.push(item);
+  }
+
+  const concurrency = Math.max(1, Math.floor(opts.concurrency ?? DEFAULT_CONCURRENCY));
+  const graded: Graded[] = [];
+  const results: Array<RunResult | undefined> = new Array(tasks.length);
+  let spent = 0;
+  let errored = 0;
+  let cut = false;
+  let unloaded = false;
+  let nextIdx = 0;
+  let flushIdx = 0;
+
+  const flushContiguous = (): void => {
+    while (flushIdx < results.length) {
+      const run = results[flushIdx];
+      const task = tasks[flushIdx];
+      if (run === undefined || task === undefined) break;
+      flushIdx++;
+      if (run.loaded === false) return;
+      if (!logRunResult(task.kind, task.prompt, run, graded, log)) errored++;
+    }
+  };
+
+  let cwd: string | null = null;
+  const env = customRunner ? undefined : buildTriggerEnv();
+  if (!customRunner) {
+    cwd = mkdtempSync(join(tmpdir(), "cc-settings-triggers-"));
+  }
+  const runDir = cwd;
+  const runOne: PromptRunner =
+    customRunner ??
+    (async ({ prompt, remainingBudget }) => {
+      const proc = Bun.spawn({
+        cmd: buildClaudeArgs(prompt, opts.model, remainingBudget),
+        cwd: runDir ?? undefined,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const timer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {
+          // Process already exited.
+        }
+      }, RUN_TIMEOUT_MS);
+      try {
+        const [stdout] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return parseRun(stdout, opts.skill);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+  try {
+    const workerCount = Math.min(concurrency, tasks.length);
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(
+        (async () => {
+          while (!unloaded) {
+            if (spent >= opts.maxCost) {
+              cut = true;
+              return;
+            }
+            const idx = nextIdx++;
+            const task = tasks[idx];
+            if (task === undefined) return;
+            const run = await runOne({
+              kind: task.kind,
+              prompt: task.prompt,
+              remainingBudget: Math.max(0, opts.maxCost - spent),
+            });
+            results[idx] = run;
+            spent += run.costUsd ?? 0;
+            if (run.loaded === false) {
+              unloaded = true;
+              return;
+            }
+            flushContiguous();
+          }
+        })(),
+      );
+    }
+    await Promise.all(workers);
+  } finally {
+    if (cwd !== null) rmSync(cwd, { recursive: true, force: true });
+  }
+
+  if (unloaded) {
+    return {
+      status: "skipped",
+      reason: `claude -p did not list ${opts.skill} among its skills`,
+      costUsd: spent,
+    };
+  }
+
+  // Drain any remaining completed results in deterministic index order (e.g.
+  // when a cost-ceiling stop left an earlier index unstarted).
+  for (let i = flushIdx; i < results.length; i++) {
+    const run = results[i];
+    const task = tasks[i];
+    if (run === undefined || task === undefined || run.loaded === false) continue;
+    if (!logRunResult(task.kind, task.prompt, run, graded, log)) errored++;
+  }
+
+  return finalizeTriggerOutcome(opts, set, graded, errored, spent, cut, log);
+}
+
 export function positiveNumber(name: string, value: string, integer: boolean): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0 || (integer && !Number.isInteger(n))) {
@@ -322,7 +514,7 @@ export function positiveNumber(name: string, value: string, integer: boolean): n
   return n;
 }
 
-function main(): never {
+async function main(): Promise<never> {
   const argv = process.argv.slice(2);
   if (argv.includes("--help") || argv.includes("-h") || argv.length === 0) {
     console.log(HELP);
@@ -335,6 +527,7 @@ function main(): never {
   const skill = argv[0] as string;
   let runs: number;
   let maxCost: number;
+  let concurrency: number;
   try {
     runs = positiveNumber("--runs", value("--runs", String(DEFAULT_RUNS)), true);
     maxCost = positiveNumber(
@@ -342,13 +535,24 @@ function main(): never {
       value("--max-cost-usd", String(DEFAULT_MAX_COST)),
       false,
     );
+    concurrency = positiveNumber(
+      "--concurrency",
+      value("--concurrency", String(DEFAULT_CONCURRENCY)),
+      true,
+    );
   } catch (err) {
     console.error(`[eval-triggers] ${(err as Error).message}`);
     process.exit(2);
   }
-  const outcome = checkTriggers({ skill, runs, maxCost, model: value("--model", DEFAULT_MODEL) });
+  const outcome = await checkTriggersAsync({
+    skill,
+    runs,
+    maxCost,
+    model: value("--model", DEFAULT_MODEL),
+    concurrency,
+  });
   console.error(`[eval-triggers] ${skill}: ${outcome.status}, ${outcome.reason}`);
   process.exit(outcome.status === "pass" ? 0 : outcome.status === "fail" ? 1 : 2);
 }
 
-if (import.meta.main) main();
+if (import.meta.main) await main();

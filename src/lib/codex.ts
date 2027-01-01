@@ -46,18 +46,91 @@ const AVAILABLE_TTL_MS = 60_000;
 // payload into a cached verdict detail, the statusline, or echoed CLI output.
 const ESC = String.fromCharCode(27); // \x1b
 const BEL = String.fromCharCode(7); // \x07
+const OSC_START = `${ESC}]`;
+const OSC_ST = `${ESC}\\`;
 // CSI: ESC [ <params 0x30-0x3F> <intermediates 0x20-0x2F> <final 0x40-0x7E>.
 // Superset of the old SGR-only `ESC[…m` — also covers cursor moves, erases, etc.
 const CSI_RE = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
-// OSC: ESC ] … terminated by BEL or ST (ESC \). Covers hyperlinks (ESC]8;;…) and
-// window-title sets (ESC]0;…). Non-greedy so adjacent sequences don't merge.
-const OSC_RE = new RegExp(`${ESC}\\][\\s\\S]*?(?:${BEL}|${ESC}\\\\)`, "g");
 // Remaining C0 controls (except tab/newline/CR) + DEL + any solitary ESC left by an
 // incomplete sequence. Run AFTER CSI/OSC so full sequences are removed as units.
 const CONTROL_RE = new RegExp(
   `[${String.fromCharCode(0)}-${String.fromCharCode(8)}${String.fromCharCode(11)}${String.fromCharCode(12)}${String.fromCharCode(14)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`,
   "g",
 );
+
+const LOGIN_UNAUTH_RE =
+  /not logged in|logged out|no credentials|please (?:log|sign)[ -]?in|not authenticated|unauthenticated/;
+const LOGIN_UNKNOWN_RE =
+  /error|unrecognized|unknown (?:sub)?command|unexpected|usage:|invalid|panic|not found/;
+const RATE_LIMIT_RE = /quota|usage limit|rate.?limit|too many requests|\b429\b/;
+const UNAUTH_ERROR_RE = /unauthorized|\b401\b|token (?:has )?expired/;
+const NO_ACCESS_RE = /forbidden|\b403\b|no access|not entitled|does not have access/;
+
+/** Strip OSC sequences (`ESC ] ... (BEL | ESC \)`) in strict O(N) time.
+ *  Covers hyperlinks (`ESC]8;;...`) and window-title sets (`ESC]0;...`).
+ *  Stops immediately once no terminator exists in the remaining tail so
+ *  unclosed `ESC ]` runs never trigger quadratic rescanning. */
+function stripOsc(s: string): string {
+  let start = s.indexOf(OSC_START);
+  if (start === -1) return s;
+
+  let belIdx = s.indexOf(BEL, start + 2);
+  let stIdx = s.indexOf(OSC_ST, start + 2);
+  if (belIdx === -1 && stIdx === -1) return s;
+
+  const parts: string[] = [];
+  let cursor = 0;
+
+  while (start !== -1) {
+    const bodyStart = start + 2;
+    if (belIdx !== -1 && belIdx < bodyStart) {
+      belIdx = s.indexOf(BEL, bodyStart);
+    }
+    if (stIdx !== -1 && stIdx < bodyStart) {
+      stIdx = s.indexOf(OSC_ST, bodyStart);
+    }
+    if (belIdx === -1 && stIdx === -1) break;
+
+    const matchEnd = belIdx !== -1 && (stIdx === -1 || belIdx < stIdx) ? belIdx + 1 : stIdx + 2;
+    if (start > cursor) parts.push(s.slice(cursor, start));
+    cursor = matchEnd;
+    start = s.indexOf(OSC_START, cursor);
+  }
+
+  if (cursor < s.length) parts.push(s.slice(cursor));
+  return parts.join("");
+}
+
+/** Return true iff `prefix` appears before `suffix` on the same line (no
+ *  ECMAScript line terminator `\n`, `\r`, `\u2028`, or `\u2029` between them).
+ *  Strict O(N) equivalent to `prefix.*suffix` without quadratic backtracking
+ *  across repeated prefixes. */
+function hasSameLinePair(text: string, prefix: string, suffix: string): boolean {
+  let prefixIdx = text.indexOf(prefix);
+  if (prefixIdx === -1) return false;
+  let suffixIdx = text.indexOf(suffix, prefixIdx + prefix.length);
+  if (suffixIdx === -1) return false;
+
+  while (true) {
+    const bodyStart = prefixIdx + prefix.length;
+    let lastNl = -1;
+    for (let i = suffixIdx - 1; i >= bodyStart; i--) {
+      const c = text.charCodeAt(i);
+      if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) {
+        lastNl = i;
+        break;
+      }
+    }
+    if (lastNl === -1) return true;
+
+    prefixIdx = text.indexOf(prefix, lastNl + 1);
+    if (prefixIdx === -1) return false;
+    if (prefixIdx + prefix.length <= suffixIdx) return true;
+
+    suffixIdx = text.indexOf(suffix, prefixIdx + prefix.length);
+    if (suffixIdx === -1) return false;
+  }
+}
 
 /**
  * Codex usability, worst-to-usable. The cheap L0/L1 check only distinguishes the
@@ -170,16 +243,10 @@ export async function checkCodexAvailability(): Promise<LiveAvailability> {
     // NOT be misread as "unauthenticated" — that would block L2 forever. Classify
     // those as "unknown" so the real exec probe can decide.
     const s = stderr.toLowerCase();
-    if (
-      /not logged in|logged out|run .*codex login|no credentials|please (?:log|sign)[ -]?in|not authenticated|unauthenticated/.test(
-        s,
-      )
-    ) {
+    if (LOGIN_UNAUTH_RE.test(s) || hasSameLinePair(s, "run ", "codex login")) {
       return "unauthenticated";
     }
-    if (
-      /error|unrecognized|unknown (?:sub)?command|unexpected|usage:|invalid|panic|not found/.test(s)
-    ) {
+    if (LOGIN_UNKNOWN_RE.test(s)) {
       return "unknown";
     }
     return "unauthenticated";
@@ -279,7 +346,7 @@ export async function refreshCodexVerdict(): Promise<CodexVerdict> {
  * the same coverage as safety-net.ts and log-bash.ts.
  */
 export function sanitizeOutput(s: string): string {
-  return redactSecrets(s.replace(OSC_RE, "").replace(CSI_RE, "").replace(CONTROL_RE, ""));
+  return redactSecrets(stripOsc(s).replace(CSI_RE, "").replace(CONTROL_RE, ""));
 }
 
 /** First non-empty line of a subprocess stderr, sanitized before it's cached to
@@ -304,15 +371,15 @@ export function classifyCodexError(
   stderr: string,
 ): { state: "unauthenticated" | "no-access" | "rate-limited" | "unknown"; detail: string } {
   const s = stderr.toLowerCase();
-  if (/quota|usage limit|rate.?limit|too many requests|\b429\b/.test(s)) {
+  if (RATE_LIMIT_RE.test(s)) {
     return { state: "rate-limited", detail: firstLine(stderr) };
   }
   // 401 is a credential problem (expired or invalidated token) that `codex login`
   // fixes at once; caching it as a 24h sticky no-access would outlive the re-login.
-  if (/unauthorized|\b401\b|invalidated .*token|token (?:has )?expired/.test(s)) {
+  if (UNAUTH_ERROR_RE.test(s) || hasSameLinePair(s, "invalidated ", "token")) {
     return { state: "unauthenticated", detail: firstLine(stderr) };
   }
-  if (/forbidden|\b403\b|no access|not entitled|does not have access/.test(s)) {
+  if (NO_ACCESS_RE.test(s)) {
     return { state: "no-access", detail: firstLine(stderr) };
   }
   return { state: "unknown", detail: firstLine(stderr) || `exit ${exit}` };

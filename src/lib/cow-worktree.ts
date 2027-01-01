@@ -1,9 +1,49 @@
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  unlink,
+} from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 const LOCKFILES = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
 const ARG_BYTES = 64 * 1024;
+const CLONE_CONCURRENCY = 32;
+const NON_COW_ERROR_CODES = new Set(["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  worker: (item: T, index: number) => Promise<void>,
+  limit = CLONE_CONCURRENCY,
+): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  let failed = false;
+  const count = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (!failed) {
+        const index = next++;
+        if (index >= items.length) return;
+        const item = items[index];
+        if (item === undefined) return;
+        try {
+          await worker(item, index);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }),
+  );
+}
 
 async function run(argv: string[], input?: string): Promise<{ exit: number; output: string }> {
   const proc = Bun.spawn(argv, {
@@ -25,6 +65,12 @@ function paths(output: string): string[] {
   return output.split("\0").slice(0, -1);
 }
 
+function errnoCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as NodeJS.ErrnoException).code)
+    : undefined;
+}
+
 async function entry(path: string) {
   return lstat(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
@@ -32,10 +78,38 @@ async function entry(path: string) {
 }
 
 async function localFile(path: string): Promise<boolean> {
-  return (await entry(path))?.isFile() === true && (await realpath(path)) === path;
+  if ((await entry(path))?.isFile() !== true) return false;
+  return realpath(path).then(
+    (resolved) => resolved === path,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+      throw error;
+    },
+  );
+}
+
+function isLocalDir(dir: string, cache: Map<string, Promise<boolean>>): Promise<boolean> {
+  let pending = cache.get(dir);
+  if (!pending) {
+    pending = realpath(dir).then(
+      (resolved) => resolved === dir,
+      () => false,
+    );
+    cache.set(dir, pending);
+  }
+  return pending;
+}
+
+async function localFileWithDirCache(
+  path: string,
+  dirCache: Map<string, Promise<boolean>>,
+): Promise<boolean> {
+  if ((await entry(path))?.isFile() !== true) return false;
+  return isLocalDir(dirname(path), dirCache);
 }
 
 type Clone = (sources: string[], destination: string, recursive: boolean) => Promise<void>;
+type CopyFileImpl = (source: string, destination: string, mode?: number) => Promise<void>;
 
 // clonefile(2) clones a whole directory tree in one call: about 1.5 s for a
 // 27k-file node_modules, where cp -c -R clones file by file in about 10 s.
@@ -54,26 +128,142 @@ async function cloneTree(source: string, destination: string): Promise<boolean> 
   }
 }
 
+async function copyRegularExclusive(
+  source: string,
+  destination: string,
+  mode: number,
+  copyImpl: CopyFileImpl,
+): Promise<void> {
+  try {
+    await copyImpl(source, destination, mode);
+  } catch (error) {
+    if (errnoCode(error) === "EEXIST") {
+      await unlink(destination);
+      await copyImpl(source, destination, mode);
+      return;
+    }
+    throw error;
+  }
+}
+
+/** Clones one file in-process using CoW reflink (with fallback on non-CoW
+ *  filesystems) and preserves symlinks verbatim without dereferencing (`cp -P`).
+ *  Returns without throwing if `source` disappears mid-clone so Git restores it. */
+export async function cloneFile(
+  source: string,
+  destination: string,
+  copyImpl: CopyFileImpl = copyFile,
+): Promise<void> {
+  const stat = await entry(source);
+  if (!stat) return;
+  if (stat.isSymbolicLink()) {
+    let target: string;
+    try {
+      target = await readlink(source);
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      throw error;
+    }
+    try {
+      await symlink(target, destination);
+    } catch (error) {
+      if (errnoCode(error) === "EEXIST") {
+        await unlink(destination);
+        await symlink(target, destination);
+        return;
+      }
+      throw error;
+    }
+    return;
+  }
+  if (!stat.isFile()) return;
+  try {
+    await copyRegularExclusive(
+      source,
+      destination,
+      constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL,
+      copyImpl,
+    );
+  } catch (error) {
+    const code = errnoCode(error);
+    if ((code === "ENOENT" || code === "ENOTDIR") && !(await entry(source))) return;
+    if (code && NON_COW_ERROR_CODES.has(code)) {
+      try {
+        await copyRegularExclusive(source, destination, constants.COPYFILE_EXCL, copyImpl);
+      } catch (fallbackError) {
+        const fallbackCode = errnoCode(fallbackError);
+        if ((fallbackCode === "ENOENT" || fallbackCode === "ENOTDIR") && !(await entry(source)))
+          return;
+        throw fallbackError;
+      }
+      return;
+    }
+    throw error;
+  }
+}
+
 const clone: Clone = async (sources, destination, recursive) => {
   const [only] = sources;
   if (process.platform === "darwin" && recursive && sources.length === 1 && only) {
     if (await cloneTree(only, destination)) return;
     await rm(destination, { recursive: true, force: true });
   }
+  if (!recursive) {
+    await runWithConcurrency(
+      sources,
+      (source) => cloneFile(source, join(destination, basename(source))),
+      CLONE_CONCURRENCY,
+    );
+    return;
+  }
   const flags = process.platform === "darwin" ? ["-c"] : ["--reflink=always"];
-  const result = await run([
-    "cp",
-    ...flags,
-    "-P",
-    ...(recursive ? ["-R"] : []),
-    "--",
-    ...sources,
-    destination,
-  ]);
+  const result = await run(["cp", ...flags, "-P", "-R", "--", ...sources, destination]);
   if (result.exit !== 0) throw new Error(`cp exited ${result.exit} cloning into ${destination}`);
 };
 
+function leafDirectories(path: string, candidates: readonly string[]): string[] {
+  const uniqueDirs = new Set<string>();
+  for (const rel of candidates) {
+    const dir = dirname(join(path, rel));
+    if (dir !== path) uniqueDirs.add(dir);
+  }
+  const leaves: string[] = [];
+  const covered = new Set<string>([path]);
+  for (const dir of [...uniqueDirs].sort((a, b) => b.length - a.length)) {
+    if (covered.has(dir)) continue;
+    leaves.push(dir);
+    let current = dir;
+    while (current !== path && !covered.has(current)) {
+      covered.add(current);
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return leaves;
+}
+
 async function cloneTracked(root: string, path: string, candidates: string[], copy: Clone) {
+  if (candidates.length === 0) return;
+
+  if (copy === clone) {
+    const dirs = leafDirectories(path, candidates);
+    await runWithConcurrency(
+      dirs,
+      async (dir) => {
+        await mkdir(dir, { recursive: true });
+      },
+      CLONE_CONCURRENCY,
+    );
+    await runWithConcurrency(
+      candidates,
+      (rel) => cloneFile(join(root, rel), join(path, rel)),
+      CLONE_CONCURRENCY,
+    );
+    return;
+  }
+
   const groups = new Map<string, string[]>();
   for (const rel of candidates) {
     const dir = dirname(rel);
@@ -116,9 +306,17 @@ async function matchingLock(source: string, destination: string): Promise<string
 
 async function probeClone(source: string, dir: string, copy: Clone) {
   // macOS cp -c silently falls back to copying bytes on unsupported filesystems.
-  if (copy === clone)
-    await copyFile(source, join(dir, basename(source)), constants.COPYFILE_FICLONE_FORCE);
-  else await copy([source], dir, false);
+  if (copy === clone) {
+    const stat = await entry(source);
+    if (!stat?.isFile()) throw new Error(`probe source is not a regular file: ${source}`);
+    await copyFile(
+      source,
+      join(dir, basename(source)),
+      constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL,
+    );
+  } else {
+    await copy([source], dir, false);
+  }
 }
 
 async function cloneDependencies(
@@ -206,23 +404,38 @@ export async function createCowWorktree(
     root = await realpath(root);
     path = await realpath(path);
     commit = (await git(path, ["rev-parse", "HEAD"])).trim();
+    // Let Git validate every index path (`read-tree`) before creating any directories.
     const [changed, dirty, tree] = await Promise.all([
       git(root, ["diff", "--name-only", "--no-renames", "-z", "HEAD", commit, "--"]),
       git(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no"]),
       git(path, ["ls-tree", "-r", "-z", commit]),
+      git(path, ["read-tree", commit]),
     ]);
     const excluded = new Set([...paths(changed), ...paths(dirty).map((record) => record.slice(3))]);
     const lockPaths: string[] = [];
     const files: string[] = [];
-    const candidates: string[] = [];
-    // Let Git validate every index path before creating any directories.
-    await git(path, ["read-tree", commit]);
+    const eligible: string[] = [];
     for (const record of paths(tree)) {
       const rel = record.slice(record.indexOf("\t") + 1);
       files.push(rel);
       if (!record.startsWith("100644 ") && !record.startsWith("100755 ")) continue;
       if (LOCKFILES.includes(basename(rel))) lockPaths.push(rel);
-      if (!excluded.has(rel) && (await localFile(join(root, rel)))) candidates.push(rel);
+      if (!excluded.has(rel)) eligible.push(rel);
+    }
+
+    const dirCache = new Map<string, Promise<boolean>>([[root, Promise.resolve(true)]]);
+    const isLocal: boolean[] = [];
+    await runWithConcurrency(
+      eligible,
+      async (rel, index) => {
+        isLocal[index] = await localFileWithDirCache(join(root, rel), dirCache);
+      },
+      CLONE_CONCURRENCY,
+    );
+    const candidates: string[] = [];
+    for (let i = 0; i < eligible.length; i++) {
+      const rel = eligible[i];
+      if (isLocal[i] && rel !== undefined) candidates.push(rel);
     }
 
     const probe = candidates[0];

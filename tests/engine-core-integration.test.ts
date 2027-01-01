@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, statSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { getContext, getImpact, getStatus, getStructure } from "../src/codemap/index.ts";
 import { resetEngineCoreBinCache } from "../src/codemap/program.ts";
 import { classifyHookCommand } from "../src/lib/audit-hooks.ts";
 import { renderProgressBar, withProgressBar } from "../src/lib/colors.ts";
 import {
+  ENGINE_CORE_BIN_NAME,
+  installedEngineCoreDigestPath,
   installEngineCoreBinary,
+  isVerifiedEngineCoreInstalled,
   parseSha256Sums,
   releaseAssetName,
 } from "../src/lib/engine-core-bin.ts";
@@ -118,6 +121,182 @@ describe("engine-core binary distribution", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("skips rewriting when already-verified local prebuilt or release binary matches", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-core-skip-"));
+    const src = join(dir, "src");
+    const claude = join(dir, "claude");
+    const prevSkip = process.env.CC_SKIP_DEPS;
+    const prevForce = process.env.CC_INSTALL_NATIVE_BIN;
+    const prevNoBuild = process.env.CC_SKIP_NATIVE_BUILD;
+    try {
+      process.env.CC_SKIP_DEPS = "0";
+      process.env.CC_INSTALL_NATIVE_BIN = "1";
+      process.env.CC_SKIP_NATIVE_BUILD = "1";
+
+      // 1. Local prebuilt unchanged skips rewrite.
+      const prebuiltDir = join(src, "target", "release");
+      await mkdir(prebuiltDir, { recursive: true });
+      const prebuiltPath = join(prebuiltDir, ENGINE_CORE_BIN_NAME);
+      await writeFile(prebuiltPath, "#!/bin/sh\necho v1\n");
+
+      const first = await installEngineCoreBinary(src, "17.17.0", claude);
+      expect(first.installed).toBe(true);
+      expect(first.source).toBe("local-prebuilt");
+      expect(isVerifiedEngineCoreInstalled(claude)).toBe(true);
+      const binStat1 = statSync(first.path as string);
+      const digestStat1 = statSync(installedEngineCoreDigestPath(claude));
+
+      const second = await installEngineCoreBinary(src, "17.17.0", claude);
+      expect(second.installed).toBe(true);
+      expect(second.source).toBe("local-prebuilt");
+      expect(statSync(second.path as string).ino).toBe(binStat1.ino);
+      expect(statSync(installedEngineCoreDigestPath(claude)).ino).toBe(digestStat1.ino);
+
+      // 2. Updated prebuilt triggers reinstall.
+      await writeFile(prebuiltPath, "#!/bin/sh\necho v2\n");
+      const third = await installEngineCoreBinary(src, "17.17.0", claude);
+      expect(third.installed).toBe(true);
+      expect(await readFile(third.path as string, "utf8")).toContain("echo v2");
+      expect(isVerifiedEngineCoreInstalled(claude)).toBe(true);
+
+      // 3. Corrupted digest sidecar triggers repair.
+      await writeFile(installedEngineCoreDigestPath(claude), `${"0".repeat(64)}\n`);
+      expect(isVerifiedEngineCoreInstalled(claude)).toBe(false);
+      const repaired = await installEngineCoreBinary(src, "17.17.0", claude);
+      expect(repaired.installed).toBe(true);
+      expect(isVerifiedEngineCoreInstalled(claude)).toBe(true);
+
+      // 4. Release download skips fetching asset bytes when SHA256SUMS.txt matches installed digest.
+      const asset = releaseAssetName();
+      if (asset) {
+        const emptySrc = join(dir, "empty-src");
+        const claudeRel = join(dir, "claude-rel");
+        const payload = new TextEncoder().encode("#!/bin/sh\necho release-v1\n");
+        const digest = new Bun.CryptoHasher("sha256").update(payload).digest("hex");
+        let sumsCalls = 0;
+        let assetCalls = 0;
+        const mockFetch = (async (url: string | URL | Request) => {
+          const u = String(url);
+          if (u.endsWith("SHA256SUMS.txt")) {
+            sumsCalls++;
+            return new Response(`${digest}  ${asset}\n`);
+          }
+          if (u.endsWith(asset)) {
+            assetCalls++;
+            return new Response(payload);
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch;
+
+        const dl1 = await installEngineCoreBinary(emptySrc, "17.17.0", claudeRel, mockFetch);
+        expect(dl1.installed).toBe(true);
+        expect(dl1.source).toBe("release-download");
+        expect(sumsCalls).toBe(1);
+        expect(assetCalls).toBe(1);
+
+        const dl2 = await installEngineCoreBinary(emptySrc, "17.17.0", claudeRel, mockFetch);
+        expect(dl2.installed).toBe(true);
+        expect(dl2.source).toBe("release-download");
+        expect(sumsCalls).toBe(2);
+        expect(assetCalls).toBe(1);
+      }
+    } finally {
+      if (prevSkip === undefined) delete process.env.CC_SKIP_DEPS;
+      else process.env.CC_SKIP_DEPS = prevSkip;
+      if (prevForce === undefined) delete process.env.CC_INSTALL_NATIVE_BIN;
+      else process.env.CC_INSTALL_NATIVE_BIN = prevForce;
+      if (prevNoBuild === undefined) delete process.env.CC_SKIP_NATIVE_BUILD;
+      else process.env.CC_SKIP_NATIVE_BUILD = prevNoBuild;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "prefers verified release download before cargo build and falls back to cargo when download fails",
+    async () => {
+      const asset = releaseAssetName();
+      if (!asset) return;
+      const dir = await mkdtemp(join(tmpdir(), "cc-core-order-"));
+      const src = join(dir, "src");
+      const fakeBin = join(dir, "bin");
+      const cargoLog = join(dir, "cargo.log");
+      const prevSkip = process.env.CC_SKIP_DEPS;
+      const prevForce = process.env.CC_INSTALL_NATIVE_BIN;
+      const prevNoBuild = process.env.CC_SKIP_NATIVE_BUILD;
+      const prevPath = process.env.PATH;
+      try {
+        await Promise.all([
+          mkdir(join(src, "crates", "engine-core"), { recursive: true }),
+          mkdir(fakeBin, { recursive: true }),
+        ]);
+        await writeFile(join(src, "crates", "engine-core", "Cargo.toml"), '[package]\nname="x"\n');
+        const stubCargo = join(fakeBin, "cargo");
+        await writeFile(
+          stubCargo,
+          `#!/bin/sh
+printf '%s\\n' "$*" >> "${cargoLog}"
+mkdir -p target/release
+printf '#!/bin/sh\\necho cargo-built\\n' > target/release/${ENGINE_CORE_BIN_NAME}
+chmod +x target/release/${ENGINE_CORE_BIN_NAME}
+exit 0
+`,
+        );
+        await chmod(stubCargo, 0o755);
+
+        process.env.PATH = `${fakeBin}${delimiter}${prevPath ?? ""}`;
+        process.env.CC_SKIP_DEPS = "0";
+        process.env.CC_INSTALL_NATIVE_BIN = "1";
+        process.env.CC_SKIP_NATIVE_BUILD = "0";
+
+        // 1. Release download succeeds -> cargo is NEVER invoked.
+        const releaseBytes = new TextEncoder().encode("#!/bin/sh\necho from-release\n");
+        const releaseDigest = new Bun.CryptoHasher("sha256").update(releaseBytes).digest("hex");
+        const okFetch = (async (url: string | URL | Request) => {
+          const u = String(url);
+          if (u.endsWith("SHA256SUMS.txt")) return new Response(`${releaseDigest}  ${asset}\n`);
+          if (u.endsWith(asset)) return new Response(releaseBytes);
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch;
+
+        const claude1 = join(dir, "claude-1");
+        const res1 = await installEngineCoreBinary(src, "17.17.0", claude1, okFetch);
+        expect(res1.installed).toBe(true);
+        expect(res1.source).toBe("release-download");
+        expect(existsSync(cargoLog)).toBe(false);
+        expect(isVerifiedEngineCoreInstalled(claude1)).toBe(true);
+
+        // 2. Release download unavailable (404) + CC_SKIP_NATIVE_BUILD=1 -> cargo is skipped.
+        const missFetch = (async (_url: string | URL | Request) =>
+          new Response("not found", { status: 404 })) as typeof fetch;
+        process.env.CC_SKIP_NATIVE_BUILD = "1";
+        const claude2 = join(dir, "claude-2");
+        const res2 = await installEngineCoreBinary(src, "17.17.0", claude2, missFetch);
+        expect(res2.installed).toBe(false);
+        expect(res2.source).toBe("unavailable");
+        expect(existsSync(cargoLog)).toBe(false);
+
+        // 3. Release download unavailable (404) + Cargo allowed -> falls back to cargo build --release --locked.
+        process.env.CC_SKIP_NATIVE_BUILD = "0";
+        const claude3 = join(dir, "claude-3");
+        const res3 = await installEngineCoreBinary(src, "17.17.0", claude3, missFetch);
+        expect(res3.installed).toBe(true);
+        expect(res3.source).toBe("cargo-build");
+        expect(await readFile(cargoLog, "utf8")).toContain("build --release --locked");
+        expect(isVerifiedEngineCoreInstalled(claude3)).toBe(true);
+      } finally {
+        if (prevSkip === undefined) delete process.env.CC_SKIP_DEPS;
+        else process.env.CC_SKIP_DEPS = prevSkip;
+        if (prevForce === undefined) delete process.env.CC_INSTALL_NATIVE_BIN;
+        else process.env.CC_INSTALL_NATIVE_BIN = prevForce;
+        if (prevNoBuild === undefined) delete process.env.CC_SKIP_NATIVE_BUILD;
+        else process.env.CC_SKIP_NATIVE_BUILD = prevNoBuild;
+        if (prevPath === undefined) delete process.env.PATH;
+        else process.env.PATH = prevPath;
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("zero-dep codemap fallback when engine-core is absent", () => {

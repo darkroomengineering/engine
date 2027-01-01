@@ -132,6 +132,15 @@ fn missing_arg(tool: &str, expected: &[&str]) -> Value {
 }
 
 pub fn dispatch_tool(name: &str, args: &Value, default_project: &str) -> Result<Value, String> {
+    dispatch_tool_with_cache(name, args, default_project, None)
+}
+
+pub fn dispatch_tool_with_cache(
+    name: &str,
+    args: &Value,
+    default_project: &str,
+    mut cache: Option<&mut ProjectCache>,
+) -> Result<Value, String> {
     let proj = str_arg(args, &["project"]).unwrap_or(default_project);
     let max_results = args
         .get("max_results")
@@ -143,35 +152,80 @@ pub fn dispatch_tool(name: &str, args: &Value, default_project: &str) -> Result<
         .unwrap_or(200);
 
     let res = match name {
-        "structure" => query_structure(proj, max_results),
+        "structure" => {
+            if let Some((p, total)) = cache.as_deref_mut().and_then(|c| c.get_if_cached(proj)) {
+                query_structure_on(p, total, max_results)
+            } else {
+                query_structure(proj, max_results)
+            }
+        }
         "extract" => match str_arg(args, &["file"]) {
             Some(f) => query_extract(proj, f),
             None => missing_arg("extract", &["file"]),
         },
         "tree" => query_tree(proj),
-        "arch" => query_arch(proj),
+        "arch" => match cache.as_deref_mut() {
+            Some(c) => c
+                .get_or_update(proj)
+                .map(query_arch_on)
+                .unwrap_or(Value::Null),
+            None => query_arch(proj),
+        },
         "imports" => match str_arg(args, &["file"]) {
             Some(f) => query_imports(proj, f),
             None => missing_arg("imports", &["file"]),
         },
         "importers" => match str_arg(args, &["module", "target", "file"]) {
-            Some(t) => query_importers(proj, t),
+            Some(t) => match cache.as_deref_mut() {
+                Some(c) => c
+                    .get_or_update(proj)
+                    .map(|p| query_importers_on(p, t))
+                    .unwrap_or(Value::Null),
+                None => query_importers(proj, t),
+            },
             None => missing_arg("importers", &["module", "target", "file"]),
         },
-        "calls" => query_calls(proj),
+        "calls" => match cache.as_deref_mut() {
+            Some(c) => c
+                .get_or_update(proj)
+                .map(query_calls_on)
+                .unwrap_or(Value::Null),
+            None => query_calls(proj),
+        },
         "context" => match str_arg(args, &["entry", "name", "function"]) {
-            Some(e) => query_context(proj, e),
+            Some(e) => match cache.as_deref_mut() {
+                Some(c) => c
+                    .get_or_update(proj)
+                    .map(|p| query_context_on(p, e))
+                    .unwrap_or(Value::Null),
+                None => query_context(proj, e),
+            },
             None => missing_arg("context", &["entry", "name", "function"]),
         },
         "impact" => match str_arg(args, &["function", "name", "entry"]) {
-            Some(f) => query_impact(proj, f),
+            Some(f) => match cache.as_deref_mut() {
+                Some(c) => c
+                    .get_or_update(proj)
+                    .map(|p| query_impact_on(p, f))
+                    .unwrap_or(Value::Null),
+                None => query_impact(proj, f),
+            },
             None => missing_arg("impact", &["function", "name", "entry"]),
         },
-        "change_impact" | "change-impact" => query_change_impact(proj),
+        "change_impact" | "change-impact" => match cache.as_deref_mut() {
+            Some(c) => c
+                .get_or_update(proj)
+                .map(|p| query_change_impact_on(p, proj))
+                .unwrap_or(Value::Null),
+            None => query_change_impact(proj),
+        },
         "status" => query_status(proj),
         _ if UNSUPPORTED.contains(&name) => {
             let mut m = BTreeMap::new();
-            m.insert("error".into(), Value::String("unsupported-by-native-engine".into()));
+            m.insert(
+                "error".into(),
+                Value::String("unsupported-by-native-engine".into()),
+            );
             m.insert("tool".into(), Value::String(name.into()));
             m.insert(
                 "reason".into(),
@@ -219,6 +273,7 @@ pub fn run_mcp_stdio(default_project: &str) {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut cache = ProjectCache::new();
 
     for line in stdin.lock().lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -264,7 +319,7 @@ pub fn run_mcp_stdio(default_project: &str) {
                 if name == "change-impact" {
                     return reply_err(i, -32602, format!("unknown tool: {name}"));
                 }
-                match dispatch_tool(name, &args, default_project) {
+                match dispatch_tool_with_cache(name, &args, default_project, Some(&mut cache)) {
                     Ok(Value::Null) => {
                         let mut u = BTreeMap::new();
                         u.insert("error".into(), Value::String("unavailable".into()));
@@ -287,5 +342,135 @@ pub fn run_mcp_stdio(default_project: &str) {
             let _ = writeln!(out, "{}", resp.to_json_string());
             let _ = out.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..1000 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("codemap-mcptest-{label}-{pid}-{nanos}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temp dir: {e}"),
+            }
+        }
+        panic!("could not allocate temp dir");
+    }
+
+    fn args_obj(pairs: &[(&str, &str)]) -> Value {
+        let mut m = BTreeMap::new();
+        for &(k, v) in pairs {
+            m.insert(k.to_string(), Value::String(v.to_string()));
+        }
+        Value::Object(m)
+    }
+
+    #[test]
+    fn dispatch_tool_with_cache_tracks_edits_additions_and_deletions() {
+        let dir = make_temp_dir("mcp-cache");
+        let dir_str = dir.to_string_lossy().to_string();
+        fs::write(dir.join("a.ts"), "export function alpha() { return 1; }\n").unwrap();
+        fs::write(
+            dir.join("b.ts"),
+            "import { alpha } from './a';\nexport function useA() { return alpha(); }\n",
+        )
+        .unwrap();
+
+        let mut cache = ProjectCache::new();
+
+        // Populate cache via context
+        let ctx1 = dispatch_tool_with_cache(
+            "context",
+            &args_obj(&[("project", &dir_str), ("entry", "alpha")]),
+            &dir_str,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(ctx1.get("file").and_then(Value::as_str), Some("a.ts"));
+
+        // Structure reuses cache when warm
+        let st1 = dispatch_tool_with_cache(
+            "structure",
+            &args_obj(&[("project", &dir_str)]),
+            &dir_str,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(st1.get("files").and_then(Value::as_i64), Some(2));
+
+        // Add c.ts importing a.ts -> importers immediately sees c.ts
+        fs::write(
+            dir.join("c.ts"),
+            "import { alpha } from './a';\nexport function useC() { return alpha(); }\n",
+        )
+        .unwrap();
+        let imp = dispatch_tool_with_cache(
+            "importers",
+            &args_obj(&[("project", &dir_str), ("module", "a.ts")]),
+            &dir_str,
+            Some(&mut cache),
+        )
+        .unwrap();
+        let list: Vec<&str> = imp
+            .get("importers")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(list, vec!["b.ts", "c.ts"]);
+
+        // Edit a.ts -> impact sees updated line text
+        fs::write(
+            dir.join("a.ts"),
+            "export function beta() { return 99; }\n",
+        )
+        .unwrap();
+        let ctx_old = dispatch_tool_with_cache(
+            "context",
+            &args_obj(&[("project", &dir_str), ("entry", "alpha")]),
+            &dir_str,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert!(matches!(ctx_old, Value::Null));
+        let ctx_new = dispatch_tool_with_cache(
+            "context",
+            &args_obj(&[("project", &dir_str), ("entry", "beta")]),
+            &dir_str,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(ctx_new.get("file").and_then(Value::as_str), Some("a.ts"));
+
+        // Delete c.ts -> arch drops c.ts
+        fs::remove_file(dir.join("c.ts")).unwrap();
+        let arch = dispatch_tool_with_cache(
+            "arch",
+            &args_obj(&[("project", &dir_str)]),
+            &dir_str,
+            Some(&mut cache),
+        )
+        .unwrap();
+        let mods = arch.get("modules").and_then(Value::as_array).unwrap();
+        assert_eq!(mods.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

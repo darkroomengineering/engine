@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   getArch,
   getCalls,
@@ -9,12 +10,37 @@ import {
   getContext,
   getImpact,
   getImporters,
+  getImports,
   getStatus,
   getStructure,
   getTree,
+  resolveFile,
 } from "../src/codemap/index.ts";
+import { resetEngineCoreBinCache } from "../src/codemap/program.ts";
 import { findToolByName } from "../src/codemap/tools.ts";
 import { git, makeRepo } from "./support/git.ts";
+
+const WORKTREE_ENGINE_CORE_BIN = resolve(
+  import.meta.dir,
+  "..",
+  "target",
+  "release",
+  process.platform === "win32" ? "engine-core.exe" : "engine-core",
+);
+
+async function withEngineCoreBin<T>(bin: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.CC_ENGINE_CORE_BIN;
+  if (bin === undefined) delete process.env.CC_ENGINE_CORE_BIN;
+  else process.env.CC_ENGINE_CORE_BIN = bin;
+  resetEngineCoreBinCache();
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.CC_ENGINE_CORE_BIN;
+    else process.env.CC_ENGINE_CORE_BIN = prev;
+    resetEngineCoreBinCache();
+  }
+}
 
 // Two-file TypeScript fixture: a.ts exports foo/bar (bar calls foo); b.ts
 // imports foo and calls it. Enough to exercise structure, impact (cross-file),
@@ -276,5 +302,148 @@ describe("native codemap", () => {
       const result = (await tool.handler({ project: dir })) as Record<string, unknown>;
       expect(result.error).toBeUndefined();
     });
+  });
+
+  describe("performance, edge cases, and native/fallback parity", () => {
+    const modes: Array<{ label: string; bin: string | undefined; skip: boolean }> = [
+      {
+        label: "native",
+        bin: WORKTREE_ENGINE_CORE_BIN,
+        skip: !existsSync(WORKTREE_ENGINE_CORE_BIN),
+      },
+      { label: "fallback", bin: "", skip: false },
+    ];
+
+    for (const mode of modes) {
+      test.skipIf(mode.skip)(
+        `${mode.label}: 250KB+ minified single-line JS with 5,000 functions and comparisons finishes fast`,
+        async () => {
+          const project = await mkdtemp(join(tmpdir(), `ccmap-min-${mode.label}-`));
+          try {
+            const parts: string[] = [];
+            for (let i = 0; i < 5_000; i++) {
+              parts.push(`function f${i}(a,b){if(a<b&&b<a)return g${i}(a,b);return a<=b?0:1;}`);
+            }
+            const src = parts.join("");
+            expect(src.length).toBeGreaterThan(250_000);
+            expect(src.includes("\n")).toBe(false);
+            await writeFile(join(project, "min.js"), src);
+
+            await withEngineCoreBin(mode.bin, async () => {
+              const t0 = performance.now();
+              const extracted = await resolveFile(project, "min.js");
+              const elapsedMs = performance.now() - t0;
+              expect(extracted?.symbols.length).toBe(5_000);
+              expect(elapsedMs).toBeLessThan(2_000);
+            });
+          } finally {
+            await rm(project, { recursive: true, force: true });
+          }
+        },
+      );
+
+      test.skipIf(mode.skip)(
+        `${mode.label}: handles binary/invalid-UTF-8 files and missing file/project cleanly`,
+        async () => {
+          const project = await mkdtemp(join(tmpdir(), `ccmap-bad-${mode.label}-`));
+          try {
+            await writeFile(join(project, "good.ts"), "export function ok() { return 1; }\n");
+            await writeFile(join(project, "bad.js"), new Uint8Array([0xff, 0xfe, 0x00, 0x80]));
+            const missingDir = join(project, "does-not-exist");
+
+            await withEngineCoreBin(mode.bin, async () => {
+              const st = await getStructure(project);
+              expect(st?.symbols.some((s) => s.name === "ok")).toBe(true);
+              expect(await resolveFile(project, "missing.ts")).toBeNull();
+              expect(await getImports(project, "missing.ts")).toBeNull();
+              expect(await getStructure(missingDir)).toBeNull();
+              expect(await getImports(missingDir, "good.ts")).toBeNull();
+              expect(await getImporters(missingDir, "good.ts")).toBeNull();
+              expect(await getContext(missingDir, "ok")).toBeNull();
+              expect(await getImpact(missingDir, "ok")).toBeNull();
+            });
+          } finally {
+            await rm(project, { recursive: true, force: true });
+          }
+        },
+      );
+    }
+
+    test.skipIf(!existsSync(WORKTREE_ENGINE_CORE_BIN))(
+      "native and fallback produce identical output for imports, importers, context, impact, and change_impact",
+      async () => {
+        const outer = await mkdtemp(join(tmpdir(), "ccmap-parity-"));
+        const project = join(outer, "repo");
+        try {
+          await mkdir(join(project, "sub"), { recursive: true });
+          await mkdir(join(project, "dir"), { recursive: true });
+          await writeFile(join(outer, "outside.ts"), "export const outside = 1;\n");
+          await writeFile(
+            join(project, "a.ts"),
+            "export function alpha() { return helper(); }\nfunction helper() { return 1; }\nexport class Box<T> { use(v: T) { return v; } }\n",
+          );
+          await writeFile(join(project, "b.tsx"), "export const bVal = 2;\n");
+          await writeFile(join(project, "dir", "index.ts"), "export const dirVal = 3;\n");
+          await writeFile(
+            join(project, "sub", "entry.ts"),
+            [
+              'import { alpha as renamed, Box } from "../a.ts";',
+              'import { bVal } from "../b.js";',
+              'import { dirVal } from "../dir";',
+              'import { outside } from "../../outside";',
+              'import * as modA from "../a";',
+              'import fs from "node:fs";',
+              "const box = new Box<string>();",
+              "export function run() {",
+              "  return renamed() + modA.alpha() + box.use(String(bVal + dirVal + outside + Boolean(fs)));",
+              "}",
+              "",
+            ].join("\n"),
+          );
+
+          await git(project, ["init", "-q"]);
+          await git(project, ["config", "user.email", "test@example.com"]);
+          await git(project, ["config", "user.name", "Test"]);
+          await git(project, ["add", "."]);
+          await git(project, ["commit", "-qm", "baseline"]);
+
+          // Modify a.ts so change_impact exercises changed files, symbols, and affected files
+          await writeFile(
+            join(project, "a.ts"),
+            "export function alpha() { return helper() + 1; }\nfunction helper() { return 1; }\nexport class Box<T> { use(v: T) { return v; } }\n",
+          );
+
+          const runAll = async () => ({
+            imports: await getImports(project, "sub/entry.ts"),
+            importersFile: await getImporters(project, "a.ts"),
+            importersBare: await getImporters(project, "node:fs"),
+            contextAlpha: await getContext(project, "alpha"),
+            contextMethod: await getContext(project, "Box.use"),
+            impactAlpha: await getImpact(project, "alpha"),
+            impactMethod: await getImpact(project, "Box.use"),
+            changeImpact: await getChangeImpact(project),
+          });
+
+          const nativeRes = await withEngineCoreBin(WORKTREE_ENGINE_CORE_BIN, runAll);
+          const fallbackRes = await withEngineCoreBin("", runAll);
+
+          expect(nativeRes.imports).toEqual(fallbackRes.imports);
+          expect(nativeRes.importersFile).toEqual(fallbackRes.importersFile);
+          expect(nativeRes.importersBare).toEqual(fallbackRes.importersBare);
+          expect(nativeRes.contextAlpha).toEqual(fallbackRes.contextAlpha);
+          expect(nativeRes.contextMethod).toEqual(fallbackRes.contextMethod);
+          expect(nativeRes.impactAlpha).toEqual(fallbackRes.impactAlpha);
+          expect(nativeRes.impactMethod).toEqual(fallbackRes.impactMethod);
+          expect(nativeRes.changeImpact).toEqual(fallbackRes.changeImpact);
+          // Also verify escaping import did NOT resolve outside project root
+          const outsideEdge = nativeRes.imports?.imports.find(
+            (e) => e.specifier === "../../outside",
+          );
+          expect(outsideEdge?.to).toBe("../../outside");
+        } finally {
+          await rm(outer, { recursive: true, force: true });
+        }
+      },
+    );
   });
 });

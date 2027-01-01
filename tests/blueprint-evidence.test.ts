@@ -2721,3 +2721,288 @@ describe("OSS-406 revision- and attempt-bound requiredOutputs verification", () 
     }
   }, 15_000);
 });
+
+describe("blueprint-evidence concurrent scale, determinism, and fail-closed parity", () => {
+  test("loadEvidenceReceipts loads 240+ receipts in deterministic sorted order and enforces caps and error precedence", async () => {
+    await withTempDir(async (dir) => {
+      const receiptsDir = join(dir, "receipts");
+      await mkdir(receiptsDir, { recursive: true });
+      const count = 240;
+
+      // Write 240 receipts in reverse order to confirm deterministic filename sorting.
+      await Promise.all(
+        Array.from({ length: count }, (_, idx) => {
+          const id = String(count - 1 - idx).padStart(4, "0");
+          return writeFile(
+            join(receiptsDir, `receipt-${id}.json`),
+            JSON.stringify({ id: `r-${id}`, index: count - 1 - idx }),
+          );
+        }),
+      );
+      // Hidden and non-JSON files must be ignored.
+      await writeFile(join(receiptsDir, ".hidden.json"), '{"ignored":true}');
+      await writeFile(join(receiptsDir, "notes.txt"), "not json");
+
+      const loaded = await loadEvidenceReceipts([receiptsDir]);
+      expect(loaded.ok).toBe(true);
+      if (loaded.ok) {
+        expect(loaded.receipts).toHaveLength(count);
+        const indices = loaded.receipts.map((entry) => (entry as { index: number }).index);
+        expect(indices).toEqual(Array.from({ length: count }, (_, idx) => idx));
+      }
+
+      // Cap enforcement reports the exact first file that exceeds maxReceipts.
+      const capped = await loadEvidenceReceipts([receiptsDir], { maxReceipts: 100 });
+      expect(capped.ok).toBe(false);
+      if (!capped.ok) {
+        expect(capped.code).toBe("invalid_receipt");
+        expect(capped.path).toBe(join(receiptsDir, "receipt-0100.json"));
+        expect(capped.detail).toContain("exceeds limit (100)");
+      }
+
+      // Corrupt JSON fails deterministically on the earliest corrupt file even when later errors exist.
+      const badDir = join(dir, "bad-receipts");
+      await mkdir(badDir, { recursive: true });
+      await Promise.all(
+        Array.from({ length: 80 }, (_, idx) =>
+          writeFile(
+            join(badDir, `r-${String(idx).padStart(3, "0")}.json`),
+            JSON.stringify({ idx }),
+          ),
+        ),
+      );
+      const firstCorrupt = join(badDir, "r-010.json");
+      const laterCorrupt = join(badDir, "r-060.json");
+      await writeFile(firstCorrupt, "{not valid json");
+      await writeFile(laterCorrupt, "{also invalid");
+
+      const corruptRes = await loadEvidenceReceipts([badDir]);
+      expect(corruptRes.ok).toBe(false);
+      if (!corruptRes.ok) {
+        expect(corruptRes.code).toBe("invalid_receipt");
+        expect(corruptRes.path).toBe(firstCorrupt);
+        expect(corruptRes.detail).toContain("invalid JSON");
+      }
+
+      // Oversized receipt fails with invalid_receipt and exact size detail.
+      const overDir = join(dir, "oversized");
+      await mkdir(overDir, { recursive: true });
+      await writeFile(join(overDir, "a-small.json"), '{"ok":true}');
+      const bigFile = join(overDir, "b-big.json");
+      await writeFile(bigFile, JSON.stringify({ pad: "x".repeat(4096) }));
+      const overRes = await loadEvidenceReceipts([overDir], { maxBytes: 1024 });
+      expect(overRes.ok).toBe(false);
+      if (!overRes.ok) {
+        expect(overRes.code).toBe("invalid_receipt");
+        expect(overRes.path).toBe(bigFile);
+        expect(overRes.detail).toContain("exceeds size limit");
+      }
+
+      // Non-regular file (directory named *.json) fails closed as inaccessible.
+      const nonRegDir = join(dir, "non-regular");
+      await mkdir(join(nonRegDir, "001-dir.json"), { recursive: true });
+      const nonRegRes = await loadEvidenceReceipts([nonRegDir]);
+      expect(nonRegRes.ok).toBe(false);
+      if (!nonRegRes.ok) {
+        expect(nonRegRes.code).toBe("inaccessible");
+        expect(nonRegRes.path).toBe(join(nonRegDir, "001-dir.json"));
+      }
+
+      // Symlinked receipt fails closed via O_NOFOLLOW as inaccessible (POSIX).
+      if (!IS_WIN) {
+        const symDir = join(dir, "symlink-receipts");
+        await mkdir(symDir, { recursive: true });
+        const target = join(dir, "real-receipt.json");
+        await writeFile(target, '{"ok":true}');
+        const linkPath = join(symDir, "002-link.json");
+        await symlink(target, linkPath);
+        const symRes = await loadEvidenceReceipts([symDir]);
+        expect(symRes.ok).toBe(false);
+        if (!symRes.ok) {
+          expect(symRes.code).toBe("inaccessible");
+          expect(symRes.path).toBe(linkPath);
+        }
+      }
+    });
+  });
+
+  test("verifyStageEvidence, verifyStageManifestArtifacts, replayBlueprintRunEvidence, and retention handle 200+ artifacts deterministically", async () => {
+    await withTempDir(async (dir) => {
+      const artifactsDir = join(dir, "artifacts");
+      await mkdir(artifactsDir, { recursive: true });
+      const revision = "a".repeat(40);
+      const now = "2026-12-16T12:05:00Z";
+      const recordedAt = "2026-12-16T12:00:00Z";
+      const artifactCount = 210;
+
+      // Create 210 distinct artifact files and corresponding requiredOutputs + receipts.
+      const refs = await Promise.all(
+        Array.from({ length: artifactCount }, async (_, idx) => {
+          const relPath = `artifacts/report-${String(idx).padStart(4, "0")}.json`;
+          await writeFile(join(dir, relPath), JSON.stringify({ idx, status: "ok" }));
+          return createEvidenceArtifactRef(dir, relPath, "report");
+        }),
+      );
+
+      const requiredOutputs = refs.map((ref, idx) => ({
+        id: `req-${String(idx).padStart(4, "0")}`,
+        kind: "proof_receipt" as const,
+        gate: "test",
+        artifactKind: "report" as const,
+        path: ref.path,
+      }));
+
+      const bp = BlueprintSchema.parse({
+        version: 1,
+        name: "scale-evidence",
+        description: "210 requiredOutputs concurrency parity test",
+        stages: [
+          {
+            id: "verify",
+            kind: "verify",
+            checks: [{ id: "ok", command: "true" }],
+            requiredOutputs,
+          },
+        ],
+      });
+      const bpHash = computeBlueprintHash(bp);
+      const stage = firstStage(bp);
+
+      const receipts = refs.map((ref, idx) =>
+        createStageEvidenceReceipt({
+          requirementId: `req-${String(idx).padStart(4, "0")}`,
+          runId: "scale-run-1",
+          stageId: "verify",
+          attempt: 1,
+          revision,
+          gate: "test",
+          verdict: "pass",
+          recordedAt,
+          artifacts: [ref],
+        }),
+      );
+
+      // Run verification twice and verify exact deterministic output & replayDigest.
+      const [first, second] = await Promise.all([
+        verifyStageEvidence({
+          blueprint: bp,
+          blueprintHash: bpHash,
+          runId: "scale-run-1",
+          stage,
+          attempt: 1,
+          projectRoot: dir,
+          expectedRevision: revision,
+          receipts,
+          now,
+        }),
+        verifyStageEvidence({
+          blueprint: bp,
+          blueprintHash: bpHash,
+          runId: "scale-run-1",
+          stage,
+          attempt: 1,
+          projectRoot: dir,
+          expectedRevision: revision,
+          receipts,
+          now,
+        }),
+      ]);
+
+      expect(first.ok).toBe(true);
+      expect(first.manifest.observations).toHaveLength(artifactCount);
+      expect(first.manifest.observations.map((obs) => obs.requirementId)).toEqual(
+        requiredOutputs.map((r) => r.id),
+      );
+      expect(first.manifest.replayDigest).toBe(second.manifest.replayDigest);
+
+      // Disk manifest re-verification passes cleanly across all 210 artifacts.
+      const diskReplay = await verifyStageManifestArtifacts(first.manifest, dir, { now });
+      expect(diskReplay.ok).toBe(true);
+      expect(diskReplay.replayDigest).toBe(first.manifest.replayDigest);
+
+      // Build completed run state and verify replayBlueprintRunEvidence + retention + pruning.
+      let state = createBlueprintRun(bp, { runId: "scale-run-1", now: recordedAt });
+      const started = transitionBlueprintRun(
+        bp,
+        state,
+        { type: "start_stage", stageId: "verify" },
+        "2026-12-16T12:00:01Z",
+      );
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      const completed = transitionBlueprintRun(
+        bp,
+        started.state,
+        {
+          type: "complete_stage",
+          stageId: "verify",
+          revision,
+          evidenceManifest: first.manifest,
+          checkResults: [
+            {
+              id: "ok",
+              command: "true",
+              exitCode: 0,
+              timedOut: false,
+              durationMs: 1,
+              stdout: "",
+              stderr: "",
+              revision,
+            },
+          ],
+        },
+        now,
+      );
+      expect(completed.ok).toBe(true);
+      if (!completed.ok) return;
+      state = completed.state;
+
+      const fullReplay = await replayBlueprintRunEvidence(bp, state, {
+        blueprintHash: bpHash,
+        verifyDisk: true,
+        projectRoot: dir,
+        currentRevision: revision,
+        now,
+      });
+      expect(fullReplay.ok).toBe(true);
+      expect(fullReplay.stages).toHaveLength(1);
+      expect(fullReplay.stages[0]?.replayDigest).toBe(first.manifest.replayDigest);
+
+      // Add 40 unreferenced old artifact files and confirm only those 40 are selected for pruning.
+      const unreferencedNames: string[] = [];
+      const oldDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      await Promise.all(
+        Array.from({ length: 40 }, async (_, idx) => {
+          const name = `report-orphan-${String(idx).padStart(3, "0")}.json`;
+          unreferencedNames.push(join(artifactsDir, name));
+          const full = join(artifactsDir, name);
+          await writeFile(full, JSON.stringify({ orphan: idx }));
+          await utimes(full, oldDate, oldDate);
+        }),
+      );
+      unreferencedNames.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      const retained = await collectRetainedEvidencePaths([state], dir, { now });
+      expect(retained.size).toBe(artifactCount);
+
+      const prunable = await selectPrunableEvidenceArtifacts(artifactsDir, {
+        pattern: /^report-.*\.json$/,
+        keep: 10,
+        maxAgeDays: 7,
+        retainedPaths: retained,
+      });
+      expect(prunable).toEqual(unreferencedNames);
+
+      // Tampering one artifact causes disk replay to fail with exact deterministic unmet requirement.
+      await writeFile(join(dir, "artifacts/report-0150.json"), '{"tampered":true}');
+      const tamperedReplay = await verifyStageManifestArtifacts(first.manifest, dir, { now });
+      expect(tamperedReplay.ok).toBe(false);
+      expect(tamperedReplay.unmetRequirements).toHaveLength(1);
+      expect(tamperedReplay.unmetRequirements[0]).toMatchObject({
+        requirementId: "req-0150",
+        code: "changed",
+        path: "artifacts/report-0150.json",
+      });
+    });
+  });
+});

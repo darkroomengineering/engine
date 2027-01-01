@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { projectConsent as triggerConsent } from "../plugins/compaction-trigger/hooks/trigger.ts";
 import { projectConsent as fuseConsent } from "../plugins/drift-fuse/hooks/fuse.ts";
 import manifest from "../plugins/engine-jev/.claude-plugin/plugin.json";
+import { lookUpFolder } from "../plugins/engine-jev/hooks/confirmation.ts";
 import { CONSENT, maySend, projectSays } from "../plugins/engine-jev/hooks/consent.ts";
 import { maskMessages } from "../plugins/engine-jev/hooks/masking.ts";
 import {
@@ -363,6 +364,98 @@ test("a host that answers something other than text masks nothing, so planning f
   await expect(maskMessages({ session: {} }, conversation(1))).rejects.toThrow();
 });
 
+test("maskMessages skips maskBeside IPC calls on non-string primitives while still redacting secrets", async () => {
+  const seen: string[] = [];
+  const redact = async (text: string) => {
+    seen.push(text);
+    return text
+      .replace(/SECRET-\w+/g, "[REDACTED]")
+      .replace(/("password":")[^"]+"/g, '$1[REDACTED]"');
+  };
+  const messages: Message[] = [
+    {
+      role: "assistant",
+      text: "",
+      toolUses: [
+        {
+          tool_use_id: "toolu_prim",
+          tool: "Read",
+          input: {
+            file_path: "src/a.ts",
+            password: "hunter2",
+            offset: 10,
+            limit: 200,
+            replace_all: false,
+            quiet: true,
+            extra: null,
+            unset: undefined,
+          },
+        },
+      ],
+    },
+  ];
+  const masked = await maskMessages({ session: { redact } }, messages);
+  const input = masked[0]?.toolUses[0]?.input as Record<string, unknown>;
+  expect(JSON.stringify(input)).not.toContain("hunter2");
+  expect(JSON.stringify(input)).toContain("[REDACTED]");
+  // None of the non-string primitives should trigger a standalone maskBeside IPC call.
+  for (const key of ["offset", "limit", "replace_all", "quiet", "extra", "unset"]) {
+    expect(seen.some((s) => s.startsWith(`{"${key}":`))).toBe(false);
+  }
+  // 2 string values + 2 maskBeside for strings + 1 whole-input pass = 5 IPC calls (down from 11).
+  expect(seen.length).toBe(5);
+});
+
+test("lookUpFolder caches IOPlatformUUID per process host, isolates distinct hosts, and never caches failures", async () => {
+  let ioregCalls = 0;
+  let shouldFail = true;
+  const hostA = {
+    fs: { stat: async (path: string) => ({ kind: "dir", realPath: path }) },
+    store: { get: async () => undefined },
+    process: {
+      run: async ([, , program = ""]: readonly string[]) => {
+        if (program === "/usr/bin/stat") return { exitCode: 0, stdout: "11 101\n" };
+        if (program === "/usr/sbin/ioreg") {
+          ioregCalls++;
+          if (shouldFail) return { exitCode: 1, stdout: "" };
+          return {
+            exitCode: 0,
+            stdout: '"IOPlatformUUID" = "00000000-1111-4222-8333-444444444444"\n',
+          };
+        }
+        throw new Error(`unexpected program ${program}`);
+      },
+    },
+  };
+
+  // Failure is NOT cached.
+  await expect(lookUpFolder(hostA, "/fixtures/a")).rejects.toThrow();
+  expect(ioregCalls).toBe(1);
+
+  // Subsequent success is cached per hostA.process.
+  shouldFail = false;
+  const first = await lookUpFolder(hostA, "/fixtures/a");
+  const second = await lookUpFolder(hostA, "/fixtures/a");
+  expect(first).toEqual(second);
+  expect(ioregCalls).toBe(2);
+
+  // Distinct process host with a different hardware UUID is never polluted by hostA's cache.
+  const hostB = {
+    ...hostA,
+    process: {
+      run: async ([, , program = ""]: readonly string[]) => {
+        if (program === "/usr/bin/stat") return { exitCode: 0, stdout: "11 101\n" };
+        return {
+          exitCode: 0,
+          stdout: '"IOPlatformUUID" = "99999999-1111-4222-8333-444444444444"\n',
+        };
+      },
+    },
+  };
+  const fromB = await lookUpFolder(hostB, "/fixtures/a");
+  expect(fromB.machine).not.toBe(first.machine);
+});
+
 type Message = Parameters<typeof applyVerdicts>[0][number];
 
 function conversation(calls: number, resultChars = 2000): Message[] {
@@ -493,5 +586,168 @@ describe("planRequests", () => {
 
   test("one that cannot be shortened enough is refused with a fixed phrase", () => {
     expect(() => planRequests(conversation(5000))).toThrow("too large to ask about");
+  });
+});
+
+describe("estimateTokens parity", () => {
+  const REFERENCE_TOKEN_PIECES = /[A-Za-z]+|\d+|[^\sA-Za-z\d]/g;
+  function referenceEstimateTokens(text: string): number {
+    let tokens = 0;
+    for (const [piece] of text.matchAll(REFERENCE_TOKEN_PIECES)) {
+      if (/^\d/.test(piece)) tokens += piece.length / 2;
+      else if (/^[A-Za-z]/.test(piece)) tokens += 1 + Math.floor((piece.length - 1) / 6);
+      else tokens += 0.9;
+    }
+    return Math.ceil(tokens);
+  }
+
+  test("matches reference regex on every UTF-16 code unit (0x0000..0xFFFF)", () => {
+    for (let code = 0; code <= 0xffff; code++) {
+      const ch = String.fromCharCode(code);
+      expect(estimateTokens(ch)).toBe(referenceEstimateTokens(ch));
+    }
+  });
+
+  test("matches reference regex on edge cases, Unicode, emoji, surrogates, and large JSON", () => {
+    const samples = [
+      "",
+      "   \t\n\r\v\f\u00a0\u1680\u2000\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+      "..........", // 10 punctuation symbols: IEEE 754 0.9 * 10 boundary
+      "!@#$%^&*()_+-=[]{}|;':\",./<>?",
+      "0 12 123 1234 12345 12345678901234567890",
+      "a ab abcdef abcdefg abcdefghijkl abcdefghijklm supercalifragilisticexpialidocious",
+      "Hello, 世界! 🚀👨‍👩‍👧‍👦 café naïve résumé — … \uD800\uDC00 \uD83D",
+      "foo123bar456_baz-qux.json:42:10 -> [ok] 9999ch",
+      JSON.stringify(
+        Array.from({ length: 400 }, (_, i) => ({
+          i,
+          role: i % 2 === 0 ? "assistant" : "user",
+          text: `Message #${i}: Café 🚀 — path/to/file_${i}.ts (${"abcdef".repeat(12)})`,
+          tool_calls: [
+            {
+              id: `t${i + 1}`,
+              tool: "Edit",
+              input: JSON.stringify({ file_path: `src/mod-${i}.ts`, line: i * 17, ok: true }),
+              result: `ok, ${i * 31} chars (omitted)`,
+            },
+          ],
+        })),
+      ),
+    ];
+    for (const sample of samples) {
+      expect(estimateTokens(sample)).toBe(referenceEstimateTokens(sample));
+    }
+  });
+});
+
+describe("fitState large-session parity across all shrink stages", () => {
+  function buildLargeSession(
+    callPairs: number,
+    opts: { inputLen?: number; textLen?: number; interleaveTextOnly?: boolean } = {},
+  ): Message[] {
+    const inputLen = opts.inputLen ?? 400;
+    const textLen = opts.textLen ?? 800;
+    const messages: Message[] = [
+      { role: "user", text: "Refactor the parser and keep tests passing.", toolUses: [] },
+    ];
+    for (let i = 0; i < callPairs; i++) {
+      const tool_use_id = `toolu_large_${i}`;
+      const resultText = `out_${i}_${"z".repeat(1200)}`;
+      messages.push(
+        {
+          role: "assistant",
+          text:
+            i % 3 === 0 ? `Step ${i}: ${"analysis token ".repeat(Math.ceil(textLen / 15))}` : "",
+          toolUses: [
+            {
+              tool_use_id,
+              tool: i % 2 === 0 ? "Read" : "Grep",
+              input: {
+                file_path: `src/module_${i}.ts`,
+                payload: "p".repeat(inputLen),
+                nested: { n: i, flags: ["a", "b"] },
+              },
+              text: resultText,
+            },
+          ],
+        },
+        {
+          role: "user",
+          text: "",
+          toolUses: [],
+          toolResults: [{ tool_use_id, text: resultText, isError: i % 11 === 0 }],
+        },
+      );
+      if (opts.interleaveTextOnly) {
+        messages.push({
+          role: i % 2 === 0 ? "user" : "assistant",
+          text: `Note ${i}: ${"discussion words ".repeat(Math.ceil(textLen / 17))}`,
+          toolUses: [],
+        });
+      }
+    }
+    for (let i = 0; i < 6; i++) {
+      messages.push({
+        role: i % 2 === 0 ? "assistant" : "user",
+        text: `recent-${i}`,
+        toolUses: [],
+      });
+    }
+    return messages;
+  }
+
+  test("240+ messages / 120+ tool calls fits under ceiling with exact recomputed token count", () => {
+    const messages = buildLargeSession(120, {
+      inputLen: 900,
+      textLen: 900,
+      interleaveTextOnly: true,
+    });
+    expect(messages.length).toBeGreaterThanOrEqual(240);
+    const calls = collectToolCalls(messages);
+    expect(calls.length).toBe(120);
+
+    const { state, tokens } = fitState(messages, calls);
+    expect(tokens).toBeLessThanOrEqual(25_000);
+    const base = estimateTokens(
+      JSON.stringify({ context: state.context, goal: state.goal, history: [] }),
+    );
+    const recomputed = state.history.reduce(
+      (sum, entry) => sum + estimateTokens(JSON.stringify(entry)) + 1,
+      base,
+    );
+    expect(tokens).toBe(recomputed);
+  });
+
+  test("tight budget exercises call-line shrinking, dropping old text-only entries, and call-run merging", () => {
+    // 650 adjacent call-only messages with no text forces INPUT_CHARS shrink -> callLine -> mergeCallRuns.
+    const messages = buildLargeSession(650, {
+      inputLen: 350,
+      textLen: 0,
+      interleaveTextOnly: false,
+    });
+    // Clear text on intermediate assistant messages so runs of call-only messages merge.
+    for (let i = 1; i < messages.length - 6; i++) {
+      const m = messages[i];
+      if (m && m.toolUses.length > 0) m.text = "";
+    }
+    const calls = collectToolCalls(messages);
+    const { state, tokens } = fitState(messages, calls);
+    expect(tokens).toBeLessThanOrEqual(25_000);
+    const mergedEntry = state.history.find(
+      (e) =>
+        Array.isArray(e.tool_calls) &&
+        e.tool_calls.length > 1 &&
+        typeof e.tool_calls[0] === "string",
+    );
+    expect(mergedEntry).toBeDefined();
+    expect(mergedEntry?.tool_calls?.length).toBeGreaterThan(10);
+    const base = estimateTokens(
+      JSON.stringify({ context: state.context, goal: state.goal, history: [] }),
+    );
+    const recomputed = state.history.reduce(
+      (sum, entry) => sum + estimateTokens(JSON.stringify(entry)) + 1,
+      base,
+    );
+    expect(tokens).toBe(recomputed);
   });
 });

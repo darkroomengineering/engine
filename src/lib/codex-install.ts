@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { cp, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
   createCodexBackup,
@@ -33,6 +33,7 @@ import {
   type CodexInstallOptions,
   type CodexInstallPaths,
   codexInstallPaths,
+  type CodexPluginState,
   type CodexProfile,
   type CodexRollbackOptions,
   type CodexRollbackResult,
@@ -71,7 +72,6 @@ import {
 } from "./codex-native-agents.ts";
 import {
   assertManagedHooksMergeable,
-  assertManagedPluginProvenance,
   discoverPlugin,
   installPlugin,
   readCodexPluginState,
@@ -87,8 +87,7 @@ import {
   assertPreviousManagedContentUnmodified,
   installPreparedManagedSource,
   preflightCodexSource,
-  prepareManagedSource,
-  runtimeManifestHashes,
+  prepareManagedSourceWithHashes,
 } from "./codex-runtime.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { formatLegacyCodexSkillOverlap, scanLegacyCodexSkills } from "./managed-skills.ts";
@@ -126,7 +125,8 @@ async function assertFirstInstallDestinationsAbsent(
   paths: CodexInstallPaths,
   names: string[],
   profile: CodexProfile,
-): Promise<void> {
+  skipPluginQuery = false,
+): Promise<CodexPluginState | null | undefined> {
   const conflicts: string[] = [];
   const managedDestinations = [paths.managedSource];
   if (profile === "full") {
@@ -135,22 +135,26 @@ async function assertFirstInstallDestinationsAbsent(
       ...names.map((name) => join(paths.agentsDir, `${name}.toml`)),
     );
   }
-  for (const path of managedDestinations) {
-    if (await lstat(path).catch(() => null)) conflicts.push(path);
+  const [destinationStats, instructions, pluginState] = await Promise.all([
+    Promise.all(managedDestinations.map((path) => lstat(path).catch(() => null))),
+    readFile(paths.globalInstructionsPath, "utf8").catch(() => null),
+    profile === "full" && !skipPluginQuery
+      ? readCodexPluginState(paths)
+      : Promise.resolve(undefined),
+  ]);
+  for (let index = 0; index < managedDestinations.length; index++) {
+    if (destinationStats[index]) conflicts.push(managedDestinations[index] as string);
   }
-  const instructions = await readFile(paths.globalInstructionsPath, "utf8").catch(() => null);
   if (instructions !== null && managedBlockRange(instructions)) {
     conflicts.push(`${paths.globalInstructionsPath} managed block`);
   }
-  if (profile === "full") {
-    const pluginState = await readCodexPluginState(paths);
-    if (pluginState?.pluginInstalled || pluginState?.marketplaceEnrolled) {
-      conflicts.push("darkroom@cc-settings plugin or cc-settings marketplace");
-    }
+  if (pluginState?.pluginInstalled || pluginState?.marketplaceEnrolled) {
+    conflicts.push("darkroom@cc-settings plugin or cc-settings marketplace");
   }
   if (conflicts.length > 0) {
     throw new Error(`Codex install found unowned managed destinations: ${conflicts.join(", ")}`);
   }
+  return pluginState;
 }
 
 type BrowseeMcpOwnership =
@@ -232,15 +236,17 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
   const names = agents.map((agent) => agent.name);
   const nextManagedAgents = options.profile === "full" ? names : [];
   const previous = await readSentinel(paths.sentinelPath);
-  assertSentinelAgentOwnership(previous, await shippedNativeAgentNames(), paths.sentinelPath);
+  const allowedAgentNames = await shippedNativeAgentNames();
+  assertSentinelAgentOwnership(previous, allowedAgentNames, paths.sentinelPath);
+  let observedPluginState: CodexPluginState | null | undefined;
   if (previous) {
     await assertPreviousManagedContentUnmodified(paths, previous, true);
   } else {
-    await assertFirstInstallDestinationsAbsent(paths, names, options.profile);
+    observedPluginState = await assertFirstInstallDestinationsAbsent(paths, names, options.profile);
   }
   if (previous?.profile === "light" && options.profile === "full") {
-    const pluginState = await readCodexPluginState(paths);
-    if (pluginState?.pluginInstalled || pluginState?.marketplaceEnrolled) {
+    observedPluginState = await readCodexPluginState(paths);
+    if (observedPluginState?.pluginInstalled || observedPluginState?.marketplaceEnrolled) {
       throw new Error(
         "Codex full install found an independently managed darkroom plugin or cc-settings marketplace",
       );
@@ -269,21 +275,15 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
     new Set(),
     options.backupId,
     options.profile === "full" || previous?.profile === "full",
+    false,
+    { observedPluginState, previous, allowedAgentNames },
   );
   const runtimeArtifacts = runtimeSourceFiles(effectiveDarkroom);
-  const preparedSource = await prepareManagedSource(sourceDir, paths, runtimeArtifacts);
+  const prepared = await prepareManagedSourceWithHashes(sourceDir, paths, runtimeArtifacts);
+  const preparedSource = prepared.staging;
   await assertCodexSentinelUnchanged(paths, previous);
-  if (previous) {
-    await assertPreviousManagedContentUnmodified(paths, previous, true);
-    await assertManagedPluginProvenance(paths, previous, await readCodexPluginState(paths));
-  } else {
-    await assertFirstInstallDestinationsAbsent(paths, names, options.profile);
-  }
-  if (previous?.profile === "light" && options.profile === "full") {
-    const pluginState = await readCodexPluginState(paths);
-    if (pluginState?.pluginInstalled || pluginState?.marketplaceEnrolled) {
-      throw new Error("Codex plugin state changed during full-install preparation");
-    }
+  if (!previous) {
+    await assertFirstInstallDestinationsAbsent(paths, names, options.profile, true);
   }
   await assertInstructionsMergeable(paths);
   if (options.profile === "full" || previous?.profile === "full") {
@@ -322,16 +322,19 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
       await stripManagedHooks(paths);
     }
     if (options.profile === "full") {
-      for (const agent of agents) {
-        const serialized = serializeNativeAgent(agent, paths);
-        await writeFile(join(paths.agentsDir, `${agent.name}.toml`), serialized);
-        managedAgentHashes[agent.name] = contentHash(serialized);
-      }
+      await Promise.all(
+        agents.map(async (agent) => {
+          const serialized = serializeNativeAgent(agent, paths);
+          await writeFile(join(paths.agentsDir, `${agent.name}.toml`), serialized);
+          managedAgentHashes[agent.name] = contentHash(serialized);
+        }),
+      );
       await mkdir(paths.rulesDir, { recursive: true });
       const ruleSource = join(sourceDir, "codex", "rules", MANAGED_RULE_NAME);
       const ruleDestination = join(paths.rulesDir, MANAGED_RULE_NAME);
-      await cp(ruleSource, ruleDestination);
-      managedRuleHash = contentHash(await readFile(ruleDestination));
+      const ruleBytes = await readFile(ruleSource);
+      await writeFile(ruleDestination, ruleBytes);
+      managedRuleHash = contentHash(ruleBytes);
       browsee = await syncBrowseeMcp(paths, previous);
       if (browsee.kind === "added") {
         operationExplicitState = await refreshOperationOwnedState(
@@ -364,7 +367,7 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
       repo_path: sourceDir,
       managed_agents: nextManagedAgents,
       managed_agent_hashes: managedAgentHashes,
-      managed_source_hashes: await runtimeManifestHashes(paths.managedSource, runtimeArtifacts),
+      managed_source_hashes: prepared.hashes,
       managed_instructions_hash: managedInstructionsHash,
       runtime_manifest_version: CURRENT_RUNTIME_MANIFEST_VERSION,
       darkroom: effectiveDarkroom,
@@ -450,8 +453,15 @@ export async function rollbackCodex(options: CodexRollbackOptions): Promise<Code
       "The selected Codex backup contains a disabled darkroom plugin, and this Codex CLI has no supported command to restore that state exactly.",
     );
   }
+  let initialPluginState: CodexPluginState | null | undefined;
+  const getInitialPluginState = async (): Promise<CodexPluginState | null> => {
+    if (initialPluginState === undefined) {
+      initialPluginState = await readCodexPluginState(paths);
+    }
+    return initialPluginState;
+  };
   if (manifest.pluginState?.restoreMode === "independent-preserve-only") {
-    const livePluginState = await readCodexPluginState(paths);
+    const livePluginState = await getInitialPluginState();
     const selectedPluginState = toPluginState(manifest.pluginState);
     if (
       livePluginState === null ||
@@ -464,10 +474,11 @@ export async function rollbackCodex(options: CodexRollbackOptions): Promise<Code
   }
   const present = new Set(manifest.present);
   const current = await readSentinel(paths.sentinelPath);
-  assertSentinelAgentOwnership(current, await shippedNativeAgentNames(), paths.sentinelPath);
+  const allowedAgentNames = await shippedNativeAgentNames();
+  assertSentinelAgentOwnership(current, allowedAgentNames, paths.sentinelPath);
   if (current) await assertPreviousManagedContentUnmodified(paths, current, true);
   if (current?.profile !== "full" && manifest.restoredProfile === "full") {
-    const currentPluginState = await readCodexPluginState(paths);
+    const currentPluginState = await getInitialPluginState();
     if (currentPluginState?.pluginInstalled || currentPluginState?.marketplaceEnrolled) {
       throw new Error(
         "Codex rollback found an independently managed darkroom plugin or cc-settings marketplace",
@@ -497,6 +508,7 @@ export async function rollbackCodex(options: CodexRollbackOptions): Promise<Code
     options.backupId,
     current?.profile === "full" || manifest.pluginState?.restoreMode === "managed-restorable",
     current === null && manifest.restoreScope === "managed-absent",
+    { observedPluginState: initialPluginState, previous: current, allowedAgentNames },
   );
   if (manifest.restoreScope === "managed-absent") {
     await assertCodexExplicitStateUnchanged(paths, explicitState);
@@ -517,31 +529,18 @@ export async function rollbackCodex(options: CodexRollbackOptions): Promise<Code
     manifest.runtimeManifestVersion,
     manifest.restoredDarkroom ?? true,
   );
-  const refreshedManifest = await readBackupManifest(backup, paths);
+  const refreshedManifest = await readBackupManifest(backup, paths, { allowedAgentNames });
   if (JSON.stringify(refreshedManifest) !== JSON.stringify(manifest)) {
     throw new Error("Selected Codex backup changed during rollback preparation");
   }
   await assertCodexSentinelUnchanged(paths, current);
-  if (current) {
-    await assertPreviousManagedContentUnmodified(paths, current, true);
-    await assertManagedPluginProvenance(paths, current, await readCodexPluginState(paths));
-  }
-  if (manifest.pluginState?.restoreMode === "independent-preserve-only") {
-    const livePluginState = await readCodexPluginState(paths);
-    const expectedPluginState = toPluginState(manifest.pluginState);
-    if (
-      livePluginState === null ||
-      JSON.stringify(livePluginState) !== JSON.stringify(expectedPluginState)
-    ) {
-      throw new Error("Codex preserve-only plugin state changed during rollback preparation");
-    }
-  }
   const targetProfile = manifest.restoredProfile ?? "light";
   if (!current) {
     await assertFirstInstallDestinationsAbsent(
       paths,
       manifest.previousManagedAgents,
       targetProfile,
+      true,
     );
   } else {
     const currentAgents = new Set(current.managed_agents);
@@ -561,12 +560,6 @@ export async function rollbackCodex(options: CodexRollbackOptions): Promise<Code
     }
     if (collisions.length > 0) {
       throw new Error(`Codex rollback target changed during preparation: ${collisions.join(", ")}`);
-    }
-    if (targetProfile === "full" && current.profile !== "full") {
-      const pluginState = await readCodexPluginState(paths);
-      if (pluginState?.pluginInstalled || pluginState?.marketplaceEnrolled) {
-        throw new Error("Codex plugin state changed during rollback preparation");
-      }
     }
   }
   const touchHooks = hooksInvolved(paths, manifest, current);
@@ -638,10 +631,16 @@ export async function uninstallCodex(options: CodexUninstallOptions = {}): Promi
   const paths = codexInstallPaths(options.homeDir);
   await assertCodexBoundaries(paths);
   const sentinel = await readSentinel(paths.sentinelPath);
-  assertSentinelAgentOwnership(sentinel, await shippedNativeAgentNames(), paths.sentinelPath);
+  const allowedAgentNames = await shippedNativeAgentNames();
+  assertSentinelAgentOwnership(sentinel, allowedAgentNames, paths.sentinelPath);
   if (!sentinel) {
     if (!options.backupId) return "";
-    return basename(await createCodexBackup(paths, [], new Set(), options.backupId, false, true));
+    return basename(
+      await createCodexBackup(paths, [], new Set(), options.backupId, false, true, {
+        previous: null,
+        allowedAgentNames,
+      }),
+    );
   }
   await assertPreviousManagedContentUnmodified(paths, sentinel, true);
   if (sentinel?.profile === "full" && !isCodexCliSkippedForTests() && !codexCliAvailable()) {
@@ -655,20 +654,25 @@ export async function uninstallCodex(options: CodexUninstallOptions = {}): Promi
     new Set(),
     options.backupId,
     sentinel?.profile === "full",
+    false,
+    { previous: sentinel, allowedAgentNames },
   );
   await assertCodexSentinelUnchanged(paths, sentinel);
-  await assertPreviousManagedContentUnmodified(paths, sentinel, true);
-  await assertManagedPluginProvenance(paths, sentinel, await readCodexPluginState(paths));
   await assertCodexExplicitStateUnchanged(paths, explicitState);
   let operationExplicitState = explicitState;
   try {
-    await removeCurrentManagedCodexState(paths, sentinel, async (file) => {
-      operationExplicitState = await refreshOperationOwnedState(
-        paths,
-        operationExplicitState,
-        file,
-      );
-    });
+    await removeCurrentManagedCodexState(
+      paths,
+      sentinel,
+      async (file) => {
+        operationExplicitState = await refreshOperationOwnedState(
+          paths,
+          operationExplicitState,
+          file,
+        );
+      },
+      { preflightVerified: true },
+    );
     return basename(compensation);
   } catch (cause) {
     const explicitDrift = await captureCodexExplicitStateDrift(paths, operationExplicitState);

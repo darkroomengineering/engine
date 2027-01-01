@@ -24,6 +24,59 @@ const REASON_TAIL =
 // Output operators after shellWords' fd/`&` prefix is stripped.
 const WRITE_OPS = new Set([">", ">>", ">|", "<>", ">&"]);
 const IN_PLACE_FLAG_RE = /^-[A-Za-z]*i|^--in-place(?:=|$)/;
+const WRITE_VERB_RE = /\b(?:tee|sed|perl)\b/i;
+
+/** Conservative pre-gate: true if `command` could possibly contain a shell write
+ *  redirection (`>`), ANSI-C escape (`$'`), or `tee`/`sed`/`perl` invocation
+ *  (including quote/backslash-split spellings like `t'e'e` or `s\ed`). */
+export function mayHaveConfigWriteOp(command: string): boolean {
+  if (command.includes(">") || command.includes("$'")) return true;
+  if (WRITE_VERB_RE.test(command)) return true;
+  if (/['"\\]/.test(command)) {
+    const unquoted = command.replace(/\\\n/g, "").replace(/['"\\]/g, "");
+    if (WRITE_VERB_RE.test(unquoted)) return true;
+  }
+  return false;
+}
+
+function mayMatchClaudeProtectedPath(command: string, cwd: string): boolean {
+  if (
+    cwd.includes(".claude-plugin") ||
+    command.includes("..") ||
+    command.includes("$'") ||
+    command.includes("~")
+  ) {
+    return true;
+  }
+  if (command.includes(".mcp.json") || command.includes(".claude-plugin")) return true;
+  if (/['"\\]/.test(command)) {
+    const unquoted = command.replace(/\\\n/g, "").replace(/['"\\]/g, "");
+    if (unquoted.includes(".mcp.json") || unquoted.includes(".claude-plugin")) return true;
+  }
+  return false;
+}
+
+function mayMatchAntigravityProtectedPath(command: string): boolean {
+  if (command.includes("..") || command.includes("$'")) return true;
+  if (
+    command.includes("mcp_config.json") ||
+    command.includes("hooks.json") ||
+    command.includes("plugin.json")
+  ) {
+    return true;
+  }
+  if (/['"\\]/.test(command)) {
+    const unquoted = command.replace(/\\\n/g, "").replace(/['"\\]/g, "");
+    if (
+      unquoted.includes("mcp_config.json") ||
+      unquoted.includes("hooks.json") ||
+      unquoted.includes("plugin.json")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** `.mcp.json` anywhere, or any path through a `.claude-plugin` directory. */
 export function isProtectedConfig(path: string): boolean {
@@ -32,6 +85,7 @@ export function isProtectedConfig(path: string): boolean {
 }
 
 function redirectTargets(stage: string): string[] {
+  if (!stage.includes(">")) return [];
   const words = shellWords(stage);
   const targets: string[] = [];
   for (let i = 0; i < words.length; i++) {
@@ -65,6 +119,13 @@ export function configWrites(
   protectedConfig = isProtectedConfig,
   cwd = "",
 ): string[] {
+  if (!mayHaveConfigWriteOp(command)) return [];
+  if (protectedConfig === isProtectedConfig && !mayMatchClaudeProtectedPath(command, cwd)) {
+    return [];
+  }
+  if (protectedConfig === isAntigravityConfig && !mayMatchAntigravityProtectedPath(command)) {
+    return [];
+  }
   const found: string[] = [];
   const { segments, scopeParents } = scanShell(command);
   const dirs = new Map([[0, [cwd]]]);
@@ -85,14 +146,20 @@ export function configWrites(
       }
     }
     const { word, args, chdirs } = parseShellCommand(seg.clean);
-    const commandDirs = shellDirs.map((dir) => chdirs.reduce(changeDirectory, dir));
-    const operands = args.filter(
-      (a) => !a.startsWith("-") && commandDirs.some((dir) => protectedConfig(inDirectory(dir, a))),
-    );
-    if (word === "tee") {
-      for (const f of operands) found.push(`writes ${f} through tee`);
-    } else if ((word === "sed" || word === "perl") && args.some((a) => IN_PLACE_FLAG_RE.test(a))) {
-      for (const f of operands) found.push(`edits ${f} in place with ${word}`);
+    const isTee = word === "tee";
+    const isInPlaceEdit =
+      !isTee && (word === "sed" || word === "perl") && args.some((a) => IN_PLACE_FLAG_RE.test(a));
+    if (isTee || isInPlaceEdit) {
+      const commandDirs = shellDirs.map((dir) => chdirs.reduce(changeDirectory, dir));
+      const operands = args.filter(
+        (a) =>
+          !a.startsWith("-") && commandDirs.some((dir) => protectedConfig(inDirectory(dir, a))),
+      );
+      if (isTee) {
+        for (const f of operands) found.push(`writes ${f} through tee`);
+      } else {
+        for (const f of operands) found.push(`edits ${f} in place with ${word}`);
+      }
     }
     const previous = segments[index - 1];
     if (
@@ -214,19 +281,33 @@ function matchesCodexProtectedPath(path: string, codexHomeRoots: readonly string
   return codexHomeRoots.some((root) => isInsideDir(resolved, root));
 }
 
+const CODEX_HOME_ROOTS_CACHE = new Map<string, readonly string[]>();
+const MAX_CODEX_HOME_CACHE = 64;
+
+function getCodexHomeRoots(codexHome: string): readonly string[] {
+  const resolvedHome = resolve(codexHome);
+  const cached = CODEX_HOME_ROOTS_CACHE.get(resolvedHome);
+  if (cached !== undefined) return cached;
+  const canonicalHome = canonicalizePath(resolvedHome);
+  const roots = canonicalHome === resolvedHome ? [resolvedHome] : [resolvedHome, canonicalHome];
+  if (CODEX_HOME_ROOTS_CACHE.size >= MAX_CODEX_HOME_CACHE) {
+    CODEX_HOME_ROOTS_CACHE.clear();
+  }
+  CODEX_HOME_ROOTS_CACHE.set(resolvedHome, roots);
+  return roots;
+}
+
 export function isCodexConfig(
   path: string,
   codexHome = process.env.CODEX_HOME || join(homedir(), ".codex"),
 ): boolean {
-  const resolvedHome = resolve(codexHome);
-  const canonicalHome = canonicalizePath(resolvedHome);
-  const roots = canonicalHome === resolvedHome ? [resolvedHome] : [resolvedHome, canonicalHome];
+  const roots = getCodexHomeRoots(codexHome);
   if (matchesCodexProtectedPath(path, roots)) return true;
   const canonical = canonicalizePath(path);
   return canonical !== path && matchesCodexProtectedPath(canonical, roots);
 }
 
-function isAntigravityConfig(path: string): boolean {
+export function isAntigravityConfig(path: string): boolean {
   const parts = path.split(/[/\\]+/);
   const file = parts.at(-1);
   return (

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -6,6 +6,7 @@ import {
   assessWorkerResult,
   buildExecPrompt,
   buildReviewPrompt,
+  checkCodexAvailability,
   classifyCodexError,
   type CodexRunResult,
   type CodexVerdict,
@@ -1247,5 +1248,154 @@ describe("parseReviewArgs — --model", () => {
     expect(parseReviewArgs([])).toEqual({ ok: true, scope: { kind: "uncommitted" }, force: false });
     expect(parseReviewArgs(["--model", "a", "--model", "b"]).ok).toBe(false);
     expect(parseReviewArgs(["--model"]).ok).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Linear-time parity and adversarial regression tests (OSC, error classifiers)
+// ---------------------------------------------------------------------------
+
+describe("sanitizeOutput — OSC edge cases and linear-time regression", () => {
+  const ESC = String.fromCharCode(27);
+  const BEL = String.fromCharCode(7);
+  const REF_OSC_RE = new RegExp(`${ESC}\\][\\s\\S]*?(?:${BEL}|${ESC}\\\\)`, "g");
+  const REF_CSI_RE = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
+  const REF_CONTROL_RE = new RegExp(
+    `[${String.fromCharCode(0)}-${String.fromCharCode(8)}${String.fromCharCode(11)}${String.fromCharCode(12)}${String.fromCharCode(14)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`,
+    "g",
+  );
+
+  test("matches reference regex across nested, adjacent, mixed BEL/ST, multiline, and unclosed OSC", () => {
+    const cases = [
+      "",
+      "plain text",
+      `${ESC}]${BEL}`,
+      `${ESC}]${ESC}\\`,
+      `${ESC}]0;title${BEL}visible`,
+      `${ESC}]0;title${ESC}\\visible`,
+      `${ESC}]nested${ESC}]inner${BEL}after`,
+      `${ESC}]nested${ESC}]inner${ESC}\\after`,
+      `a${ESC}]0;one${ESC}\\b${ESC}]8;;url${BEL}c${ESC}]8;;${BEL}d`,
+      `a${ESC}]multi\nline\rpayload${BEL}b`,
+      `${ESC}]unclosed payload`,
+      `${ESC}]0;ok${BEL}mid${ESC}]unclosed1${ESC}]unclosed2`,
+      `${ESC}]${ESC}]\\not-st`,
+      `${ESC}[31m${ESC}]0;title${BEL}red${ESC}[0m`,
+      `${`${ESC}]a${BEL}`.repeat(20)}tail${ESC}\\end`,
+    ];
+    for (const input of cases) {
+      const expected = input
+        .replace(REF_OSC_RE, "")
+        .replace(REF_CSI_RE, "")
+        .replace(REF_CONTROL_RE, "");
+      expect(sanitizeOutput(input)).toBe(expected);
+    }
+  });
+
+  test("16 KB unclosed OSC input runs in < 5 ms", () => {
+    const payload = `${ESC}]`.repeat(8000);
+    // Warm up JIT before timing.
+    sanitizeOutput(`${ESC}]a${BEL}`);
+
+    const t0 = performance.now();
+    const out = sanitizeOutput(payload);
+    const ms = performance.now() - t0;
+    expect(out).toBe("]".repeat(8000));
+    expect(ms).toBeLessThan(5);
+  });
+});
+
+describe("classifyCodexError — same-line invalidated/token parity and linear-time regression", () => {
+  test("matches invalidated ... token only on the same line", () => {
+    expect(classifyCodexError(1, "invalidated token").state).toBe("unauthenticated");
+    expect(classifyCodexError(1, "invalidated oauth token").state).toBe("unauthenticated");
+    expect(classifyCodexError(1, "first\ninvalidated oauth token\nlast").state).toBe(
+      "unauthenticated",
+    );
+    expect(classifyCodexError(1, "invalidated foo\ntoken\ninvalidated bar token").state).toBe(
+      "unauthenticated",
+    );
+    expect(classifyCodexError(1, "invalidated \ntoken invalidated token").state).toBe(
+      "unauthenticated",
+    );
+
+    // Line terminators block `.*` without /s flag.
+    expect(classifyCodexError(1, "invalidated foo\ntoken").state).toBe("unknown");
+    expect(classifyCodexError(1, "invalidated foo\rtoken").state).toBe("unknown");
+    expect(classifyCodexError(1, "invalidated foo\u2028token").state).toBe("unknown");
+    expect(classifyCodexError(1, "invalidated foo\u2029token").state).toBe("unknown");
+    expect(classifyCodexError(1, "token invalidated ").state).toBe("unknown");
+  });
+
+  test("96 KB repeated 'invalidated ' stderr runs in < 5 ms", () => {
+    const payload = "invalidated ".repeat(8000);
+    classifyCodexError(1, "invalidated token");
+
+    const t0 = performance.now();
+    const res = classifyCodexError(1, payload);
+    const ms = performance.now() - t0;
+    expect(res.state).toBe("unknown");
+    expect(ms).toBeLessThan(5);
+  });
+});
+
+describe("checkCodexAvailability — same-line run/codex login parity and linear-time regression", () => {
+  async function runWithStderr(stderr: string) {
+    const whichSpy = spyOn(Bun, "which").mockReturnValue("/usr/local/bin/codex");
+    const spawnSpy = spyOn(Bun, "spawn").mockImplementation(
+      () =>
+        ({
+          stderr: new Blob([stderr]).stream(),
+          exited: Promise.resolve(1),
+          signalCode: null,
+        }) as unknown as ReturnType<typeof Bun.spawn>,
+    );
+    try {
+      return await checkCodexAvailability();
+    } finally {
+      spawnSpy.mockRestore();
+      whichSpy.mockRestore();
+    }
+  }
+
+  test("matches 'run ... codex login' only on the same line", async () => {
+    // Include "error" so non-matches fall into LOGIN_UNKNOWN_RE ("unknown")
+    // while matches return "unauthenticated" first.
+    expect(await runWithStderr("error: run codex login")).toBe("unauthenticated");
+    expect(await runWithStderr("error: please run `codex login` first")).toBe("unauthenticated");
+    expect(await runWithStderr("error: run foo\ncodex login\nrun bar codex login")).toBe(
+      "unauthenticated",
+    );
+
+    expect(await runWithStderr("error: run foo\ncodex login")).toBe("unknown");
+    expect(await runWithStderr("error: run foo\rcodex login")).toBe("unknown");
+    expect(await runWithStderr("error: run foo\u2028codex login")).toBe("unknown");
+    expect(await runWithStderr("error: run foo\u2029codex login")).toBe("unknown");
+    expect(await runWithStderr("error: codex login run ")).toBe("unknown");
+  });
+
+  test("64 KB repeated 'run ' stderr classifies in < 5 ms", async () => {
+    const payload = `error: ${"run ".repeat(16000)}`;
+    await runWithStderr("error: run codex login");
+
+    const whichSpy = spyOn(Bun, "which").mockReturnValue("/usr/local/bin/codex");
+    const spawnSpy = spyOn(Bun, "spawn").mockImplementation(
+      () =>
+        ({
+          stderr: new Blob([payload]).stream(),
+          exited: Promise.resolve(1),
+          signalCode: null,
+        }) as unknown as ReturnType<typeof Bun.spawn>,
+    );
+    try {
+      const t0 = performance.now();
+      const state = await checkCodexAvailability();
+      const ms = performance.now() - t0;
+      expect(state).toBe("unknown");
+      expect(ms).toBeLessThan(5);
+    } finally {
+      spawnSpy.mockRestore();
+      whichSpy.mockRestore();
+    }
   });
 });

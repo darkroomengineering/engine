@@ -12,7 +12,8 @@
 // current team-knowledge access. Unmapped repos and explicit opt-outs pass.
 // Prefix a command with CC_SKIP_LINEAR=1 when Linear is unreachable.
 
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { gitCommands, gitCommitArgs, hasGitCommit } from "../lib/git-commands.ts";
 import { runGit } from "../lib/git.ts";
@@ -20,8 +21,15 @@ import { parseShellCommand, scanShell, splitPipes } from "../lib/hook-command.ts
 
 export { gitCommands, gitCommitArgs, hasGitCommit };
 
-import { type HookIO, processIO, runHook } from "../lib/hook-runtime.ts";
-import { type LinearMap, readLinearMap } from "../lib/knowledge-index.ts";
+import { type HookIO, processIO, readState, runHook, writeState } from "../lib/hook-runtime.ts";
+import {
+  KNOWLEDGE_HOST,
+  KNOWLEDGE_REPO,
+  type LinearMap,
+  readLinearMap,
+} from "../lib/knowledge-index.ts";
+import { isPlainObject } from "../lib/merge-keyed.ts";
+import { claudePath, sha256 } from "../lib/platform.ts";
 import { githubSlugFrom, type LinearTarget, lookup, readTeamsFile } from "../lib/team-knowledge.ts";
 
 export const SKIP_VAR = "CC_SKIP_LINEAR";
@@ -125,6 +133,68 @@ export const defaultDeps: GateDeps = {
   readText: (path) => readFile(path, "utf8"),
 };
 
+export const LINEAR_NEGATIVE_CACHE_FILE = "linear-gate-offline.json";
+export const LINEAR_NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
+
+async function ghAuthFingerprint(): Promise<string> {
+  const ghConfigDir =
+    process.env.GH_CONFIG_DIR ||
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "gh");
+  let hostsStamp = "none";
+  try {
+    const st = await stat(join(ghConfigDir, "hosts.yml"));
+    hostsStamp = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    // missing or unreadable hosts.yml
+  }
+  const tokenHash = sha256(
+    [
+      process.env.GH_TOKEN ?? "",
+      process.env.GITHUB_TOKEN ?? "",
+      process.env.GH_ENTERPRISE_TOKEN ?? "",
+      process.env.GITHUB_ENTERPRISE_TOKEN ?? "",
+    ].join("\0"),
+  );
+  return sha256(`${ghConfigDir}\0${hostsStamp}\0${tokenHash}`);
+}
+
+/** Negative-only offline cache for non-blocking commit reminders. Stores zero
+ *  private project/team data — only a timestamped marker when `readLinearMap`
+ *  returned null, keyed by source + gh auth fingerprint so login/logout or
+ *  host changes invalidate immediately. */
+export async function readLinearMapWithNegativeCache(
+  fetchMap: () => Promise<LinearMap | null> = readLinearMap,
+  options?: { tmpDir?: string; now?: number; ttlMs?: number },
+): Promise<LinearMap | null> {
+  if (!KNOWLEDGE_REPO) return null;
+  const tmpDir = options?.tmpDir ?? claudePath("tmp");
+  const now = options?.now ?? Date.now();
+  const ttlMs = options?.ttlMs ?? LINEAR_NEGATIVE_CACHE_TTL_MS;
+  const source = `${KNOWLEDGE_HOST}/${KNOWLEDGE_REPO}`.toLowerCase();
+  const authFingerprint = await ghAuthFingerprint();
+
+  const cached = await readState<unknown>(LINEAR_NEGATIVE_CACHE_FILE, null, tmpDir);
+  if (
+    isPlainObject(cached) &&
+    cached.source === source &&
+    cached.authFingerprint === authFingerprint &&
+    typeof cached.failedAt === "number"
+  ) {
+    const age = now - cached.failedAt;
+    if (age >= 0 && age < ttlMs) return null;
+  }
+
+  const map = await fetchMap();
+  if (map === null) {
+    await writeState(
+      LINEAR_NEGATIVE_CACHE_FILE,
+      { source, authFingerprint, failedAt: now },
+      tmpDir,
+    ).catch(() => {});
+  }
+  return map;
+}
+
 /** The block reason for a command, or null when it may run. */
 export async function gateReason(
   command: string,
@@ -137,18 +207,42 @@ export async function gateReason(
   if (prs.length === 0) return null;
 
   const teams = await deps.readTeams();
+  const localKeys = teamKeys(teams, null);
   let map: LinearMap | null | undefined;
+  let cachedBranch: string | undefined;
+  const getBranch = async () => (cachedBranch ??= await deps.branch(cwd));
+
   for (const pr of prs) {
     const slug = pr.repo?.includes("/") ? pr.repo : githubSlugFrom(await deps.origin(cwd));
     if (!slug || lookup(slug, teams, null) === null) continue;
+
+    // Evaluate local team keys before any remote readMap() round-trip: if any
+    // PR field already names an issue from a local team, the PR passes under
+    // every possible shared map (or no map at all).
+    let headText: string | undefined;
+    let bodyFileText: string | undefined;
+    if (localKeys.length > 0) {
+      if (hasIssueId(pr.title ?? "", localKeys) || hasIssueId(pr.body ?? "", localKeys)) continue;
+      headText = pr.head ?? (await getBranch());
+      if (hasIssueId(headText, localKeys)) continue;
+      if (pr.bodyFile && pr.bodyFile !== "-") {
+        const path = isAbsolute(pr.bodyFile) ? pr.bodyFile : join(cwd, pr.bodyFile);
+        bodyFileText = await deps.readText(path).catch(() => "");
+        if (hasIssueId(bodyFileText, localKeys)) continue;
+      }
+    }
+
     if (map === undefined) map = await deps.readMap();
     const target = lookup(slug, teams, map);
     if (!target) continue;
 
-    const texts = [pr.title ?? "", pr.body ?? "", pr.head ?? (await deps.branch(cwd))];
+    const texts = [pr.title ?? "", pr.body ?? "", headText ?? pr.head ?? (await getBranch())];
     if (pr.bodyFile && pr.bodyFile !== "-") {
-      const path = isAbsolute(pr.bodyFile) ? pr.bodyFile : join(cwd, pr.bodyFile);
-      texts.push(await deps.readText(path).catch(() => ""));
+      if (bodyFileText === undefined) {
+        const path = isAbsolute(pr.bodyFile) ? pr.bodyFile : join(cwd, pr.bodyFile);
+        bodyFileText = await deps.readText(path).catch(() => "");
+      }
+      texts.push(bodyFileText);
     }
     const keys = acceptedKeys(target, teams, map);
     if (texts.some((t) => hasIssueId(t, keys))) continue;
@@ -171,12 +265,17 @@ export async function commitReminder(
   deps: GateDeps = defaultDeps,
 ): Promise<string | null> {
   if (!hasGitCommit(command)) return null;
-  const [origin, branch] = await Promise.all([deps.origin(cwd), deps.branch(cwd)]);
+  const [origin, branch, teams] = await Promise.all([
+    deps.origin(cwd),
+    deps.branch(cwd),
+    deps.readTeams(),
+  ]);
   const slug = githubSlugFrom(origin);
   if (!slug || !branch || branch === "main" || branch === "master") return null;
-  const teams = await deps.readTeams();
   if (lookup(slug, teams, null) === null) return null;
-  const map = await deps.readMap();
+  const localKeys = teamKeys(teams, null);
+  if (localKeys.length > 0 && hasIssueId(branch, localKeys)) return null;
+  const map = deps === defaultDeps ? await readLinearMapWithNegativeCache() : await deps.readMap();
   const target = lookup(slug, teams, map);
   if (!target) return null;
   if (hasIssueId(branch, acceptedKeys(target, teams, map))) return null;
@@ -203,7 +302,11 @@ export async function main(io: HookIO = processIO, deps: GateDeps = defaultDeps)
     if (reason) io.block(reason);
   }
   if (command.includes("commit")) {
-    const reminder = await commitReminder(command, cwd || process.cwd(), request);
+    const commitDeps =
+      deps === defaultDeps && !pending
+        ? { ...request, readMap: () => readLinearMapWithNegativeCache() }
+        : request;
+    const reminder = await commitReminder(command, cwd || process.cwd(), commitDeps);
     if (reminder) io.context("PreToolUse", reminder);
   }
 }

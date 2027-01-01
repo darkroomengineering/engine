@@ -1,8 +1,21 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, realpath, rm, truncate, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  opendir,
+  readdir,
+  realpath,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { measure, removeBatch, scan } from "../src/scripts/worktrees-stale.ts";
 
 const SCRIPT = join(import.meta.dir, "../src/scripts/worktrees-stale.ts");
 let root: string;
@@ -255,4 +268,139 @@ describe.skipIf(process.platform === "win32")("stale worktrees (lsof)", () => {
     },
     30_000,
   );
+
+  test("measure() matches sequential byte-count oracle across nested dirs, symlinks, unreadable files, and nested .git", async () => {
+    const target = join(root, "measure-fixture");
+    await mkdir(join(target, "packages", "web", "node_modules", "pkg", "dist"), {
+      recursive: true,
+    });
+    await mkdir(join(target, "src"), { recursive: true });
+    await writeFile(join(target, "src", "index.ts"), "export const x = 1;\n");
+    await writeFile(
+      join(target, "packages", "web", "node_modules", "pkg", "index.js"),
+      "a".repeat(2048),
+    );
+    await writeFile(
+      join(target, "packages", "web", "node_modules", "pkg", "dist", "bundle.js"),
+      "b".repeat(4096),
+    );
+    const unreadable = join(target, "src", "secret.bin");
+    await writeFile(unreadable, "c".repeat(512));
+    await chmod(unreadable, 0o000);
+    // Symlinks to both a file and a directory (must NOT be followed).
+    await symlink(join(target, "src", "index.ts"), join(target, "link-file"));
+    await symlink(join(target, "packages"), join(target, "link-dir"));
+
+    const buildDirs = new Set(["node_modules", ".next", "dist", "build", "target", ".turbo"]);
+    async function sequentialOracle(base: string) {
+      const buildOutput = new Map<string, number>();
+      let nestedCheckout = false;
+      async function walk(dir: string, dirBytes: number): Promise<number> {
+        let bytes = dirBytes;
+        for await (const entry of await opendir(dir)) {
+          if (entry.name === ".git" && dir !== base) nestedCheckout = true;
+          const child = join(dir, entry.name);
+          const info = await lstat(child);
+          const childBytes = info.isDirectory() ? await walk(child, info.size) : info.size;
+          bytes += childBytes;
+          if (info.isDirectory() && buildDirs.has(entry.name)) {
+            buildOutput.set(relative(base, child), childBytes);
+          }
+        }
+        return bytes;
+      }
+      const rootInfo = await lstat(base);
+      return {
+        apparentBytes: await walk(base, rootInfo.size),
+        buildOutput: Object.fromEntries(
+          [...buildOutput.entries()].sort(([a], [b]) => a.localeCompare(b)),
+        ),
+        nestedCheckout,
+      };
+    }
+
+    try {
+      const expected = await sequentialOracle(target);
+      const actual = await measure(target);
+      expect(actual).toEqual(expected);
+
+      // Adding a nested .git file sets nestedCheckout=true.
+      await writeFile(join(target, "src", ".git"), "gitdir: ../fake\n");
+      const withNested = await measure(target);
+      expect(withNested.nestedCheckout).toBe(true);
+    } finally {
+      await chmod(unreadable, 0o644).catch(() => {});
+    }
+  });
+
+  test("measure() respects AbortSignal cleanly (pre-aborted and mid-walk)", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("pre-aborted"));
+    await expect(measure(repo, preAborted.signal)).rejects.toThrow("pre-aborted");
+
+    const tree = join(root, "abort-tree");
+    await mkdir(tree, { recursive: true });
+    for (let d = 0; d < 20; d++) {
+      const sub = join(tree, `dir-${d}`);
+      await mkdir(sub, { recursive: true });
+      for (let f = 0; f < 50; f++) {
+        await writeFile(join(sub, `f-${f}.txt`), "x");
+      }
+    }
+    const mid = new AbortController();
+    const promise = measure(tree, mid.signal);
+    mid.abort(new Error("mid-walk abort"));
+    await expect(promise).rejects.toThrow("mid-walk abort");
+  });
+
+  test("measure() handles a 5,000+ file directory tree accurately and quickly", async () => {
+    const big = join(root, "big-tree");
+    const dirs = 50;
+    const filesPerDir = 105; // 5,250 files total
+    await Promise.all(
+      Array.from({ length: dirs }, async (_, d) => {
+        const sub = d === 0 ? join(big, "node_modules", "pkg-0") : join(big, `pkg-${d}`);
+        await mkdir(sub, { recursive: true });
+        await Promise.all(
+          Array.from({ length: filesPerDir }, (_, f) =>
+            writeFile(join(sub, `file-${f}.js`), "0123456789"),
+          ),
+        );
+      }),
+    );
+
+    const started = performance.now();
+    const result = await measure(big);
+    const elapsed = performance.now() - started;
+
+    expect(result.nestedCheckout).toBe(false);
+    expect(result.apparentBytes).toBeGreaterThanOrEqual(dirs * filesPerDir * 10);
+    expect(result.buildOutput.node_modules).toBeGreaterThanOrEqual(filesPerDir * 10);
+    expect(elapsed).toBeLessThan(10_000);
+  }, 30_000);
+
+  test("removeBatch() hoists processCwds() once across multiple removed worktrees", async () => {
+    const wt1 = await add("batch-1", "-b", "batch-1");
+    const wt2 = await add("batch-2", "-b", "batch-2");
+    const wt3 = await add("batch-3", "-b", "batch-3");
+
+    const scanErrors: string[] = [];
+    const candidates = [];
+    for await (const item of scan([repo], repo, 14, scanErrors)) {
+      candidates.push(item);
+    }
+    expect(scanErrors).toEqual([]);
+    expect(candidates).toHaveLength(3);
+
+    let cwdCalls = 0;
+    const removeErrors: string[] = [];
+    await removeBatch(candidates, removeErrors, async () => {
+      cwdCalls++;
+      return [root];
+    });
+    expect(removeErrors).toEqual([]);
+    expect(cwdCalls).toBe(1);
+    expect(candidates.every((c) => c.row.removed)).toBe(true);
+    for (const p of [wt1, wt2, wt3]) expect(existsSync(p)).toBe(false);
+  }, 30_000);
 });

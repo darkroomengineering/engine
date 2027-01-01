@@ -23,7 +23,6 @@ import {
   MANAGED_RULE_NAME,
   MAX_BACKUPS,
   readSentinel,
-  regularFileHash,
   removeFileWithHash,
   removeManagedBrowseeMcp,
   restoreCodexExplicitStateDrift,
@@ -54,10 +53,9 @@ import {
 import { RUNTIME_SOURCE_FILES, runtimePathsForVersion } from "./codex-runtime-manifests.ts";
 import {
   assertPreviousManagedContentUnmodified,
-  copyRuntimeManifest,
+  copyRuntimeManifestWithHashes,
   installPreparedManagedSource,
   prepareManagedSource,
-  runtimeManifestHashes,
 } from "./codex-runtime.ts";
 import { CODEX_PRE_SPLIT_MAX_MANIFEST_VERSION } from "./darkroom-layer.ts";
 import { isPlainObject } from "./merge-keyed.ts";
@@ -94,6 +92,12 @@ function backupManifestForCapture(capture: BackupCapture): BackupManifest {
   };
 }
 
+export interface CreateCodexBackupOptions {
+  observedPluginState?: CodexPluginState | null;
+  previous?: CodexSentinel | null;
+  allowedAgentNames?: ReadonlySet<string>;
+}
+
 export async function createCodexBackup(
   paths: CodexInstallPaths,
   nextManagedAgents: string[],
@@ -101,13 +105,20 @@ export async function createCodexBackup(
   backupId?: string,
   pluginMutationPlanned = false,
   emptySnapshot = false,
+  options?: CreateCodexBackupOptions,
 ): Promise<string> {
-  const previous = await readSentinel(paths.sentinelPath);
-  assertSentinelAgentOwnership(previous, await shippedNativeAgentNames(), paths.sentinelPath);
+  const previous =
+    options?.previous !== undefined ? options.previous : await readSentinel(paths.sentinelPath);
+  const allowedAgentNames = options?.allowedAgentNames ?? (await shippedNativeAgentNames());
+  assertSentinelAgentOwnership(previous, allowedAgentNames, paths.sentinelPath);
   if (emptySnapshot && previous) {
     throw new Error("Cannot create an empty Codex snapshot for an installed managed profile");
   }
-  const observedPluginState = emptySnapshot ? null : await readCodexPluginState(paths);
+  const observedPluginState = emptySnapshot
+    ? null
+    : options?.observedPluginState !== undefined
+      ? options.observedPluginState
+      : await readCodexPluginState(paths);
   await assertManagedPluginProvenance(paths, previous, observedPluginState);
   const fallbackPluginState: CodexPluginState | null = isCodexCliSkippedForTests()
     ? {
@@ -164,12 +175,27 @@ export async function createCodexBackup(
             .values()
             .map((name) => join(paths.agentsDir, `${name}.toml`)),
         ];
-    const present: string[] = [];
-    for (const source of candidates) {
+    const createdDirs = new Map<string, Promise<void>>();
+    const ensureDir = (dir: string): Promise<void> => {
+      let pending = createdDirs.get(dir);
+      if (!pending) {
+        pending = mkdir(dir, { recursive: true }).then(() => {});
+        createdDirs.set(dir, pending);
+      }
+      return pending;
+    };
+    const managedSourceRel = backupRelativePath(paths.managedSource, paths);
+    const sentinelRel = backupRelativePath(paths.sentinelPath, paths);
+    const instructionsRel = backupRelativePath(paths.globalInstructionsPath, paths);
+    const ruleRel = backupRelativePath(join(paths.rulesDir, MANAGED_RULE_NAME), paths);
+    let copiedSourceHashes: Record<string, string> | null = null;
+    let copiedInstructionsText: string | null = null;
+
+    const copiedEntries = await mapConcurrent(candidates, IO_CONCURRENCY, async (source) => {
       const rel = backupRelativePath(source, paths);
       assertSafeBackupRelativePath(rel, backup);
       const sourceMetadata = await lstat(source).catch(() => null);
-      if (!sourceMetadata) continue;
+      if (!sourceMetadata) return null;
       if (sourceMetadata.isSymbolicLink()) {
         throw new Error(`Unsafe symlink in live Codex backup source: ${rel}`);
       }
@@ -185,12 +211,32 @@ export async function createCodexBackup(
               codexSentinelDarkroom(previous),
             )
           : RUNTIME_SOURCE_FILES;
-        await copyRuntimeManifest(source, join(backup, "files", rel), artifacts);
-        present.push(rel);
-      } else if (await copyIfPresent(source, join(backup, "files", rel))) {
-        present.push(rel);
+        copiedSourceHashes = await copyRuntimeManifestWithHashes(
+          source,
+          join(backup, "files", rel),
+          artifacts,
+        );
+        return { rel, hash: null as string | null };
       }
+      const bytes = await readFile(source);
+      const hash = contentHash(bytes);
+      const destination = join(backup, "files", rel);
+      await ensureDir(dirname(destination));
+      await writeFile(destination, bytes, { mode: sourceMetadata.mode & 0o777 });
+      if (rel === instructionsRel) {
+        copiedInstructionsText = bytes.toString("utf8");
+      }
+      return { rel, hash };
+    });
+
+    const present: string[] = [];
+    const payloadHashes: Record<string, string> = {};
+    for (const entry of copiedEntries) {
+      if (!entry) continue;
+      present.push(entry.rel);
+      if (entry.hash !== null) payloadHashes[entry.rel] = entry.hash;
     }
+
     const createdAt = now.toISOString();
     const capture: BackupCapture = emptySnapshot
       ? { kind: "managed-absent", createdAt }
@@ -205,24 +251,101 @@ export async function createCodexBackup(
             restoredProfile: previous?.profile ?? null,
             ...(previous ? { restoredDarkroom: codexSentinelDarkroom(previous) } : {}),
             runtimeManifestVersion: previous?.runtime_manifest_version ?? null,
-            payloadHashes: Object.fromEntries(
-              await Promise.all(
-                present
-                  .filter(
-                    (relativePath) =>
-                      relativePath !== backupRelativePath(paths.managedSource, paths),
-                  )
-                  .map(async (relativePath) => [
-                    relativePath,
-                    await regularFileHash(join(backup, "files", relativePath)),
-                  ]),
-              ),
-            ) as Record<string, string>,
+            payloadHashes,
           },
         };
     const manifest = backupManifestForCapture(capture);
     await writeFile(join(backup, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    await readBackupManifest(backup, paths);
+
+    // Verify backup manifest consistency in memory against the exact bytes
+    // copied and hashed above instead of re-reading the entire backup tree.
+    assertBoundedAgentNames(previousManagedAgents, allowedAgentNames, backup);
+    assertBoundedAgentNames(nextManagedAgents, allowedAgentNames, backup);
+    const backedUpSentinel = present.includes(sentinelRel)
+      ? await readSentinel(join(backup, "files", sentinelRel))
+      : null;
+    if (backedUpSentinel) {
+      assertSentinelAgentOwnership(
+        backedUpSentinel,
+        allowedAgentNames,
+        join(backup, "files", sentinelRel),
+      );
+    }
+    if (
+      (backedUpSentinel === null) !== !present.includes(sentinelRel) ||
+      JSON.stringify([...previousManagedAgents].sort()) !==
+        JSON.stringify([...(backedUpSentinel?.managed_agents ?? [])].sort())
+    ) {
+      throw new Error(`Codex backup ownership does not match its sentinel: ${backup}`);
+    }
+    if (
+      (backedUpSentinel?.runtime_manifest_version ?? null) !==
+      (previous?.runtime_manifest_version ?? null)
+    ) {
+      throw new Error(`Codex backup runtime manifest version is inconsistent: ${backup}`);
+    }
+    if (
+      backedUpSentinel?.profile === "full" &&
+      (pluginState === null || pluginState.restoreMode !== "managed-restorable")
+    ) {
+      throw new Error(`Full Codex backup is missing observed plugin state: ${backup}`);
+    }
+    if (!backedUpSentinel) {
+      if (present.includes(managedSourceRel) || present.includes(ruleRel)) {
+        throw new Error(`Codex backup contains managed state without a sentinel: ${backup}`);
+      }
+      if (copiedInstructionsText !== null && managedBlockRange(copiedInstructionsText)) {
+        throw new Error(`Codex backup contains a managed instructions block without a sentinel`);
+      }
+    } else {
+      if (!present.includes(managedSourceRel) || !present.includes(instructionsRel)) {
+        throw new Error(`Codex backup omits required managed source or instructions: ${backup}`);
+      }
+      if (
+        JSON.stringify(copiedSourceHashes) !==
+        JSON.stringify(backedUpSentinel.managed_source_hashes)
+      ) {
+        throw new Error(`Codex backup source hashes do not match its sentinel: ${backup}`);
+      }
+      const instructions = copiedInstructionsText ?? "";
+      const range = managedBlockRange(instructions);
+      if (
+        !range ||
+        contentHash(instructions.slice(range.start, range.end)) !==
+          backedUpSentinel.managed_instructions_hash
+      ) {
+        throw new Error(`Codex backup instructions do not match its sentinel: ${backup}`);
+      }
+      for (const agentName of backedUpSentinel.managed_agents) {
+        const rel = join("agents", `${agentName}.toml`);
+        if (
+          !present.includes(rel) ||
+          payloadHashes[rel] !== backedUpSentinel.managed_agent_hashes?.[agentName]
+        ) {
+          throw new Error(`Codex backup agent ownership is inconsistent: ${agentName}`);
+        }
+      }
+      if (backedUpSentinel.profile === "full") {
+        if (
+          !present.includes(ruleRel) ||
+          payloadHashes[ruleRel] !== backedUpSentinel.managed_rule_hash
+        ) {
+          throw new Error(`Codex backup rule ownership is inconsistent: ${backup}`);
+        }
+        if (pluginState?.restoreMode === "managed-restorable") {
+          const expected = await canonicalManagedSourcePath(paths);
+          if (
+            (pluginState.marketplaceEnrolled && pluginState.marketplaceSource !== expected) ||
+            (pluginState.pluginInstalled &&
+              !(await isManagedPluginSource(paths, expected, pluginState.pluginSource)))
+          ) {
+            throw new Error(`Codex backup plugin provenance is inconsistent: ${backup}`);
+          }
+        }
+      } else if (present.includes(ruleRel)) {
+        throw new Error(`Light Codex backup contains a managed rule: ${backup}`);
+      }
+    }
   } catch (cause) {
     await rm(backup, { recursive: true, force: true }).catch(() => {});
     throw cause;
@@ -286,13 +409,15 @@ export async function restorePluginStateAndConfig(
 export async function readBackupManifest(
   backup: string,
   paths: CodexInstallPaths,
+  options?: { limiter?: ConcurrencyLimiter; allowedAgentNames?: ReadonlySet<string> },
 ): Promise<BackupManifest> {
+  const limiter = options?.limiter ?? createConcurrencyLimiter(IO_CONCURRENCY);
   const manifestPath = join(backup, "manifest.json");
-  const manifestMetadata = await lstat(manifestPath);
+  const manifestMetadata = await limiter.run(() => lstat(manifestPath));
   if (!manifestMetadata.isFile() || manifestMetadata.isSymbolicLink()) {
     throw new Error(`Invalid Codex backup manifest file: ${backup}`);
   }
-  const parsed: unknown = JSON.parse(await readFile(manifestPath, "utf8"));
+  const parsed: unknown = JSON.parse(await limiter.run(() => readFile(manifestPath, "utf8")));
   if (!isPlainObject(parsed)) throw new Error(`Invalid Codex backup manifest: ${backup}`);
   const createdAt = parsed.createdAt;
   if (typeof createdAt !== "string") throw new Error(`Invalid Codex backup manifest: ${backup}`);
@@ -327,15 +452,16 @@ export async function readBackupManifest(
     }
     payloadHashes[path] = hash;
   }
-  const allowedAgentNames = await shippedNativeAgentNames();
+  const allowedAgentNames = options?.allowedAgentNames ?? (await shippedNativeAgentNames());
   const previousManagedAgents = validatedAgentNames(parsed.previousManagedAgents, backup);
   const nextManagedAgents = validatedAgentNames(parsed.nextManagedAgents, backup);
   assertBoundedAgentNames(previousManagedAgents, allowedAgentNames, backup);
   assertBoundedAgentNames(nextManagedAgents, allowedAgentNames, backup);
   const managedSourceRel = backupRelativePath(paths.managedSource, paths);
+  const sentinelRel = backupRelativePath(paths.sentinelPath, paths);
   const allowedPresent = new Set([
     managedSourceRel,
-    backupRelativePath(paths.sentinelPath, paths),
+    sentinelRel,
     backupRelativePath(paths.globalInstructionsPath, paths),
     backupRelativePath(paths.configPath, paths),
     backupRelativePath(paths.hooksPath, paths),
@@ -350,19 +476,34 @@ export async function readBackupManifest(
   ) {
     throw new Error(`Unbounded or duplicate Codex backup manifest paths: ${backup}`);
   }
+  const hasSentinel = present.includes(sentinelRel);
+  const payloadDirCache = new Map<string, Promise<void>>();
   for (const path of present) {
     assertSafeBackupRelativePath(path, backup);
-    await assertBackupPayload(backup, path, path === managedSourceRel ? "directory" : "file");
   }
-  const sentinelRel = backupRelativePath(paths.sentinelPath, paths);
+  await Promise.all(
+    present.map((path) =>
+      assertBackupPayload(
+        backup,
+        path,
+        path === managedSourceRel ? "directory" : "file",
+        limiter,
+        payloadDirCache,
+        // When sentinel is present, verifyAndHashRuntimeBackupDirectory below
+        // checks every descendant of managedSourceRel for symlinks, types,
+        // allowlist membership, and hashes in a single pass.
+        path === managedSourceRel && hasSentinel,
+      ),
+    ),
+  );
   let backedUpSentinel: CodexSentinel | null = null;
-  if (present.includes(sentinelRel)) {
+  if (hasSentinel) {
     const backedUpSentinelPath = join(backup, "files", sentinelRel);
-    backedUpSentinel = await readSentinel(backedUpSentinelPath);
+    backedUpSentinel = await limiter.run(() => readSentinel(backedUpSentinelPath));
     assertSentinelAgentOwnership(backedUpSentinel, allowedAgentNames, backedUpSentinelPath);
   }
   if (
-    (backedUpSentinel === null) !== !present.includes(sentinelRel) ||
+    (backedUpSentinel === null) !== !hasSentinel ||
     JSON.stringify([...previousManagedAgents].sort()) !==
       JSON.stringify([...(backedUpSentinel?.managed_agents ?? [])].sort())
   ) {
@@ -407,6 +548,7 @@ export async function readBackupManifest(
     pluginState,
     managedSourceRel,
     payloadHashes,
+    limiter,
   );
   return {
     createdAt,
@@ -432,28 +574,37 @@ async function assertBackupManifestConsistency(
   pluginState: BackupPluginState | null,
   managedSourceRel: string,
   payloadHashes: Record<string, string>,
+  limiter: ConcurrencyLimiter,
 ): Promise<void> {
   const filesRoot = join(backup, "files");
   const actual = new Set<string>();
   const visit = async (directory: string, prefix = ""): Promise<void> => {
-    for (const entry of await readdir(directory)) {
-      const rel = prefix ? join(prefix, entry) : entry;
-      const path = join(directory, entry);
-      const metadata = await lstat(path);
-      if (metadata.isSymbolicLink()) throw new Error(`Unsafe Codex backup payload: ${rel}`);
-      if (rel === managedSourceRel) {
-        if (!metadata.isDirectory()) throw new Error(`Invalid managed source backup: ${backup}`);
-        actual.add(rel);
-      } else if (metadata.isDirectory()) {
-        await visit(path, rel);
-      } else if (metadata.isFile()) {
-        actual.add(rel);
-      } else {
-        throw new Error(`Unsupported Codex backup payload: ${rel}`);
-      }
-    }
+    const entries = await limiter.run(() => readdir(directory));
+    const subdirs: Array<readonly [path: string, rel: string]> = [];
+    await Promise.all(
+      entries.map((entry) =>
+        limiter.run(async () => {
+          const rel = prefix ? join(prefix, entry) : entry;
+          const path = join(directory, entry);
+          const metadata = await lstat(path);
+          if (metadata.isSymbolicLink()) throw new Error(`Unsafe Codex backup payload: ${rel}`);
+          if (rel === managedSourceRel) {
+            if (!metadata.isDirectory())
+              throw new Error(`Invalid managed source backup: ${backup}`);
+            actual.add(rel);
+          } else if (metadata.isDirectory()) {
+            subdirs.push([path, rel]);
+          } else if (metadata.isFile()) {
+            actual.add(rel);
+          } else {
+            throw new Error(`Unsupported Codex backup payload: ${rel}`);
+          }
+        }),
+      ),
+    );
+    await Promise.all(subdirs.map(([path, rel]) => visit(path, rel)));
   };
-  const rootMetadata = await lstat(filesRoot).catch(() => null);
+  const rootMetadata = await limiter.run(() => lstat(filesRoot).catch(() => null));
   if (rootMetadata) {
     if (!rootMetadata.isDirectory() || rootMetadata.isSymbolicLink()) {
       throw new Error(`Invalid Codex backup files root: ${backup}`);
@@ -467,23 +618,40 @@ async function assertBackupManifestConsistency(
   if (JSON.stringify(Object.keys(payloadHashes).sort()) !== JSON.stringify(expectedHashPaths)) {
     throw new Error(`Codex backup payload hash coverage is incomplete: ${backup}`);
   }
-  await mapConcurrent(expectedHashPaths, IO_CONCURRENCY, async (path) => {
-    if ((await regularFileHash(join(filesRoot, path))) !== payloadHashes[path]) {
-      throw new Error(`Codex backup payload hash mismatch: ${path}`);
-    }
-  });
-
   const ruleRel = backupRelativePath(join(paths.rulesDir, MANAGED_RULE_NAME), paths);
   const instructionsRel = backupRelativePath(paths.globalInstructionsPath, paths);
+  const verifiedHashes = new Map<string, string>();
+  let instructionsText: string | null = null;
+  await Promise.all(
+    expectedHashPaths.map((path) =>
+      limiter.run(async () => {
+        const fullPath = join(filesRoot, path);
+        const metadata = await lstat(fullPath).catch((cause: NodeJS.ErrnoException) => {
+          if (cause.code === "ENOENT") return null;
+          throw cause;
+        });
+        if (!metadata?.isFile()) {
+          throw new Error(`Codex backup payload hash mismatch: ${path}`);
+        }
+        const bytes = await readFile(fullPath);
+        const actualHash = contentHash(bytes);
+        if (actualHash !== payloadHashes[path]) {
+          throw new Error(`Codex backup payload hash mismatch: ${path}`);
+        }
+        verifiedHashes.set(path, actualHash);
+        if (path === instructionsRel) {
+          instructionsText = bytes.toString("utf8");
+        }
+      }),
+    ),
+  );
+
   if (!sentinel) {
     if (present.includes(managedSourceRel) || present.includes(ruleRel)) {
       throw new Error(`Codex backup contains managed state without a sentinel: ${backup}`);
     }
-    if (present.includes(instructionsRel)) {
-      const text = await readFile(join(filesRoot, instructionsRel), "utf8");
-      if (managedBlockRange(text)) {
-        throw new Error(`Codex backup contains a managed instructions block without a sentinel`);
-      }
+    if (instructionsText !== null && managedBlockRange(instructionsText)) {
+      throw new Error(`Codex backup contains a managed instructions block without a sentinel`);
     }
     return;
   }
@@ -496,16 +664,16 @@ async function assertBackupManifestConsistency(
     backup,
     codexSentinelDarkroom(sentinel),
   );
-  await assertRuntimeBackupDirectory(
+  const sourceHashes = await verifyAndHashRuntimeBackupDirectory(
     join(filesRoot, managedSourceRel),
     managedSourceRel,
     runtimePaths,
+    limiter,
   );
-  const sourceHashes = await runtimeManifestHashes(join(filesRoot, managedSourceRel), runtimePaths);
   if (JSON.stringify(sourceHashes) !== JSON.stringify(sentinel.managed_source_hashes)) {
     throw new Error(`Codex backup source hashes do not match its sentinel: ${backup}`);
   }
-  const instructions = await readFile(join(filesRoot, instructionsRel), "utf8");
+  const instructions = instructionsText ?? "";
   const range = managedBlockRange(instructions);
   if (
     !range ||
@@ -517,16 +685,13 @@ async function assertBackupManifestConsistency(
     const rel = join("agents", `${name}.toml`);
     if (
       !present.includes(rel) ||
-      (await regularFileHash(join(filesRoot, rel))) !== sentinel.managed_agent_hashes?.[name]
+      verifiedHashes.get(rel) !== sentinel.managed_agent_hashes?.[name]
     ) {
       throw new Error(`Codex backup agent ownership is inconsistent: ${name}`);
     }
   }
   if (sentinel.profile === "full") {
-    if (
-      !present.includes(ruleRel) ||
-      (await regularFileHash(join(filesRoot, ruleRel))) !== sentinel.managed_rule_hash
-    ) {
+    if (!present.includes(ruleRel) || verifiedHashes.get(ruleRel) !== sentinel.managed_rule_hash) {
       throw new Error(`Codex backup rule ownership is inconsistent: ${backup}`);
     }
     if (pluginState?.restoreMode === "managed-restorable") {
@@ -591,20 +756,34 @@ export async function listCodexSharedBackupIds(
     throw new Error(`Unsafe Codex backups directory: ${paths.backupsDir}`);
   }
 
-  const ids: string[] = [];
-  for (const entry of await readdir(paths.backupsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !SHARED_BACKUP_ID.test(entry.name)) continue;
-    const backup = join(paths.backupsDir, entry.name);
-    const metadata = await lstat(backup).catch(() => null);
-    if (!metadata?.isDirectory() || metadata.isSymbolicLink()) continue;
-    try {
-      await readBackupManifest(backup, paths);
-      ids.push(entry.name);
-    } catch {
-      // A malformed backup cannot participate in an exact paired rollback.
-    }
-  }
-  return ids.sort().reverse();
+  const [entries, allowedAgentNames] = await Promise.all([
+    readdir(paths.backupsDir, { withFileTypes: true }),
+    shippedNativeAgentNames(),
+  ]);
+  const candidates = entries.filter(
+    (entry) => entry.isDirectory() && SHARED_BACKUP_ID.test(entry.name),
+  );
+  // Share one concurrency limiter across all backup checks so concurrent
+  // validations saturate I/O without exhausting open file descriptors.
+  const limiter = createConcurrencyLimiter(IO_CONCURRENCY);
+  const results = await Promise.all(
+    candidates.map(async (entry) => {
+      const backup = join(paths.backupsDir, entry.name);
+      const metadata = await limiter.run(() => lstat(backup).catch(() => null));
+      if (!metadata?.isDirectory() || metadata.isSymbolicLink()) return null;
+      try {
+        await readBackupManifest(backup, paths, { limiter, allowedAgentNames });
+        return entry.name;
+      } catch {
+        // A malformed backup cannot participate in an exact paired rollback.
+        return null;
+      }
+    }),
+  );
+  return results
+    .filter((id): id is string => id !== null)
+    .sort()
+    .reverse();
 }
 
 function assertSafeBackupRelativePath(path: string, source: string): void {
@@ -622,23 +801,46 @@ async function assertBackupPayload(
   backup: string,
   relativePath: string,
   expected: "file" | "directory",
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(IO_CONCURRENCY),
+  dirCache?: Map<string, Promise<void>>,
+  skipDirectoryWalk = false,
 ): Promise<void> {
   let current = join(backup, "files");
   const parts = relativePath.split(sep);
   for (let index = 0; index < parts.length; index++) {
     current = join(current, parts[index] as string);
-    const metadata = await lstat(current).catch(() => null);
+    const isLast = index === parts.length - 1;
+    if (!isLast && dirCache) {
+      const dirPath = current;
+      let check = dirCache.get(dirPath);
+      if (!check) {
+        check = limiter.run(async () => {
+          const metadata = await lstat(dirPath).catch(() => null);
+          if (!metadata || metadata.isSymbolicLink()) {
+            throw new Error(`Missing or unsafe Codex backup payload: ${relativePath}`);
+          }
+          if (!metadata.isDirectory()) {
+            throw new Error(`Invalid Codex backup payload path: ${relativePath}`);
+          }
+        });
+        dirCache.set(dirPath, check);
+      }
+      await check;
+      continue;
+    }
+    const metadata = await limiter.run(() => lstat(current).catch(() => null));
     if (!metadata || metadata.isSymbolicLink()) {
       throw new Error(`Missing or unsafe Codex backup payload: ${relativePath}`);
     }
-    const isLast = index === parts.length - 1;
     if (!isLast && !metadata.isDirectory()) {
       throw new Error(`Invalid Codex backup payload path: ${relativePath}`);
     }
     if (isLast) {
       const valid = expected === "file" ? metadata.isFile() : metadata.isDirectory();
       if (!valid) throw new Error(`Wrong Codex backup payload type: ${relativePath}`);
-      if (expected === "directory") await assertSafeBackupDirectory(current, relativePath);
+      if (expected === "directory" && !skipDirectoryWalk) {
+        await assertSafeBackupDirectory(current, relativePath, limiter);
+      }
     }
   }
 }
@@ -671,11 +873,12 @@ async function assertSafeBackupDirectory(
   );
 }
 
-async function assertRuntimeBackupDirectory(
+async function verifyAndHashRuntimeBackupDirectory(
   directory: string,
   relativePath: string,
   artifacts: readonly string[],
-): Promise<void> {
+  limiter: ConcurrencyLimiter,
+): Promise<Record<string, string>> {
   const allowedFiles = new Set<string>(artifacts);
   const allowedDirectories = new Set<string>();
   for (const file of allowedFiles) {
@@ -684,7 +887,7 @@ async function assertRuntimeBackupDirectory(
       allowedDirectories.add(segments.slice(0, index).join("/"));
     }
   }
-  const limiter = createConcurrencyLimiter(IO_CONCURRENCY);
+  const foundHashes = new Map<string, string>();
   const visit = async (current: string, rel = ""): Promise<void> => {
     const entries = await limiter.run(() => readdir(current));
     const subdirs: Array<readonly [child: string, childRel: string]> = [];
@@ -704,6 +907,8 @@ async function assertRuntimeBackupDirectory(
             subdirs.push([child, childRel]);
           } else if (!metadata.isFile() || !allowedFiles.has(childRel)) {
             throw new Error(`Unmanaged Codex runtime file in backup: ${childRel}`);
+          } else {
+            foundHashes.set(childRel, contentHash(await readFile(child)));
           }
         }),
       ),
@@ -711,6 +916,12 @@ async function assertRuntimeBackupDirectory(
     await Promise.all(subdirs.map(([child, childRel]) => visit(child, childRel)));
   };
   await visit(directory);
+  const hashes: Record<string, string> = {};
+  for (const artifact of artifacts) {
+    const hash = foundHashes.get(artifact);
+    if (hash !== undefined) hashes[artifact] = hash;
+  }
+  return hashes;
 }
 
 export async function resolveBackup(
@@ -904,10 +1115,13 @@ export async function removeCurrentManagedCodexState(
   paths: CodexInstallPaths,
   sentinel: CodexSentinel,
   explicitStateChanged?: (file: CodexExplicitStateFile) => Promise<void>,
+  options?: { preflightVerified?: boolean },
 ): Promise<void> {
-  await assertPreviousManagedContentUnmodified(paths, sentinel, true);
-  const pluginState = await readCodexPluginState(paths);
-  await assertManagedPluginProvenance(paths, sentinel, pluginState);
+  if (!options?.preflightVerified) {
+    await assertPreviousManagedContentUnmodified(paths, sentinel, true);
+    const pluginState = await readCodexPluginState(paths);
+    await assertManagedPluginProvenance(paths, sentinel, pluginState);
+  }
   if (sentinel.profile === "full" && !isCodexCliSkippedForTests() && !codexCliAvailable()) {
     throw new Error("Codex CLI is required to remove managed plugin or marketplace state");
   }

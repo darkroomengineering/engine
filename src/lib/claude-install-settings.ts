@@ -888,11 +888,10 @@ async function readPluginJsonVersion(pluginDir: string): Promise<string | null> 
   }
 }
 
-/** HEAD of a marketplace clone's git checkout, or null if the directory isn't
- *  a git repo (or git isn't on PATH) — fails open to "not pinned". */
-async function readGitHead(repoDir: string): Promise<string | null> {
+/** Resolve a git ref in `repoDir` to its full SHA, or null on any failure. */
+async function readGitRef(repoDir: string, ref: string): Promise<string | null> {
   try {
-    const child = Bun.spawn(["git", "-C", repoDir, "rev-parse", "HEAD"], {
+    const child = Bun.spawn(["git", "-C", repoDir, "rev-parse", "--verify", ref], {
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -902,6 +901,28 @@ async function readGitHead(repoDir: string): Promise<string | null> {
     return sha.length > 0 ? sha : null;
   } catch {
     return null;
+  }
+}
+
+/** HEAD of a marketplace clone's git checkout, or null if the directory isn't
+ *  a git repo (or git isn't on PATH) — fails open to "not pinned". */
+async function readGitHead(repoDir: string): Promise<string | null> {
+  return await readGitRef(repoDir, "HEAD");
+}
+
+async function isGitAncestor(
+  repoDir: string,
+  ancestor: string,
+  descendant: string,
+): Promise<boolean> {
+  try {
+    const child = Bun.spawn(
+      ["git", "-C", repoDir, "merge-base", "--is-ancestor", ancestor, descendant],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    return (await child.exited) === 0;
+  } catch {
+    return false;
   }
 }
 
@@ -933,15 +954,16 @@ export async function marketplaceCloneMatchesSource(
 async function cloneContainsSource(sourceDir: string, cloneDir: string): Promise<boolean> {
   const sourceHead = await readGitHead(sourceDir);
   if (!sourceHead) return false;
-  try {
-    const child = Bun.spawn(
-      ["git", "-C", cloneDir, "merge-base", "--is-ancestor", sourceHead, "HEAD"],
-      { stdout: "ignore", stderr: "ignore" },
-    );
-    return (await child.exited) === 0;
-  } catch {
-    return false;
-  }
+  if (await isGitAncestor(cloneDir, sourceHead, "HEAD")) return true;
+  // Local/unreleased branch commits do not exist on remote main, so refreshing
+  // the remote marketplace clone cannot pull them. When the clone already
+  // contains sourceDir's origin/main (and plugin versions matched above),
+  // skip the ~5s network refresh.
+  const sourceOriginMain = await readGitRef(sourceDir, "refs/remotes/origin/main");
+  if (!sourceOriginMain) return false;
+  const sourceIsReleased = await isGitAncestor(sourceDir, sourceHead, sourceOriginMain);
+  if (sourceIsReleased) return false;
+  return await isGitAncestor(cloneDir, sourceOriginMain, "HEAD");
 }
 
 function commandLabel(args: readonly string[]): string {
@@ -1240,6 +1262,7 @@ export async function installPlugins(
     );
     return Object.fromEntries(CC_SETTINGS_PLUGINS.map((name, i) => [name, versions[i] ?? null]));
   };
+  const offeredBefore = await readOfferedVersions();
   // The marketplace refresh is a network fetch (about 5s) that only matters
   // when this checkout ships a plugin version the local clone lacks. When the
   // clone already offers every version the checkout has, skip it.
@@ -1247,7 +1270,7 @@ export async function installPlugins(
     opts.sourceDir !== undefined &&
     (await marketplaceCloneMatchesSource(
       opts.sourceDir,
-      await readOfferedVersions(),
+      offeredBefore,
       ccSettingsMarketplace?.installLocation,
     ));
 
@@ -1297,9 +1320,13 @@ export async function installPlugins(
     engineMarketplaceVerified(marketplacesAfterAdd),
     fastJevCheckout ? readGitHead(fastJevCheckout) : Promise.resolve(null),
   ]);
+  let ranMarketplaceUpdate = false;
   if (verified) {
     for (const args of marketplaceDecision.toRun) {
-      if (args[2] === "update") await execute(args);
+      if (args[2] === "update") {
+        ranMarketplaceUpdate = true;
+        await execute(args);
+      }
     }
   } else {
     warn(
@@ -1307,12 +1334,12 @@ export async function installPlugins(
     );
   }
 
-  // Offered versions/pinned SHA can only be read now that "marketplace
-  // update cc-settings" (just run above, unconditionally) has refreshed the
-  // clones on disk.
+  // Offered versions only change when an `add` or `update` ran above; reuse
+  // the already-read versions when the clone was not touched.
   const offeredVersions: Record<string, string | null> = {};
   if (installedPlugins && registeredMarketplaces) {
-    const versions = await readOfferedVersions();
+    const versions =
+      ranMarketplaceAdd || ranMarketplaceUpdate ? await readOfferedVersions() : offeredBefore;
     for (const name of CC_SETTINGS_PLUGINS) {
       offeredVersions[`${name}@cc-settings`] = versions[name] ?? null;
     }

@@ -13,8 +13,8 @@ changes" stays read-only, and "ship it" must prove the real build and tests befo
 published.
 
 **New here?** Install it (5 minutes), run one read-only task, then learn the
-[daily loop](#the-daily-loop). That is enough to get most of the value. Everything after that
-section is reference you can come back to.
+[daily loop](#the-daily-loop). Looking for a specific command or its parameters? Jump straight to
+the [all-27 skills reference](./docs/skills.md#all-27-skills-at-a-glance).
 
 ## Five-minute first success
 
@@ -130,9 +130,18 @@ security-sensitive code gets handed to focused agents (explore, implement, test,
 that run in the background and report back. You can keep talking in the main conversation while
 they work.
 
-Every workflow for every situation, including audits, triage of a client
-repo, and adversarial verification, is in the [manual](./MANUAL.md). The
-[skill guide](./docs/skills.md) says what each one can change and when it stops to ask.
+### All 27 shipped skills and parameters
+
+Most skills accept modes, windows, or flags when you want a specific path instead of plain-language
+routing:
+
+- **Audits and win hunts:** `/audit [full|codebase|docs|process|performance|tests|state|debt|threat-model|motion|seo|platform]` · `/hunt [compute|tools|10x|cost|ci|tests|evals|backlog|slop]`
+- **Reviews and checks:** `/dr-review` (local diff, copy draft, tickets, or inbound PR feedback) · `/proof-of-work` · `/poke-holes <claim>` · `/triage` · `/review-batch`
+- **Session and repo ops:** `/cc [sync|update|migrate]` · `/handoff [save|resume]` · `/freeze [set|off|status] [dir]` · `/retro [7d|14d|30d|compare|prs]` · `/codex [exec|review|ask] [task]` · `/harvest [target|transcript]` · `/autoresearch [skill-name]`
+- **Darkroom layer (`--darkroom`):** `/component [Name] [--client]` · `/dr-init [project-name]` · `/1password` · `/case-study` · `/fleet [run|status|install]` · `/share-learning [kind] ["text"]` · `/stories`
+
+See the [skill guide](./docs/skills.md#all-27-skills-at-a-glance) for every skill's complete
+parameter list, examples, effects, and host support, or the [manual](./MANUAL.md) to pick by goal.
 
 ## Set up the projects you work in
 
@@ -307,8 +316,8 @@ host can and cannot do.
 
 | Goal | Start here |
 |---|---|
+| Browse all 27 skills, parameters, and examples | [Skill guide](./docs/skills.md#all-27-skills-at-a-glance) |
 | Find the workflow for a specific outcome | [Manual](./MANUAL.md) |
-| Choose a skill and understand what it can change | [Skill guide](./docs/skills.md) |
 | Prove the setup with a harmless first task | [Your first session](./docs/first-session.md) |
 | Install safely and understand every side effect | [Installation](./docs/install.md) |
 | Compare Claude Code and Codex behavior | [Host parity](./docs/claude-vs-codex.md) |

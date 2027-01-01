@@ -1183,4 +1183,94 @@ describe("Codex installer lifecycle", () => {
       expect(manifest).toContain(required);
     }
   });
+
+  test("listCodexSharedBackupIds validates 6+ backups in parallel and rejects corrupted or symlinked backups", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cc-codex-list-backups-"));
+    try {
+      const { installCodex } = await import("../src/lib/codex-install.ts");
+      const { listCodexSharedBackupIds, readBackupManifest } =
+        await import("../src/lib/codex-backup.ts");
+      const { codexInstallPaths } = await import("../src/lib/codex-install-state.ts");
+      const version = (
+        JSON.parse(await readFile(join(REPO, "package.json"), "utf8")) as { version: string }
+      ).version;
+      const previousSkip = process.env.CC_SKIP_CODEX_CLI;
+      const previousNodeEnv = process.env.NODE_ENV;
+      process.env.CC_SKIP_CODEX_CLI = "1";
+      process.env.NODE_ENV = "test";
+      try {
+        const expectedIds: string[] = [];
+        for (let i = 0; i < 7; i++) {
+          const id = `2026010100000${i}-000-100-${i}`;
+          await installCodex({
+            sourceDir: REPO,
+            version,
+            profile: "full",
+            homeDir: home,
+            backupId: id,
+          });
+          expectedIds.push(id);
+        }
+        const expectedSorted = [...expectedIds].sort().reverse();
+        expect(await listCodexSharedBackupIds({ homeDir: home })).toEqual(expectedSorted);
+
+        const paths = codexInstallPaths(home);
+        // Corrupt a runtime file inside backup #2 (2nd oldest, has a full managed source).
+        const corruptedId = expectedIds[2] as string;
+        const corruptedBackup = join(paths.backupsDir, corruptedId);
+        const runtimeFile = join(corruptedBackup, "files", "darkroom", "source", "package.json");
+        await writeFile(runtimeFile, `${await readFile(runtimeFile, "utf8")}\n`);
+        await expect(readBackupManifest(corruptedBackup, paths)).rejects.toThrow(
+          /source hashes do not match/i,
+        );
+
+        // Plant a symlink escape inside backup #3's runtime tree.
+        const symlinkId = expectedIds[3] as string;
+        const symlinkBackup = join(paths.backupsDir, symlinkId);
+        const symlinkTarget = join(home, "outside-secret.txt");
+        await writeFile(symlinkTarget, "outside\n");
+        await symlink(
+          symlinkTarget,
+          join(symlinkBackup, "files", "darkroom", "source", "escape-link"),
+        );
+        await expect(readBackupManifest(symlinkBackup, paths)).rejects.toThrow(/symlink/i);
+
+        // listCodexSharedBackupIds omits both corrupted and symlinked backups, keeping exact parity for the rest.
+        expect(await listCodexSharedBackupIds({ homeDir: home })).toEqual(
+          expectedSorted.filter((id) => id !== corruptedId && id !== symlinkId),
+        );
+      } finally {
+        if (previousSkip === undefined) delete process.env.CC_SKIP_CODEX_CLI;
+        else process.env.CC_SKIP_CODEX_CLI = previousSkip;
+        if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = previousNodeEnv;
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test("copyRuntimeManifestWithHashes matches runtimeManifestHashes and rejects symlinks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-codex-copy-hashes-"));
+    try {
+      const { copyRuntimeManifestWithHashes, runtimeManifestHashes } =
+        await import("../src/lib/codex-runtime.ts");
+      const destination = join(root, "copied");
+      const copiedHashes = await copyRuntimeManifestWithHashes(REPO, destination);
+      const diskHashes = await runtimeManifestHashes(destination);
+      expect(copiedHashes).toEqual(diskHashes);
+      expect(Object.keys(copiedHashes)).toEqual(Object.keys(diskHashes));
+
+      // Symlinked artifact is rejected before copy completes.
+      const linkedDir = join(root, "linked-src");
+      await mkdir(join(linkedDir, "src"), { recursive: true });
+      await writeFile(join(root, "outside.txt"), "secret\n");
+      await symlink(join(root, "outside.txt"), join(linkedDir, "src", "file.ts"));
+      await expect(
+        copyRuntimeManifestWithHashes(linkedDir, join(root, "out"), ["src/file.ts"]),
+      ).rejects.toThrow(/symlink/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

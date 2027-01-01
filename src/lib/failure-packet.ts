@@ -25,7 +25,7 @@ import {
   VerificationLoopStateSchema,
 } from "../schemas/failure-packet.ts";
 import { computeSignatureKey, sanitizeSample } from "./problem-signature.ts";
-import { redactSecrets } from "./redact.ts";
+import { PRIVATE_KEY_HEADER, redactSecrets } from "./redact.ts";
 import { scrubProjectSubprocessEnv } from "./tsc.ts";
 
 export {
@@ -103,6 +103,157 @@ const ISO_TIMESTAMP_RE =
   /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gi;
 const DURATION_RE = /\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi;
 const TRUNCATION_BANNER_RE = /^\[\.\.\. truncated \d+ bytes \.\.\.\]$/;
+const PRIVATE_KEY_FOOTER_RE = /-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/;
+
+// Extra margin retained beyond the byte cap before redaction so secrets (including
+// multi-line PEM blocks) straddling the cap boundary sit completely inside the
+// redacted window before final truncation.
+const REDACT_MARGIN_BYTES = 16_384;
+const LINE_ALIGN_SCAN_CHARS = 4_096;
+const SIGNATURE_SIGNAL_LINES = 20;
+const MAX_PEM_LOOKBACK_CHARS = 65_536;
+
+interface BoundedWindow {
+  window: string;
+  preDroppedBytes: number;
+}
+
+function countNonEmptyLines(text: string, start: number, end: number): number {
+  let count = 0;
+  let lineHasNonWs = false;
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0x0a) {
+      if (lineHasNonWs) {
+        count++;
+        lineHasNonWs = false;
+      }
+    } else if (code !== 0x20 && code !== 0x09 && code !== 0x0d) {
+      lineHasNonWs = true;
+    }
+  }
+  if (lineHasNonWs) count++;
+  return count;
+}
+
+function scanBackNonEmptyLines(text: string, fromIndex: number, needed: number): number {
+  let count = 0;
+  let lineHasNonWs = false;
+  let i = fromIndex;
+  while (i > 0 && count < needed) {
+    i--;
+    const code = text.charCodeAt(i);
+    if (code === 0x0a) {
+      if (lineHasNonWs) {
+        count++;
+        lineHasNonWs = false;
+        if (count >= needed) return i + 1;
+      }
+    } else if (code !== 0x20 && code !== 0x09 && code !== 0x0d) {
+      lineHasNonWs = true;
+    }
+  }
+  return 0;
+}
+
+function findTailWindow(text: string, minChars: number, minNonEmptyLines: number): BoundedWindow {
+  if (text.length <= minChars) return { window: text, preDroppedBytes: 0 };
+  const trimmedEnd = text.trimEnd();
+  if (trimmedEnd.length <= minChars) return { window: trimmedEnd, preDroppedBytes: 0 };
+
+  let cut = trimmedEnd.length - minChars;
+
+  if (minNonEmptyLines > 0) {
+    const existingLines = countNonEmptyLines(trimmedEnd, cut, trimmedEnd.length);
+    if (existingLines < minNonEmptyLines) {
+      cut = scanBackNonEmptyLines(trimmedEnd, cut, minNonEmptyLines - existingLines);
+    }
+  }
+
+  if (cut > 0) {
+    const backLimit = Math.max(0, cut - LINE_ALIGN_SCAN_CHARS);
+    const nl = trimmedEnd.lastIndexOf("\n", cut - 1);
+    if (nl >= backLimit) {
+      cut = nl + 1;
+    } else {
+      const code = trimmedEnd.charCodeAt(cut);
+      if (code >= 0xdc00 && code <= 0xdfff) cut--;
+    }
+  }
+
+  let prefix = "";
+  if (cut > 0) {
+    // Forward `indexOf` uses SIMD memmem (~0.4ms on 10 MiB), whereas `lastIndexOf`
+    // falls back to a scalar reverse scan (~20ms on 10 MiB).
+    let lastBegin = -1;
+    let scanPos = 0;
+    while (scanPos < cut) {
+      const hit = trimmedEnd.indexOf("-----BEGIN ", scanPos);
+      if (hit === -1 || hit >= cut) break;
+      lastBegin = hit;
+      scanPos = hit + 11;
+    }
+    if (lastBegin !== -1) {
+      const headerEnd = trimmedEnd.indexOf("\n", lastBegin);
+      const headerLine =
+        headerEnd === -1 ? trimmedEnd.slice(lastBegin) : trimmedEnd.slice(lastBegin, headerEnd);
+      if (PRIVATE_KEY_HEADER.test(headerLine)) {
+        const nextEnd = trimmedEnd.indexOf("-----END ", lastBegin + headerLine.length);
+        const closedBeforeCut =
+          nextEnd !== -1 &&
+          nextEnd < cut &&
+          PRIVATE_KEY_FOOTER_RE.test(
+            trimmedEnd.slice(nextEnd, Math.min(trimmedEnd.length, nextEnd + 64)),
+          );
+        if (!closedBeforeCut) {
+          if (cut - lastBegin <= MAX_PEM_LOOKBACK_CHARS) {
+            cut = lastBegin;
+          } else {
+            prefix = `${["-----BEGIN", "PRIVATE KEY-----"].join(" ")}\n`;
+          }
+        }
+      }
+    }
+  }
+
+  if (cut === 0) return { window: trimmedEnd, preDroppedBytes: 0 };
+  const sliced = trimmedEnd.slice(cut);
+  const firstNonWs = trimmedEnd.search(/\S/);
+  if (firstNonWs === -1 || firstNonWs >= cut) {
+    return { window: prefix ? `${prefix}${sliced}` : sliced, preDroppedBytes: 0 };
+  }
+  const preDroppedBytes = Math.max(
+    0,
+    Buffer.byteLength(trimmedEnd, "utf8") - Buffer.byteLength(sliced, "utf8"),
+  );
+  return { window: prefix ? `${prefix}${sliced}` : sliced, preDroppedBytes };
+}
+
+function findHeadWindow(text: string, minChars: number): BoundedWindow {
+  if (text.length <= minChars) return { window: text, preDroppedBytes: 0 };
+  const trimmedStart = text.trimStart();
+  if (trimmedStart.length <= minChars) return { window: trimmedStart, preDroppedBytes: 0 };
+
+  let cut = minChars;
+  const nextNl = trimmedStart.indexOf("\n", cut);
+  if (nextNl !== -1 && nextNl - cut <= LINE_ALIGN_SCAN_CHARS) {
+    cut = nextNl + 1;
+  } else {
+    const prev = trimmedStart.charCodeAt(cut - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff && cut < trimmedStart.length) cut++;
+  }
+
+  if (cut >= trimmedStart.length) return { window: trimmedStart, preDroppedBytes: 0 };
+  const trimmedBoth = trimmedStart.trimEnd();
+  if (trimmedBoth.length <= cut) return { window: trimmedBoth, preDroppedBytes: 0 };
+
+  const sliced = trimmedBoth.slice(0, cut);
+  const preDroppedBytes = Math.max(
+    0,
+    Buffer.byteLength(trimmedBoth, "utf8") - Buffer.byteLength(sliced, "utf8"),
+  );
+  return { window: sliced, preDroppedBytes };
+}
 
 function isContinuationByte(byte: number | undefined): boolean {
   return byte !== undefined && (byte & 0xc0) === 0x80;
@@ -131,17 +282,16 @@ function sliceUtf8Tail(buf: Buffer, maxBytes: number): Buffer {
   return buf.subarray(start);
 }
 
-/** Cap a string to at most `maxBytes` UTF-8 bytes without splitting multi-byte
- *  characters. Tail mode keeps the end of command/test output; head mode keeps
- *  the start of unified diffs. */
-export function capUtf8Bytes(
+function capUtf8BytesWithOffset(
   text: string,
   maxBytes: number,
   mode: "head" | "tail" = "tail",
+  extraDroppedBytes = 0,
 ): CapUtf8Result {
   const cap = Math.max(0, Math.floor(maxBytes));
   const raw = Buffer.from(text, "utf8");
-  if (raw.length <= cap) {
+  const priorDropped = Math.max(0, Math.floor(extraDroppedBytes));
+  if (raw.length <= cap && priorDropped === 0) {
     return { text, bytes: raw.length, truncated: false };
   }
   if (cap === 0) {
@@ -149,7 +299,7 @@ export function capUtf8Bytes(
   }
 
   // Reserve room for the truncation marker when it fits comfortably inside the budget.
-  const estimateMarker = `[... truncated ${raw.length} bytes ...]`;
+  const estimateMarker = `[... truncated ${raw.length + priorDropped} bytes ...]`;
   const markerWithNewline = mode === "tail" ? `${estimateMarker}\n` : `\n${estimateMarker}`;
   const markerBytes = Buffer.byteLength(markerWithNewline, "utf8");
 
@@ -162,7 +312,7 @@ export function capUtf8Bytes(
   const contentBudget = cap - markerBytes;
   const sliced =
     mode === "tail" ? sliceUtf8Tail(raw, contentBudget) : sliceUtf8Head(raw, contentBudget);
-  const droppedBytes = raw.length - sliced.length;
+  const droppedBytes = priorDropped + (raw.length - sliced.length);
   const marker = `[... truncated ${droppedBytes} bytes ...]`;
   const combined =
     mode === "tail"
@@ -180,6 +330,17 @@ export function capUtf8Bytes(
   return { text: out, bytes: Buffer.byteLength(out, "utf8"), truncated: true };
 }
 
+/** Cap a string to at most `maxBytes` UTF-8 bytes without splitting multi-byte
+ *  characters. Tail mode keeps the end of command/test output; head mode keeps
+ *  the start of unified diffs. */
+export function capUtf8Bytes(
+  text: string,
+  maxBytes: number,
+  mode: "head" | "tail" = "tail",
+): CapUtf8Result {
+  return capUtf8BytesWithOffset(text, maxBytes, mode, 0);
+}
+
 /** Strip ANSI escape sequences, normalize line endings, drop non-printable
  *  control bytes, and redact secrets before trimming. */
 export function sanitizeOutputText(text: string): string {
@@ -193,21 +354,61 @@ export function sanitizeOutputText(text: string): string {
     .trim();
 }
 
-/** Extract unique relative file paths from a unified git diff. */
-export function extractAffectedFilesFromDiff(diff: string): string[] {
-  const files = new Set<string>();
-  for (const line of diff.split("\n")) {
-    const header = /^diff --git a\/.+ b\/(.+)$/.exec(line);
-    if (header?.[1]) {
-      files.add(header[1].trim());
-      continue;
+function collectDiffHeaderFiles(
+  diff: string,
+  needle: string,
+  pattern: RegExp,
+  files: Set<string>,
+  sanitizePath: boolean,
+): void {
+  let pos = 0;
+  while (pos < diff.length) {
+    const hit = diff.indexOf(needle, pos);
+    if (hit === -1) break;
+    const atLineStart = hit === 0 || diff.charCodeAt(hit - 1) === 0x0a;
+    let lineEnd = diff.indexOf("\n", hit + needle.length);
+    if (lineEnd === -1) lineEnd = diff.length;
+    if (atLineStart) {
+      let line = diff.slice(hit, lineEnd);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (sanitizePath) line = sanitizeOutputText(line);
+      const match = pattern.exec(line);
+      if (match?.[1]) {
+        const cleaned = match[1].trim();
+        if (cleaned) files.add(cleaned);
+      }
     }
-    const plus = /^\+\+\+ b\/(.+)$/.exec(line);
-    if (plus?.[1]) {
-      files.add(plus[1].trim());
-    }
+    pos = lineEnd + 1;
   }
+}
+
+const DIFF_GIT_HEADER_RE = /^diff --git a\/.+ b\/(.+)$/;
+const DIFF_PLUS_HEADER_RE = /^\+\+\+ b\/(.+)$/;
+
+/** Extract unique relative file paths from a unified git diff. */
+export function extractAffectedFilesFromDiff(diff: string, sanitizePaths = false): string[] {
+  if (!diff) return [];
+  const files = new Set<string>();
+  collectDiffHeaderFiles(diff, "diff --git a/", DIFF_GIT_HEADER_RE, files, sanitizePaths);
+  collectDiffHeaderFiles(diff, "+++ b/", DIFF_PLUS_HEADER_RE, files, sanitizePaths);
   return [...files].filter(Boolean).sort();
+}
+
+function computeFailureSignatureFromClean(
+  identity: string,
+  exitCode: number,
+  clean: string,
+): string {
+  const signalLines = clean
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !TRUNCATION_BANNER_RE.test(line))
+    .slice(-SIGNATURE_SIGNAL_LINES)
+    .join("\n");
+  const normalizedSignal = signalLines
+    .replace(ISO_TIMESTAMP_RE, "<ts>")
+    .replace(DURATION_RE, "<dur>");
+  return computeSignatureKey(identity, `exit=${exitCode}\n${normalizedSignal}`);
 }
 
 /** Derive a deterministic 12-hex-char failure signature via problem-signature.ts.
@@ -220,31 +421,32 @@ export function computeFailureSignature(input: {
   output: string;
 }): string {
   const identity = sanitizeSample(input.checkName ?? input.command);
-  const clean = sanitizeOutputText(input.output);
-  const signalLines = clean
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !TRUNCATION_BANNER_RE.test(line))
-    .slice(-20)
-    .join("\n");
-  const normalizedSignal = signalLines
-    .replace(ISO_TIMESTAMP_RE, "<ts>")
-    .replace(DURATION_RE, "<dur>");
-  return computeSignatureKey(identity, `exit=${input.exitCode}\n${normalizedSignal}`);
+  const { window } = findTailWindow(
+    input.output,
+    DEFAULT_OUTPUT_BYTE_CAP + REDACT_MARGIN_BYTES,
+    SIGNATURE_SIGNAL_LINES,
+  );
+  return computeFailureSignatureFromClean(identity, input.exitCode, sanitizeOutputText(window));
 }
 
 function normalizeAffectedFiles(
   explicit: readonly string[] | undefined,
-  diff: string,
+  rawDiff: string,
   maxFiles: number,
+  sanitizeDiffPaths: boolean,
 ): string[] {
-  const raw = explicit && explicit.length > 0 ? [...explicit] : extractAffectedFilesFromDiff(diff);
+  const raw =
+    explicit && explicit.length > 0
+      ? [...explicit]
+      : extractAffectedFilesFromDiff(rawDiff, sanitizeDiffPaths);
   const deduped = [...new Set(raw.map((file) => file.trim()).filter(Boolean))].sort();
   return deduped.slice(0, Math.max(0, maxFiles));
 }
 
-/** Build a schema-validated, secret-redacted, byte-capped FailurePacket. */
-export function buildFailurePacket(input: BuildFailurePacketInput): FailurePacket {
+function buildFailurePacketInternal(
+  input: BuildFailurePacketInput,
+  diffAlreadySanitized: boolean,
+): FailurePacket {
   const outputByteCap = input.outputByteCap ?? DEFAULT_OUTPUT_BYTE_CAP;
   const diffByteCap = input.diffByteCap ?? DEFAULT_DIFF_BYTE_CAP;
   const maxAffectedFiles = input.maxAffectedFiles ?? DEFAULT_MAX_AFFECTED_FILES;
@@ -259,25 +461,54 @@ export function buildFailurePacket(input: BuildFailurePacketInput): FailurePacke
       ? input.output
       : [input.stdout ?? "", input.stderr ?? ""].filter((part) => part.length > 0).join("\n");
 
-  // Always redact secrets BEFORE byte-capping so no partial credential survives truncation.
-  const sanitizedOutput = sanitizeOutputText(rawCombinedOutput);
-  const cappedOutput = capUtf8Bytes(sanitizedOutput, outputByteCap, "tail");
+  // Take a line-aligned tail window with a generous redaction margin (plus at least
+  // 20 non-empty lines for the signature) BEFORE sanitizing, then redact BEFORE
+  // final byte-capping so no partial credential survives truncation.
+  const outputWindow = findTailWindow(
+    rawCombinedOutput,
+    Math.max(0, Math.floor(outputByteCap)) + REDACT_MARGIN_BYTES,
+    SIGNATURE_SIGNAL_LINES,
+  );
+  const sanitizedOutput = sanitizeOutputText(outputWindow.window);
+  const cappedOutput = capUtf8BytesWithOffset(
+    sanitizedOutput,
+    outputByteCap,
+    "tail",
+    outputWindow.preDroppedBytes,
+  );
 
-  const sanitizedDiff = input.diff ? sanitizeOutputText(input.diff) : "";
-  const cappedDiff = capUtf8Bytes(sanitizedDiff, diffByteCap, "head");
+  const rawDiff = input.diff ?? "";
+  let cappedDiff: CapUtf8Result;
+  if (!rawDiff) {
+    cappedDiff = { text: "", bytes: 0, truncated: false };
+  } else if (diffAlreadySanitized) {
+    cappedDiff = capUtf8BytesWithOffset(rawDiff, diffByteCap, "head", 0);
+  } else {
+    const diffWindow = findHeadWindow(
+      rawDiff,
+      Math.max(0, Math.floor(diffByteCap)) + REDACT_MARGIN_BYTES,
+    );
+    const sanitizedDiff = sanitizeOutputText(diffWindow.window);
+    cappedDiff = capUtf8BytesWithOffset(
+      sanitizedDiff,
+      diffByteCap,
+      "head",
+      diffWindow.preDroppedBytes,
+    );
+  }
 
   const affectedFiles = normalizeAffectedFiles(
     input.affectedFiles,
-    sanitizedDiff,
+    rawDiff,
     maxAffectedFiles,
+    !diffAlreadySanitized,
   );
 
-  const signature = computeFailureSignature({
-    command: redactedCommand,
-    checkName: redactedCheckName,
-    exitCode: input.exitCode,
-    output: sanitizedOutput,
-  });
+  const signature = computeFailureSignatureFromClean(
+    redactedCheckName ?? redactedCommand,
+    input.exitCode,
+    sanitizedOutput,
+  );
 
   const packet: FailurePacket = {
     schemaVersion: 1,
@@ -299,6 +530,11 @@ export function buildFailurePacket(input: BuildFailurePacketInput): FailurePacke
   };
 
   return FailurePacketSchema.parse(packet);
+}
+
+/** Build a schema-validated, secret-redacted, byte-capped FailurePacket. */
+export function buildFailurePacket(input: BuildFailurePacketInput): FailurePacket {
+  return buildFailurePacketInternal(input, false);
 }
 
 async function runGit(
@@ -363,16 +599,28 @@ export async function collectGitFailureContext(
     }
   }
 
-  for (const diffFile of extractAffectedFilesFromDiff(rawDiff)) {
+  for (const diffFile of extractAffectedFilesFromDiff(rawDiff, true)) {
     files.add(diffFile);
   }
 
-  const sanitizedDiff = rawDiff ? sanitizeOutputText(rawDiff) : "";
-  const cappedDiff = capUtf8Bytes(sanitizedDiff, diffByteCap, "head");
+  let diffHunk = "";
+  if (rawDiff) {
+    const diffWindow = findHeadWindow(
+      rawDiff,
+      Math.max(0, Math.floor(diffByteCap)) + REDACT_MARGIN_BYTES,
+    );
+    const sanitizedDiff = sanitizeOutputText(diffWindow.window);
+    diffHunk = capUtf8BytesWithOffset(
+      sanitizedDiff,
+      diffByteCap,
+      "head",
+      diffWindow.preDroppedBytes,
+    ).text;
+  }
 
   return {
     affectedFiles: [...files].sort().slice(0, Math.max(0, maxFiles)),
-    diffHunk: cappedDiff.text,
+    diffHunk,
   };
 }
 
@@ -721,20 +969,23 @@ export async function runCommandWithFailurePacket(
           diffByteCap: opts.diffByteCap,
         });
 
-  const packet = buildFailurePacket({
-    command: commandLabel,
-    checkName: opts.checkName,
-    source: opts.source ?? "command",
-    exitCode,
-    stdout,
-    stderr,
-    affectedFiles: gitContext.affectedFiles,
-    diff: gitContext.diffHunk,
-    attempt: opts.attempt,
-    maxAttempts: opts.maxAttempts,
-    outputByteCap: opts.outputByteCap,
-    diffByteCap: opts.diffByteCap,
-  });
+  const packet = buildFailurePacketInternal(
+    {
+      command: commandLabel,
+      checkName: opts.checkName,
+      source: opts.source ?? "command",
+      exitCode,
+      stdout,
+      stderr,
+      affectedFiles: gitContext.affectedFiles,
+      diff: gitContext.diffHunk,
+      attempt: opts.attempt,
+      maxAttempts: opts.maxAttempts,
+      outputByteCap: opts.outputByteCap,
+      diffByteCap: opts.diffByteCap,
+    },
+    true,
+  );
 
   return { ok: false, packet };
 }

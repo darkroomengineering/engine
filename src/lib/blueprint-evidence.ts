@@ -28,7 +28,13 @@ import {
 import type { ArtifactKind, ProofReceipt } from "../schemas/run-ledger.ts";
 import { pruneArtifacts, pruneStaleFiles } from "./artifact-store.ts";
 import { runGit } from "./git.ts";
-import { isoNow, sha256 } from "./platform.ts";
+import {
+  type ConcurrencyLimiter,
+  createConcurrencyLimiter,
+  isoNow,
+  mapConcurrent,
+  sha256,
+} from "./platform.ts";
 
 export interface EvidenceFsDeps {
   lstat: (path: string) => Promise<Stats>;
@@ -399,6 +405,170 @@ export async function createEvidenceArtifactRef(
 
 const MAX_RECEIPT_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_RECEIPTS_TOTAL = 1_000;
+const EVIDENCE_IO_CONCURRENCY = 32;
+const UTF8_DECODER = new TextDecoder();
+
+type LoadReceiptsFailure = Extract<LoadReceiptsResult, { readonly ok: false }>;
+
+type InspectedEvidencePath =
+  | { readonly ok: true; readonly files: readonly string[] }
+  | { readonly ok: false; readonly error: LoadReceiptsFailure };
+
+type LoadedReceiptFile =
+  | { readonly ok: true; readonly parsed: unknown; readonly filePath: string }
+  | { readonly ok: false; readonly error: LoadReceiptsFailure };
+
+async function inspectEvidencePath(
+  rawPath: string,
+  fs: EvidenceFsDeps,
+): Promise<InspectedEvidencePath> {
+  const abs = resolve(rawPath);
+  let st: Stats;
+  try {
+    st = await fs.stat(abs);
+  } catch (err) {
+    const code = errnoCode(err);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          code: "missing",
+          detail: `evidence path not found: ${abs}`,
+          path: abs,
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        ok: false,
+        code: "inaccessible",
+        detail: `unable to access evidence path ${abs}: ${errorMessage(err)}`,
+        path: abs,
+      },
+    };
+  }
+
+  if (st.isDirectory()) {
+    let names: string[];
+    try {
+      names = (await fs.readdir(abs))
+        .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          code: "inaccessible",
+          detail: `unable to list evidence directory ${abs}: ${errorMessage(err)}`,
+          path: abs,
+        },
+      };
+    }
+    return {
+      ok: true,
+      files: names.map((name) => join(abs, name)),
+    };
+  }
+
+  if (st.isFile()) {
+    return { ok: true, files: [abs] };
+  }
+
+  return {
+    ok: false,
+    error: {
+      ok: false,
+      code: "inaccessible",
+      detail: `evidence path is neither a regular file nor a directory: ${abs}`,
+      path: abs,
+    },
+  };
+}
+
+async function readAndParseReceiptFile(
+  filePath: string,
+  options: { fs: EvidenceFsDeps; useFdConfinement: boolean; maxBytes: number },
+): Promise<LoadedReceiptFile> {
+  const { fs, useFdConfinement, maxBytes } = options;
+  let bytes: Uint8Array;
+  try {
+    if (useFdConfinement) {
+      const openFlags =
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+      const handle = await open(filePath, openFlags);
+      try {
+        const fileStat = await handle.stat();
+        if (!fileStat.isFile()) {
+          return {
+            ok: false,
+            error: {
+              ok: false,
+              code: "inaccessible",
+              detail: `evidence receipt is not a regular file: ${filePath}`,
+              path: filePath,
+            },
+          };
+        }
+        if (fileStat.size > maxBytes) {
+          return {
+            ok: false,
+            error: {
+              ok: false,
+              code: "invalid_receipt",
+              detail: `evidence receipt exceeds size limit (${fileStat.size} > ${maxBytes} bytes): ${filePath}`,
+              path: filePath,
+            },
+          };
+        }
+        bytes = await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+    } else {
+      bytes = await fs.readFile(filePath);
+    }
+    if (bytes.byteLength > maxBytes) {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          code: "invalid_receipt",
+          detail: `evidence receipt exceeds size limit (${bytes.byteLength} > ${maxBytes} bytes): ${filePath}`,
+          path: filePath,
+        },
+      };
+    }
+  } catch (err) {
+    const code = errnoCode(err);
+    return {
+      ok: false,
+      error: {
+        ok: false,
+        code: code === "ENOENT" ? "missing" : "inaccessible",
+        detail: `unable to read evidence receipt ${filePath}: ${errorMessage(err)}`,
+        path: filePath,
+      },
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(UTF8_DECODER.decode(bytes));
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        ok: false,
+        code: "invalid_receipt",
+        detail: `invalid JSON in evidence receipt ${filePath}: ${errorMessage(err)}`,
+        path: filePath,
+      },
+    };
+  }
+  return { ok: true, parsed, filePath };
+}
 
 /** Load raw evidence receipt JSON object(s) from one or more file/directory paths. */
 export async function loadEvidenceReceipts(
@@ -408,128 +578,72 @@ export async function loadEvidenceReceipts(
   const fs = mergeFs(options.fs);
   const maxBytes = options.maxBytes ?? MAX_RECEIPT_FILE_BYTES;
   const maxReceipts = options.maxReceipts ?? MAX_RECEIPTS_TOTAL;
+  const useFdConfinement = !options.fs;
   const receipts: unknown[] = [];
 
-  for (const rawPath of evidencePaths) {
-    const abs = resolve(rawPath);
-    let st: Stats;
-    try {
-      st = await fs.stat(abs);
-    } catch (err) {
-      const code = errnoCode(err);
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        return {
-          ok: false,
-          code: "missing",
-          detail: `evidence path not found: ${abs}`,
-          path: abs,
-        };
+  let earliestPathFailure = Number.POSITIVE_INFINITY;
+  const inspectedPaths = await mapConcurrent(
+    evidencePaths,
+    EVIDENCE_IO_CONCURRENCY,
+    async (rawPath, index): Promise<InspectedEvidencePath | null> => {
+      if (index > earliestPathFailure) return null;
+      const result = await inspectEvidencePath(rawPath, fs);
+      if (!result.ok && index < earliestPathFailure) {
+        earliestPathFailure = index;
       }
-      return {
-        ok: false,
-        code: "inaccessible",
-        detail: `unable to access evidence path ${abs}: ${errorMessage(err)}`,
-        path: abs,
-      };
-    }
+      return result;
+    },
+  );
 
-    const filesToRead: string[] = [];
-    if (st.isDirectory()) {
-      let names: string[];
-      try {
-        names = (await fs.readdir(abs))
-          .filter((name) => name.endsWith(".json") && !name.startsWith("."))
-          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      } catch (err) {
-        return {
-          ok: false,
-          code: "inaccessible",
-          detail: `unable to list evidence directory ${abs}: ${errorMessage(err)}`,
-          path: abs,
-        };
-      }
-      for (const name of names) {
-        filesToRead.push(join(abs, name));
-      }
-    } else if (st.isFile()) {
-      filesToRead.push(abs);
-    } else {
-      return {
-        ok: false,
-        code: "inaccessible",
-        detail: `evidence path is neither a regular file nor a directory: ${abs}`,
-        path: abs,
-      };
+  const filesToRead: string[] = [];
+  let trailingPathError: LoadReceiptsFailure | null = null;
+  for (const inspected of inspectedPaths) {
+    if (inspected === null) break;
+    if (!inspected.ok) {
+      trailingPathError = inspected.error;
+      break;
     }
+    for (const filePath of inspected.files) {
+      filesToRead.push(filePath);
+    }
+  }
 
-    for (const filePath of filesToRead) {
-      let bytes: Uint8Array;
-      try {
-        if (!options.fs) {
-          const openFlags =
-            fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-          const handle = await open(filePath, openFlags);
-          try {
-            const fileStat = await handle.stat();
-            if (!fileStat.isFile()) {
-              return {
-                ok: false,
-                code: "inaccessible",
-                detail: `evidence receipt is not a regular file: ${filePath}`,
-                path: filePath,
-              };
-            }
-            if (fileStat.size > maxBytes) {
-              return {
-                ok: false,
-                code: "invalid_receipt",
-                detail: `evidence receipt exceeds size limit (${fileStat.size} > ${maxBytes} bytes): ${filePath}`,
-                path: filePath,
-              };
-            }
-            bytes = await handle.readFile();
-          } finally {
-            await handle.close();
-          }
-        } else {
-          bytes = await fs.readFile(filePath);
+  let offset = 0;
+  while (offset < filesToRead.length) {
+    const remainingBudget = Math.max(0, maxReceipts - receipts.length);
+    const chunkEnd = Math.min(filesToRead.length, offset + remainingBudget + 1);
+    const chunk = filesToRead.slice(offset, chunkEnd);
+    offset = chunkEnd;
+
+    let earliestFileFailure = Number.POSITIVE_INFINITY;
+    const loadedChunk = await mapConcurrent(
+      chunk,
+      EVIDENCE_IO_CONCURRENCY,
+      async (filePath, index): Promise<LoadedReceiptFile | null> => {
+        if (index > earliestFileFailure) return null;
+        const result = await readAndParseReceiptFile(filePath, {
+          fs,
+          useFdConfinement,
+          maxBytes,
+        });
+        if (!result.ok && index < earliestFileFailure) {
+          earliestFileFailure = index;
         }
-        if (bytes.byteLength > maxBytes) {
-          return {
-            ok: false,
-            code: "invalid_receipt",
-            detail: `evidence receipt exceeds size limit (${bytes.byteLength} > ${maxBytes} bytes): ${filePath}`,
-            path: filePath,
-          };
-        }
-      } catch (err) {
-        const code = errnoCode(err);
-        return {
-          ok: false,
-          code: code === "ENOENT" ? "missing" : "inaccessible",
-          detail: `unable to read evidence receipt ${filePath}: ${errorMessage(err)}`,
-          path: filePath,
-        };
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(new TextDecoder().decode(bytes));
-      } catch (err) {
-        return {
-          ok: false,
-          code: "invalid_receipt",
-          detail: `invalid JSON in evidence receipt ${filePath}: ${errorMessage(err)}`,
-          path: filePath,
-        };
-      }
-      if (Array.isArray(parsed)) {
-        for (const entry of parsed) {
+        return result;
+      },
+    );
+
+    for (const loaded of loadedChunk) {
+      if (loaded === null) continue;
+      if (!loaded.ok) return loaded.error;
+      if (Array.isArray(loaded.parsed)) {
+        for (const entry of loaded.parsed) {
           if (receipts.length >= maxReceipts) {
             return {
               ok: false,
               code: "invalid_receipt",
-              detail: `evidence receipt count exceeds limit (${maxReceipts}): ${filePath}`,
-              path: filePath,
+              detail: `evidence receipt count exceeds limit (${maxReceipts}): ${loaded.filePath}`,
+              path: loaded.filePath,
             };
           }
           receipts.push(entry);
@@ -539,13 +653,17 @@ export async function loadEvidenceReceipts(
           return {
             ok: false,
             code: "invalid_receipt",
-            detail: `evidence receipt count exceeds limit (${maxReceipts}): ${filePath}`,
-            path: filePath,
+            detail: `evidence receipt count exceeds limit (${maxReceipts}): ${loaded.filePath}`,
+            path: loaded.filePath,
           };
         }
-        receipts.push(parsed);
+        receipts.push(loaded.parsed);
       }
     }
+  }
+
+  if (trailingPathError !== null) {
+    return trailingPathError;
   }
 
   return { ok: true, receipts };
@@ -1086,53 +1204,76 @@ export async function verifyStageEvidence(
     }
   }
 
-  for (const req of requirements) {
-    if (validRevision === null) {
-      unmetRequirements.push({
-        requirementId: req.id,
-        gate: req.gate,
-        code: "revision_mismatch",
-        detail: `cannot bind required output "${req.id}" because current git revision is unavailable`,
-        ...(input.expectedRevision ? { actualRevision: input.expectedRevision } : {}),
-      });
-      continue;
-    }
-
-    if (rootAccessError !== null || canonicalRoot === null) {
-      unmetRequirements.push({
-        requirementId: req.id,
-        gate: req.gate,
-        code: rootAccessError?.code ?? "inaccessible",
-        detail: rootAccessError?.detail ?? "authorized project root is inaccessible",
-      });
-      continue;
-    }
-
-    const targetedRaw = input.receipts.filter((raw) => candidateTargetsRequirement(raw, req));
-    const parsedCandidates: StageEvidenceReceipt[] = [];
-    const malformedMessages: string[] = [];
-
-    for (const raw of targetedRaw) {
-      const parsed = StageEvidenceReceiptSchema.safeParse(raw);
-      if (parsed.success) {
-        parsedCandidates.push(parsed.data);
-      } else {
-        const summary = parsed.error.issues
-          .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
-          .join("; ");
-        malformedMessages.push(summary);
+  const ioLimiter = createConcurrencyLimiter(EVIDENCE_IO_CONCURRENCY);
+  const requirementOutcomes = await mapConcurrent(
+    requirements,
+    EVIDENCE_IO_CONCURRENCY,
+    async (
+      req,
+    ): Promise<{
+      readonly selectedReceipt?: StageEvidenceReceipt;
+      readonly observations: readonly EvidenceObservation[];
+      readonly unmet: readonly UnmetEvidenceRequirement[];
+    }> => {
+      if (validRevision === null) {
+        return {
+          observations: [],
+          unmet: [
+            {
+              requirementId: req.id,
+              gate: req.gate,
+              code: "revision_mismatch",
+              detail: `cannot bind required output "${req.id}" because current git revision is unavailable`,
+              ...(input.expectedRevision ? { actualRevision: input.expectedRevision } : {}),
+            },
+          ],
+        };
       }
-    }
 
-    if (parsedCandidates.length === 0) {
-      if (malformedMessages.length > 0) {
-        unmetRequirements.push({
-          requirementId: req.id,
-          gate: req.gate,
-          code: "invalid_receipt",
-          detail: `malformed proof receipt for "${req.id}": ${malformedMessages[0]}`,
-        });
-      } else {
+      if (rootAccessError !== null || canonicalRoot === null) {
+        return {
+          observations: [],
+          unmet: [
+            {
+              requirementId: req.id,
+              gate: req.gate,
+              code: rootAccessError?.code ?? "inaccessible",
+              detail: rootAccessError?.detail ?? "authorized project root is inaccessible",
+            },
+          ],
+        };
+      }
+
+      const targetedRaw = input.receipts.filter((raw) => candidateTargetsRequirement(raw, req));
+      const parsedCandidates: StageEvidenceReceipt[] = [];
+      const malformedMessages: string[] = [];
+
+      for (const raw of targetedRaw) {
+        const parsed = StageEvidenceReceiptSchema.safeParse(raw);
+        if (parsed.success) {
+          parsedCandidates.push(parsed.data);
+        } else {
+          const summary = parsed.error.issues
+            .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+            .join("; ");
+          malformedMessages.push(summary);
+        }
+      }
+
+      if (parsedCandidates.length === 0) {
+        if (malformedMessages.length > 0) {
+          return {
+            observations: [],
+            unmet: [
+              {
+                requirementId: req.id,
+                gate: req.gate,
+                code: "invalid_receipt",
+                detail: `malformed proof receipt for "${req.id}": ${malformedMessages[0]}`,
+              },
+            ],
+          };
+        }
         const untargetedMalformed = input.receipts.find(
           (raw) =>
             !isRecord(raw) ||
@@ -1145,111 +1286,134 @@ export async function verifyStageEvidence(
             : errResult.error.issues
                 .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
                 .join("; ");
-          unmetRequirements.push({
-            requirementId: req.id,
-            gate: req.gate,
-            code: "invalid_receipt",
-            detail: `malformed proof receipt supplied for "${req.id}": ${summary}`,
-          });
-        } else {
-          unmetRequirements.push({
-            requirementId: req.id,
-            gate: req.gate,
-            code: "missing",
-            detail: `missing proof receipt for required output "${req.id}" (gate "${req.gate}")`,
-            ...(req.path ? { path: req.path } : {}),
-          });
+          return {
+            observations: [],
+            unmet: [
+              {
+                requirementId: req.id,
+                gate: req.gate,
+                code: "invalid_receipt",
+                detail: `malformed proof receipt supplied for "${req.id}": ${summary}`,
+              },
+            ],
+          };
         }
-      }
-      continue;
-    }
-
-    const rankContext = {
-      runId: input.runId,
-      stageId: input.stage.id,
-      attempt: input.attempt,
-      claimId: input.claimId,
-      expectedRevision: validRevision,
-    };
-
-    parsedCandidates.sort((a, b) => {
-      const scoreDiff =
-        scoreReceiptCandidate(b, req, rankContext) - scoreReceiptCandidate(a, req, rankContext);
-      if (scoreDiff !== 0) return scoreDiff;
-      return Date.parse(b.recordedAt) - Date.parse(a.recordedAt);
-    });
-
-    let matched = false;
-    let bestFailure: {
-      receipt: StageEvidenceReceipt;
-      errors: UnmetEvidenceRequirement[];
-      observations: EvidenceObservation[];
-    } | null = null;
-
-    for (const candidate of parsedCandidates) {
-      const metaErrors = validateReceiptMetadata(req, candidate, {
-        ...rankContext,
-        evaluatedAtMs,
-        defaultMaxAgeSeconds: input.defaultMaxAgeSeconds,
-      });
-
-      const candidateObservations: EvidenceObservation[] = [];
-      const artifactErrors: UnmetEvidenceRequirement[] = [];
-
-      // Inspect artifacts even if metadata fails so the manifest captures deterministic
-      // observations for replay, except when the receipt digest itself was tampered.
-      const digestInvalid = metaErrors.some(
-        (err) => err.code === "invalid_receipt" && err.detail.includes("digest mismatch"),
-      );
-      if (!digestInvalid) {
-        for (const artifact of candidate.artifacts) {
-          const inspected = await inspectProjectArtifact(
-            canonicalRoot,
-            req.id,
-            req.gate,
-            artifact,
+        return {
+          observations: [],
+          unmet: [
             {
-              nowMs: evaluatedAtMs,
-              maxAgeDays: input.artifactMaxAgeDays,
-              fs,
-              useFdConfinement: input.fs === undefined,
-            },
-          );
-          candidateObservations.push(inspected.observation);
-          if (inspected.error) {
-            artifactErrors.push({
               requirementId: req.id,
               gate: req.gate,
-              code: inspected.error.code,
-              detail: inspected.error.detail,
-              path: artifact.path,
-            });
+              code: "missing",
+              detail: `missing proof receipt for required output "${req.id}" (gate "${req.gate}")`,
+              ...(req.path ? { path: req.path } : {}),
+            },
+          ],
+        };
+      }
+
+      const rankContext = {
+        runId: input.runId,
+        stageId: input.stage.id,
+        attempt: input.attempt,
+        claimId: input.claimId,
+        expectedRevision: validRevision,
+      };
+
+      parsedCandidates.sort((a, b) => {
+        const scoreDiff =
+          scoreReceiptCandidate(b, req, rankContext) - scoreReceiptCandidate(a, req, rankContext);
+        if (scoreDiff !== 0) return scoreDiff;
+        return Date.parse(b.recordedAt) - Date.parse(a.recordedAt);
+      });
+
+      let bestFailure: {
+        receipt: StageEvidenceReceipt;
+        errors: UnmetEvidenceRequirement[];
+        observations: EvidenceObservation[];
+      } | null = null;
+
+      for (const candidate of parsedCandidates) {
+        const metaErrors = validateReceiptMetadata(req, candidate, {
+          ...rankContext,
+          evaluatedAtMs,
+          defaultMaxAgeSeconds: input.defaultMaxAgeSeconds,
+        });
+
+        const candidateObservations: EvidenceObservation[] = [];
+        const artifactErrors: UnmetEvidenceRequirement[] = [];
+
+        // Inspect artifacts even if metadata fails so the manifest captures deterministic
+        // observations for replay, except when the receipt digest itself was tampered.
+        const digestInvalid = metaErrors.some(
+          (err) => err.code === "invalid_receipt" && err.detail.includes("digest mismatch"),
+        );
+        if (!digestInvalid) {
+          const inspections = await mapConcurrent(
+            candidate.artifacts,
+            EVIDENCE_IO_CONCURRENCY,
+            (artifact) =>
+              ioLimiter.run(() =>
+                inspectProjectArtifact(canonicalRoot, req.id, req.gate, artifact, {
+                  nowMs: evaluatedAtMs,
+                  maxAgeDays: input.artifactMaxAgeDays,
+                  fs,
+                  useFdConfinement: input.fs === undefined,
+                }),
+              ),
+          );
+          for (let i = 0; i < candidate.artifacts.length; i++) {
+            const artifact = candidate.artifacts[i] as EvidenceArtifactRef;
+            const inspected = inspections[i] as ArtifactInspection;
+            candidateObservations.push(inspected.observation);
+            if (inspected.error) {
+              artifactErrors.push({
+                requirementId: req.id,
+                gate: req.gate,
+                code: inspected.error.code,
+                detail: inspected.error.detail,
+                path: artifact.path,
+              });
+            }
           }
+        }
+
+        const combinedErrors = [...metaErrors, ...artifactErrors];
+        if (combinedErrors.length === 0) {
+          return {
+            selectedReceipt: candidate,
+            observations: candidateObservations,
+            unmet: [],
+          };
+        }
+
+        if (bestFailure === null) {
+          bestFailure = {
+            receipt: candidate,
+            errors: combinedErrors,
+            observations: candidateObservations,
+          };
         }
       }
 
-      const combinedErrors = [...metaErrors, ...artifactErrors];
-      if (combinedErrors.length === 0) {
-        selectedReceipts.push(candidate);
-        observations.push(...candidateObservations);
-        matched = true;
-        break;
-      }
-
-      if (bestFailure === null) {
-        bestFailure = {
-          receipt: candidate,
-          errors: combinedErrors,
-          observations: candidateObservations,
+      if (bestFailure !== null) {
+        return {
+          selectedReceipt: bestFailure.receipt,
+          observations: bestFailure.observations,
+          unmet: bestFailure.errors,
         };
       }
-    }
 
-    if (!matched && bestFailure !== null) {
-      selectedReceipts.push(bestFailure.receipt);
-      observations.push(...bestFailure.observations);
-      unmetRequirements.push(...bestFailure.errors);
+      return { observations: [], unmet: [] };
+    },
+  );
+
+  for (const outcome of requirementOutcomes) {
+    if (outcome.selectedReceipt !== undefined) {
+      selectedReceipts.push(outcome.selectedReceipt);
     }
+    observations.push(...outcome.observations);
+    unmetRequirements.push(...outcome.unmet);
   }
 
   const verdict: "pass" | "fail" = unmetRequirements.length === 0 ? "pass" : "fail";
@@ -1578,11 +1742,7 @@ export function replayStageEvidence(
   };
 }
 
-/**
- * Re-verify a recorded StageEvidenceManifest's artifacts against `projectRoot` on disk
- * without running any shell checks or external actions.
- */
-export async function verifyStageManifestArtifacts(
+async function verifyStageManifestArtifactsInternal(
   manifest: StageEvidenceManifest,
   projectRoot: string,
   options: {
@@ -1590,7 +1750,8 @@ export async function verifyStageManifestArtifacts(
     readonly now?: string;
     readonly artifactMaxAgeDays?: number;
     readonly fs?: Partial<EvidenceFsDeps>;
-  } = {},
+  },
+  ioLimiter?: ConcurrencyLimiter,
 ): Promise<StageReplayResult> {
   const pure = replayStageEvidence(manifest, options.expected);
   const fs = mergeFs(options.fs);
@@ -1620,6 +1781,11 @@ export async function verifyStageManifestArtifacts(
   // Re-verify every artifact referenced by every recorded receipt so no receipt or
   // shared-gate output can ever be skipped during offline disk replay.
   const seenArtifactKeys = new Set<string>();
+  const artifactsToInspect: Array<{
+    readonly requirementId: string;
+    readonly gate: string;
+    readonly artifact: EvidenceArtifactRef;
+  }> = [];
   for (const receipt of manifest.receipts) {
     const matchedReq = manifest.requirements.find(
       (req) =>
@@ -1631,27 +1797,33 @@ export async function verifyStageManifestArtifacts(
       const key = `${requirementId}\0${receipt.gate}\0${normalizeRelativePath(artifact.path)}\0${artifact.sha256}`;
       if (seenArtifactKeys.has(key)) continue;
       seenArtifactKeys.add(key);
-      const inspected = await inspectProjectArtifact(
-        canonicalRoot,
-        requirementId,
-        receipt.gate,
-        artifact,
-        {
-          nowMs: Number.isNaN(nowMs) ? Date.now() : nowMs,
-          maxAgeDays: options.artifactMaxAgeDays,
-          fs,
-          useFdConfinement: options.fs === undefined,
-        },
-      );
-      if (inspected.error) {
-        diskErrors.push({
-          requirementId,
-          gate: receipt.gate,
-          code: inspected.error.code,
-          detail: inspected.error.detail,
-          path: artifact.path,
-        });
-      }
+      artifactsToInspect.push({ requirementId, gate: receipt.gate, artifact });
+    }
+  }
+
+  const resolvedNowMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
+  const inspections = await mapConcurrent(artifactsToInspect, EVIDENCE_IO_CONCURRENCY, (item) => {
+    const runInspect = () =>
+      inspectProjectArtifact(canonicalRoot, item.requirementId, item.gate, item.artifact, {
+        nowMs: resolvedNowMs,
+        maxAgeDays: options.artifactMaxAgeDays,
+        fs,
+        useFdConfinement: options.fs === undefined,
+      });
+    return ioLimiter ? ioLimiter.run(runInspect) : runInspect();
+  });
+
+  for (let i = 0; i < artifactsToInspect.length; i++) {
+    const item = artifactsToInspect[i] as (typeof artifactsToInspect)[number];
+    const inspected = inspections[i] as ArtifactInspection;
+    if (inspected.error) {
+      diskErrors.push({
+        requirementId: item.requirementId,
+        gate: item.gate,
+        code: inspected.error.code,
+        detail: inspected.error.detail,
+        path: item.artifact.path,
+      });
     }
   }
 
@@ -1663,6 +1835,23 @@ export async function verifyStageManifestArtifacts(
     replayDigest: pure.replayDigest,
     unmetRequirements: allUnmet,
   };
+}
+
+/**
+ * Re-verify a recorded StageEvidenceManifest's artifacts against `projectRoot` on disk
+ * without running any shell checks or external actions.
+ */
+export async function verifyStageManifestArtifacts(
+  manifest: StageEvidenceManifest,
+  projectRoot: string,
+  options: {
+    readonly expected?: ReplayExpectation;
+    readonly now?: string;
+    readonly artifactMaxAgeDays?: number;
+    readonly fs?: Partial<EvidenceFsDeps>;
+  } = {},
+): Promise<StageReplayResult> {
+  return verifyStageManifestArtifactsInternal(manifest, projectRoot, options);
 }
 
 /**
@@ -1709,34 +1898,21 @@ export async function replayBlueprintRunEvidence(
     };
   }
 
-  const entries: StageReplayEntry[] = [];
-  for (const stage of targetStages) {
-    const st = state.stages[stage.id];
-    const checkable = getCheckableRequiredOutputs(stage);
+  const ioLimiter =
+    options.verifyDisk && options.projectRoot
+      ? createConcurrencyLimiter(EVIDENCE_IO_CONCURRENCY)
+      : undefined;
+  const entries = await mapConcurrent(
+    targetStages,
+    EVIDENCE_IO_CONCURRENCY,
+    async (stage): Promise<StageReplayEntry> => {
+      const st = state.stages[stage.id];
+      const checkable = getCheckableRequiredOutputs(stage);
 
-    if (!st) {
-      entries.push({
-        stageId: stage.id,
-        status: "missing",
-        ok: false,
-        verdict: "fail",
-        replayDigest: null,
-        unmetRequirements: [
-          {
-            requirementId: stage.id,
-            code: "missing",
-            detail: `missing state entry for stage "${stage.id}"`,
-          },
-        ],
-      });
-      continue;
-    }
-
-    if (st.status !== "completed") {
-      if (options.stageId) {
-        entries.push({
+      if (!st) {
+        return {
           stageId: stage.id,
-          status: st.status,
+          status: "missing",
           ok: false,
           verdict: "fail",
           replayDigest: null,
@@ -1744,80 +1920,100 @@ export async function replayBlueprintRunEvidence(
             {
               requirementId: stage.id,
               code: "missing",
-              detail: `stage "${stage.id}" is "${st.status}", not "completed"`,
+              detail: `missing state entry for stage "${stage.id}"`,
             },
           ],
-        });
-      } else {
-        entries.push({
+        };
+      }
+
+      if (st.status !== "completed") {
+        if (options.stageId) {
+          return {
+            stageId: stage.id,
+            status: st.status,
+            ok: false,
+            verdict: "fail",
+            replayDigest: null,
+            unmetRequirements: [
+              {
+                requirementId: stage.id,
+                code: "missing",
+                detail: `stage "${stage.id}" is "${st.status}", not "completed"`,
+              },
+            ],
+          };
+        }
+        return {
           stageId: stage.id,
           status: st.status,
           ok: true,
           verdict: "skipped",
           replayDigest: null,
           unmetRequirements: [],
-        });
+        };
       }
-      continue;
-    }
 
-    if (checkable.length === 0 && st.evidence === undefined) {
-      entries.push({
+      if (checkable.length === 0 && st.evidence === undefined) {
+        return {
+          stageId: stage.id,
+          status: st.status,
+          ok: true,
+          verdict: "skipped",
+          replayDigest: null,
+          unmetRequirements: [],
+        };
+      }
+
+      if (st.evidence === undefined) {
+        return {
+          stageId: stage.id,
+          status: st.status,
+          ok: false,
+          verdict: "fail",
+          replayDigest: null,
+          unmetRequirements: checkable.map((req) => ({
+            requirementId: req.id,
+            gate: req.gate,
+            code: "missing",
+            detail: `completed stage "${stage.id}" has no persisted evidence manifest for "${req.id}"`,
+            ...(req.path ? { path: req.path } : {}),
+          })),
+        };
+      }
+
+      const expected: ReplayExpectation = {
+        blueprintHash: state.blueprintHash,
+        runId: state.runId,
+        stage,
+        expectedAttempt: st.attempts,
+        expectedRevision: options.currentRevision ?? st.revision,
+      };
+
+      const replayed =
+        options.verifyDisk && options.projectRoot
+          ? await verifyStageManifestArtifactsInternal(
+              st.evidence,
+              options.projectRoot,
+              {
+                expected,
+                now: options.now,
+                artifactMaxAgeDays: options.artifactMaxAgeDays,
+                fs: options.fs,
+              },
+              ioLimiter,
+            )
+          : replayStageEvidence(st.evidence, expected);
+
+      return {
         stageId: stage.id,
         status: st.status,
-        ok: true,
-        verdict: "skipped",
-        replayDigest: null,
-        unmetRequirements: [],
-      });
-      continue;
-    }
-
-    if (st.evidence === undefined) {
-      entries.push({
-        stageId: stage.id,
-        status: st.status,
-        ok: false,
-        verdict: "fail",
-        replayDigest: null,
-        unmetRequirements: checkable.map((req) => ({
-          requirementId: req.id,
-          gate: req.gate,
-          code: "missing",
-          detail: `completed stage "${stage.id}" has no persisted evidence manifest for "${req.id}"`,
-          ...(req.path ? { path: req.path } : {}),
-        })),
-      });
-      continue;
-    }
-
-    const expected: ReplayExpectation = {
-      blueprintHash: state.blueprintHash,
-      runId: state.runId,
-      stage,
-      expectedAttempt: st.attempts,
-      expectedRevision: options.currentRevision ?? st.revision,
-    };
-
-    const replayed =
-      options.verifyDisk && options.projectRoot
-        ? await verifyStageManifestArtifacts(st.evidence, options.projectRoot, {
-            expected,
-            now: options.now,
-            artifactMaxAgeDays: options.artifactMaxAgeDays,
-            fs: options.fs,
-          })
-        : replayStageEvidence(st.evidence, expected);
-
-    entries.push({
-      stageId: stage.id,
-      status: st.status,
-      ok: replayed.ok,
-      verdict: replayed.verdict,
-      replayDigest: replayed.replayDigest,
-      unmetRequirements: replayed.unmetRequirements,
-    });
-  }
+        ok: replayed.ok,
+        verdict: replayed.verdict,
+        replayDigest: replayed.replayDigest,
+        unmetRequirements: replayed.unmetRequirements,
+      };
+    },
+  );
 
   return {
     ok: entries.every((entry) => entry.ok),
@@ -1880,6 +2076,7 @@ export async function collectRetainedEvidencePaths(
     }
   }
 
+  const candidatePaths = new Set<string>();
   for (const { receipt, maxAgeSeconds } of receiptWithLimits) {
     if (receipt.expiresAt !== undefined) {
       const expiresMs = Date.parse(receipt.expiresAt);
@@ -1897,14 +2094,26 @@ export async function collectRetainedEvidencePaths(
       if (isUnsafeRelativePath(artifact.path)) continue;
       const candidate = resolve(canonicalRoot, artifact.path);
       if (!isInsideRoot(canonicalRoot, candidate)) continue;
+      candidatePaths.add(candidate);
+    }
+  }
+
+  const resolvedTargets = await mapConcurrent(
+    Array.from(candidatePaths),
+    EVIDENCE_IO_CONCURRENCY,
+    async (candidate): Promise<string | null> => {
       try {
         const realTarget = await fs.realpath(candidate);
-        if (isInsideRoot(canonicalRoot, realTarget)) {
-          retained.add(realTarget);
-        }
+        return isInsideRoot(canonicalRoot, realTarget) ? realTarget : null;
       } catch {
         // Missing/broken paths cannot be pruned anyway.
+        return null;
       }
+    },
+  );
+  for (const realTarget of resolvedTargets) {
+    if (realTarget !== null) {
+      retained.add(realTarget);
     }
   }
 
@@ -1929,28 +2138,37 @@ export async function selectPrunableEvidenceArtifacts(
   const fs = mergeFs(options.fs);
   const candidates = new Set<string>();
 
-  if (options.keep !== undefined) {
-    for (const file of await pruneArtifacts(dir, options.pattern, options.keep)) {
-      candidates.add(file);
-    }
-  }
-  if (options.maxAgeDays !== undefined) {
-    for (const file of await pruneStaleFiles(dir, options.pattern, options.maxAgeDays)) {
-      candidates.add(file);
-    }
-  }
+  const [keptPrunes, stalePrunes] = await Promise.all([
+    options.keep !== undefined
+      ? pruneArtifacts(dir, options.pattern, options.keep)
+      : Promise.resolve<string[]>([]),
+    options.maxAgeDays !== undefined
+      ? pruneStaleFiles(dir, options.pattern, options.maxAgeDays)
+      : Promise.resolve<string[]>([]),
+  ]);
+  for (const file of keptPrunes) candidates.add(file);
+  for (const file of stalePrunes) candidates.add(file);
+
+  const candidateList = Array.from(candidates);
+  const checked = await mapConcurrent(
+    candidateList,
+    EVIDENCE_IO_CONCURRENCY,
+    async (file): Promise<string | null> => {
+      const resolved = resolve(file);
+      if (options.retainedPaths.has(resolved)) return null;
+      let canonical = resolved;
+      try {
+        canonical = await fs.realpath(file);
+      } catch {
+        // Keep resolved path when realpath fails.
+      }
+      return !options.retainedPaths.has(canonical) ? file : null;
+    },
+  );
 
   const prunable: string[] = [];
-  for (const file of candidates) {
-    let canonical = resolve(file);
-    try {
-      canonical = await fs.realpath(file);
-    } catch {
-      // Keep resolved path when realpath fails.
-    }
-    if (!options.retainedPaths.has(canonical) && !options.retainedPaths.has(resolve(file))) {
-      prunable.push(file);
-    }
+  for (const file of checked) {
+    if (file !== null) prunable.push(file);
   }
 
   prunable.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
