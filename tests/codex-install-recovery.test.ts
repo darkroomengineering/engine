@@ -971,6 +971,7 @@ exit 0
       expect(missing.exitCode).not.toBe(0);
       await expectPathsExact(beforeMissing);
 
+      await Bun.sleep(1_100);
       expectSuccess(await runCodex(home, [`--rollback=${timestamp}`], "both"));
       await expectPathsExact(selected);
 

@@ -702,4 +702,14 @@ describe("ghBodyCommands across the two readings of a <<", () => {
     const bigCurl = `curl -X POST https://example.com -d "${"a".repeat(520 * 1024)}"`;
     expect(ghBodyCommands(bigCurl, "/repo")).toEqual([]);
   });
+
+  test("quote- or escape-split gh invocations are still detected", () => {
+    for (const cmd of [
+      "g'h' pr create --body 'inline'",
+      'g"h" pr create --body "inline"',
+      "g\\h pr create --body 'inline'",
+    ]) {
+      expect(ghBodyCommands(cmd, "/repo"), cmd).toHaveLength(1);
+    }
+  });
 });
