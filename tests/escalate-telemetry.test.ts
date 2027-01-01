@@ -938,3 +938,213 @@ describe("escalate-acted.ts — delegation pairing", () => {
     });
   });
 });
+
+describe("escalate-stats.ts — backward chunk reader & 100k-line parity", () => {
+  test("100k-line JSONL with --days 7 (95k old + 5k recent + out-of-order + corrupt + truncated + UTF-8) matches full-file oracle identically", async () => {
+    const { formatStatsReport, readTelemetryEvents } =
+      await import("../src/scripts/escalate-stats.ts");
+    await withHome(async (home) => {
+      const dir = join(home, ".claude", "logs");
+      await mkdir(dir, { recursive: true });
+      const logPath = join(dir, "escalate-telemetry.jsonl");
+
+      const nowMs = Date.parse("2026-06-15T12:00:00.000Z");
+      const dayMs = 24 * 60 * 60_000;
+      const cutoff = nowMs - 7 * dayMs;
+      const lines: string[] = [];
+
+      // 95,000 older lines spanning days 9..180 before nowMs
+      const oldSpanMs = 171 * dayMs;
+      const oldBaseMs = nowMs - 180 * dayMs;
+      for (let i = 0; i < 95_000; i++) {
+        const ts = new Date(oldBaseMs + Math.floor((i / 95_000) * oldSpanMs)).toISOString();
+        if (i % 2 === 0) {
+          lines.push(
+            JSON.stringify({
+              kind: "fired",
+              t: ts,
+              session: `old-s-${i % 500}`,
+              sig: `sig-${i}`,
+              tool: "Bash",
+              count: 3,
+              variant: i % 4 === 0 ? "fable-session" : "escalate",
+            }),
+          );
+        } else {
+          lines.push(
+            JSON.stringify({
+              kind: "acted",
+              t: ts,
+              session: `old-s-${(i - 1) % 500}`,
+              sig: `sig-${i - 1}`,
+              latencyMs: 1200 + (i % 5000),
+              model: i % 3 === 0 ? "fable" : null,
+            }),
+          );
+        }
+      }
+
+      // 5,000 recent lines spanning days 8..0 before nowMs (crosses the 7d cutoff
+      // with slight out-of-order jitter up to ±3 hours, multi-byte UTF-8,
+      // unusual key ordering, delegation events, and duplicate keys).
+      const recentStartMs = nowMs - 8 * dayMs;
+      const recentSpanMs = 8 * dayMs;
+      for (let i = 0; i < 5_000; i++) {
+        const jitterMs = ((i % 13) - 6) * 30 * 60_000; // ±3h jitter
+        const tsMs = Math.min(
+          nowMs - 1000,
+          recentStartMs + Math.floor((i / 5_000) * recentSpanMs) + jitterMs,
+        );
+        const ts = new Date(tsMs).toISOString();
+
+        // Corrupt mid-lines, including one with an old timestamp prefix
+        if (i === 1234) {
+          lines.push('{"t":"1999-01-01T00:00:00.000Z","kind":"fired",CORRUPT_MID_LINE');
+        } else if (i === 2345) {
+          lines.push("not-json-at-all-corrupt-line");
+        }
+
+        if (i % 5 === 0) {
+          // Delegation fired
+          lines.push(
+            JSON.stringify({
+              kind: "fired",
+              advisory: "delegation",
+              t: ts,
+              session: `del-日本語-${i % 200}`,
+              at: tsMs,
+              score: 3,
+            }),
+          );
+        } else if (i % 5 === 1) {
+          // Delegation acted
+          lines.push(
+            JSON.stringify({
+              kind: "acted",
+              advisory: "delegation",
+              t: ts,
+              session: `del-日本語-${(i - 1) % 200}`,
+              at: tsMs - 1000,
+              latencyMs: 500 + (i % 4000),
+            }),
+          );
+        } else if (i % 5 === 2) {
+          // Unusual key ordering (`t` last) + multi-byte UTF-8
+          lines.push(
+            JSON.stringify({
+              session: `rec-🔥-${i % 150}`,
+              sig: `rec-sig-${i % 400}`,
+              tool: "Edit",
+              count: 4,
+              variant: i % 10 === 2 ? "fable-session" : "escalate",
+              kind: "fired",
+              t: ts,
+            }),
+          );
+        } else if (i % 5 === 3) {
+          lines.push(
+            JSON.stringify({
+              kind: "fired",
+              t: ts,
+              session: `rec-s-${i % 300}`,
+              sig: `rec-sig-${i}`,
+              tool: "Bash",
+              count: 3,
+              variant: "escalate",
+            }),
+          );
+        } else {
+          lines.push(
+            JSON.stringify({
+              kind: "acted",
+              t: ts,
+              session: `rec-s-${(i - 1) % 300}`,
+              sig: `rec-sig-${i - 1}`,
+              latencyMs: 2500 + (i % 9000),
+              model: i % 2 === 0 ? "opus" : "fable",
+            }),
+          );
+        }
+      }
+
+      // Truncated trailing line (no newline)
+      const content = `${lines.join("\n")}\n{"kind":"fired","t":"2026-06-15T11:59:59.000Z","session":"trunc`;
+      await writeFile(logPath, content, "utf8");
+
+      // Full-file oracle: read every line, filter by cutoff, compute stats
+      const oracleEvents = content
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map(parseTelemetryLine)
+        .filter((e): e is NonNullable<typeof e> => {
+          if (e === null) return false;
+          const t = Date.parse(e.t);
+          return !Number.isNaN(t) && t >= cutoff;
+        });
+
+      const windowed = await readTelemetryEvents(logPath, 7, nowMs);
+      expect(windowed.kind).toBe("ok");
+      if (windowed.kind !== "ok") throw new Error("expected ok");
+
+      expect(windowed.events).toEqual(oracleEvents);
+
+      const actualStats = computeStats(windowed.events);
+      const oracleStats = computeStats(oracleEvents);
+      expect(actualStats).toEqual(oracleStats);
+      expect(formatStatsReport(actualStats, "last 7 days")).toBe(
+        formatStatsReport(oracleStats, "last 7 days"),
+      );
+
+      // All-time reader also matches full-file oracle
+      const allTime = await readTelemetryEvents(logPath, null, nowMs);
+      expect(allTime.kind).toBe("ok");
+      if (allTime.kind !== "ok") throw new Error("expected ok");
+      expect(allTime.events.length).toBe(100_000);
+    });
+  }, 30_000);
+
+  test("computeStats dedupe keeps earliest t and breaks exact ties by first-seen order", () => {
+    const stats = computeStats([
+      {
+        t: "2026-01-01T00:05:00Z",
+        session: "s1",
+        kind: "fired",
+        sig: "a",
+        tool: "Bash",
+        count: 3,
+        variant: "fable-session",
+      },
+      {
+        t: "2026-01-01T00:01:00Z",
+        session: "s1",
+        kind: "fired",
+        sig: "a",
+        tool: "Bash",
+        count: 3,
+        variant: "escalate",
+      },
+      {
+        t: "2026-01-01T00:02:00Z",
+        session: "s1",
+        kind: "acted",
+        sig: "a",
+        latencyMs: 2000,
+        model: "sonnet",
+      },
+      {
+        t: "2026-01-01T00:02:00Z",
+        session: "s1",
+        kind: "acted",
+        sig: "a",
+        latencyMs: 9999,
+        model: "opus",
+      },
+    ]);
+    expect(stats.firedTotal).toBe(1);
+    expect(stats.byVariant).toEqual({ escalate: 1 });
+    expect(stats.actedTotal).toBe(1);
+    expect(stats.medianActedLatencyMs).toBe(2000);
+    expect(stats.byModel).toEqual({ sonnet: 1 });
+  });
+});
