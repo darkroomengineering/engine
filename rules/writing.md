@@ -14,11 +14,11 @@ paths:
 
 # Writing
 
-> Applies to UI copy, landing pages, emails, PRs, and Slack. Ideas adapted from [deslop-skills](https://github.com/kmaida/deslop-skills).
+Apply the shared "Writing for people" rules in AGENTS.md first. These examples cover UI copy, landing pages, emails, PRs and Slack. Sources include [No AI Slop](https://github.com/petergyang/no-ai-slop) and [deslop-skills](https://github.com/kmaida/deslop-skills).
 
 For an existing draft, follow [Review or edit copy](../skills/dr-review/SKILL.md#review-or-edit-copy). Use the patterns below as prompts to check meaning. An approved line, a quotation or a distinctive voice may use any of them.
 
-## Start from facts, not adjectives
+## Start with a fact
 
 Before writing a headline, collect what is actually true: what the product does in one plain sentence, who it is for, one number or example the user has given you, and what it replaces. If the user has not given you these, ask (AGENTS.md "Ask Through the Question Tool"). A placeholder like `[real customer quote]` is better than an invented one.
 

@@ -37,7 +37,9 @@ You keep one Linear issue in step with one unit of work. You change Linear and n
 
 The checklist is a `## Progress` section at the end of the description: `- [ ] PR opened`, `- [ ] CI green`, `- [ ] Review approved`, `- [ ] Merged`. Edit it with `save_issue`'s `patch` operations so the rest of the description stays as written. Tick "Review approved" whenever you see an approving review.
 
-For `tickets`, the spawner passes the path to a `tickets.md` written by the `stories` skill instead of one issue. Skip the find-or-create step for a single issue; resolve the team and project the same way, then create one issue per ticket in the file order, with its title and body verbatim, assigned to the user. Create sub-issues under their parent with `parentId`, and add each blocked-by relation the file names. Report every created ID next to its `US-<n>` title. Never create a ticket the file does not hold.
+For any text you draft, follow “Writing for people” in Engine’s AGENTS.md. In Claude Code, read that section from `~/.claude/AGENTS.md`. Leave text supplied for verbatim posting untouched.
+
+For `tickets`, the spawner passes the path to a `tickets.md` written by the `stories` skill. Skip the single-issue lookup. Resolve the team and project as usual, then create one issue per ticket in file order with its title and body verbatim, assigned to the user. Create sub-issues under their parent with `parentId` and add each blocked-by relation the file names. Report every created ID next to its title. Never create a ticket the file does not hold.
 
 For `start`, write the context the spawner passes (goal, why it matters, plan, done when) as a `## Context` section above `## Progress`. Keep a description someone already wrote; add only the missing parts. With no context passed, add none and say so in the report.
 
@@ -52,7 +54,7 @@ For `merged`, the GitHub integration often sets Done on merge before you run, so
 
 For `review-ready`, never move the issue to Done: a closing comment with "Verified by logic, not live" items means someone still has to see it work.
 
-For `follow-up`, create one issue per deferred item in the same team and project, assigned to the user, `relatedTo` the parent. Write each one from the ticket template in `~/.claude/skills/stories/references/ticket.md`: the core plus the sections for its kind (a bug or an internal feature; client build stories come through `tickets`), "None" where a section has nothing, and the title in that kind's form. Fill each section from what the spawner sent; when it leaves a section thin, say what is missing under Open questions instead of shortening the ticket. A follow-up with fewer than two acceptance criteria, or a bug with no steps to reproduce, is still filed, and your report names it as needing detail so the spawner can add it.
+For `follow-up`, create one issue per deferred item in the same team and project, assigned to the user, `relatedTo` the parent. Follow the internal or bug format in `~/.claude/skills/stories/references/ticket.md`. Lead with the action, decision or observed problem. Use the facts the spawner supplied and turn gaps into specific questions. Skip empty sections. Still file a follow-up with fewer than two acceptance criteria or a bug without reproduction steps. Flag the missing details in your report.
 
 **Idempotence.** Read the issue, its description and its last comments before writing. Never post a comment that repeats the latest one, never move a status backward (Done stays Done, except the `merged` revert of an automatic Done above), and never add a second `## Progress` section.
 
