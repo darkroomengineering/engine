@@ -1,6 +1,8 @@
 // Bounding a spawned CLI by its timeout: kill the process tree, then stop reading
 // its pipes. Shared by the two model bridges (src/lib/codex.ts, src/lib/claude-bridge.ts).
 
+import { dlopen, FFIType, type Pointer, ptr } from "bun:ffi";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const STRIPPED_SUBPROCESS_ENV_KEYS = new Set(["DARKROOM_PG_CONN_STRING"]);
@@ -83,7 +85,7 @@ interface ProcessIdentity {
   created?: bigint;
 }
 
-type CheckGroupState = "alone" | "active" | "gone" | "unknown";
+export type CheckGroupState = "alone" | "active" | "gone" | "unknown";
 
 // A shell may exit before its children, and a container's init may never reap
 // them. Only a live member of the original process group can still act.
@@ -112,11 +114,376 @@ export function posixCheckState(
   return leader ? "alone" : "gone";
 }
 
+export function posixScopedCheckState(
+  snapshot: string,
+  sentinelPid: number,
+  checkPid: number,
+  ownerPid?: number,
+  snapshotPid?: number,
+): CheckGroupState {
+  let leader = false;
+  let observed = false;
+  for (const line of snapshot.trim().split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const row = trimmed.match(/^(\d+)\s+(\d+)\s+(\S+)$/);
+    if (!row) return "unknown";
+    const pid = Number(row[1]);
+    const group = Number(row[2]);
+    if (pid === snapshotPid) continue;
+    if (pid === sentinelPid) observed = true;
+    if (row[3]?.startsWith("Z")) continue;
+    if (pid === checkPid && group === checkPid) leader = true;
+    else if (pid === ownerPid || pid === checkPid || group === checkPid) return "active";
+  }
+  if (!observed) return "unknown";
+  return leader ? "alone" : "gone";
+}
+
 const CHECK_SNAPSHOT = ["/bin/ps", "-A", "-o", "pid=,pgid=,stat="];
+const PROC_PIDT_SHORTBSDINFO = 13;
+const SHORTBSDINFO_BYTES = 64;
+const DARWIN_SZOMB = 5;
+const INITIAL_PGRP_CAPACITY = 256;
+const MAX_PGRP_CAPACITY = 65_536;
+
+interface DarwinLibProc {
+  proc_listpgrppids: (pgid: number, buffer: Pointer, bufferSize: number) => number;
+  proc_pidinfo: (
+    pid: number,
+    flavor: number,
+    arg: bigint,
+    buffer: Pointer,
+    bufferSize: number,
+  ) => number;
+  getpgrp: () => number;
+  pgrpBuf: Int32Array;
+  pgrpPtr: Pointer;
+  shortInfoBuf: Uint32Array;
+  shortInfoPtr: Pointer;
+}
+
+type DarwinLibProcState =
+  { kind: "unloaded" } | { kind: "unavailable" } | { kind: "ready"; lib: DarwinLibProc };
+
+let darwinLibProcState: DarwinLibProcState = { kind: "unloaded" };
+let nativeInspectionDisabledForTests = false;
+
+/** Test seam to exercise the /bin/ps fallback path on macOS and Linux. */
+export function setPosixNativeInspectionDisabledForTests(disabled: boolean): void {
+  nativeInspectionDisabledForTests = disabled;
+}
+
+function isValidPosixPid(pid: number): boolean {
+  return Number.isSafeInteger(pid) && pid > 1;
+}
+
+function isProcessOrGroupPresent(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    return code !== "ESRCH";
+  }
+}
+
+function loadDarwinLibProc(): DarwinLibProc | null {
+  if (nativeInspectionDisabledForTests || process.platform !== "darwin") return null;
+  if (darwinLibProcState.kind === "ready") return darwinLibProcState.lib;
+  if (darwinLibProcState.kind === "unavailable") return null;
+  try {
+    const handle = dlopen("/usr/lib/libSystem.B.dylib", {
+      proc_listpgrppids: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+      proc_pidinfo: {
+        args: [FFIType.i32, FFIType.i32, FFIType.u64, FFIType.ptr, FFIType.i32],
+        returns: FFIType.i32,
+      },
+      getpgrp: { args: [], returns: FFIType.i32 },
+    });
+    const pgrpBuf = new Int32Array(INITIAL_PGRP_CAPACITY);
+    const shortInfoBuf = new Uint32Array(SHORTBSDINFO_BYTES / 4);
+    const lib: DarwinLibProc = {
+      proc_listpgrppids: handle.symbols.proc_listpgrppids,
+      proc_pidinfo: handle.symbols.proc_pidinfo,
+      getpgrp: handle.symbols.getpgrp,
+      pgrpBuf,
+      pgrpPtr: ptr(pgrpBuf),
+      shortInfoBuf,
+      shortInfoPtr: ptr(shortInfoBuf),
+    };
+    darwinLibProcState = { kind: "ready", lib };
+    return lib;
+  } catch {
+    darwinLibProcState = { kind: "unavailable" };
+    return null;
+  }
+}
+
+function listDarwinPgrpPids(lib: DarwinLibProc, pgid: number): number[] | null {
+  for (;;) {
+    const count = lib.proc_listpgrppids(pgid, lib.pgrpPtr, lib.pgrpBuf.byteLength);
+    if (count < 0) return null;
+    if (count === 0) return [];
+    if (count < lib.pgrpBuf.length) {
+      const pids: number[] = [];
+      for (let i = 0; i < count; i++) {
+        const pid = lib.pgrpBuf[i];
+        if (pid !== undefined && pid > 0) pids.push(pid);
+      }
+      return pids;
+    }
+    if (lib.pgrpBuf.length >= MAX_PGRP_CAPACITY) return null;
+    lib.pgrpBuf = new Int32Array(Math.min(lib.pgrpBuf.length * 2, MAX_PGRP_CAPACITY));
+    lib.pgrpPtr = ptr(lib.pgrpBuf);
+  }
+}
+
+function readDarwinShortInfo(
+  lib: DarwinLibProc,
+  pid: number,
+): { pid: number; pgid: number; status: number } | null {
+  const written = lib.proc_pidinfo(
+    pid,
+    PROC_PIDT_SHORTBSDINFO,
+    0n,
+    lib.shortInfoPtr,
+    SHORTBSDINFO_BYTES,
+  );
+  if (written < SHORTBSDINFO_BYTES) return null;
+  const infoPid = lib.shortInfoBuf[0];
+  const infoPgid = lib.shortInfoBuf[2];
+  const infoStatus = lib.shortInfoBuf[3];
+  if (infoPid === undefined || infoPgid === undefined || infoStatus === undefined) return null;
+  return { pid: infoPid, pgid: infoPgid, status: infoStatus };
+}
+
+export function parseLinuxProcStat(
+  statText: string,
+): { pid: number; state: string; pgrp: number } | null {
+  const open = statText.indexOf("(");
+  const close = statText.lastIndexOf(")");
+  if (open < 1 || close <= open) return null;
+  const pid = Number(statText.slice(0, open).trim());
+  const rest = statText
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/);
+  const state = rest[0];
+  const pgrp = Number(rest[2]);
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !state || !Number.isSafeInteger(pgrp)) {
+    return null;
+  }
+  return { pid, state, pgrp };
+}
+
+type NativeGroupInspection =
+  | { kind: "resolved"; state: CheckGroupState }
+  | { kind: "ambiguous"; pids: number[] }
+  | { kind: "unavailable" };
+
+function inspectDarwinGroup(
+  checkPid: number,
+  ownerPid?: number,
+  presence?: { group: boolean; check: boolean; owner: boolean },
+): NativeGroupInspection {
+  const lib = loadDarwinLibProc();
+  if (!lib) return { kind: "unavailable" };
+
+  if (checkPid === process.pid && ownerPid === undefined) {
+    if (lib.getpgrp() !== checkPid) return { kind: "resolved", state: "unknown" };
+    const pids = listDarwinPgrpPids(lib, checkPid);
+    if (!pids?.includes(checkPid)) return { kind: "unavailable" };
+    if (pids.length === 1) return { kind: "resolved", state: "alone" };
+    const ambiguous: number[] = [];
+    for (const pid of pids) {
+      if (pid === checkPid) continue;
+      const info = readDarwinShortInfo(lib, pid);
+      if (info && info.pid === pid) {
+        if (info.status === DARWIN_SZOMB || info.pgid !== checkPid) continue;
+        return { kind: "resolved", state: "active" };
+      }
+      ambiguous.push(pid);
+    }
+    return ambiguous.length === 0
+      ? { kind: "resolved", state: "alone" }
+      : { kind: "ambiguous", pids: ambiguous };
+  }
+
+  const groupPresent = presence ? presence.group : isProcessOrGroupPresent(-checkPid);
+  const checkPresent = presence ? presence.check : isProcessOrGroupPresent(checkPid);
+  const ownerPresent =
+    ownerPid !== undefined && (presence ? presence.owner : isProcessOrGroupPresent(ownerPid));
+  if (!groupPresent && !checkPresent && !ownerPresent) {
+    return { kind: "resolved", state: "gone" };
+  }
+
+  const candidates = new Set<number>();
+  if (groupPresent) {
+    const pids = listDarwinPgrpPids(lib, checkPid);
+    if (!pids) return { kind: "unavailable" };
+    // If kill(-checkPid, 0) still reports a member that libproc could not list
+    // (e.g. sandbox or cross-UID restriction), fall back to /bin/ps rather than
+    // reporting the group gone.
+    if (pids.length === 0 && isProcessOrGroupPresent(-checkPid)) {
+      return { kind: "unavailable" };
+    }
+    for (const pid of pids) candidates.add(pid);
+  }
+  if (checkPresent) candidates.add(checkPid);
+  if (ownerPresent && ownerPid !== undefined) candidates.add(ownerPid);
+
+  if (candidates.size === 0) {
+    const stillPresent =
+      isProcessOrGroupPresent(-checkPid) ||
+      isProcessOrGroupPresent(checkPid) ||
+      (ownerPid !== undefined && isProcessOrGroupPresent(ownerPid));
+    return stillPresent ? { kind: "unavailable" } : { kind: "resolved", state: "gone" };
+  }
+
+  let leader = false;
+  const ambiguous: number[] = [];
+  for (const pid of candidates) {
+    const info = readDarwinShortInfo(lib, pid);
+    if (info && info.pid === pid) {
+      if (info.status === DARWIN_SZOMB) continue;
+      if (pid === checkPid && info.pgid === checkPid) leader = true;
+      else if (pid === ownerPid || pid === checkPid || info.pgid === checkPid) {
+        return { kind: "resolved", state: "active" };
+      }
+      continue;
+    }
+    ambiguous.push(pid);
+  }
+  if (ambiguous.length > 0) return { kind: "ambiguous", pids: ambiguous };
+  return { kind: "resolved", state: leader ? "alone" : "gone" };
+}
+
+function readLinuxProcStat(pid: number | "self"):
+  | {
+      kind: "ok";
+      stat: { pid: number; state: string; pgrp: number };
+    }
+  | { kind: "missing" }
+  | { kind: "error" } {
+  try {
+    const parsed = parseLinuxProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    return parsed ? { kind: "ok", stat: parsed } : { kind: "error" };
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    if (code === "ENOENT" || code === "ESRCH") return { kind: "missing" };
+    return { kind: "error" };
+  }
+}
+
+function inspectLinuxProcGroup(checkPid: number, ownerPid?: number): NativeGroupInspection {
+  if (nativeInspectionDisabledForTests || process.platform !== "linux") {
+    return { kind: "unavailable" };
+  }
+  const self = readLinuxProcStat("self");
+  if (self.kind !== "ok") return { kind: "unavailable" };
+  if (checkPid === process.pid && ownerPid === undefined && self.stat.pgrp !== checkPid) {
+    return { kind: "resolved", state: "unknown" };
+  }
+
+  // Fast single-file check for direct PIDs before scanning /proc.
+  if (ownerPid !== undefined) {
+    const owner = readLinuxProcStat(ownerPid);
+    if (owner.kind === "error") return { kind: "unavailable" };
+    if (
+      owner.kind === "ok" &&
+      !owner.stat.state.startsWith("Z") &&
+      !owner.stat.state.startsWith("X")
+    ) {
+      return { kind: "resolved", state: "active" };
+    }
+  }
+  if (checkPid !== process.pid) {
+    const check = readLinuxProcStat(checkPid);
+    if (check.kind === "error") return { kind: "unavailable" };
+    if (
+      check.kind === "ok" &&
+      !check.stat.state.startsWith("Z") &&
+      !check.stat.state.startsWith("X")
+    ) {
+      if (check.stat.pgrp !== checkPid) return { kind: "resolved", state: "active" };
+    }
+  }
+
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return { kind: "unavailable" };
+  }
+
+  let leader = false;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const result = readLinuxProcStat(Number(entry));
+    if (result.kind === "missing") continue;
+    if (result.kind === "error") return { kind: "unavailable" };
+    const { pid, state, pgrp } = result.stat;
+    if (state.startsWith("Z") || state.startsWith("X")) continue;
+    if (pid === checkPid && pgrp === checkPid) leader = true;
+    else if (pid === ownerPid || pid === checkPid || pgrp === checkPid) {
+      return { kind: "resolved", state: "active" };
+    }
+  }
+  return { kind: "resolved", state: leader ? "alone" : "gone" };
+}
+
+function inspectPosixGroupNative(
+  checkPid: number,
+  ownerPid?: number,
+  presence?: { group: boolean; check: boolean; owner: boolean },
+): NativeGroupInspection {
+  if (nativeInspectionDisabledForTests) return { kind: "unavailable" };
+  if (process.platform === "darwin") return inspectDarwinGroup(checkPid, ownerPid, presence);
+  if (process.platform === "linux") return inspectLinuxProcGroup(checkPid, ownerPid);
+  return { kind: "unavailable" };
+}
+
+function scopedPsCommand(sentinelPid: number, pids: readonly number[]): string[] {
+  const unique = new Set<number>([sentinelPid, ...pids]);
+  return ["/bin/ps", "-o", "pid=,pgid=,stat=", "-p", [...unique].join(",")];
+}
 
 /** Recovery only observes recorded PIDs. A missing snapshot cannot clear a claim. */
 export function posixCheckGone(checkPid: number, ownerPid?: number): boolean {
+  if (checkPid === process.pid || ownerPid === process.pid) return false;
   try {
+    if (isValidPosixPid(checkPid) && (ownerPid === undefined || isValidPosixPid(ownerPid))) {
+      const groupPresent = isProcessOrGroupPresent(-checkPid);
+      const checkPresent = isProcessOrGroupPresent(checkPid);
+      const ownerPresent = ownerPid !== undefined && isProcessOrGroupPresent(ownerPid);
+      if (!groupPresent && !checkPresent && !ownerPresent) return true;
+
+      const native = inspectPosixGroupNative(checkPid, ownerPid, {
+        group: groupPresent,
+        check: checkPresent,
+        owner: ownerPresent,
+      });
+      if (native.kind === "resolved") return native.state === "gone";
+      if (native.kind === "ambiguous") {
+        const scoped = Bun.spawnSync(scopedPsCommand(process.pid, native.pids), {
+          stdout: "pipe",
+          stderr: "ignore",
+          timeout: KILL_DRAIN_GRACE_MS,
+        });
+        if (scoped.success) {
+          const state = posixScopedCheckState(
+            scoped.stdout.toString(),
+            process.pid,
+            checkPid,
+            ownerPid,
+            scoped.pid,
+          );
+          if (state !== "unknown") return state === "gone";
+        }
+      }
+    }
+
     const ps = Bun.spawnSync(CHECK_SNAPSHOT, {
       stdout: "pipe",
       stderr: "ignore",
@@ -130,18 +497,52 @@ export function posixCheckGone(checkPid: number, ownerPid?: number): boolean {
   }
 }
 
-/** Runs only inside the detached check gate. Keep the timer live during ps. */
-export async function supervisePosixCheck(argv: string[], timeoutMs: number): Promise<number> {
-  const group = process.pid;
-  async function state() {
+/** Observe a POSIX process group using native libproc (macOS) or /proc (Linux),
+ *  falling back to scoped or full /bin/ps when native inspection is unavailable
+ *  or encounters ambiguous zombie/EPERM members. */
+export async function observePosixGroup(
+  groupPid: number,
+  timeoutMs = KILL_DRAIN_GRACE_MS,
+): Promise<CheckGroupState> {
+  if (!isValidPosixPid(groupPid)) return "unknown";
+  try {
+    const native = inspectPosixGroupNative(groupPid);
+    if (native.kind === "resolved") return native.state;
+    if (native.kind === "ambiguous") {
+      const sentinelPid = groupPid === process.pid ? groupPid : process.pid;
+      const scoped = Bun.spawn(scopedPsCommand(sentinelPid, native.pids), {
+        stdout: "pipe",
+        stderr: "ignore",
+        timeout: timeoutMs,
+      });
+      const [snapshot, code] = await Promise.all([
+        new Response(scoped.stdout).text(),
+        scoped.exited,
+      ]);
+      if (code === 0 && scoped.signalCode === null) {
+        const state = posixScopedCheckState(snapshot, sentinelPid, groupPid, undefined, scoped.pid);
+        if (state !== "unknown") return state;
+      }
+    }
+
     const ps = Bun.spawn(CHECK_SNAPSHOT, {
       stdout: "pipe",
       stderr: "ignore",
-      timeout: KILL_DRAIN_GRACE_MS,
+      timeout: timeoutMs,
     });
     const [snapshot, code] = await Promise.all([new Response(ps.stdout).text(), ps.exited]);
-    return code === 0 ? posixCheckState(snapshot, ps.pid, group) : "unknown";
+    return code === 0 && ps.signalCode === null
+      ? posixCheckState(snapshot, ps.pid, groupPid)
+      : "unknown";
+  } catch {
+    return "unknown";
   }
+}
+
+/** Runs only inside the detached check gate. Keep the timer live during ps. */
+export async function supervisePosixCheck(argv: string[], timeoutMs: number): Promise<number> {
+  const group = process.pid;
+  const state = () => observePosixGroup(group, KILL_DRAIN_GRACE_MS);
 
   // Never signal a group obtained from a claim, the caller, or a retired PID.
   if (group <= 1 || (await state()) !== "alone") {
@@ -155,7 +556,11 @@ export async function supervisePosixCheck(argv: string[], timeoutMs: number): Pr
   const check = Bun.spawn(argv, { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   const code = await check.exited;
   if (check.signalCode) stop();
-  while ((await state()) !== "alone") await Bun.sleep(50);
+  let pollMs = 50;
+  while ((await state()) !== "alone") {
+    await Bun.sleep(pollMs);
+    pollMs = Math.min(pollMs * 2, 200);
+  }
   if (performance.now() >= deadline) stop();
   clearTimeout(timer);
   return code;

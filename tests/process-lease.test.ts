@@ -2,11 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { type GroupObservation, waitForGroupExit } from "../src/scripts/process-lease.ts";
+import {
+  type GroupObservation,
+  pruneStaleLeaseArtifacts,
+  STALE_LEASE_TTL_MS,
+  waitForGroupExit,
+} from "../src/scripts/process-lease.ts";
 
 const CLI = resolve(import.meta.dir, "../src/scripts/process-lease.ts");
+const PROCESS_TREE_MODULE = resolve(import.meta.dir, "../src/lib/process-tree.ts");
 const supported = process.platform === "darwin" || process.platform === "linux";
 const LISTENER = `import { existsSync } from "node:fs";
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("leased") });
@@ -623,6 +629,8 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
           preload,
           `
             import { appendFileSync } from "node:fs";
+            import { setPosixNativeInspectionDisabledForTests } from ${JSON.stringify(PROCESS_TREE_MODULE)};
+            setPosixNativeInspectionDisabledForTests(true);
             const originalSpawn = Bun.spawn;
             Bun.spawn = ((cmd, options) => {
               if (Array.isArray(cmd) && cmd[0] === "/bin/ps") {
@@ -797,6 +805,8 @@ describe.skipIf(!supported)("process leases on macOS and Linux", () => {
         preload,
         `
           import { appendFileSync } from "node:fs";
+          import { setPosixNativeInspectionDisabledForTests } from ${JSON.stringify(PROCESS_TREE_MODULE)};
+          setPosixNativeInspectionDisabledForTests(true);
           const originalSpawn = Bun.spawn;
           Bun.spawn = ((cmd, options) => {
             if (Array.isArray(cmd) && cmd[0] === "/bin/ps") {
@@ -963,5 +973,129 @@ describe("waitForGroupExit", () => {
     expect(reason).toBe("empty");
     expect(index).toBe(sequence.length);
     expect(sleeps).toEqual([1500, 1500, 1000, 1500, 1500, 1000, 1000]);
+  });
+});
+
+describe.skipIf(!supported)("pruneStaleLeaseArtifacts", () => {
+  test("prunes stale dead receipts and locks while preserving active, fresh, partially-fresh, excluded, symlink, and unrelated files", async () => {
+    const dir = await mkdtemp("/tmp/ccpl-prune-");
+    try {
+      const nowMs = Date.now();
+      const staleTime = new Date(nowMs - STALE_LEASE_TTL_MS - 60_000);
+      const freshTime = new Date(nowMs - 60_000);
+
+      const staleId = randomUUID();
+      const activeId = randomUUID();
+      const freshId = randomUUID();
+      const mixedId = randomUUID();
+      const excludedId = randomUUID();
+      const symlinkId = randomUUID();
+
+      const staleFiles = [
+        `${staleId}.started.json`,
+        `${staleId}.scopes.json`,
+        `${staleId}.intent`,
+        `${staleId}.log`,
+        `${staleId}.lock.sqlite`,
+        `${staleId}.lock.sqlite-wal`,
+        `${staleId}.lock.sqlite-shm`,
+        `${staleId}.scopes.lock.sqlite`,
+        `${staleId}.started.json.1234.tmp`,
+      ];
+      const activeFiles = [
+        `${activeId}.sock`,
+        `${activeId}.started.json`,
+        `${activeId}.scopes.json`,
+        `${activeId}.lock.sqlite`,
+      ];
+      const freshFiles = [`${freshId}.started.json`, `${freshId}.lock.sqlite`];
+      const mixedFiles = [`${mixedId}.started.json`, `${mixedId}.scopes.json`];
+      const excludedFiles = [`${excludedId}.started.json`];
+      const unrelatedFiles = ["notes.txt", "port", "not-a-uuid.started.json"];
+
+      for (const file of [
+        ...staleFiles,
+        ...activeFiles,
+        ...freshFiles,
+        ...mixedFiles,
+        ...excludedFiles,
+        ...unrelatedFiles,
+      ]) {
+        await writeFile(join(dir, file), "{}");
+      }
+      await symlink(join(dir, "notes.txt"), join(dir, `${symlinkId}.started.json`));
+
+      // Age stale, active, excluded, and one half of mixed past TTL.
+      for (const file of [
+        ...staleFiles,
+        ...activeFiles,
+        ...excludedFiles,
+        `${mixedId}.started.json`,
+      ]) {
+        await utimes(join(dir, file), staleTime, staleTime);
+      }
+      for (const file of [...freshFiles, `${mixedId}.scopes.json`]) {
+        await utimes(join(dir, file), freshTime, freshTime);
+      }
+
+      const result = pruneStaleLeaseArtifacts(dir, { nowMs, excludeId: excludedId });
+      expect(result.prunedIds).toEqual([staleId]);
+      expect(result.prunedFiles).toBe(staleFiles.length);
+
+      const remaining = new Set(await readdir(dir));
+      for (const file of staleFiles) expect(remaining.has(file)).toBe(false);
+      for (const file of [
+        ...activeFiles,
+        ...freshFiles,
+        ...mixedFiles,
+        ...excludedFiles,
+        ...unrelatedFiles,
+        `${symlinkId}.started.json`,
+      ]) {
+        expect(remaining.has(file)).toBe(true);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles 500 stale lease files alongside 2 active leases and becomes a no-op on repeat", async () => {
+    const dir = await mkdtemp("/tmp/ccpl-prune-stress-");
+    try {
+      const nowMs = Date.now();
+      const staleTime = new Date(nowMs - STALE_LEASE_TTL_MS - 10_000);
+      const activeIds = [randomUUID(), randomUUID()];
+      for (const id of activeIds) {
+        await writeFile(join(dir, `${id}.sock`), "");
+        await writeFile(join(dir, `${id}.started.json`), "{}");
+        await utimes(join(dir, `${id}.started.json`), staleTime, staleTime);
+      }
+      for (let i = 0; i < 250; i++) {
+        const id = randomUUID();
+        const started = join(dir, `${id}.started.json`);
+        const lock = join(dir, `${id}.lock.sqlite`);
+        await writeFile(started, "{}");
+        await writeFile(lock, "");
+        await utimes(started, staleTime, staleTime);
+        await utimes(lock, staleTime, staleTime);
+      }
+
+      const first = pruneStaleLeaseArtifacts(dir, { nowMs });
+      expect(first.prunedIds).toHaveLength(250);
+      expect(first.prunedFiles).toBe(500);
+
+      const second = pruneStaleLeaseArtifacts(dir, { nowMs });
+      expect(second.prunedIds).toEqual([]);
+      expect(second.prunedFiles).toBe(0);
+
+      const remaining = await readdir(dir);
+      expect(remaining).toHaveLength(4);
+      for (const id of activeIds) {
+        expect(remaining).toContain(`${id}.sock`);
+        expect(remaining).toContain(`${id}.started.json`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
