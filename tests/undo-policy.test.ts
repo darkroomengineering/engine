@@ -7,6 +7,7 @@ import {
   evaluateUndoPolicyChanges,
   loadUndoPolicy,
   matchPolicyPattern,
+  MAX_POLICY_PATTERN_CACHE_SIZE,
   parseGitNameStatusZ,
   parseUndoPolicyText,
   TIER_REQUIREMENTS,
@@ -801,5 +802,108 @@ describe("CLI `blueprints gate` end-to-end", () => {
       expect(gateRes.exitCode).toBe(1);
       expect(gateRes.stderr).toContain("git merge-base failed");
     });
+  });
+});
+
+describe("matchPolicyPattern caching, edge patterns, and large-scale evaluator parity", () => {
+  test("preserves exact matching semantics across edge patterns, normalization, and case sensitivity", () => {
+    // Leading ./, backslashes, repeated slashes, whitespace
+    expect(matchPolicyPattern("././src\\lib//a.ts", "  ./src/lib/*.ts  ")).toBe(true);
+    expect(matchPolicyPattern(".\\src\\lib\\nested\\b.ts", "src\\lib\\")).toBe(true);
+    expect(matchPolicyPattern("src/lib", "src/lib/")).toBe(false);
+    expect(matchPolicyPattern("src/lib", "src/lib")).toBe(true);
+
+    // Empty / whitespace / ./-only patterns never match
+    for (const emptyPat of ["", "   ", "./", "././"]) {
+      expect(matchPolicyPattern("src/a.ts", emptyPat), emptyPat).toBe(false);
+    }
+
+    // Malformed / edge globs do not crash and preserve exact behavior
+    expect(matchPolicyPattern("src/a.ts", "[unclosed")).toBe(false);
+    expect(matchPolicyPattern("src/a.ts", "{a,")).toBe(false);
+    expect(matchPolicyPattern("!foo/bar.ts", "!foo")).toBe(true);
+    expect(matchPolicyPattern("foo/bar.ts", "!foo")).toBe(false);
+    expect(matchPolicyPattern("src/a.ts", "{src,lib}/*.ts")).toBe(true);
+
+    // Cache isolation between caseSensitive and caseInsensitive for the same pattern string
+    expect(matchPolicyPattern("SRC/LIB/CORE.TS", "src/lib/*.ts", false)).toBe(false);
+    expect(matchPolicyPattern("SRC/LIB/CORE.TS", "src/lib/*.ts", true)).toBe(true);
+    expect(matchPolicyPattern("SRC/LIB/CORE.TS", "src/lib/*.ts", false)).toBe(false);
+  });
+
+  test("handles more than MAX_POLICY_PATTERN_CACHE_SIZE distinct patterns without error or stale hits", () => {
+    const total = MAX_POLICY_PATTERN_CACHE_SIZE + 400;
+    for (let i = 0; i < total; i++) {
+      const pattern = `pkg-${i}/src/**/*.ts`;
+      expect(matchPolicyPattern(`pkg-${i}/src/nested/file.ts`, pattern)).toBe(true);
+      expect(matchPolicyPattern(`pkg-${i}/docs/readme.md`, pattern)).toBe(false);
+    }
+    // Re-check earliest (evicted) and latest patterns after eviction
+    expect(matchPolicyPattern("pkg-0/src/a/b.ts", "pkg-0/src/**/*.ts")).toBe(true);
+    expect(matchPolicyPattern("pkg-0/other/b.ts", "pkg-0/src/**/*.ts")).toBe(false);
+    expect(matchPolicyPattern(`pkg-${total - 1}/src/a.ts`, `pkg-${total - 1}/src/**/*.ts`)).toBe(
+      true,
+    );
+  });
+
+  test("evaluates 1,000 files x 20 rules deterministically with exact tier and matched-rule parity", () => {
+    const rules = Array.from({ length: 20 }, (_, r) => ({
+      id: `custom-rule-${String(r).padStart(2, "0")}`,
+      tier: (r === 19 ? "no-undo" : r % 3 === 0 ? "cleanup" : "one-click") as
+        "one-click" | "cleanup" | "no-undo",
+      paths: [
+        `packages/pkg-${r}/src/**/*.ts`,
+        `packages/pkg-${r}/config/*.json`,
+        `packages/pkg-${r}/assets/`,
+        `packages/pkg-${r}/README.md`,
+      ],
+      reason: `Rule ${r}`,
+    }));
+    const policy = UndoPolicySchema.parse({
+      version: 1,
+      defaultTier: "cleanup",
+      rules,
+    });
+
+    const files = Array.from({ length: 1000 }, (_, i) => {
+      const pkg = i % 20;
+      const kind = Math.floor(i / 20) % 4;
+      const suffix =
+        kind === 0
+          ? `src/deep/mod-${i}.ts`
+          : kind === 1
+            ? `config/app-${i}.json`
+            : kind === 2
+              ? `assets/logo-${i}.svg`
+              : "README.md";
+      const path =
+        i % 10 === 0 ? `./packages/pkg-${pkg}/${suffix}` : `packages/pkg-${pkg}/${suffix}`;
+      return {
+        path,
+        action: "modified" as const,
+      };
+    });
+
+    const res = evaluateUndoPolicyChanges({
+      policy,
+      policySource: ".engine/policy.json",
+      files,
+      baseRevision: SAMPLE_BASE_SHA,
+      headRevision: SAMPLE_HEAD_SHA,
+    });
+
+    expect(res.files).toHaveLength(1000);
+    expect(res.tier).toBe("no-undo");
+    expect(res.approved).toBe(false);
+    expect(res.matchedRules).toHaveLength(20);
+    expect(res.matchedRules[0]?.id).toBe("custom-rule-19");
+    expect(res.matchedRules[0]?.tier).toBe("no-undo");
+    // 50 files in pkg-19: 13 src/*.ts + 13 config/*.json + 12 assets/*.svg + 12 README.md (deduped to 1) = 39 unique matched paths
+    expect(res.matchedRules[0]?.matchedPaths).toHaveLength(39);
+
+    // Every pkg-19 file is no-undo; pkg-1 (non-multiple of 3) is one-click
+    expect(res.files[19]?.tier).toBe("no-undo");
+    expect(res.files[1]?.tier).toBe("one-click");
+    expect(res.files[0]?.tier).toBe("cleanup");
   });
 });
