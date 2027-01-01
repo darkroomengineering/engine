@@ -5,6 +5,7 @@
 // Reads the hook JSON from stdin (tool_input.command), not from env. Prunes
 // logs older than CLAUDE_LOG_RETENTION_DAYS (default 1).
 
+import { existsSync } from "node:fs";
 import { appendFile, mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { basename } from "node:path";
 import { sanitizeOutput } from "../lib/codex.ts";
@@ -69,9 +70,6 @@ function escapeForLog(s: string): string {
     .replaceAll("\r", "\\r");
 }
 
-await mkdir(LOG_DIR, { recursive: true }).catch(() => {});
-await pruneOldLogs();
-
 const parsed = await readHookInput<HookInput>();
 const command = parsed.tool_input?.command ?? "";
 if (!command) process.exit(0);
@@ -82,4 +80,15 @@ const project = basename(process.cwd());
 const hms = localDatetime(now).slice(11);
 const line = `[${hms}] [${project}] ${escapeForLog(command)}\n`;
 const target = claudePath("logs", `bash-${ymd(now)}.log`);
+
+const todayExists = existsSync(target);
+if (!todayExists) {
+  await mkdir(LOG_DIR, { recursive: true }).catch(() => {});
+}
+// Prune once per day when creating today's log file (or on every run when
+// CLAUDE_LOG_RETENTION_DAYS=0 explicitly requests zero-day retention).
+if (!todayExists || RETENTION <= 0) {
+  await pruneOldLogs();
+}
+
 await appendFile(target, line).catch(() => {});
