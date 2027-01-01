@@ -97,24 +97,36 @@ async function readUserFile($: Pick<ConsentEngine, "env" | "fs">): Promise<Setti
 
 /** One pass over everything, each source and file read once. */
 async function readAll($: ConsentEngine): Promise<Omit<Snapshot, "isSteady">> {
-  const root = await $.session.root();
-  const repo = await $.session.repo();
-  const { configRoot, dataRules } = await $.session.info!();
-  const loaded: Partial<Snapshot["loaded"]> = {};
-  for (const source of SOURCES) loaded[source] = await $.settings.read({ source });
-  const { user, project, local, flag, policy } = loaded;
+  const [root, repo, info, loadedEntries, userFile, pluginState] = await Promise.all([
+    $.session.root(),
+    $.session.repo(),
+    $.session.info!(),
+    Promise.all(SOURCES.map((source) => $.settings.read({ source }))),
+    readUserFile($),
+    $.state!.get({ plugin: "engine", key: "plugins" }),
+  ]);
+  const { configRoot, dataRules } = info;
+  const [user, project, local, flag, policy] = loadedEntries;
   // Claude Code reads the project's settings from `configRoot` when it names
   // another folder. settings.local.json can also be at the session's root and at
   // the top of the repository (the main working tree's, for a worktree).
   const folder = configRoot ?? root;
-  const files: Snapshot["files"] = { local: [], project: [await readFile($, `${folder}/.claude`, "settings.json")] };
-  for (const at of new Set([folder, root, repo?.root ?? root])) {
-    files.local.push(await readFile($, `${at}/.claude`, "settings.local.json"));
-  }
-  const userFile = await readUserFile($);
-  const { value: plugins } = await $.state!.get({ plugin: "engine", key: "plugins" });
-  const confirmation = await readConfirmation($, root);
-  return { root, dataRules, loaded: { user, project, local, flag, policy }, userFile, files, plugins, confirmation };
+  const localDirs = [...new Set([folder, root, repo?.root ?? root])];
+  const [projectFile, localFiles, confirmation] = await Promise.all([
+    readFile($, `${folder}/.claude`, "settings.json"),
+    Promise.all(localDirs.map((at) => readFile($, `${at}/.claude`, "settings.local.json"))),
+    readConfirmation($, root),
+  ]);
+  const files: Snapshot["files"] = { local: localFiles, project: [projectFile] };
+  return {
+    root,
+    dataRules,
+    loaded: { user, project, local, flag, policy },
+    userFile,
+    files,
+    plugins: pluginState.value,
+    confirmation,
+  };
 }
 
 /**

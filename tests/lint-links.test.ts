@@ -214,4 +214,25 @@ describe("lintLinksDir", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("ignores Rust target/ directory and resolves lazy anchors across many markdown files", async () => {
+    const files: Record<string, string> = {
+      "target/debug/README.md": "# Ignored\n\n[broken](./does-not-exist.md#nope)\n",
+      "index.md": "# Index\n\n[good](./docs/target.md#custom-id) [bad](./docs/target.md#missing)\n",
+      "docs/target.md": '# Target\n\n<a id="custom-id"></a>\n\n## `CodeHeading`\n',
+    };
+    for (let i = 0; i < 40; i++) {
+      files[`docs/page-${String(i).padStart(2, "0")}.md`] =
+        `# Page ${i}\n\nPlain body with no links.\n`;
+    }
+    const dir = await fixture(files);
+    try {
+      const result = await lintLinksDir(dir);
+      expect(result.fileCount).toBe(42);
+      expect(result.linkCount).toBe(2);
+      expect(result.findings.map((f) => f.rule)).toEqual(["missing-anchor"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

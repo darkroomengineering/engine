@@ -20,7 +20,9 @@ import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join, normalize, relative, resolve, sep } from "node:path";
 import { formatLintFindings, hasLintErrors, type LintSeverity } from "./lint-frontmatter.ts";
-import { walkFiles } from "./platform.ts";
+import { mapConcurrent, walkFiles } from "./platform.ts";
+
+const READ_CONCURRENCY = 32;
 
 export type LinkSeverity = LintSeverity;
 
@@ -37,7 +39,7 @@ export interface LinkResult {
   linkCount: number;
 }
 
-const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage"]);
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage", "target"]);
 const REPO_DIRS = [
   "src",
   "docs",
@@ -84,25 +86,20 @@ function blank(match: string): string {
   return match.replace(/[^\n]/g, " ");
 }
 
-/** Strip fenced code blocks AND inline code spans, so neither headings nor links
- *  inside them count. A doc showing `# Example` in a bash block must not mint a
- *  phantom anchor, and prose that *quotes* a link as an example — `[a](./b.md)`
- *  in backticks — must not be validated as a real one.
- *
- *  Both halves are load-bearing. Skipping the inline half made this linter report
- *  two false positives on its first run: a CHANGELOG entry describing a past
- *  URL-matching bug, and a skill-authoring doc showing how to write a relative
- *  link. Neither was a link; both were backticked examples. */
-function stripCode(text: string): string {
-  return stripInline(stripFences(text));
-}
-
-/** Inline spans: a run of N backticks, minimal content, the same run again. */
+/** Strip inline code spans (a run of N backticks, minimal content, the same run
+ *  again) so prose quoting a link as an example — `[a](./b.md)` in backticks —
+ *  is not validated as a real link, and HTML anchors inside inline code are
+ *  ignored. Combine with `stripFences` so neither fenced blocks nor inline code
+ *  contribute phantom headings or links. */
 function stripInline(text: string): string {
+  if (!text.includes("`")) return text;
   return text.replace(INLINE_CODE, blank);
 }
 
 function stripFences(text: string): string {
+  if (!text.includes("```") && !text.includes("~~~")) {
+    return text.includes("\r\n") ? text.replace(/\r\n/g, "\n") : text;
+  }
   const out: string[] = [];
   let fence: string | null = null;
   for (const line of text.split(/\r?\n/)) {
@@ -123,16 +120,13 @@ function stripFences(text: string): string {
   return out.join("\n");
 }
 
-/** Every anchor a markdown file offers: heading slugs plus explicit HTML ids.
- *  Duplicate headings get GitHub's `-1`, `-2` … suffixes. */
-export function anchorsOf(text: string): Set<string> {
-  const body = stripCode(text);
+function anchorsFromStripped(fencesStripped: string, inlineStripped?: string): Set<string> {
   const anchors = new Set<string>();
   const seen = new Map<string, number>();
 
   // Inline code in a heading is part of its text: GitHub slugs
   // "### `idleCompaction`" to "idlecompaction", so strip fences only.
-  for (const line of stripFences(text).split(/\r?\n/)) {
+  for (const line of fencesStripped.split(/\r?\n/)) {
     const heading = line.match(/^#{1,6}\s+(.+?)\s*$/);
     if (heading?.[1] === undefined) continue;
     const base = slugify(heading[1]);
@@ -143,11 +137,20 @@ export function anchorsOf(text: string): Set<string> {
   }
 
   // Hand-written targets: <a id="x"> / <a name="x">.
-  for (const m of body.matchAll(/<a\s[^>]*\b(?:id|name)\s*=\s*["']([^"']+)["']/gi)) {
-    if (m[1] !== undefined) anchors.add(m[1]);
+  if (fencesStripped.includes("<a") || fencesStripped.includes("<A")) {
+    const body = inlineStripped ?? stripInline(fencesStripped);
+    for (const m of body.matchAll(/<a\s[^>]*\b(?:id|name)\s*=\s*["']([^"']+)["']/gi)) {
+      if (m[1] !== undefined) anchors.add(m[1]);
+    }
   }
 
   return anchors;
+}
+
+/** Every anchor a markdown file offers: heading slugs plus explicit HTML ids.
+ *  Duplicate headings get GitHub's `-1`, `-2` … suffixes. */
+export function anchorsOf(text: string): Set<string> {
+  return anchorsFromStripped(stripFences(text));
 }
 
 interface Link {
@@ -156,6 +159,7 @@ interface Link {
 }
 
 function linksOf(body: string): Link[] {
+  if (!body.includes("](")) return [];
   // Inline links only: [label](target). Reference-style links resolve through a
   // definition list and are not used anywhere in this repo.
   return [...body.matchAll(/\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g)].map((m) => ({
@@ -180,29 +184,59 @@ export async function lintLinksDir(root: string): Promise<LinkResult> {
   // ceiling: stale references to a deleted root file pass.
   // upgrade: read the base branch tree, when a deleted root file leaves a stale reference.
   const rootFiles = new Set(ROOT_DOCS);
-  for (const entry of await readdir(root, { withFileTypes: true })) {
+  const [rootEntries, rawTexts] = await Promise.all([
+    readdir(root, { withFileTypes: true }),
+    mapConcurrent(paths, READ_CONCURRENCY, (path) => readFile(path, "utf8")),
+  ]);
+  for (const entry of rootEntries) {
     if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) {
       repoDirs.add(entry.name);
     }
     if (entry.isFile()) rootFiles.add(entry.name);
   }
 
-  // Anchor sets are computed once per file and reused across every inbound link.
+  // Read every markdown file once, strip fences once per file, and compute
+  // anchors lazily only for markdown targets referenced with a `#fragment`.
+  const fencesByPath = new Map<string, string>();
+  const inlineByPath = new Map<string, string>();
+  const existsCache = new Map<string, boolean>();
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i] as string;
+    fencesByPath.set(path, stripFences(rawTexts[i] as string));
+    existsCache.set(path, true);
+  }
+
+  const normalizedRoot = normalize(root);
   const anchorCache = new Map<string, Set<string>>();
   const lineCounts = new Map<string, number>();
   const findings: LinkFinding[] = [];
   let linkCount = 0;
 
-  for (const path of paths) {
-    const text = await readFile(path, "utf8");
-    anchorCache.set(path, anchorsOf(text));
-  }
+  const pathExists = (targetPath: string): boolean => {
+    const cached = existsCache.get(targetPath);
+    if (cached !== undefined) return cached;
+    const ok = existsSync(targetPath);
+    existsCache.set(targetPath, ok);
+    return ok;
+  };
+
+  const getAnchors = (targetPath: string): Set<string> | undefined => {
+    const cached = anchorCache.get(targetPath);
+    if (cached !== undefined) return cached;
+    const body = fencesByPath.get(targetPath);
+    if (body === undefined) return undefined;
+    const computed = anchorsFromStripped(body, inlineByPath.get(targetPath));
+    anchorCache.set(targetPath, computed);
+    return computed;
+  };
 
   for (const path of paths) {
     const rel = relative(root, path);
-    const body = stripFences(await readFile(path, "utf8"));
+    const body = fencesByPath.get(path) as string;
+    const inlineStripped = stripInline(body);
+    inlineByPath.set(path, inlineStripped);
 
-    for (const { label, target } of linksOf(stripInline(body))) {
+    for (const { label, target } of linksOf(inlineStripped)) {
       if (EXTERNAL.test(target)) continue;
       linkCount++;
 
@@ -214,9 +248,9 @@ export async function lintLinksDir(root: string): Promise<LinkResult> {
       const targetPath = filePart === "" ? path : resolve(dirname(path), filePart);
 
       // Never look outside the tree being linted.
-      if (!normalize(targetPath).startsWith(normalize(root))) continue;
+      if (!normalize(targetPath).startsWith(normalizedRoot)) continue;
 
-      if (filePart !== "" && !existsSync(targetPath)) {
+      if (filePart !== "" && !pathExists(targetPath)) {
         findings.push({
           file: rel,
           severity: "error",
@@ -228,7 +262,7 @@ export async function lintLinksDir(root: string): Promise<LinkResult> {
 
       if (fragment === "") continue;
 
-      const anchors = anchorCache.get(targetPath);
+      const anchors = getAnchors(targetPath);
       // Fragments into non-markdown files (e.g. a line ref) aren't ours to check.
       if (anchors === undefined) continue;
 
@@ -252,6 +286,8 @@ export async function lintLinksDir(root: string): Promise<LinkResult> {
       continue;
     }
 
+    if (!body.includes("`")) continue;
+
     for (const span of body.matchAll(INLINE_CODE)) {
       const reference = span[2]?.trim() ?? "";
       const [, repoPath, start, end] = reference.match(REPO_PATH) ?? [];
@@ -264,7 +300,7 @@ export async function lintLinksDir(root: string): Promise<LinkResult> {
       if (parts.length > 1 ? !repoDirs.has(first) : !rootFiles.has(first)) continue;
 
       const targetPath = resolve(root, repoPath);
-      if (!existsSync(targetPath)) {
+      if (!pathExists(targetPath)) {
         findings.push({
           file: rel,
           severity: "error",

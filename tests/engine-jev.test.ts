@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { projectConsent as triggerConsent } from "../plugins/compaction-trigger/hooks/trigger.ts";
 import { projectConsent as fuseConsent } from "../plugins/drift-fuse/hooks/fuse.ts";
 import manifest from "../plugins/engine-jev/.claude-plugin/plugin.json";
+import { lookUpFolder } from "../plugins/engine-jev/hooks/confirmation.ts";
 import { CONSENT, maySend, projectSays } from "../plugins/engine-jev/hooks/consent.ts";
 import { maskMessages } from "../plugins/engine-jev/hooks/masking.ts";
 import {
@@ -361,6 +362,98 @@ test("a host that answers something other than text masks nothing, so planning f
   const redact = async () => ({ deny: "no" });
   await expect(maskMessages({ session: { redact } }, conversation(1))).rejects.toThrow();
   await expect(maskMessages({ session: {} }, conversation(1))).rejects.toThrow();
+});
+
+test("maskMessages skips maskBeside IPC calls on non-string primitives while still redacting secrets", async () => {
+  const seen: string[] = [];
+  const redact = async (text: string) => {
+    seen.push(text);
+    return text
+      .replace(/SECRET-\w+/g, "[REDACTED]")
+      .replace(/("password":")[^"]+"/g, '$1[REDACTED]"');
+  };
+  const messages: Message[] = [
+    {
+      role: "assistant",
+      text: "",
+      toolUses: [
+        {
+          tool_use_id: "toolu_prim",
+          tool: "Read",
+          input: {
+            file_path: "src/a.ts",
+            password: "hunter2",
+            offset: 10,
+            limit: 200,
+            replace_all: false,
+            quiet: true,
+            extra: null,
+            unset: undefined,
+          },
+        },
+      ],
+    },
+  ];
+  const masked = await maskMessages({ session: { redact } }, messages);
+  const input = masked[0]?.toolUses[0]?.input as Record<string, unknown>;
+  expect(JSON.stringify(input)).not.toContain("hunter2");
+  expect(JSON.stringify(input)).toContain("[REDACTED]");
+  // None of the non-string primitives should trigger a standalone maskBeside IPC call.
+  for (const key of ["offset", "limit", "replace_all", "quiet", "extra", "unset"]) {
+    expect(seen.some((s) => s.startsWith(`{"${key}":`))).toBe(false);
+  }
+  // 2 string values + 2 maskBeside for strings + 1 whole-input pass = 5 IPC calls (down from 11).
+  expect(seen.length).toBe(5);
+});
+
+test("lookUpFolder caches IOPlatformUUID per process host, isolates distinct hosts, and never caches failures", async () => {
+  let ioregCalls = 0;
+  let shouldFail = true;
+  const hostA = {
+    fs: { stat: async (path: string) => ({ kind: "dir", realPath: path }) },
+    store: { get: async () => undefined },
+    process: {
+      run: async ([, , program = ""]: readonly string[]) => {
+        if (program === "/usr/bin/stat") return { exitCode: 0, stdout: "11 101\n" };
+        if (program === "/usr/sbin/ioreg") {
+          ioregCalls++;
+          if (shouldFail) return { exitCode: 1, stdout: "" };
+          return {
+            exitCode: 0,
+            stdout: '"IOPlatformUUID" = "00000000-1111-4222-8333-444444444444"\n',
+          };
+        }
+        throw new Error(`unexpected program ${program}`);
+      },
+    },
+  };
+
+  // Failure is NOT cached.
+  await expect(lookUpFolder(hostA, "/fixtures/a")).rejects.toThrow();
+  expect(ioregCalls).toBe(1);
+
+  // Subsequent success is cached per hostA.process.
+  shouldFail = false;
+  const first = await lookUpFolder(hostA, "/fixtures/a");
+  const second = await lookUpFolder(hostA, "/fixtures/a");
+  expect(first).toEqual(second);
+  expect(ioregCalls).toBe(2);
+
+  // Distinct process host with a different hardware UUID is never polluted by hostA's cache.
+  const hostB = {
+    ...hostA,
+    process: {
+      run: async ([, , program = ""]: readonly string[]) => {
+        if (program === "/usr/bin/stat") return { exitCode: 0, stdout: "11 101\n" };
+        return {
+          exitCode: 0,
+          stdout: '"IOPlatformUUID" = "99999999-1111-4222-8333-444444444444"\n',
+        };
+      },
+    },
+  };
+  const fromB = await lookUpFolder(hostB, "/fixtures/a");
+  expect(fromB.machine).not.toBe(first.machine);
 });
 
 type Message = Parameters<typeof applyVerdicts>[0][number];

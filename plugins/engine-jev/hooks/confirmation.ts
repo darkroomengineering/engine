@@ -25,16 +25,38 @@ export type Confirmation = { record: unknown; folder?: Folder };
 /** The store key of a folder's record. Each worktree is a folder of its own. */
 export const recordKey = (path: string): string => `confirmed:${path}`;
 
+// Cache the hashed hardware UUID per process host instance. IOPlatformUUID is
+// immutable for a Mac; keying by `$.process` keeps isolated test hosts separate
+// and evicts failed lookups so errors are never cached.
+const machineIdCache = new WeakMap<ConfirmationEngine["process"], Promise<string>>();
+
+function readMachineId($: ConfirmationEngine): Promise<string> {
+  const cached = machineIdCache.get($.process);
+  if (cached !== undefined) return cached;
+  const pending = (async (): Promise<string> => {
+    const about = await runClean($, ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]);
+    const [, hardware] = /"IOPlatformUUID" = "([0-9A-Fa-f-]{36})"/.exec(about) ?? [];
+    if (!hardware) throw new Error("the folder or the Mac could not be identified");
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(hardware)));
+    return [...hash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  })().catch((error: unknown) => {
+    machineIdCache.delete($.process);
+    throw error;
+  });
+  machineIdCache.set($.process, pending);
+  return pending;
+}
+
 /** The folder at `root`. Throws for a link, or when the Mac cannot say. */
 export async function lookUpFolder($: ConfirmationEngine, root: string): Promise<Folder> {
   const { kind, realPath } = await $.fs.stat(root, { resolve: true });
   if (kind !== "dir" || realPath !== root) throw new Error("not a folder of its own");
-  const [, fileId, createdAt] = /^(\d+) (\d+)\n$/.exec(await runClean($, ["/usr/bin/stat", "-f", "%i %B", root])) ?? [];
-  const about = await runClean($, ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]);
-  const [, hardware] = /"IOPlatformUUID" = "([0-9A-Fa-f-]{36})"/.exec(about) ?? [];
-  if (!fileId || !createdAt || !hardware) throw new Error("the folder or the Mac could not be identified");
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(hardware)));
-  const machine = [...hash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const [statOut, machine] = await Promise.all([
+    runClean($, ["/usr/bin/stat", "-f", "%i %B", root]),
+    readMachineId($),
+  ]);
+  const [, fileId, createdAt] = /^(\d+) (\d+)\n$/.exec(statOut) ?? [];
+  if (!fileId || !createdAt) throw new Error("the folder or the Mac could not be identified");
   return { path: root, fileId, createdAt, machine };
 }
 
