@@ -588,3 +588,166 @@ describe("planRequests", () => {
     expect(() => planRequests(conversation(5000))).toThrow("too large to ask about");
   });
 });
+
+describe("estimateTokens parity", () => {
+  const REFERENCE_TOKEN_PIECES = /[A-Za-z]+|\d+|[^\sA-Za-z\d]/g;
+  function referenceEstimateTokens(text: string): number {
+    let tokens = 0;
+    for (const [piece] of text.matchAll(REFERENCE_TOKEN_PIECES)) {
+      if (/^\d/.test(piece)) tokens += piece.length / 2;
+      else if (/^[A-Za-z]/.test(piece)) tokens += 1 + Math.floor((piece.length - 1) / 6);
+      else tokens += 0.9;
+    }
+    return Math.ceil(tokens);
+  }
+
+  test("matches reference regex on every UTF-16 code unit (0x0000..0xFFFF)", () => {
+    for (let code = 0; code <= 0xffff; code++) {
+      const ch = String.fromCharCode(code);
+      expect(estimateTokens(ch)).toBe(referenceEstimateTokens(ch));
+    }
+  });
+
+  test("matches reference regex on edge cases, Unicode, emoji, surrogates, and large JSON", () => {
+    const samples = [
+      "",
+      "   \t\n\r\v\f\u00a0\u1680\u2000\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+      "..........", // 10 punctuation symbols: IEEE 754 0.9 * 10 boundary
+      "!@#$%^&*()_+-=[]{}|;':\",./<>?",
+      "0 12 123 1234 12345 12345678901234567890",
+      "a ab abcdef abcdefg abcdefghijkl abcdefghijklm supercalifragilisticexpialidocious",
+      "Hello, 世界! 🚀👨‍👩‍👧‍👦 café naïve résumé — … \uD800\uDC00 \uD83D",
+      "foo123bar456_baz-qux.json:42:10 -> [ok] 9999ch",
+      JSON.stringify(
+        Array.from({ length: 400 }, (_, i) => ({
+          i,
+          role: i % 2 === 0 ? "assistant" : "user",
+          text: `Message #${i}: Café 🚀 — path/to/file_${i}.ts (${"abcdef".repeat(12)})`,
+          tool_calls: [
+            {
+              id: `t${i + 1}`,
+              tool: "Edit",
+              input: JSON.stringify({ file_path: `src/mod-${i}.ts`, line: i * 17, ok: true }),
+              result: `ok, ${i * 31} chars (omitted)`,
+            },
+          ],
+        })),
+      ),
+    ];
+    for (const sample of samples) {
+      expect(estimateTokens(sample)).toBe(referenceEstimateTokens(sample));
+    }
+  });
+});
+
+describe("fitState large-session parity across all shrink stages", () => {
+  function buildLargeSession(
+    callPairs: number,
+    opts: { inputLen?: number; textLen?: number; interleaveTextOnly?: boolean } = {},
+  ): Message[] {
+    const inputLen = opts.inputLen ?? 400;
+    const textLen = opts.textLen ?? 800;
+    const messages: Message[] = [
+      { role: "user", text: "Refactor the parser and keep tests passing.", toolUses: [] },
+    ];
+    for (let i = 0; i < callPairs; i++) {
+      const tool_use_id = `toolu_large_${i}`;
+      const resultText = `out_${i}_${"z".repeat(1200)}`;
+      messages.push(
+        {
+          role: "assistant",
+          text:
+            i % 3 === 0 ? `Step ${i}: ${"analysis token ".repeat(Math.ceil(textLen / 15))}` : "",
+          toolUses: [
+            {
+              tool_use_id,
+              tool: i % 2 === 0 ? "Read" : "Grep",
+              input: {
+                file_path: `src/module_${i}.ts`,
+                payload: "p".repeat(inputLen),
+                nested: { n: i, flags: ["a", "b"] },
+              },
+              text: resultText,
+            },
+          ],
+        },
+        {
+          role: "user",
+          text: "",
+          toolUses: [],
+          toolResults: [{ tool_use_id, text: resultText, isError: i % 11 === 0 }],
+        },
+      );
+      if (opts.interleaveTextOnly) {
+        messages.push({
+          role: i % 2 === 0 ? "user" : "assistant",
+          text: `Note ${i}: ${"discussion words ".repeat(Math.ceil(textLen / 17))}`,
+          toolUses: [],
+        });
+      }
+    }
+    for (let i = 0; i < 6; i++) {
+      messages.push({
+        role: i % 2 === 0 ? "assistant" : "user",
+        text: `recent-${i}`,
+        toolUses: [],
+      });
+    }
+    return messages;
+  }
+
+  test("240+ messages / 120+ tool calls fits under ceiling with exact recomputed token count", () => {
+    const messages = buildLargeSession(120, {
+      inputLen: 900,
+      textLen: 900,
+      interleaveTextOnly: true,
+    });
+    expect(messages.length).toBeGreaterThanOrEqual(240);
+    const calls = collectToolCalls(messages);
+    expect(calls.length).toBe(120);
+
+    const { state, tokens } = fitState(messages, calls);
+    expect(tokens).toBeLessThanOrEqual(25_000);
+    const base = estimateTokens(
+      JSON.stringify({ context: state.context, goal: state.goal, history: [] }),
+    );
+    const recomputed = state.history.reduce(
+      (sum, entry) => sum + estimateTokens(JSON.stringify(entry)) + 1,
+      base,
+    );
+    expect(tokens).toBe(recomputed);
+  });
+
+  test("tight budget exercises call-line shrinking, dropping old text-only entries, and call-run merging", () => {
+    // 650 adjacent call-only messages with no text forces INPUT_CHARS shrink -> callLine -> mergeCallRuns.
+    const messages = buildLargeSession(650, {
+      inputLen: 350,
+      textLen: 0,
+      interleaveTextOnly: false,
+    });
+    // Clear text on intermediate assistant messages so runs of call-only messages merge.
+    for (let i = 1; i < messages.length - 6; i++) {
+      const m = messages[i];
+      if (m && m.toolUses.length > 0) m.text = "";
+    }
+    const calls = collectToolCalls(messages);
+    const { state, tokens } = fitState(messages, calls);
+    expect(tokens).toBeLessThanOrEqual(25_000);
+    const mergedEntry = state.history.find(
+      (e) =>
+        Array.isArray(e.tool_calls) &&
+        e.tool_calls.length > 1 &&
+        typeof e.tool_calls[0] === "string",
+    );
+    expect(mergedEntry).toBeDefined();
+    expect(mergedEntry?.tool_calls?.length).toBeGreaterThan(10);
+    const base = estimateTokens(
+      JSON.stringify({ context: state.context, goal: state.goal, history: [] }),
+    );
+    const recomputed = state.history.reduce(
+      (sum, entry) => sum + estimateTokens(JSON.stringify(entry)) + 1,
+      base,
+    );
+    expect(tokens).toBe(recomputed);
+  });
+});
