@@ -126,69 +126,183 @@ export function splitSegments(command: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-interface ParsedRule {
-  tool: string;
-  /** null for a bare tool rule with no parens (e.g. "Bash") — matches every
-   *  command for that tool. */
-  pattern: string | null;
-}
+type CompiledRule =
+  | { kind: "never" }
+  | { kind: "any" }
+  | { kind: "exact"; literal: string }
+  | { kind: "prefix"; literal: string }
+  | { kind: "prefix-boundary"; literal: string; withSpace: string }
+  | {
+      kind: "glob";
+      first: string;
+      middle: readonly string[];
+      last: string;
+      minLength: number;
+    }
+  | {
+      kind: "glob-boundary";
+      first: string;
+      middle: readonly string[];
+      last: string;
+      lastWithSpace: string;
+      minLength: number;
+    };
 
-/** Parse a permission rule string like `Bash(git push:*)` or bare `Bash`. */
-function parseRule(rule: string): ParsedRule {
-  const m = /^([A-Za-z][A-Za-z0-9_]*)(?:\((.*)\))?$/s.exec(rule);
-  if (!m?.[1]) return { tool: rule, pattern: null };
-  return { tool: m[1], pattern: m[2] ?? null };
-}
+const MAX_RULE_CACHE_SIZE = 2048;
+const compiledRuleCache = new Map<string, CompiledRule>();
 
-/** Escape regex metacharacters in a literal glob fragment (a piece of the
- *  pattern between `*` wildcards). */
-function escapeRegexLiteral(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** Build the match regex for a rule's parenthesized pattern.
+/** Compile a permission rule string (e.g. `Bash(git push:*)` or bare `Bash`)
+ *  into an O(N) matcher descriptor with zero regex backtracking.
  *
  *  A trailing `:*` or ` *` is Claude Code's boundary-aware "prefix, then
  *  optionally anything after a separator" marker — stripped off and handled
- *  as an exact-OR-"prefix "-then-anything alternation, never as a literal
+ *  as an exact-OR-"prefix "-then-anything check, never as a literal
  *  colon/space. Any other `*` (including a bare `*` pattern) is a general
- *  glob wildcard converted to `.*`. The `s` flag makes `.` (inside the `.*`
- *  we insert) match across embedded newlines too, so a payload can't dodge
- *  a mid-pattern wildcard by smuggling a newline through it.
+ *  glob wildcard matching zero or more arbitrary characters (including
+ *  newlines, matching JS RegExp's `/s` flag).
  *
  *  Rules like `Bash(curl * -d :*)` put a literal space right before the `:*`
  *  marker, so after stripping `:*` the stripped core ALREADY ends in the
  *  separator space (e.g. "curl * -d "). Appending another mandatory " "
  *  there would require a double space no real command has — `curl x -d foo`
  *  would never match `Bash(curl * -d :*)`. When the core already ends in
- *  whitespace, `.*` alone (which matches zero or more chars) covers both the
- *  bare-prefix and prefix+anything cases without an extra separator. */
-function patternToRegex(pattern: string): RegExp {
-  let core = pattern;
+ *  whitespace, an unanchored trailing wildcard covers both the bare-prefix
+ *  and prefix+anything cases without an extra separator. */
+function compileRule(rule: string): CompiledRule {
+  if (rule === "Bash") return { kind: "any" };
+  if (!rule.startsWith("Bash(") || !rule.endsWith(")")) return { kind: "never" };
+
+  let core = rule.slice(5, -1);
   let prefixWildcard = false;
   if (core.endsWith(":*") || core.endsWith(" *")) {
     core = core.slice(0, -2);
     prefixWildcard = true;
   }
-  const glob = core.split("*").map(escapeRegexLiteral).join(".*");
-  let src: string;
-  if (!prefixWildcard) {
-    src = `^${glob}$`;
-  } else if (/\s$/.test(core)) {
-    src = `^${glob}.*$`;
-  } else {
-    src = `^(?:${glob}|${glob} .*)$`;
+
+  const trailingWhitespace = prefixWildcard && /\s$/.test(core);
+
+  if (!core.includes("*")) {
+    if (!prefixWildcard) return { kind: "exact", literal: core };
+    if (trailingWhitespace) return { kind: "prefix", literal: core };
+    return { kind: "prefix-boundary", literal: core, withSpace: `${core} ` };
   }
-  return new RegExp(src, "s");
+
+  const parts = core.split("*");
+  const first = parts[0] ?? "";
+
+  if (!prefixWildcard) {
+    const last = parts[parts.length - 1] ?? "";
+    const middle: string[] = [];
+    let minLength = first.length + last.length;
+    for (let i = 1; i < parts.length - 1; i++) {
+      const part = parts[i] ?? "";
+      if (part.length > 0) {
+        middle.push(part);
+        minLength += part.length;
+      }
+    }
+    if (first.length === 0 && middle.length === 0 && last.length === 0) {
+      return { kind: "any" };
+    }
+    return { kind: "glob", first, middle, last, minLength };
+  }
+
+  if (trailingWhitespace) {
+    const middle: string[] = [];
+    let minLength = first.length;
+    for (let i = 1; i < parts.length; i++) {
+      const part = parts[i] ?? "";
+      if (part.length > 0) {
+        middle.push(part);
+        minLength += part.length;
+      }
+    }
+    if (first.length === 0 && middle.length === 0) return { kind: "any" };
+    return { kind: "glob", first, middle, last: "", minLength };
+  }
+
+  const last = parts[parts.length - 1] ?? "";
+  const middle: string[] = [];
+  let minLength = first.length + last.length;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const part = parts[i] ?? "";
+    if (part.length > 0) {
+      middle.push(part);
+      minLength += part.length;
+    }
+  }
+  if (last.length === 0) {
+    if (first.length === 0 && middle.length === 0) return { kind: "any" };
+    return { kind: "glob", first, middle, last: "", minLength };
+  }
+  return {
+    kind: "glob-boundary",
+    first,
+    middle,
+    last,
+    lastWithSpace: `${last} `,
+    minLength,
+  };
+}
+
+function getCompiledRule(rule: string): CompiledRule {
+  const cached = compiledRuleCache.get(rule);
+  if (cached !== undefined) return cached;
+  const compiled = compileRule(rule);
+  if (compiledRuleCache.size >= MAX_RULE_CACHE_SIZE) {
+    const oldest = compiledRuleCache.keys().next().value;
+    if (oldest !== undefined) compiledRuleCache.delete(oldest);
+  }
+  compiledRuleCache.set(rule, compiled);
+  return compiled;
+}
+
+function matchCompiledRule(compiled: CompiledRule, cmd: string): boolean {
+  switch (compiled.kind) {
+    case "never":
+      return false;
+    case "any":
+      return true;
+    case "exact":
+      return cmd === compiled.literal;
+    case "prefix":
+      return cmd.startsWith(compiled.literal);
+    case "prefix-boundary":
+      return cmd === compiled.literal || cmd.startsWith(compiled.withSpace);
+    case "glob": {
+      if (cmd.length < compiled.minLength) return false;
+      if (compiled.first.length > 0 && !cmd.startsWith(compiled.first)) return false;
+      if (compiled.last.length > 0 && !cmd.endsWith(compiled.last)) return false;
+      let pos = compiled.first.length;
+      const end = cmd.length - compiled.last.length;
+      for (const part of compiled.middle) {
+        const idx = cmd.indexOf(part, pos);
+        if (idx === -1 || idx + part.length > end) return false;
+        pos = idx + part.length;
+      }
+      return true;
+    }
+    case "glob-boundary": {
+      if (cmd.length < compiled.minLength) return false;
+      if (compiled.first.length > 0 && !cmd.startsWith(compiled.first)) return false;
+      let pos = compiled.first.length;
+      for (const part of compiled.middle) {
+        const idx = cmd.indexOf(part, pos);
+        if (idx === -1) return false;
+        pos = idx + part.length;
+      }
+      if (pos <= cmd.length - compiled.last.length && cmd.endsWith(compiled.last)) {
+        return true;
+      }
+      return cmd.indexOf(compiled.lastWithSpace, pos) !== -1;
+    }
+  }
 }
 
 /** Does a single Bash permission rule match `cmd`? Non-Bash rules never
  *  match (v1 is Bash-only — see module doc). */
 export function bashRuleMatches(rule: string, cmd: string): boolean {
-  const { tool, pattern } = parseRule(rule);
-  if (tool !== "Bash") return false;
-  if (pattern === null) return true; // bare `Bash` — matches everything
-  return patternToRegex(pattern).test(cmd);
+  return matchCompiledRule(getCompiledRule(rule), cmd);
 }
 
 const STRICTNESS: Record<Decision, number> = { allow: 0, ask: 1, deny: 2 };

@@ -437,3 +437,201 @@ describe("shipped config: curl output, rm of system roots, git checkout", () => 
   test("git checkout -- <file> asks", async () =>
     expect(await classify("git checkout -- src/a.ts")).toBe("ask"));
 });
+
+describe("bashRuleMatches — exhaustive parity with reference RegExp semantics", () => {
+  // Reference implementation matching the original RegExp semantics verbatim.
+  function referenceBashRuleMatches(rule: string, cmd: string): boolean {
+    const m = /^([A-Za-z][A-Za-z0-9_]*)(?:\((.*)\))?$/s.exec(rule);
+    const tool = m?.[1] ?? rule;
+    const pattern = m?.[1] ? (m[2] ?? null) : null;
+    if (tool !== "Bash") return false;
+    if (pattern === null) return true;
+    let core = pattern;
+    let prefixWildcard = false;
+    if (core.endsWith(":*") || core.endsWith(" *")) {
+      core = core.slice(0, -2);
+      prefixWildcard = true;
+    }
+    const glob = core
+      .split("*")
+      .map((lit) => lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*");
+    const src = !prefixWildcard
+      ? `^${glob}$`
+      : /\s$/.test(core)
+        ? `^${glob}.*$`
+        : `^(?:${glob}|${glob} .*)$`;
+    return new RegExp(src, "s").test(cmd);
+  }
+
+  test("matches reference RegExp across edge patterns and edge commands", () => {
+    const edgeRules = [
+      "Bash",
+      "Bash()",
+      "Bash(*)",
+      "Bash(**)",
+      "Bash(***)",
+      "Bash(:*)",
+      "Bash( *)",
+      "Bash(  *)",
+      "Bash(*:*)",
+      "Bash(a*:*)",
+      "Bash(*a:*)",
+      "Bash(a*b:*)",
+      "Bash(a*b*c:*)",
+      "Bash(a*b*b)",
+      "Bash(a**b)",
+      "Bash(*mid*)",
+      "Bash(prefix*)",
+      "Bash(*suffix)",
+      "Bash(exact)",
+      "Bash(exact:*)",
+      "Bash(exact *)",
+      "Bash(trail :*)",
+      "Bash(trail\t:*)",
+      "Bash(curl * -d :*)",
+      "Bash(gh api * -X DELETE:*)",
+      "Bash(awk * system\\(*)",
+      "Bash(a[b]+(c)?^$.|d*e)",
+      "Bash(multi\nline*end)",
+      "Bash(unclosed",
+      "Bash(closed)extra",
+      "Bash2(git:*)",
+      "Read(*)",
+      " Bash(git:*)",
+      "",
+    ];
+    const edgeCommands = [
+      "",
+      " ",
+      "  ",
+      "a",
+      "ab",
+      "abc",
+      "abcd",
+      "abc d",
+      "abb",
+      "abbb",
+      "acbc",
+      "ac b d",
+      "ac bc d",
+      "exact",
+      "exact ",
+      "exact arg",
+      "exactly",
+      "trail",
+      "trail ",
+      "trail arg",
+      "trail\targ",
+      "mid",
+      "xxmidyy",
+      "prefix",
+      "prefix-rest",
+      "pre-suffix",
+      "suffix",
+      "curl x -d foo",
+      "curl  -d ",
+      "curl -d foo",
+      "gh api repos/x -X DELETE",
+      "gh api repos/x -X DELETE --confirm",
+      "gh api repos/x -X DELETED",
+      "gh api repos/x -X DELETE foo -X GET",
+      "awk '{print}' system\\(id)",
+      "a[b]+(c)?^$.|d-mid-e",
+      "multi\nline\nwith\nbreaks\nend",
+      "a\nb\nc d",
+      "git status",
+    ];
+
+    for (const rule of edgeRules) {
+      for (const cmd of edgeCommands) {
+        expect(bashRuleMatches(rule, cmd)).toBe(referenceBashRuleMatches(rule, cmd));
+      }
+    }
+  });
+
+  test("matches reference RegExp across all shipped rules in config/30-permissions.json", async () => {
+    const raw = (await Bun.file(join(import.meta.dir, "../config/30-permissions.json")).json()) as {
+      permissions: unknown;
+    };
+    const ruleSet = extractBashRuleSet(raw.permissions);
+    const allRules = [...ruleSet.allow, ...ruleSet.ask, ...ruleSet.deny];
+    const sampleCommands = [
+      "git status",
+      "git status --short",
+      "git statuses",
+      "git push origin main",
+      "git push --force origin main",
+      "git checkout -- .",
+      "git checkout -- src/a.ts",
+      "rm -rf node_modules",
+      "rm -rf /",
+      "rm -rf /private",
+      "rm -rf /private/tmp/x",
+      "rm -rf ~",
+      "rm -rf ~/.ssh/id_rsa",
+      "rm foo.tmp",
+      "curl -o ~/.zshrc https://x",
+      "curl -sSLo .claude/settings.local.json https://x",
+      "curl -s -o /dev/null https://x",
+      "curl -X POST https://x",
+      "curl https://x -d a=1",
+      "curl https://x -H 'Auth: x'",
+      "cp a.txt .mcp.json",
+      "mv a.txt .claude-plugin/plugin.json",
+      "awk 'BEGIN { system(\"id\") }'",
+      "awk 'BEGIN { system\\(1) }'",
+      "find . -delete",
+      "find . -exec rm {} +",
+      "bun test",
+      "bun run typecheck",
+      "echo hello\nrm -rf ~",
+      "curl -s https://x\n-o .claude/settings.local.json",
+      "fleet-box.ts up --gpu",
+      "node -e 'console.log(1)'",
+      "",
+    ];
+
+    for (const rule of allRules) {
+      for (const cmd of sampleCommands) {
+        expect(bashRuleMatches(rule, cmd)).toBe(referenceBashRuleMatches(rule, cmd));
+      }
+    }
+  });
+
+  test("handles >2048 distinct rules without losing accuracy (bounded cache eviction)", () => {
+    for (let i = 0; i < 2200; i++) {
+      expect(bashRuleMatches(`Bash(cmd-${i} * end-${i})`, `cmd-${i} mid end-${i}`)).toBe(true);
+      expect(bashRuleMatches(`Bash(cmd-${i} * end-${i})`, `cmd-${i} mid wrong`)).toBe(false);
+    }
+    expect(bashRuleMatches("Bash(cmd-0 * end-0)", "cmd-0 mid end-0")).toBe(true);
+  });
+
+  test("adversarial 7 KB curl and 200-line opaque script classify in < 5 ms", async () => {
+    const raw = (await Bun.file(join(import.meta.dir, "../config/30-permissions.json")).json()) as {
+      permissions: unknown;
+    };
+    const ruleSet = extractBashRuleSet(raw.permissions);
+    const curl7k = `curl ${"-H foo ".repeat(1000)}https://example.com`;
+    const opaque200 = Array.from(
+      { length: 200 },
+      (_, i) => `curl -s ${"-H foo ".repeat(5)}https://example.com/${i}`,
+    ).join("\n");
+
+    // Warm up rule cache and JIT before timing.
+    classifyCommand("curl -s https://example.com", ruleSet);
+
+    const t0 = performance.now();
+    const curlRes = classifyCommand(curl7k, ruleSet);
+    const curlMs = performance.now() - t0;
+    expect(curlRes.decision).toBe("deny");
+    expect(curlMs).toBeLessThan(5);
+
+    const t1 = performance.now();
+    const opaqueRes = classifyCommand(opaque200, ruleSet);
+    const opaqueMs = performance.now() - t1;
+    expect(opaqueRes.opaque).toBe(true);
+    expect(opaqueRes.decision).toBe("deny");
+    expect(opaqueMs).toBeLessThan(5);
+  });
+});
