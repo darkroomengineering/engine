@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   mkdir,
@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 import { loadRunState } from "../src/lib/blueprints.ts";
 import {
   claimWriterScope,
+  clearRepoContextCache,
   findPathOverlaps,
   inspectScopeStore,
   isPathCovered,
@@ -2502,4 +2503,95 @@ describe("Combined integration: writer scopes + attempt ownership + revision evi
       expect(JSON.parse(replayed.stdout).ok).toBe(true);
     });
   }, 30000);
+});
+
+describe("resolveRepoContext single-spawn, memoization, parity, and invalidation", () => {
+  test("preserves exact parity across main repo, linked worktree, nested subdir, and non-git dir", async () => {
+    await withTempDir(async (dir) => {
+      const { mainRepo, wt1, wt2 } = await createSyntheticRepoWithTwoWorktrees(dir);
+      const nonGit = join(dir, "plain-dir");
+      await mkdir(nonGit, { recursive: true });
+      const nested = join(mainRepo, "src", "lib");
+
+      clearRepoContextCache();
+      const ctxMain = await resolveRepoContext(mainRepo);
+      const ctxNested = await resolveRepoContext(nested);
+      const ctxWt1 = await resolveRepoContext(wt1);
+      const ctxNonGit = await resolveRepoContext(nonGit);
+      const ctxMissing = await resolveRepoContext(join(mainRepo, "does-not-exist-subdir"));
+
+      const canonicalMain = await realpath(mainRepo);
+      const canonicalWt1 = await realpath(wt1);
+      const canonicalWt2 = await realpath(wt2);
+      const canonicalNonGit = await realpath(nonGit);
+
+      expect(ctxMain.isGitRepo).toBe(true);
+      expect(ctxMain.worktreeRoot).toBe(canonicalMain);
+      expect(ctxMain.worktreeRoots).toEqual(
+        [canonicalMain, canonicalWt1, canonicalWt2].sort((a, b) => b.length - a.length),
+      );
+      expect(ctxNested).toEqual(ctxMain);
+
+      expect(ctxWt1.isGitRepo).toBe(true);
+      expect(ctxWt1.repoId).toBe(ctxMain.repoId);
+      expect(ctxWt1.worktreeRoot).toBe(canonicalWt1);
+      expect(ctxWt1.commonGitDir).toBe(ctxMain.commonGitDir);
+      expect(ctxWt1.worktreeRoots).toEqual(ctxMain.worktreeRoots);
+
+      expect(ctxNonGit.isGitRepo).toBe(false);
+      expect(ctxNonGit.worktreeRoot).toBe(canonicalNonGit);
+      expect(ctxNonGit.gitDir).toBeNull();
+      expect(ctxNonGit.commonGitDir).toBeNull();
+      expect(ctxNonGit.defaultStorePath).toBeNull();
+      expect(ctxNonGit.worktreeRoots).toEqual([canonicalNonGit]);
+
+      expect(ctxMissing.isGitRepo).toBe(false);
+    });
+  });
+
+  test("spawns 1 git rev-parse on cold miss, 0 on cache/subdir/concurrent hits, and invalidates on worktree/config changes", async () => {
+    await withTempDir(async (dir) => {
+      const { mainRepo, wt1 } = await createSyntheticRepoWithTwoWorktrees(dir);
+      // Ensure core.ignorecase is explicitly set in repo config (for cross-OS determinism).
+      await git(mainRepo, ["config", "core.ignorecase", "true"]);
+
+      clearRepoContextCache();
+      const spawnSpy = spyOn(Bun, "spawn");
+      try {
+        // 1) Cold miss: single `git rev-parse` spawn.
+        const first = await resolveRepoContext(mainRepo);
+        expect(spawnSpy).toHaveBeenCalledTimes(1);
+
+        // 2) Repeated direct call + nested subdir call: 0 git spawns.
+        const second = await resolveRepoContext(mainRepo);
+        const nested = await resolveRepoContext(join(mainRepo, "src", "lib"));
+        expect(second).toEqual(first);
+        expect(nested).toEqual(first);
+        expect(spawnSpy).toHaveBeenCalledTimes(1);
+
+        // 3) Concurrent calls on an uncached linked worktree coalesce into 1 git spawn.
+        const [wtA, wtB, wtC] = await Promise.all([
+          resolveRepoContext(wt1),
+          resolveRepoContext(wt1),
+          resolveRepoContext(wt1),
+        ]);
+        expect(wtA).toEqual(wtB);
+        expect(wtB).toEqual(wtC);
+        expect(spawnSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        spawnSpy.mockRestore();
+      }
+
+      // 4) Adding a new linked worktree immediately invalidates cached worktreeRoots.
+      const wt3 = join(dir, "wt-3");
+      await git(mainRepo, ["worktree", "add", "-q", "-b", "worker-3", wt3, "HEAD"]);
+      const afterWorktreeAdd = await resolveRepoContext(mainRepo);
+      expect(afterWorktreeAdd.worktreeRoots).toContain(await realpath(wt3));
+
+      // 5) Changing core.ignorecase immediately invalidates cached ignoreCase.
+      await git(mainRepo, ["config", "core.ignorecase", "false"]);
+      const afterConfigChange = await resolveRepoContext(mainRepo);
+      expect(afterConfigChange.ignoreCase).toBe(false);
+    });
+  });
 });

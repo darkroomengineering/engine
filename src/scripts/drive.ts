@@ -187,10 +187,71 @@ interface Options {
 
 const CONFIG = join(".claude", "drive.json");
 const BUILD_OUTPUT = join(".claude", "drive-build");
-const ignored = new Set(["build", "DerivedData", "Pods", "node_modules", "vendor"]);
+const ignored = new Set([
+  "build",
+  "DerivedData",
+  "Pods",
+  "node_modules",
+  "vendor",
+  "target",
+  "dist",
+]);
+const FINGERPRINT_IGNORED_DIRS = new Set([
+  ".build",
+  ".gradle",
+  ".next",
+  ".worktrees",
+  "DerivedData",
+  "Pods",
+  "dist",
+  "node_modules",
+  "target",
+]);
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
+const DEFAULT_DEVICE_ACTION_TIMEOUT_MS = 120_000;
+const DEFAULT_BUILD_TIMEOUT_MS = 15 * 60_000;
 const buildFile = /^build\.gradle(?:\.kts)?$/;
 const signingFailure =
   /requires a development team|no profiles? for |no (?:matching )?provisioning profiles?|provisioning profile.*(?:doesn.t|does not|not found)|no signing certificate/i;
+
+export function defaultCommandTimeout(argv: string[]): number {
+  const bin = basename(argv[0] ?? "");
+  if (bin === "xcodegen" || bin === "gradle" || bin === "gradlew") {
+    return DEFAULT_BUILD_TIMEOUT_MS;
+  }
+  if (bin === "xcodebuild") {
+    return argv.includes("-list") || argv.includes("-showBuildSettings")
+      ? DEFAULT_DEVICE_ACTION_TIMEOUT_MS
+      : DEFAULT_BUILD_TIMEOUT_MS;
+  }
+  if (bin === "xcrun") {
+    const tool = argv[1];
+    const sub = argv[2];
+    if (
+      tool === "simctl" &&
+      (sub === "boot" ||
+        sub === "bootstatus" ||
+        sub === "install" ||
+        sub === "launch" ||
+        sub === "spawn")
+    ) {
+      return DEFAULT_DEVICE_ACTION_TIMEOUT_MS;
+    }
+    if (tool === "devicectl" && sub === "device") {
+      return DEFAULT_DEVICE_ACTION_TIMEOUT_MS;
+    }
+  }
+  if (bin === "adb" && argv.includes("install")) {
+    return DEFAULT_DEVICE_ACTION_TIMEOUT_MS;
+  }
+  if (bin === "agent-device" && argv[1] === "boot") {
+    return DEFAULT_DEVICE_ACTION_TIMEOUT_MS;
+  }
+  if (bin === "log") {
+    return DEFAULT_DEVICE_ACTION_TIMEOUT_MS;
+  }
+  return DEFAULT_DISCOVERY_TIMEOUT_MS;
+}
 
 function commandEnv(argv: string[]) {
   if (argv[0] === "agent-device" && argv[argv.lastIndexOf("--platform") + 1] === "macos")
@@ -199,12 +260,13 @@ function commandEnv(argv: string[]) {
 }
 
 function runCommand(argv: string[], cwd: string, timeout?: number): string {
+  const effectiveTimeout = timeout ?? defaultCommandTimeout(argv);
   const result = Bun.spawnSync(argv, {
     cwd,
     env: commandEnv(argv),
     stdout: "pipe",
     stderr: "pipe",
-    timeout,
+    timeout: effectiveTimeout,
     killSignal: "SIGKILL",
   });
   const stdout = result.stdout.toString().trimEnd();
@@ -219,8 +281,13 @@ function runCommand(argv: string[], cwd: string, timeout?: number): string {
     argv[0] === "xcodebuild" && argv.includes("iphoneos")
       ? `${stdout}\n${output}`.split("\n").find((line) => signingFailure.test(line))
       : undefined;
+  const timeoutDetail =
+    result.signalCode === "SIGKILL" ? `timed out after ${effectiveTimeout}ms` : undefined;
   const detail =
-    signingDetail ?? lines.find((line) => /\berror:|^adb:|^Error:/.test(line)) ?? lines.at(-1);
+    signingDetail ??
+    lines.find((line) => /\berror:|^adb:|^Error:/.test(line)) ??
+    lines.at(-1) ??
+    timeoutDetail;
   throw new Error(
     `${basename(argv[0] ?? "command")} failed${detail ? `: ${detail.trim()}` : ` (exit ${result.exitCode})`}`,
   );
@@ -542,17 +609,21 @@ function physicalDevices(
   }
 }
 
-function selectIosDevice(
+export function selectIosDevice(
   run: Runner,
   root: string,
   print: (text: string) => void,
   showList = false,
   pinned?: IosDevice,
 ): IosDevice {
+  if (!showList && pinned) return pinned;
   const sims = simulators(run, root);
-  const phones = physicalDevices(run, root);
   const booted = sims.filter(({ state }) => state === "Booted");
   const [sim] = booted;
+  if (!showList && !pinned && booted.length === 1 && sim) {
+    return { kind: "simulator", udid: sim.udid, state: sim.state };
+  }
+  const phones = physicalDevices(run, root);
   const [phone] = phones;
   const selected =
     pinned ??
@@ -680,7 +751,7 @@ function inputDirectory(root: string, config: BuildConfig): string {
     : dirname(join(root, "spec" in config ? config.spec : config.project));
 }
 
-function inputFingerprint(
+export function inputFingerprint(
   root: string,
   config: BuildConfig,
   sourceRoot = inputDirectory(root, config),
@@ -689,27 +760,33 @@ function inputFingerprint(
   const configPath = join(root, CONFIG);
   const driveOutput = join(root, BUILD_OUTPUT);
   const moduleOutput = join(sourceRoot, "build");
-  function* inputs(dir: string): Generator<string> {
+  const collected: Array<{ rel: string; size: number; mtimeMs: number }> = [];
+  const walk = (dir: string, relPrefix: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (
-        entry.name === ".git" ||
-        path === configPath ||
-        path === driveOutput ||
-        (entry.isDirectory() &&
-          (android
-            ? path === moduleOutput
-            : entry.name === "build" || entry.name === "DerivedData"))
-      )
-        continue;
-      if (entry.isDirectory()) yield* inputs(path);
-      else if (entry.isFile() || entry.isSymbolicLink()) yield relative(sourceRoot, path);
+      const { name } = entry;
+      if (name === ".git") continue;
+      const full = join(dir, name);
+      if (full === configPath || full === driveOutput) continue;
+      if (entry.isDirectory()) {
+        if (
+          FINGERPRINT_IGNORED_DIRS.has(name) ||
+          (android ? full === moduleOutput : name === "build")
+        ) {
+          continue;
+        }
+        walk(full, relPrefix ? join(relPrefix, name) : name);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        const rel = relPrefix ? join(relPrefix, name) : name;
+        const { size, mtimeMs } = lstatSync(full);
+        collected.push({ rel, size, mtimeMs });
+      }
     }
-  }
-  const hash = createHash("sha256");
-  for (const path of [...inputs(sourceRoot)].sort()) {
-    const { size, mtimeMs } = lstatSync(join(sourceRoot, path));
-    hash.update(JSON.stringify([path, size, mtimeMs]));
+  };
+  walk(sourceRoot, "");
+  collected.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hash = new Bun.CryptoHasher("sha256");
+  for (const { rel, size, mtimeMs } of collected) {
+    hash.update(JSON.stringify([rel, size, mtimeMs]));
   }
   return hash.digest("hex");
 }
