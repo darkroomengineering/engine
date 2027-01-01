@@ -10,15 +10,25 @@
 // run `bun run audit:hooks`, review the diff, and either revert the bad entry
 // or re-run setup.sh to refresh the fingerprint.
 
-import { existsSync } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
+import {
+  closeSync,
+  constants,
+  type Dirent,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+} from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CryptoHasher } from "bun";
 import { MANAGED_BUNFIG_REL } from "./hook-command.ts";
 import { readValidatedState } from "./hook-runtime.ts";
 import { iterCommandHooks } from "./hooks-block.ts";
 import { atomicWriteJson } from "./json-io.ts";
-import { CLAUDE_DIR, mapConcurrent } from "./platform.ts";
+import { CLAUDE_DIR } from "./platform.ts";
 import { z } from "./schema.ts";
 
 // `installedAt` is echoed verbatim into the terminal warning banner, and the
@@ -266,7 +276,7 @@ export type FingerprintCheck =
       actual: string;
     } & FingerprintChanges);
 
-type SettingsRead = { kind: "unreadable" } | { kind: "read"; value: unknown };
+export type SettingsRead = { kind: "unreadable" } | { kind: "read"; value: unknown };
 
 async function readSettings(path: string): Promise<SettingsRead> {
   try {
@@ -280,13 +290,14 @@ async function readSettings(path: string): Promise<SettingsRead> {
 export async function verifyAgainstSettings(
   settingsPath?: string,
   claudeDir?: string,
+  preloadedSettings?: SettingsRead,
 ): Promise<FingerprintCheck> {
   const dir = claudeDir ?? CLAUDE_DIR;
   const sPath = settingsPath ?? join(dir, "settings.json");
-  if (!existsSync(sPath)) return { status: "missing-settings" };
+  if (preloadedSettings === undefined && !existsSync(sPath)) return { status: "missing-settings" };
   const record = await readFingerprint(dir);
   if (!record) return { status: "missing-fingerprint" };
-  return classifyFingerprint(record, await readSettings(sPath), dir);
+  return classifyFingerprint(record, preloadedSettings ?? (await readSettings(sPath)), dir);
 }
 
 async function classifyFingerprint(
@@ -371,27 +382,67 @@ const SrcManifestRecordSchema = z.object({
   installedAt: z.string().default("").transform(stripControl),
 });
 
-/** SHA256 hex of a file's content, or null when it can't be read. */
-export async function hashFileOrNull(path: string): Promise<string | null> {
+const OPEN_NOFOLLOW_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const HAS_O_NOFOLLOW = Boolean(constants.O_NOFOLLOW);
+// Safe to reuse across synchronous calls: no await occurs between reads.
+const HASH_READ_BUF = new Uint8Array(65536);
+
+/** Synchronously hash a regular, non-symlink file using O_NOFOLLOW when
+ *  available (falling back to lstatSync on platforms without it). Returns null
+ *  for symlinks, directories, FIFOs, missing files, or unreadable files. */
+export function hashFileOrNullSync(path: string): string | null {
+  let fd: number | undefined;
   try {
-    const metadata = await lstat(path);
-    if (!metadata.isFile() || metadata.isSymbolicLink()) return null;
-    const data = await readFile(path);
+    if (!HAS_O_NOFOLLOW) {
+      const metadata = lstatSync(path);
+      if (!metadata.isFile() || metadata.isSymbolicLink()) return null;
+    }
+    fd = openSync(path, OPEN_NOFOLLOW_FLAGS);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const firstRead = readSync(fd, HASH_READ_BUF, 0, HASH_READ_BUF.length, null);
+    if (firstRead === stat.size && firstRead < HASH_READ_BUF.length) {
+      return CryptoHasher.hash("sha256", HASH_READ_BUF.subarray(0, firstRead), "hex");
+    }
     const hasher = new CryptoHasher("sha256");
-    hasher.update(data);
+    if (firstRead > 0) {
+      hasher.update(
+        firstRead === HASH_READ_BUF.length ? HASH_READ_BUF : HASH_READ_BUF.subarray(0, firstRead),
+      );
+    }
+    for (;;) {
+      const bytesRead = readSync(fd, HASH_READ_BUF, 0, HASH_READ_BUF.length, null);
+      if (bytesRead <= 0) break;
+      hasher.update(
+        bytesRead === HASH_READ_BUF.length ? HASH_READ_BUF : HASH_READ_BUF.subarray(0, bytesRead),
+      );
+    }
     return hasher.digest("hex");
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors after read/error.
+      }
+    }
   }
+}
+
+/** SHA256 hex of a file's content, or null when it can't be read. */
+export async function hashFileOrNull(path: string): Promise<string | null> {
+  return hashFileOrNullSync(path);
 }
 
 /** List executable TypeScript plus every production dependency file.
  * Dependency contents are all in scope because Bun may load package metadata,
  * JavaScript, maps, or declarations while resolving an import. Symlinks are
  * returned as candidates so hashing rejects them instead of following them. */
-async function walkIntegrityFiles(dir: string, prefix = ""): Promise<string[]> {
-  const out: string[] = [];
-  const entries = await readdir(dir, { withFileTypes: true });
+function walkIntegrityFilesSync(dir: string, prefix = "", out: string[] = []): string[] {
+  const entries = readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const dependencyFile = rel === "node_modules" || rel.startsWith("node_modules/");
@@ -400,7 +451,7 @@ async function walkIntegrityFiles(dir: string, prefix = ""): Promise<string[]> {
       continue;
     }
     if (entry.isDirectory()) {
-      out.push(...(await walkIntegrityFiles(join(dir, entry.name), rel)));
+      walkIntegrityFilesSync(join(dir, entry.name), rel, out);
     } else if (
       entry.isFile() &&
       (dependencyFile || entry.name.endsWith(".ts") || rel === MANAGED_BUNFIG_REL)
@@ -408,7 +459,7 @@ async function walkIntegrityFiles(dir: string, prefix = ""): Promise<string[]> {
       out.push(rel);
     }
   }
-  return out.sort();
+  return prefix === "" ? out.sort() : out;
 }
 
 /** Hash the explicitly installed runtime paths plus the complete production
@@ -423,21 +474,20 @@ export async function writeSrcManifest(
   const files: Record<string, string> = {};
   const dependencyDir = join(installedSrcDir, "node_modules");
   const dependencyPaths = existsSync(dependencyDir)
-    ? await walkIntegrityFiles(dependencyDir, "node_modules")
+    ? walkIntegrityFilesSync(dependencyDir, "node_modules").sort()
     : [];
   const selectedPaths = managedRelativePaths
     ? [...managedRelativePaths, ...dependencyPaths]
-    : await walkIntegrityFiles(installedSrcDir);
+    : walkIntegrityFilesSync(installedSrcDir);
   const sortedPaths = [...new Set(selectedPaths)].sort();
-  const hashed = await mapConcurrent(sortedPaths, 32, async (rel) => {
+  for (const rel of sortedPaths) {
     if (rel.startsWith("/") || rel.split(/[/\\]/).includes("..")) {
       throw new Error(`Invalid managed runtime manifest path: ${rel}`);
     }
-    const hash = await hashFileOrNull(join(installedSrcDir, rel));
+    const hash = hashFileOrNullSync(join(installedSrcDir, rel));
     if (!hash) throw new Error(`Missing or unsafe managed runtime manifest file: ${rel}`);
-    return [rel, hash] as const;
-  });
-  for (const [rel, hash] of hashed) files[rel] = hash;
+    files[rel] = hash;
+  }
   const record: SrcManifestRecord = { files, installedAt: new Date().toISOString() };
   await atomicWriteJson(join(dir, SRC_MANIFEST_FILENAME), record);
   return record;
@@ -465,24 +515,84 @@ interface SrcManifestDifferences {
 
 type SrcVerifyResult = { status: "missing" } | SrcManifestDifferences;
 
-/** Re-hash the installed src tree against the manifest. "missing" = no
- *  manifest yet (pre-manifest install) — callers treat that as a soft state,
- *  not an alarm. Any read error on an individual file counts as changed. */
+function walkAndVerifyEntries(
+  dir: string,
+  prefix: string,
+  entries: Dirent[],
+  manifestFiles: Map<string, string>,
+  verified: Set<string>,
+  unmanifested: string[],
+): void {
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(dir, entry.name);
+    const dependencyFile = rel === "node_modules" || rel.startsWith("node_modules/");
+    if (entry.isSymbolicLink()) {
+      if (
+        !manifestFiles.has(rel) &&
+        (dependencyFile || entry.name.endsWith(".ts") || rel === MANAGED_BUNFIG_REL)
+      ) {
+        unmanifested.push(rel);
+      }
+      continue;
+    }
+    if (entry.isDirectory()) {
+      walkAndVerifyEntries(
+        full,
+        rel,
+        readdirSync(full, { withFileTypes: true }),
+        manifestFiles,
+        verified,
+        unmanifested,
+      );
+    } else if (entry.isFile()) {
+      const expected = manifestFiles.get(rel);
+      if (expected !== undefined) {
+        if (hashFileOrNullSync(full) === expected) verified.add(rel);
+      } else if (dependencyFile || entry.name.endsWith(".ts") || rel === MANAGED_BUNFIG_REL) {
+        unmanifested.push(rel);
+      }
+    }
+  }
+}
+
+/** Re-hash the installed src tree against the manifest in a single pass.
+ *  "missing" = no manifest yet (pre-manifest install) — callers treat that as
+ *  a soft state, not an alarm. Any read error, symlink, or missing file counts
+ *  as changed. */
 export async function verifySrcManifest(claudeDir?: string): Promise<SrcVerifyResult> {
   const dir = claudeDir ?? CLAUDE_DIR;
   const manifest = await readSrcManifest(dir);
   if (!manifest) return { status: "missing" };
 
   const srcDir = join(dir, "src");
-  const onDisk = existsSync(srcDir) ? await walkIntegrityFiles(srcDir) : [];
+  const manifestEntries = Object.entries(manifest.files);
+  const manifestFiles = new Map<string, string>(manifestEntries);
+  const verified = new Set<string>();
+  const unmanifested: string[] = [];
 
-  const entries = Object.entries(manifest.files);
-  const mismatches = await mapConcurrent(entries, 32, async ([rel, expected]) => {
-    const actual = await hashFileOrNull(join(srcDir, rel));
-    return actual !== expected ? rel : null;
-  });
-  const changed = mismatches.filter((rel): rel is string => rel !== null);
-  const unmanifested = onDisk.filter((rel) => !(rel in manifest.files));
+  let rootEntries: Dirent[] | null;
+  try {
+    rootEntries = readdirSync(srcDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      rootEntries = null;
+    } else {
+      throw error;
+    }
+  }
+
+  if (rootEntries !== null) {
+    walkAndVerifyEntries(srcDir, "", rootEntries, manifestFiles, verified, unmanifested);
+  }
+
+  const changed: string[] = [];
+  if (verified.size < manifestEntries.length) {
+    for (const [rel] of manifestEntries) {
+      if (!verified.has(rel)) changed.push(rel);
+    }
+  }
+  if (unmanifested.length > 1) unmanifested.sort();
 
   return { status: "checked", changed, unmanifested };
 }
