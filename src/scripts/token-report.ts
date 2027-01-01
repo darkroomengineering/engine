@@ -9,10 +9,15 @@
 // (default ~/.codex), filtered by the same flags; it counts tokens only.
 
 import type { Dirent } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { claudePath } from "../lib/platform.ts";
+import { dirname, join, resolve } from "node:path";
+import {
+  claudePath,
+  type ConcurrencyLimiter,
+  createConcurrencyLimiter,
+  mapConcurrent,
+} from "../lib/platform.ts";
 import {
   BILLING_TYPES,
   type Breakdown,
@@ -26,6 +31,7 @@ import {
   parseCodexSession,
   parseTranscript,
   projectSlug,
+  type RequestUsage,
   type SessionUsage,
   type Thread,
   total,
@@ -72,107 +78,505 @@ function parseArgs(argv: string[]): Args | "invalid" {
   return args;
 }
 
-async function readThread(path: string, kind: string): Promise<Thread> {
-  return { kind, requests: parseTranscript(await readFile(path, "utf8")) };
+const CONCURRENCY = 16;
+const STAT_CONCURRENCY = 32;
+const CACHE_VERSION = 1;
+const MAX_CACHE_ENTRIES = 4000;
+
+interface CachedClaudeEntry {
+  mtimeMs: number;
+  size: number;
+  requests: RequestUsage[];
+  metaMtimeMs?: number;
+  metaSize?: number;
+  kind?: string;
 }
 
-async function readSubagents(dir: string): Promise<Thread[]> {
+interface CachedCodexEntry {
+  mtimeMs: number;
+  size: number;
+  cwd?: string;
+  session?: CodexSession | null;
+}
+
+interface TokenReportCache {
+  claude: Record<string, CachedClaudeEntry>;
+  codex: Record<string, CachedCodexEntry>;
+  dirty: boolean;
+}
+
+function cacheFilePath(): string {
+  const base = process.env.CC_SETTINGS_HOME
+    ? resolve(process.env.CC_SETTINGS_HOME)
+    : join(homedir(), ".claude");
+  return join(base, "tmp", "token-report-cache.v1.json");
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function isValidRequests(v: unknown): v is RequestUsage[] {
+  if (!Array.isArray(v)) return false;
+  for (const item of v) {
+    if (
+      !isPlainObject(item) ||
+      typeof item.id !== "string" ||
+      typeof item.model !== "string" ||
+      !isPlainObject(item.tokens)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidCodexSession(v: unknown): v is CodexSession | null {
+  if (v === null) return true;
+  if (!isPlainObject(v)) return false;
+  return (
+    typeof v.id === "string" &&
+    typeof v.cwd === "string" &&
+    (v.kind === "main" || v.kind === "subagent") &&
+    Array.isArray(v.requests) &&
+    typeof v.peakContextShare === "number" &&
+    Number.isFinite(v.peakContextShare)
+  );
+}
+
+async function loadCache(path: string): Promise<TokenReportCache> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (
+      !isPlainObject(parsed) ||
+      parsed.version !== CACHE_VERSION ||
+      !isPlainObject(parsed.claude) ||
+      !isPlainObject(parsed.codex)
+    ) {
+      return { claude: {}, codex: {}, dirty: false };
+    }
+    return {
+      claude: parsed.claude as Record<string, CachedClaudeEntry>,
+      codex: parsed.codex as Record<string, CachedCodexEntry>,
+      dirty: false,
+    };
+  } catch {
+    return { claude: {}, codex: {}, dirty: false };
+  }
+}
+
+function trimEntries<T extends { mtimeMs: number }>(
+  map: Record<string, T>,
+  maxEntries: number,
+): Record<string, T> {
+  const keys = Object.keys(map);
+  if (keys.length <= maxEntries) return map;
+  keys.sort((a, b) => (map[b]?.mtimeMs ?? 0) - (map[a]?.mtimeMs ?? 0));
+  const out: Record<string, T> = {};
+  for (const k of keys.slice(0, maxEntries)) {
+    const entry = map[k];
+    if (entry) out[k] = entry;
+  }
+  return out;
+}
+
+async function saveCache(path: string, cache: TokenReportCache): Promise<void> {
+  if (!cache.dirty) return;
+  const payload = {
+    version: CACHE_VERSION,
+    claude: trimEntries(cache.claude, MAX_CACHE_ENTRIES),
+    codex: trimEntries(cache.codex, MAX_CACHE_ENTRIES),
+  };
+  const tmpPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(tmpPath, JSON.stringify(payload), "utf8");
+    await rename(tmpPath, path);
+  } catch {
+    await rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
+async function readThreadCached(
+  path: string,
+  kind: string,
+  fileStat: { mtimeMs: number; size: number },
+  cache: TokenReportCache,
+  ioLimit: ConcurrencyLimiter,
+): Promise<Thread> {
+  const cached = cache.claude[path];
+  if (
+    isPlainObject(cached) &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.size === fileStat.size &&
+    isValidRequests(cached.requests)
+  ) {
+    return { kind, requests: cached.requests };
+  }
+  const text = await ioLimit.run(() => readFile(path, "utf8"));
+  const requests = parseTranscript(text);
+  cache.claude[path] = { mtimeMs: fileStat.mtimeMs, size: fileStat.size, requests };
+  cache.dirty = true;
+  return { kind, requests };
+}
+
+async function readSubagents(
+  dir: string,
+  cache: TokenReportCache,
+  ioLimit: ConcurrencyLimiter,
+): Promise<Thread[]> {
   let names: string[];
   try {
     names = await readdir(dir);
   } catch {
     return [];
   }
-  const threads: Thread[] = [];
-  for (const name of names.filter((n) => n.endsWith(".jsonl"))) {
-    let kind = "unknown";
-    try {
-      const meta = JSON.parse(
-        await readFile(join(dir, name.replace(/\.jsonl$/, ".meta.json")), "utf8"),
-      );
-      if (typeof meta?.agentType === "string") kind = meta.agentType;
-    } catch {
-      // No meta file: older transcript, keep "unknown".
+  const jsonlNames = names.filter((n) => n.endsWith(".jsonl"));
+  if (jsonlNames.length === 0) return [];
+  const results = await mapConcurrent(jsonlNames, CONCURRENCY, async (name) => {
+    const filePath = join(dir, name);
+    const metaPath = join(dir, name.replace(/\.jsonl$/, ".meta.json"));
+    const [fileStat, metaStat] = await Promise.all([
+      stat(filePath).catch(() => null),
+      stat(metaPath).catch(() => null),
+    ]);
+    if (!fileStat) return null;
+    const metaMtimeMs = metaStat ? metaStat.mtimeMs : -1;
+    const metaSize = metaStat ? metaStat.size : -1;
+    const cached = cache.claude[filePath];
+    const cacheHit =
+      isPlainObject(cached) &&
+      cached.mtimeMs === fileStat.mtimeMs &&
+      cached.size === fileStat.size &&
+      isValidRequests(cached.requests);
+    let kind: string;
+    if (
+      cacheHit &&
+      cached.metaMtimeMs === metaMtimeMs &&
+      cached.metaSize === metaSize &&
+      typeof cached.kind === "string"
+    ) {
+      return { kind: cached.kind, requests: cached.requests };
     }
-    threads.push(await readThread(join(dir, name), kind));
-  }
-  return threads;
+    kind = "unknown";
+    if (metaStat) {
+      try {
+        const meta = JSON.parse(await ioLimit.run(() => readFile(metaPath, "utf8")));
+        if (typeof meta?.agentType === "string") kind = meta.agentType;
+      } catch {
+        // Corrupt or unreadable meta file: keep "unknown".
+      }
+    }
+    const requests = cacheHit
+      ? cached.requests
+      : parseTranscript(await ioLimit.run(() => readFile(filePath, "utf8")));
+    cache.claude[filePath] = {
+      mtimeMs: fileStat.mtimeMs,
+      size: fileStat.size,
+      requests,
+      metaMtimeMs,
+      metaSize,
+      kind,
+    };
+    cache.dirty = true;
+    return { kind, requests };
+  });
+  return results.filter((t): t is Thread => t !== null);
 }
 
-async function walkJsonl(dir: string, out: { path: string; mtimeMs: number }[]): Promise<void> {
+interface FileMeta {
+  path: string;
+  mtimeMs: number;
+  size: number;
+}
+
+const ONE_DAY_MS = 86_400_000;
+
+/** Upper bound (UTC ms, with 1-day timezone buffer) for a Codex date folder
+ *  under `sessions/YYYY/MM/DD`, or null if `name` is not a date component. */
+function codexDateFolderEndMs(
+  name: string,
+  depth: number,
+  year: number,
+  month: number,
+): { endMs: number; value: number } | null {
+  if (depth === 0) {
+    if (!/^\d{4}$/.test(name)) return null;
+    const y = Number(name);
+    return { endMs: Date.UTC(y + 1, 0, 1) + ONE_DAY_MS, value: y };
+  }
+  if (depth === 1 && year > 0) {
+    if (!/^\d{2}$/.test(name)) return null;
+    const m = Number(name);
+    if (m < 1 || m > 12) return null;
+    return { endMs: Date.UTC(year, m, 1) + ONE_DAY_MS, value: m };
+  }
+  if (depth === 2 && year > 0 && month > 0) {
+    if (!/^\d{2}$/.test(name)) return null;
+    const d = Number(name);
+    if (d < 1 || d > 31) return null;
+    return { endMs: Date.UTC(year, month - 1, d + 1) + ONE_DAY_MS, value: d };
+  }
+  return null;
+}
+
+async function walkJsonl(
+  dir: string,
+  out: FileMeta[],
+  opts: {
+    cutoff: number;
+    pruneDates: boolean;
+    limiter: ConcurrencyLimiter;
+    state: { prunedAny: boolean };
+  },
+  depth = 0,
+  year = 0,
+  month = 0,
+): Promise<void> {
   let entries: Dirent[];
   try {
-    entries = await readdir(dir, { withFileTypes: true });
+    entries = await opts.limiter.run(() => readdir(dir, { withFileTypes: true }));
   } catch {
     return;
   }
+
+  const subdirs: { path: string; nextYear: number; nextMonth: number }[] = [];
+  const maybeExpiredDirs: { path: string; nextYear: number; nextMonth: number }[] = [];
+  const filePaths: string[] = [];
+
   for (const e of entries) {
     const path = join(dir, e.name);
-    if (e.isDirectory()) await walkJsonl(path, out);
-    else if (e.isFile() && e.name.endsWith(".jsonl")) {
-      out.push({ path, mtimeMs: (await stat(path)).mtimeMs });
+    if (e.isDirectory()) {
+      if (opts.pruneDates && opts.cutoff > 0 && depth <= 2) {
+        const parsed = codexDateFolderEndMs(e.name, depth, year, month);
+        if (parsed !== null) {
+          const item = {
+            path,
+            nextYear: depth === 0 ? parsed.value : year,
+            nextMonth: depth === 1 ? parsed.value : month,
+          };
+          if (parsed.endMs < opts.cutoff) maybeExpiredDirs.push(item);
+          else subdirs.push(item);
+          continue;
+        }
+      }
+      subdirs.push({ path, nextYear: year, nextMonth: month });
+    } else if (e.isFile() && e.name.endsWith(".jsonl")) {
+      filePaths.push(path);
     }
   }
+
+  if (maybeExpiredDirs.length > 0) {
+    await Promise.all(
+      maybeExpiredDirs.map((item) =>
+        opts.limiter.run(async () => {
+          const dirStat = await stat(item.path).catch(() => null);
+          if (dirStat && dirStat.mtimeMs < opts.cutoff) {
+            opts.state.prunedAny = true;
+          } else {
+            subdirs.push(item);
+          }
+        }),
+      ),
+    );
+  }
+
+  const fileStatsPromise =
+    filePaths.length > 0
+      ? Promise.all(
+          filePaths.map((p) =>
+            opts.limiter.run(async () => {
+              const s = await stat(p).catch(() => null);
+              if (s) out.push({ path: p, mtimeMs: s.mtimeMs, size: s.size });
+            }),
+          ),
+        )
+      : Promise.resolve();
+
+  const subdirPromise =
+    subdirs.length > 0
+      ? Promise.all(
+          subdirs.map((sub) =>
+            walkJsonl(sub.path, out, opts, depth + 1, sub.nextYear, sub.nextMonth),
+          ),
+        )
+      : Promise.resolve();
+
+  await Promise.all([fileStatsPromise, subdirPromise]);
 }
 
 // session_meta sits on line 1 and embeds the base instructions (tens of KB);
-// rollouts run to hundreds of MB, so the project filter reads only the head.
-const META_PEEK_BYTES = 512 * 1024;
+// rollouts run to hundreds of MB, so the project filter reads bounded chunks
+// until the first newline instead of ever reading the entire file.
+const FIRST_LINE_INITIAL_BYTES = 64 * 1024;
+const FIRST_LINE_MAX_BYTES = 4 * 1024 * 1024;
 
-async function firstLine(path: string): Promise<string> {
-  const head = await Bun.file(path).slice(0, META_PEEK_BYTES).text();
-  const end = head.indexOf("\n");
-  if (end >= 0) return head.slice(0, end);
-  return (await readFile(path, "utf8")).split("\n", 1)[0] ?? "";
+export async function firstLine(
+  path: string,
+  maxBytes: number = FIRST_LINE_MAX_BYTES,
+): Promise<string> {
+  const fh = await open(path, "r");
+  try {
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let chunkSize = Math.min(FIRST_LINE_INITIAL_BYTES, maxBytes);
+    while (totalBytes < maxBytes) {
+      const toRead = Math.min(chunkSize, maxBytes - totalBytes);
+      const buf = new Uint8Array(toRead);
+      const { bytesRead } = await fh.read(buf, 0, toRead, totalBytes);
+      if (bytesRead === 0) break;
+      const view = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+      const nl = view.indexOf(10 /* \n */);
+      if (nl >= 0) {
+        chunks.push(view.subarray(0, nl));
+        totalBytes += nl;
+        break;
+      }
+      chunks.push(view);
+      totalBytes += bytesRead;
+      chunkSize = Math.min(chunkSize * 4, 1024 * 1024);
+    }
+    if (chunks.length === 0) return "";
+    if (chunks.length === 1) return new TextDecoder().decode(chunks[0]);
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      combined.set(c, offset);
+      offset += c.length;
+    }
+    return new TextDecoder().decode(combined);
+  } finally {
+    await fh.close();
+  }
 }
 
 /** Codex rollouts in the same window as the Claude sessions: modified within
  *  --days, started in --project's directory unless --all, newest --sessions. */
-async function listCodexSessions(args: Args): Promise<CodexSession[] | null> {
+async function listCodexSessions(
+  args: Args,
+  cache: TokenReportCache,
+  ioLimit: ConcurrencyLimiter,
+): Promise<CodexSession[] | null> {
   const home = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(homedir(), ".codex");
-  const files: { path: string; mtimeMs: number }[] = [];
-  await walkJsonl(join(home, "sessions"), files);
-  await walkJsonl(join(home, "archived_sessions"), files);
-  if (files.length === 0) return null;
-  const cutoff = args.days ? Date.now() - args.days * 86_400_000 : 0;
+  const cutoff = args.days ? Date.now() - args.days * ONE_DAY_MS : 0;
+  const files: FileMeta[] = [];
+  const walkLimiter = createConcurrencyLimiter(STAT_CONCURRENCY);
+  const state = { prunedAny: false };
+  await Promise.all([
+    walkJsonl(join(home, "sessions"), files, {
+      cutoff,
+      pruneDates: true,
+      limiter: walkLimiter,
+      state,
+    }),
+    walkJsonl(join(home, "archived_sessions"), files, {
+      cutoff,
+      pruneDates: false,
+      limiter: walkLimiter,
+      state,
+    }),
+  ]);
+  if (files.length === 0 && !state.prunedAny) return null;
+
+  const sorted = files.filter((c) => c.mtimeMs >= cutoff).sort((a, b) => b.mtimeMs - a.mtimeMs);
   const sessions: CodexSession[] = [];
-  for (const f of files.filter((c) => c.mtimeMs >= cutoff).sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-    if (sessions.length >= args.sessions) break;
-    const meta = parseCodexMeta(await firstLine(f.path));
-    if (!meta || (args.project && (!meta.cwd || resolve(meta.cwd) !== args.project))) continue;
-    const session = parseCodexSession(await readFile(f.path, "utf8"));
-    if (session) sessions.push(session);
+
+  let i = 0;
+  while (i < sorted.length && sessions.length < args.sessions) {
+    const remaining = args.sessions - sessions.length;
+    const batchSize = args.project ? CONCURRENCY : Math.min(CONCURRENCY, remaining);
+    const batch = sorted.slice(i, i + batchSize);
+    i += batch.length;
+
+    // Phase 1: check cache or peek line 1 in parallel to filter by project/meta.
+    const checked = await Promise.all(
+      batch.map(async (f) => {
+        const cached = cache.codex[f.path];
+        if (isPlainObject(cached) && cached.mtimeMs === f.mtimeMs && cached.size === f.size) {
+          if (cached.session !== undefined && isValidCodexSession(cached.session)) {
+            const s = cached.session;
+            if (!s || (args.project && (!s.cwd || resolve(s.cwd) !== args.project))) {
+              return { file: f, matched: false, session: null as CodexSession | null };
+            }
+            return { file: f, matched: true, session: s };
+          }
+          if (typeof cached.cwd === "string") {
+            if (args.project && (!cached.cwd || resolve(cached.cwd) !== args.project)) {
+              return { file: f, matched: false, session: null as CodexSession | null };
+            }
+            return { file: f, matched: true, session: null as CodexSession | null };
+          }
+        }
+        const meta = parseCodexMeta(await ioLimit.run(() => firstLine(f.path)));
+        if (!meta) {
+          cache.codex[f.path] = { mtimeMs: f.mtimeMs, size: f.size, session: null };
+          cache.dirty = true;
+          return { file: f, matched: false, session: null as CodexSession | null };
+        }
+        if (args.project && (!meta.cwd || resolve(meta.cwd) !== args.project)) {
+          cache.codex[f.path] = { mtimeMs: f.mtimeMs, size: f.size, cwd: meta.cwd };
+          cache.dirty = true;
+          return { file: f, matched: false, session: null as CodexSession | null };
+        }
+        return { file: f, matched: true, session: null as CodexSession | null };
+      }),
+    );
+
+    // Phase 2: only parse the needed matching misses in parallel, preserving order.
+    const toTake = checked.filter((c) => c.matched).slice(0, remaining);
+    const resolved = await Promise.all(
+      toTake.map(async (item) => {
+        if (item.session !== null) return item.session;
+        const parsed = parseCodexSession(await ioLimit.run(() => readFile(item.file.path, "utf8")));
+        const session = parsed ?? null;
+        cache.codex[item.file.path] = {
+          mtimeMs: item.file.mtimeMs,
+          size: item.file.size,
+          cwd: session?.cwd,
+          session,
+        };
+        cache.dirty = true;
+        return session;
+      }),
+    );
+
+    for (const s of resolved) {
+      if (s && sessions.length < args.sessions) sessions.push(s);
+    }
   }
+
   return sessions;
 }
 
-async function listSessions(projectDirs: string[], args: Args): Promise<SessionUsage[]> {
-  const candidates: { dir: string; id: string; mtimeMs: number }[] = [];
-  for (const dir of projectDirs) {
-    let names: string[];
-    try {
-      names = await readdir(dir);
-    } catch {
-      continue;
-    }
-    for (const name of names.filter((n) => n.endsWith(".jsonl"))) {
-      const s = await stat(join(dir, name));
-      candidates.push({ dir, id: name.replace(/\.jsonl$/, ""), mtimeMs: s.mtimeMs });
-    }
-  }
-  const cutoff = args.days ? Date.now() - args.days * 86_400_000 : 0;
-  const picked = candidates
-    .filter((c) => c.mtimeMs >= cutoff)
+async function listSessions(
+  projectDirs: string[],
+  args: Args,
+  cache: TokenReportCache,
+  ioLimit: ConcurrencyLimiter,
+): Promise<SessionUsage[]> {
+  const perDir = await mapConcurrent(projectDirs, CONCURRENCY, async (dir) => {
+    const names = await readdir(dir).catch(() => [] as string[]);
+    return names.filter((n) => n.endsWith(".jsonl")).map((name) => ({ dir, name }));
+  });
+  const allFiles = perDir.flat();
+  const statted = await mapConcurrent(allFiles, STAT_CONCURRENCY, async ({ dir, name }) => {
+    const path = join(dir, name);
+    const s = await stat(path).catch(() => null);
+    if (!s) return null;
+    return { dir, id: name.replace(/\.jsonl$/, ""), path, mtimeMs: s.mtimeMs, size: s.size };
+  });
+  const cutoff = args.days ? Date.now() - args.days * ONE_DAY_MS : 0;
+  const picked = statted
+    .filter((c): c is NonNullable<typeof c> => c !== null && c.mtimeMs >= cutoff)
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
     .slice(0, args.sessions);
-  return Promise.all(
-    picked.map(async (c) => ({
-      id: c.id,
-      mtimeMs: c.mtimeMs,
-      main: await readThread(join(c.dir, `${c.id}.jsonl`), "main"),
-      subagents: await readSubagents(join(c.dir, c.id, "subagents")),
-    })),
-  );
+  return mapConcurrent(picked, CONCURRENCY, async (c) => {
+    const [main, subagents] = await Promise.all([
+      readThreadCached(c.path, "main", c, cache, ioLimit),
+      readSubagents(join(c.dir, c.id, "subagents"), cache, ioLimit),
+    ]);
+    return { id: c.id, mtimeMs: c.mtimeMs, main, subagents };
+  });
 }
 
 const AGENT_ROWS = 15;
@@ -196,10 +600,14 @@ async function main(): Promise<void> {
   const projectDirs = args.project
     ? [join(root, projectSlug(args.project))]
     : (await readdir(root).catch(() => [])).map((d) => join(root, d));
+  const cachePath = cacheFilePath();
+  const cache = await loadCache(cachePath);
+  const ioLimit = createConcurrencyLimiter(CONCURRENCY);
   const [sessions, codexSessions] = await Promise.all([
-    listSessions(projectDirs, args),
-    listCodexSessions(args),
+    listSessions(projectDirs, args, cache, ioLimit),
+    listCodexSessions(args, cache, ioLimit),
   ]);
+  await saveCache(cachePath, cache);
   const r = buildReport(sessions);
   const codex = codexSessions ? buildCodexReport(codexSessions) : null;
   if (args.json) {
@@ -285,4 +693,4 @@ function printCodex(c: CodexReport): void {
   for (const [model, t] of models) console.log(`    ${model.padEnd(20)} ${codexCells(t)}`);
 }
 
-await main();
+if (import.meta.main) await main();

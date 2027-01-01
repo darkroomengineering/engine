@@ -1,14 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import { resolve } from "node:path";
 import {
   countTranscript,
   emptyCounts,
   firingsFor,
+  firingsForTool,
   flattenHooks,
+  loadHookEntries,
   matchesFilter,
   matchesTool,
   median,
   percentile,
+  type SessionCounts,
 } from "../src/lib/hook-frequency.ts";
+import { stopRows } from "../src/scripts/hook-report.ts";
 
 const config = {
   hooks: {
@@ -245,5 +250,154 @@ describe("percentile", () => {
     expect(median([5, 1, 3])).toBe(3);
     expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90)).toBe(9);
     expect(percentile([], 50)).toBe(0);
+  });
+});
+
+describe("prefiltering parity, edge cases, and scale", () => {
+  test("handles non-standard spacing, escaped quotes, reversed keys, multi-byte UTF-8, corrupt & truncated lines, and out-of-order timestamps", () => {
+    const bigPad = "x".repeat(1500);
+    const lines = [
+      // Valid first timestamp
+      '  { "type" : "progress" , "timestamp" : "2026-07-01T10:00:00.000Z" , "data" : { "note" : "🚀 日本語 \\"tool_use\\"" } }',
+      // Corrupt line with an extreme timestamp that MUST be ignored
+      '{not json "timestamp":"1999-01-01T00:00:00.000Z"',
+      // User prompt mentioning literal "tool_result" and escaped quotes
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-07-01T10:01:00.000Z",
+        message: { role: "user", content: 'Fix "tool_result" with "is_error":true 🚀' },
+      }),
+      // Assistant tool_use with non-standard spacing and reversed keys past 1 KiB
+      `{ "pad" : "${bigPad}" , "message" : { "content" : [ { "type" : "tool_use" , "id" : "u1" , "name" : "Bash" , "input" : { "command" : "git status" } } ] } , "type" : "assistant" , "timestamp" : "2026-07-01T10:02:00.000Z" }`,
+      // Successful tool_result (is_error: false) — should NOT fail u1 or count as prompt
+      `{ "type" : "user" , "timestamp" : "2026-07-01T10:03:00.000Z" , "message" : { "role" : "user" , "content" : [ { "type" : "tool_result" , "tool_use_id" : "u1" , "is_error" : false , "content" : "${bigPad}" } ] } }`,
+      // Second tool_use that fails
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-07-01T10:04:00.000Z",
+        message: { content: [{ type: "tool_use", id: "u2", name: "Edit", input: {} }] },
+      }),
+      // Error tool_result with spaced `"is_error" : true`
+      `{ "type" : "user" , "timestamp" : "2026-07-01T10:05:00.000Z" , "message" : { "role" : "user" , "content" : [ { "type" : "tool_result" , "tool_use_id" : "u2" , "is_error" : true , "content" : "boom" } ] } }`,
+      // Out-of-order earlier timestamp on a progress line (MUST lower firstTs!)
+      JSON.stringify({
+        type: "progress",
+        timestamp: "2026-07-01T09:50:00.000Z",
+        data: { text: bigPad },
+      }),
+      // Out-of-order later timestamp on a progress line (MUST raise lastTs!)
+      JSON.stringify({
+        type: "progress",
+        timestamp: "2026-07-01T10:30:00.000Z",
+        data: { text: bigPad },
+      }),
+      // System turn_duration + stop_hook_summary with spaces
+      '{ "type" : "system" , "subtype" : "turn_duration" , "durationMs" : 2500 , "timestamp" : "2026-07-01T10:10:00.000Z" }',
+      // Mid-file corrupt JSON
+      '{"type":"assistant","message":BROKEN',
+      // Truncated trailing line (no closing brace or newline)
+      '{"type":"user","timestamp":"2099-01-01T00:00:00.000Z","message":{"content":"truncated',
+    ];
+    const s = emptyCounts("tricky");
+    countTranscript(lines.join("\n"), s, true);
+    expect(s.prompts).toBe(1);
+    expect(s.calls).toEqual([
+      { tool: "Bash", command: "git status", failed: false },
+      { tool: "Edit", command: "", failed: true },
+    ]);
+    expect(s.turns).toBe(1);
+    expect(s.activeMs).toBe(2500);
+    // 09:50:00Z -> 10:30:00Z = 40 minutes = 2,400,000 ms
+    expect(s.spanMs).toBe(40 * 60 * 1000);
+  });
+
+  test("firingsFor and firingsForTool match naive semantics across 32 real hooks x 100 sessions x 2,000 calls", async () => {
+    const entries = await loadHookEntries(resolve(import.meta.dir, "../config/40-hooks.json"));
+    const tools = ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "Agent"];
+    const bashCmds = [
+      "git status",
+      "git diff --stat",
+      "bun test",
+      "bun add zod",
+      "ls -la",
+      'echo "$FOO"',
+      "FOO=1 git push origin main",
+      "echo 'unclosed",
+    ];
+    const sessions: SessionCounts[] = [];
+    for (let si = 0; si < 100; si++) {
+      const s = emptyCounts(`s-${si}`);
+      s.prompts = 5 + (si % 7);
+      s.turns = 10 + (si % 5);
+      s.compactions = si % 3;
+      s.subagentSpawns = si % 4;
+      for (let ci = 0; ci < 2000; ci++) {
+        const tool = tools[(si + ci) % tools.length] as string;
+        const command = tool === "Bash" ? (bashCmds[(si + ci) % bashCmds.length] as string) : "";
+        s.calls.push({ tool, command, failed: ci % 29 === 0 });
+      }
+      sessions.push(s);
+    }
+
+    // Verify exact parity on a sample of sessions against direct per-call evaluation
+    for (const entry of entries) {
+      for (const s of [sessions[0], sessions[50], sessions[99]]) {
+        if (!s) continue;
+        const actual = firingsFor(entry, s);
+        if (
+          entry.event === "PreToolUse" ||
+          entry.event === "PostToolUse" ||
+          entry.event === "PostToolUseFailure"
+        ) {
+          const expected = s.calls.filter((c) => {
+            if (entry.event === "PostToolUse" && c.failed) return false;
+            if (entry.event === "PostToolUseFailure" && !c.failed) return false;
+            if (!matchesTool(entry.matcher, c.tool)) return false;
+            if (
+              entry.event !== "PostToolUseFailure" &&
+              !matchesFilter(entry.filter, c.tool, c.command)
+            ) {
+              return false;
+            }
+            return true;
+          }).length;
+          expect(actual).toBe(expected);
+
+          // Sum of per-tool firingsForTool must equal total firingsFor
+          let toolSum = 0;
+          for (const tool of tools) {
+            toolSum += firingsForTool(entry, s, tool) ?? 0;
+          }
+          expect(toolSum).toBe(expected);
+        }
+      }
+    }
+
+    // Exercise all 100 sessions x all 32 hooks
+    let totalFirings = 0;
+    for (const entry of entries) {
+      for (const s of sessions) {
+        totalFirings += firingsFor(entry, s) ?? 0;
+      }
+    }
+    expect(totalFirings).toBeGreaterThan(0);
+  });
+
+  test("stopRows aggregates 15,000 Stop firings accurately without quadratic blowup", () => {
+    const s = emptyCounts("stops");
+    for (let i = 1; i <= 15_000; i++) {
+      s.stopHooks.push({
+        command: i % 3 === 0 ? "ask-gate.ts" : "stop-gate.ts",
+        durationMs: i % 1000,
+      });
+    }
+    const rows = stopRows([s]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.command).toBe("stop-gate.ts");
+    expect(rows[0]?.n).toBe(10_000);
+    expect(rows[1]?.command).toBe("ask-gate.ts");
+    expect(rows[1]?.n).toBe(5_000);
+    expect(rows[0]?.p50).toBe(499);
+    expect(rows[0]?.p95).toBe(949);
   });
 });
