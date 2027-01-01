@@ -185,9 +185,13 @@ The native Codex agents the installer writes carry no `model` line either, so th
 
 In Codex 0.174.0, fresh `codex exec` chats honor your configured approval policy and reviewer. Codex warns when the policy requires a human reviewer and declines requests that need interactive approval. The bridge starts a fresh call with an explicit sandbox, including read-only access for `review` and `ask`. Direct CLI users who resume or fork a chat inherit its saved policy and reviewer.
 
-Starting with Codex 0.176.0, approval requests go directly to the user by default.
-Set `approvals_reviewer` to opt into automatic review. In the Codex app, when repeated
-automatic denials end a turn, the app shows the last blocked action and reason when available.
+Starting with Codex 0.176.0, approval requests went directly to the user by default.
+In Codex 0.180.0, eligible `workspace-write` sessions default to automatic approval
+review again while respecting explicit `approvals_reviewer` choices and managed
+policies. Direct local `codex exec` and `codex review` runs also accept `--effort`,
+`--verbosity`, `--reasoning-summary`, `--service-tier`, `--approvals-reviewer`,
+`--web-search`, and memory-read flags. In the Codex app, when repeated automatic
+denials end a turn, the app shows the last blocked action and reason when available.
 
 In a directory Codex does not trust, `exec` and `review` run without that project's `.codex/config.toml` and MCP servers, even under `workspace-write` (Codex 0.169.0). `--trust` would save the directory as trusted for good, so the bridge never passes it; trust a repo once from an interactive `codex` session instead.
 

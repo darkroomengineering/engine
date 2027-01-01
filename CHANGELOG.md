@@ -6,6 +6,15 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [17.17.0] — 2027-01-01
+
+Engine updates `rsrc` to v0.8.1, sharpens gesture-release and hold-to-confirm motion rules, and syncs documentation and upstream manifests with Claude Code v2.1.358, Codex v0.180.0, and Antigravity CLI v1.6.7.
+
+**Adopted:**
+- **`rsrc` v0.8.1 (`research-sources`).** Updates the reviewed `rsrc` commit so YouTube transcripts work with older `yt-dlp` installs, Reddit reads keep going past gated communities, signed-in X pauses search and timeline separately with `--wait` for multi-window runs, and opt-in `linkedin full` stays off unless you set `RSRC_LINKEDIN_LOGIN=1` yourself.
+- **Gesture release and hold-to-confirm rules (`emilkowalski/skills` v2.1.0).** UI motion guidance now reads flick velocity from the last move (zero after >50 ms rest) so quick reversals cancel even past the distance threshold, returns to rest on `pointercancel`, fires hold-to-confirm actions from a timer rather than `transitionend`, and checks pointer bounds on `pointermove` on touch.
+- **Upstream sync with Claude Code v2.1.358, Codex v0.180.0, and Antigravity CLI v1.6.7.** Documents Codex 0.180.0's automatic approval review default for eligible `workspace-write` sessions and local `codex exec`/`review` flags, plus Antigravity CLI 1.6.2–1.6.7 hook review prompts, `ask`-over-`allow` precedence, 5-level subagent nesting cap, and `/swarm` quota behavior.
+
 ## [17.16.0] — 2027-01-01
 
 Engine adds `/hunt` for autonomous win-hunting and PR-shipping campaigns, defaults Claude Code transcript retention to six months, applies plain-writing rules across every installed host, sharpens `/audit` with defender and regression-protection checks, and keeps local tool errors out of model escalation prompts.

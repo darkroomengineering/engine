@@ -34,7 +34,7 @@ FxTwitter can cut long threads short without warning. `meta.notes` gives the num
 - A repost sits where the account reposted it and keeps the original post's date. Its `author` is the account that wrote it, and the reposting handle is in `raw.reposted_by`.
 - When `meta.notes` says none of the posts is by the handle, there is no account item.
 
-Timeline follows the search order below. Without an explicit backend, a single route that fails setup before making a request can fall back to FxTwitter. Override the route with `--backend`, or set `--max-requests` (1 to 5, including the account lookup). The browser timeline needs at least three requests: navigation, account lookup and the feed. `--limit` counts posts, up to 200. Check `meta.truncated` (`request_cap` or `rate_limited`).
+Timeline follows the search order below. Without an explicit backend, a single route that fails setup before making a request can fall back to FxTwitter. Override the route with `--backend`, or set `--max-requests` (1 to 5, including the account lookup). The browser timeline needs at least three requests: navigation, account lookup and the feed (fewer fails setup with `config`). `--limit` counts posts, up to 200. Check `meta.truncated` (`request_cap` or `rate_limited`). When a later page fails, `error` is set and `items` keeps what was read.
 
 For posts on one topic, replies to others or a date range, use `env -u AUTH_TOKEN -u CT0 RSRC_NO_UPDATE_CHECK=1 rsrc x search 'from:HANDLE …' --since YYYY-MM-DD`.
 
@@ -66,7 +66,7 @@ Keep signed-in volume low. Per question, use one windowed Latest search and at m
    ```
    env -u AUTH_TOKEN -u CT0 RSRC_NO_UPDATE_CHECK=1 rsrc x search '"Claude Code" Codex -filter:replies lang:en' --since 2026-10-06 --per-window 20
    ```
-   `--since` splits the range into 7-day windows (`--window-days`), newest first, ending today unless `--until` is given. When Latest is thin or noisy, run one `--top` pass with the same query and the same `--since` and `--until`. It is a separate command with its own `--max-requests` budget, and it returns higher-engagement posts.
+   `--since` splits the range into 7-day windows (`--window-days`), newest first, ending today unless `--until` is given. With many windows on signed-in X, add `--wait` and a command timeout over an hour, and do other work meanwhile: if the account's budget runs low, the search waits for the reset and finishes. When Latest is thin or noisy, run one `--top` pass with the same query and the same `--since` and `--until`. It is a separate command with its own `--max-requests` budget, and it returns higher-engagement posts.
 2. **Sort the signal.** A post is an opinion only when it states a view or an experience. Announcements, release bots, link roundups, giveaways and bare "which is better?" questions are context.
 3. **Expand the conversations that matter.** `x replies` includes direct and chained replies in FxTwitter's conversation order, ranked by likes (`--rank recency` for newest), up to `--limit`. Follow `raw.reply_to_id` to the post or another reply. A `meta.notes` warning that FxTwitter stopped after N replies while the post shows about M signals incomplete coverage. The estimate includes hidden and nested replies.
 4. **Quote from tool output only.**
@@ -79,6 +79,7 @@ Give dates only through `--since` and `--until` (YYYY-MM-DD, UTC). `--until` is 
 
 ## Errors on X
 
+- `rate_limited` on signed-in X: with `meta.retry_at`, never retry or route around that command (search or timeline) before that time. You may rerun after it, and the other command may still run. Only when the message offers `--wait`, or the items were cut short by the reserve, may you rerun now with `--wait` and a command timeout over an hour so it waits for the reset and finishes. Without `retry_at`, stop both for the session.
 - `auth_failed`: for `x-graphql`, ask the user to refresh the cookie pair. For `x-browser`, ask the user to check the signed-in X session in Ego Lite. For `x-chrome`, ask the user to check it in the connected Chrome profile.
 - `upstream_error` or `network_error` on `x search`: after the one rerun, try the other backend with `--backend` only if it is absent from `meta.attempts`. If every SearchTimeline query ID was rejected, stop using that backend and pass the user the printed fix.
 - `config` that says another browser X command is running: wait for it to finish and rerun once.

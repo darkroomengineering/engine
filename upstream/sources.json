@@ -31,7 +31,7 @@
         "skills/audit/SKILL.md",
         "skills/audit/references/motion.md"
       ],
-      "lastReviewed": { "date": "2026-12-18", "commit": "82d613b20ae1ef6e8c1951232d8f8edabf784f95" }
+      "lastReviewed": { "date": "2027-01-01", "commit": "68bb9f8d35d914dc699e2e2e0540ab88d80f3717", "releasedAt": "2027-01-01T11:55:45Z" }
     },
     {
       "repo": "ayghri/i-have-adhd",
@@ -45,7 +45,7 @@
       "kind": "idea",
       "took": "The eval control arm: compare a skill against a plain one-line instruction of the same intent, not against no prompt at all.",
       "where": ["skills/autoresearch/SKILL.md", "CHANGELOG.md"],
-      "lastReviewed": { "date": "2026-12-08", "commit": "c5fea1e0b4f1a619f1c92f0ca5faa78d746bff97" }
+      "lastReviewed": { "date": "2027-01-01", "commit": "95227c7c981aa64e97c2398cb3d704e2612fe4b7" }
     },
     {
       "repo": "DietrichGebert/ponytail",
@@ -92,7 +92,7 @@
         "skills/poke-holes/SKILL.md",
         "skills/harvest/SKILL.md"
       ],
-      "lastReviewed": { "date": "2026-12-21", "commit": "6e5454d3122958dd6a90e7299668a37cf2440ec3" }
+      "lastReviewed": { "date": "2027-01-01", "commit": "6806285baa693aa11896f68bdb1b9d12d54ff779" }
     },
     {
       "repo": "boldsoftware/meat",
@@ -120,7 +120,7 @@
       "kind": "tool",
       "took": "The rsrc CLI, installed at a pinned commit, and the research-sources skill adapted from its SKILL.md.",
       "where": ["src/lib/rsrc.ts", "skills/research-sources/"],
-      "lastReviewed": { "date": "2026-12-21", "commit": "2394fc608b956dcd0251022fa181a072172d422c", "releasedAt": "2026-12-21T06:08:13Z" }
+      "lastReviewed": { "date": "2027-01-01", "commit": "599dcf8f4498bc9bdfb51080f8e331915f4c284e", "releasedAt": "2026-12-31T16:09:37Z" }
     },
     {
       "repo": "parcadei/tldr-code",

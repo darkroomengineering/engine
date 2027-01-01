@@ -26,7 +26,10 @@ Codex profiles still use their usual reduced installation.
 With `agy` on `PATH`, setup builds the `darkroom` plugin locally, validates it with
 `agy plugin validate`, and registers it via `agy plugin install`. It contains the shared
 `AGENTS.md`, an Antigravity rule, shared skills and role agents, lifecycle hooks, and MCP
-configuration. Restart Antigravity after installation. [Antigravity plugins](https://antigravity.google/docs/plugins/)
+configuration. Since Antigravity CLI 1.6.2 (tightened in 1.6.4), installing or enabling a
+plugin with hooks in `/plugin` asks you to press `y` after reviewing its hook commands, and
+`agy plugin validate` validates `auth.json`, `themes/*.json` (1.6.4), and rejects invalid
+top-level manifest keys in `hooks.json` (1.6.7). Restart Antigravity after installation. [Antigravity plugins](https://antigravity.google/docs/plugins/)
 
 Without `agy`, setup installs portable files under `~/.gemini/config`, including shared skills
 under `skills/`, subagents under `agents/`, and global rules under `rules/`. The global
@@ -47,7 +50,8 @@ globs, exact command rules, file rules, and Windows command rules because their 
 The status line renders model, directory/git status, context window bar, turn cache hit ratio,
 needs-me counts, Engine staleness, and Codex bridge state; toggle it with `/statusline`.
 The CLI also offers opt-in `usageIndicators` (`"context"`, `"quota"`, `"reset"`) in `/config`
-(`settings.json`, off by default); setup leaves it unset. The desktop app and IDE manage settings
+(`settings.json`, off by default); setup leaves it unset. Since Antigravity CLI 1.6.2, a
+saved `allow` rule no longer overrides an `ask` rule for the same target. The desktop app and IDE manage settings
 independently.
 [Antigravity permissions](https://antigravity.google/docs/permissions/)
 
@@ -56,7 +60,7 @@ independently.
 Describe the task in ordinary language to let Antigravity select a skill. Type `/skill-name`
 to select a specific workflow. For plugin installs, use the `darkroom:` prefix when Antigravity
 lists the skill with that prefix. In the CLI, `/skills reload` refreshes available skills.
-Use `/agents` to see roles the host can invoke as subagents. Since Antigravity CLI 1.6.0, subagents run non-interactively by default, omitting interactive prompt tools such as `ask_question` and `update_steps` unless explicitly configured. Tools and integrations described
+Use `/agents` to see roles the host can invoke as subagents. Since Antigravity CLI 1.6.0, subagents run non-interactively by default, omitting interactive prompt tools such as `ask_question` and `update_steps` unless explicitly configured; local subagent nesting depth defaults to 5 (lowered from 10 in 1.6.4). In `/swarm`, members no longer auto-switch models on low quota (1.6.7) and report the exhausted model instead unless instructed otherwise. Tools and integrations described
 in shared skills depend on the host and your account. [Antigravity skills](https://antigravity.google/docs/skills/)
 [Antigravity subagents](https://antigravity.google/docs/subagents/)
 
@@ -84,7 +88,8 @@ Claude Code's `PreCompact`, `PostCompact`, `Notification`, `PreModelSwitch`,
 `PostToolUseFailure`, `PostToolBatch`, `SubagentStart`, `SubagentStop`, `TaskCreated`,
 `TaskCompleted`, `WorktreeCreate`, `WorktreeRemove`, and `SessionEnd` have no direct equivalent
 event. Antigravity CLI 1.6.1 added Agent Plugins 1.1.0 portable `hooks.json` support (including
-`UserPromptSubmit` in local sessions, not `--remote-agent`), while Engine's native Antigravity
+`UserPromptSubmit` in local sessions, not `--remote-agent`; `/hooks` lists them read-only
+since 1.6.2), while Engine's native Antigravity
 plugin wires `PreToolUse` only. Prompt-time model routing, automatic compaction handoffs, and
 worktree cleanup remain host-specific. Freeze, Linear Gate, and the agent-scoped Browser
 Guard depend on Claude Code settings or agent tooling. Native multi-edit validation stays
