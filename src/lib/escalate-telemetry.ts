@@ -312,10 +312,15 @@ export function parseTelemetryLine(line: string): TelemetryEvent | null {
   } catch {
     return null;
   }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const advisory = (parsed as Record<string, unknown>).advisory;
+  if (advisory === "delegation") {
+    if (isDelegationFiredEvent(parsed)) return parsed;
+    if (isDelegationActedEvent(parsed)) return parsed;
+    return null;
+  }
   if (isEscalateFiredEvent(parsed)) return parsed;
   if (isEscalateActedEvent(parsed)) return parsed;
-  if (isDelegationFiredEvent(parsed)) return parsed;
-  if (isDelegationActedEvent(parsed)) return parsed;
   return null;
 }
 
@@ -360,19 +365,12 @@ function sessionAtKey(e: { session: string; at: number }): string {
   return `${e.session} ${e.at}`;
 }
 
-/** Dedupe a list by a caller-supplied key, keeping the earliest-`t`
- *  occurrence. Used by computeStats's honesty guarantee — see the comment
- *  there. Generalized from a (session, sig)-only helper so the same dedupe
- *  logic serves escalate's (session, sig) key and delegation's (session, at)
- *  key without duplicating the sort/seen-map mechanics. */
-function dedupeBy<T extends { t: string }>(items: T[], keyFn: (item: T) => string): T[] {
-  const sorted = [...items].sort((a, b) => a.t.localeCompare(b.t));
-  const seen = new Map<string, T>();
-  for (const item of sorted) {
-    const key = keyFn(item);
-    if (!seen.has(key)) seen.set(key, item);
-  }
-  return [...seen.values()];
+/** Keep the earliest-`t` occurrence per key in O(1) without sorting or ICU
+ *  localeCompare. Strict `<` preserves first-seen tie-breaking, matching
+ *  stable sort semantics for ISO-8601 UTC timestamps. */
+function upsertEarliest<T extends { t: string }>(map: Map<string, T>, key: string, item: T): void {
+  const prev = map.get(key);
+  if (prev === undefined || item.t < prev.t) map.set(key, item);
 }
 
 /** Aggregate a set of already-parsed telemetry events into report-ready
@@ -390,47 +388,74 @@ function dedupeBy<T extends { t: string }>(items: T[], keyFn: (item: T) => strin
  *  still writes) is read as advisory "escalate" — see isEscalateFiredEvent/
  *  isEscalateActedEvent's `r.advisory === undefined` branch. */
 export function computeStats(events: TelemetryEvent[]): EscalateStats {
-  const escalateFiredRaw = events.filter(isEscalateFiredEvent);
-  const escalateActedRaw = events.filter(isEscalateActedEvent);
+  const escalateFired = new Map<string, FiredEvent>();
+  const escalateActed = new Map<string, ActedEvent>();
+  const delegationFired = new Map<string, DelegationFiredEvent>();
+  const delegationActed = new Map<string, DelegationActedEvent>();
 
-  const fired = dedupeBy(escalateFiredRaw, sessionSigKey);
-  const firedKeys = new Set(fired.map(sessionSigKey));
-  const acted = dedupeBy(escalateActedRaw, sessionSigKey).filter((a) =>
-    firedKeys.has(sessionSigKey(a)),
-  );
-
-  const byVariant: Record<string, number> = {};
-  for (const f of fired) byVariant[f.variant] = (byVariant[f.variant] ?? 0) + 1;
-
-  const byModel: Record<string, number> = {};
-  for (const a of acted) {
-    const key = a.model ?? "unknown";
-    byModel[key] = (byModel[key] ?? 0) + 1;
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    if (!event) continue;
+    if (event.advisory === "delegation") {
+      if (event.kind === "fired") {
+        if (isDelegationFiredEvent(event)) {
+          upsertEarliest(delegationFired, sessionAtKey(event), event);
+        }
+      } else if (event.kind === "acted") {
+        if (isDelegationActedEvent(event)) {
+          upsertEarliest(delegationActed, sessionAtKey(event), event);
+        }
+      }
+    } else if (event.advisory === undefined || event.advisory === "escalate") {
+      if (event.kind === "fired") {
+        if (isEscalateFiredEvent(event)) {
+          upsertEarliest(escalateFired, sessionSigKey(event), event);
+        }
+      } else if (event.kind === "acted") {
+        if (isEscalateActedEvent(event)) {
+          upsertEarliest(escalateActed, sessionSigKey(event), event);
+        }
+      }
+    }
   }
 
-  const latencies = acted.map((a) => a.latencyMs).sort((a, b) => a - b);
+  const byVariant: Record<string, number> = {};
+  for (const f of escalateFired.values()) {
+    byVariant[f.variant] = (byVariant[f.variant] ?? 0) + 1;
+  }
 
-  const delegationFiredRaw = events.filter(isDelegationFiredEvent);
-  const delegationActedRaw = events.filter(isDelegationActedEvent);
+  const byModel: Record<string, number> = {};
+  const latencies: number[] = [];
+  for (const [key, a] of escalateActed) {
+    if (!escalateFired.has(key)) continue;
+    const modelKey = a.model ?? "unknown";
+    byModel[modelKey] = (byModel[modelKey] ?? 0) + 1;
+    latencies.push(a.latencyMs);
+  }
+  latencies.sort((a, b) => a - b);
 
-  const dFired = dedupeBy(delegationFiredRaw, sessionAtKey);
-  const dFiredKeys = new Set(dFired.map(sessionAtKey));
-  const dActed = dedupeBy(delegationActedRaw, sessionAtKey).filter((a) =>
-    dFiredKeys.has(sessionAtKey(a)),
-  );
-  const dLatencies = dActed.map((a) => a.latencyMs).sort((a, b) => a - b);
+  const dLatencies: number[] = [];
+  for (const [key, a] of delegationActed) {
+    if (!delegationFired.has(key)) continue;
+    dLatencies.push(a.latencyMs);
+  }
+  dLatencies.sort((a, b) => a - b);
 
+  const dFiredTotal = delegationFired.size;
+  const dActedTotal = dLatencies.length;
   const delegation: AdvisoryStats = {
-    firedTotal: dFired.length,
-    actedTotal: dActed.length,
-    actRate: dFired.length === 0 ? 0 : (dActed.length / dFired.length) * 100,
+    firedTotal: dFiredTotal,
+    actedTotal: dActedTotal,
+    actRate: dFiredTotal === 0 ? 0 : (dActedTotal / dFiredTotal) * 100,
     medianActedLatencyMs: dLatencies.length === 0 ? null : median(dLatencies),
   };
 
+  const firedTotal = escalateFired.size;
+  const actedTotal = latencies.length;
   return {
-    firedTotal: fired.length,
-    actedTotal: acted.length,
-    actRate: fired.length === 0 ? 0 : (acted.length / fired.length) * 100,
+    firedTotal,
+    actedTotal,
+    actRate: firedTotal === 0 ? 0 : (actedTotal / firedTotal) * 100,
     medianActedLatencyMs: latencies.length === 0 ? null : median(latencies),
     byVariant,
     byModel,
