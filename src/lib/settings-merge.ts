@@ -1179,18 +1179,24 @@ export async function mergeSettings(
   const allow = knownSafetyNetIds(opts.personalOverrides?.safetyNet?.allow).join(",");
   const useNativeDispatch = isVerifiedEngineCoreInstalled();
   for (const entry of iterCommandHooks(teamSettings)) {
-    if (entry.event !== "PreToolUse" || !/\/hooks\/dispatch\.ts"? PreToolUse$/.test(entry.command))
-      continue;
+    const dispatchMatch = /\/hooks\/dispatch\.ts"? (PreToolUse|PostToolUse|UserPromptSubmit)$/.exec(
+      entry.command,
+    );
+    if (!dispatchMatch || dispatchMatch[1] !== entry.event) continue;
     const hooks = asRecord(teamSettings.hooks);
-    const groups = hooks.PreToolUse as { matcher?: string; hooks: { command?: string }[] }[];
+    const groups = hooks[entry.event] as { matcher?: string; hooks: { command?: string }[] }[];
     const group = groups[entry.groupIndex];
     const hook = group?.hooks[entry.hookIndex];
     if (!hook) continue;
     let cmd = entry.command;
-    if (useNativeDispatch && (group?.matcher === "Bash" || group?.matcher === "Edit|Write")) {
+    const eligibleNative =
+      entry.event === "PreToolUse"
+        ? group?.matcher === "Bash" || group?.matcher === "Edit|Write"
+        : true;
+    if (useNativeDispatch && eligibleNative) {
       cmd = withNativeDispatchPrefix(cmd);
     }
-    if (group?.matcher === "Bash" && allow) {
+    if (entry.event === "PreToolUse" && group?.matcher === "Bash" && allow) {
       cmd = `${cmd} --safety-net-allow=${allow}`;
     }
     hook.command = cmd;

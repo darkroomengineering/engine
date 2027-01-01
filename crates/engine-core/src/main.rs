@@ -1,4 +1,5 @@
 use engine_core::codemap::mcp::{dispatch_tool, run_mcp_stdio};
+use engine_core::fastpath;
 use engine_core::freeze_guard;
 use engine_core::json::Value;
 use engine_core::policy::{dispatch_outcome, DispatchOutcome, SafetyDecision};
@@ -198,52 +199,6 @@ fn delegate_to_bun(
             );
             process::exit(2);
         }
-    }
-}
-
-/// Commands no Bun handler blocks, asks about or comments on. The Bun safety net
-/// owns every rule about what is dangerous, so commands that print file contents
-/// (`head`, `tail`, `grep`, `rg`) stay out of this list.
-fn is_fast_safe_bash(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if engine_core::simd::find_shell_meta(trimmed.as_bytes()).is_some() {
-        return false;
-    }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    let Some(&prog) = parts.first() else {
-        return true;
-    };
-    let rest = &parts[1..];
-    match prog {
-        "pwd" | "ls" | "true" | "false" | "which" | "whoami" | "uname" | "date" | "wc" => true,
-        "git" => {
-            let sub = rest.first().copied();
-            matches!(
-                sub,
-                Some("status" | "diff" | "log" | "rev-parse" | "show" | "ls-files")
-            ) && !rest[1..].iter().any(|a| {
-                *a == "-c"
-                    || *a == "--ext-diff"
-                    || *a == "--textconv"
-                    || *a == "--output"
-                    || a.starts_with("--output=")
-                    || a.starts_with("--exec")
-            })
-        }
-        "bun" => {
-            matches!(rest.first().copied(), Some("test" | "check"))
-                || (rest.first().copied() == Some("run")
-                    && matches!(rest.get(1).copied(), Some("typecheck" | "lint" | "test"))
-                    && rest.len() == 2)
-        }
-        "cargo" => matches!(
-            rest.first().copied(),
-            Some("test" | "build" | "check" | "clippy" | "fmt")
-        ) && !rest[1..].iter().any(|a| a.starts_with("--config")),
-        _ => false,
     }
 }
 
@@ -858,6 +813,38 @@ fn cmd_dispatch(args: &[String]) {
     let raw = read_stdin_all();
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
 
+    if event_name == "UserPromptSubmit" {
+        let claude_home = claude_home_dir();
+        if fastpath::user_prompt_submit_is_fast_silent(&raw, &claude_home) {
+            return;
+        }
+        if let Some(sc) = script.as_deref() {
+            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+        }
+        return;
+    }
+
+    if event_name == "PostToolUse" {
+        let claude_home = claude_home_dir();
+        if fastpath::post_tool_use_is_fast_silent(&raw, &claude_home) {
+            return;
+        }
+        if let Some(sc) = script.as_deref() {
+            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+        }
+        return;
+    }
+
+    if event_name == "Stop" {
+        if fastpath::stop_is_fast_silent(&raw) {
+            return;
+        }
+        if let Some(sc) = script.as_deref() {
+            delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
+        }
+        return;
+    }
+
     if event_name != "PreToolUse" {
         if let Some(sc) = script.as_deref() {
             delegate_to_bun(config.as_deref(), sc, event_name, allow.as_deref(), &raw);
@@ -901,7 +888,7 @@ fn cmd_dispatch(args: &[String]) {
             needs_bun_fallback = allow.is_some()
                 || env::var("CC_SAFETY_TEST_CRASH").is_ok()
                 || claude_home_dir().join("safety-net-overrides.json").exists()
-                || !input_str("command").is_some_and(is_fast_safe_bash)
+                || !input_str("command").is_some_and(fastpath::is_fast_safe_compound_bash)
                 || may_emit_knowledge_hint(&knowledge_index_path, &[command]);
         } else {
             let verdict = safety_net::evaluate_hook_stdin(&raw);
