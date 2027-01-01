@@ -51,6 +51,7 @@ export const ACTIVE_SKILLS = [
   "freeze",
   "handoff",
   "harvest",
+  "hunt",
   "land",
   "orchestrate",
   "poke-holes",

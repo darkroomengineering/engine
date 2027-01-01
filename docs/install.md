@@ -168,7 +168,7 @@ Engine separates portable **Core** infrastructure from the opt-in **Darkroom** s
 Claude Code, Codex, and Antigravity:
 
 - **Fresh installs default to Core.** You get generic standards (`AGENTS.md`, `CLAUDE-FULL.md`),
-  19 Core skills, 10 Core agents, 16 Core topic rules, 8 Core stack profiles, safety and workflow
+  20 Core skills, 10 Core agents, 16 Core topic rules, 8 Core stack profiles, safety and workflow
   hooks, statusline, worktrees, Context7, and TLDR — with no Darkroom-only tools or stack assumptions.
 - **`--darkroom` opts into the Darkroom layer.** Adds `darkroom/AGENTS.md` and `darkroom/CLAUDE.md`
   (or the installed Antigravity org rule under `~/.gemini/config/`), `agents/linear.md`, 7 studio skills (`1password`,
@@ -192,7 +192,7 @@ Antigravity uses its full package whenever selected (Core by default, or Core + 
 
 | Surface | Claude light | Claude full (Core / `--darkroom`) | Codex light | Codex full (Core / `--darkroom`) |
 |---|---|---|---|---|
-| Shared skills | `share-learning` only | 19 Core (all 26 with `--darkroom`) | None through plugin | 19 Core through plugin (all 26 with `--darkroom`) |
+| Shared skills | `share-learning` only | 20 Core (all 27 with `--darkroom`) | None through plugin | 20 Core through plugin (all 27 with `--darkroom`) |
 | Instructions | Claude defaults | Core instructions, rules, and profiles (`+ darkroom/` with `--darkroom`) | Managed `AGENTS.md` block | Same managed block (`+ darkroom/` with `--darkroom`) |
 | Role agents | None | 10 Core (`+ linear` with `--darkroom`) | None | Core native roles except `codex-verifier`, plus `claude-verifier` (`+ linear` with `--darkroom`) |
 | Hooks | Statusline only | Core Claude hook set (`+ linear-gate`, `knowledge-hint`, `promote-memory` with `--darkroom`) | None through plugin | Compatible user hooks |

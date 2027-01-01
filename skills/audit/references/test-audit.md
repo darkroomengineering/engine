@@ -63,6 +63,8 @@ junk pattern:
 - a public API, protocol, config or settings shape, migration, storage format,
   security boundary, platform behavior, default value, or release artifact;
 - call order, when the order is observable behavior;
+- a test flagged as a **good test** from real PR CI failures or local agent
+  sessions in the last 30 days because it caught a real mistake or regression;
 - a regression with a credible failure mode;
 - an invariant where source inspection is the cheapest independent guard: it
   fails when the user-facing key, byte, or path changes, and survives an

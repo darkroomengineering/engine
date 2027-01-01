@@ -2123,3 +2123,32 @@ describe("autoModeStrategy", () => {
     expect((await autoModeStrategy("autoMode", undefined, undefined, makeCtx())).keep).toBe(false);
   });
 });
+
+describe("mergeSettings — history retention default", () => {
+  test("ships cleanupPeriodDays 180 when unset and preserves an explicit user choice", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-settings-retention-"));
+    try {
+      const team = await composeSettings(join(import.meta.dir, ".."));
+      expect(team.cleanupPeriodDays).toBe(180);
+
+      const userUnsetPath = join(dir, "user-unset.json");
+      const userCustomPath = join(dir, "user-custom.json");
+      await writeFile(userUnsetPath, JSON.stringify({ model: "claude-opus-5-6" }));
+      await writeFile(userCustomPath, JSON.stringify({ cleanupPeriodDays: 365 }));
+
+      await mergeSettings(userUnsetPath, team, userUnsetPath);
+      const mergedUnset = JSON.parse(await readFile(userUnsetPath, "utf8")) as {
+        cleanupPeriodDays?: number;
+      };
+      expect(mergedUnset.cleanupPeriodDays).toBe(180);
+
+      await mergeSettings(userCustomPath, team, userCustomPath);
+      const mergedCustom = JSON.parse(await readFile(userCustomPath, "utf8")) as {
+        cleanupPeriodDays?: number;
+      };
+      expect(mergedCustom.cleanupPeriodDays).toBe(365);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
