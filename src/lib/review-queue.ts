@@ -28,25 +28,26 @@ export type ReviewQueueState =
       lastHead?: string;
     };
 
+// Shape-validated the same way version-delta.ts / quota.ts schema-adjacent
+// state validate on read: review-queue.json is hand-editable and every
+// consumer (statusline.ts, tool-cadence.ts, session-start.ts, review-batch.ts)
+// must degrade to "absent"/default on corruption instead of feeding
+// NaN/garbage downstream — repo policy stated at version-delta.ts:250-256.
+const ReviewQueueStateSchema = z.object({
+  /** Agent tool calls since the last commit. */
+  awaiting: z.number().int().nonnegative(),
+  /** Epoch ms of the FIRST spawn since the last commit (oldest unreviewed work). */
+  firstSpawnAt: z.number().optional(),
+  /** Epoch ms of the last nudge — debounce so we don't nag on every spawn. */
+  firedAt: z.number().optional(),
+  /** Git HEAD SHA recorded at the last drain/observation. When HEAD advances
+   *  past this — a commit Claude didn't run (another terminal), a fast-forward
+   *  pull, or a pulled-down PR merge — the queue drains even without a local
+   *  `git commit` event. */
+  lastHead: z.string().optional(),
+});
+
 export function parseReviewQueueState(raw: unknown): ReviewQueueState {
-  // Shape-validated the same way version-delta.ts / quota.ts schema-adjacent
-  // state validate on read: review-queue.json is hand-editable and every
-  // consumer (statusline.ts, tool-cadence.ts, session-start.ts, review-batch.ts)
-  // must degrade to "absent"/default on corruption instead of feeding
-  // NaN/garbage downstream — repo policy stated at version-delta.ts:250-256.
-  const ReviewQueueStateSchema = z.object({
-    /** Agent tool calls since the last commit. */
-    awaiting: z.number().int().nonnegative(),
-    /** Epoch ms of the FIRST spawn since the last commit (oldest unreviewed work). */
-    firstSpawnAt: z.number().optional(),
-    /** Epoch ms of the last nudge — debounce so we don't nag on every spawn. */
-    firedAt: z.number().optional(),
-    /** Git HEAD SHA recorded at the last drain/observation. When HEAD advances
-     *  past this — a commit Claude didn't run (another terminal), a fast-forward
-     *  pull, or a pulled-down PR merge — the queue drains even without a local
-     *  `git commit` event. */
-    lastHead: z.string().optional(),
-  });
   const parsed = ReviewQueueStateSchema.safeParse(raw);
   const lastHead =
     typeof raw === "object" && raw !== null && "lastHead" in raw && typeof raw.lastHead === "string"
@@ -131,7 +132,7 @@ export interface BashResult {
  *  already classified by isGitCommit, so false positives are near-impossible.
  *  Caveat: `git commit -q` prints nothing, so a quiet commit won't drain — a
  *  deliberate fail-safe (keep backpressure up rather than clear it unverified). */
-const COMMIT_SUMMARY = /\[.+\s[0-9a-f]{7,40}\]/;
+const COMMIT_SUMMARY = /\[[^[\]\r\n]+\s[0-9a-f]{7,40}\]/;
 
 export function commitSucceeded(result: BashResult | undefined): boolean {
   if (!result || result.interrupted) return false;
@@ -209,22 +210,47 @@ export function buildSurrenderNudge(count: number, dwellSeconds: number): string
   );
 }
 
+const GIT_WORD = /\bgit\b/;
+const COMMAND_DELIMITERS = /[|&;]+/;
+const NO_COMMIT = /--no-commit\b/;
+const COMMIT_TAIL = /\bcommit\b(?!-)/;
+const DRY_RUN = /--dry-run\b/;
+const PUSH_TAIL = /\bpush\b/;
+const HEAD_MOVING_TAIL = /\b(pull|merge|rebase|reset|checkout|switch|cherry-pick|am|revert)\b/;
+
+/** Match `\bgit\b` followed by `tailPattern` within the same shell command
+ *  segment (`[^|&;]*`) in linear time. Testing once from each segment's first
+ *  `\bgit\b` avoids quadratic rescanning on heredocs that mention `git`
+ *  repeatedly, since any later `\bgit\b` in the segment starts a strict suffix. */
+function gitCommandMatches(cmd: string, tailPattern: RegExp, exclude?: RegExp): boolean {
+  const firstGit = GIT_WORD.exec(cmd);
+  if (!firstGit) return false;
+  if (exclude?.test(cmd)) return false;
+  const afterFirstGit = cmd.slice(firstGit.index + firstGit[0].length);
+  if (!COMMAND_DELIMITERS.test(afterFirstGit)) {
+    return tailPattern.test(afterFirstGit);
+  }
+  for (const segment of cmd.slice(firstGit.index).split(COMMAND_DELIMITERS)) {
+    const match = GIT_WORD.exec(segment);
+    if (match && tailPattern.test(segment.slice(match.index + match[0].length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Does this Bash command perform a `git commit`? Matches `git … commit`
  *  (including `git -C x commit`, `git commit --amend`, `… && git commit -m`)
  *  but not `git commit-graph`, `git log`, or `--no-commit`. Intentionally
  *  simple; a missed/spurious reset only mis-times a backpressure nudge. */
 export function isGitCommit(cmd: string): boolean {
-  if (!/\bgit\b/.test(cmd)) return false;
-  if (/--no-commit\b/.test(cmd)) return false;
-  return /\bgit\b[^|&;]*\bcommit\b(?!-)/.test(cmd);
+  return gitCommandMatches(cmd, COMMIT_TAIL, NO_COMMIT);
 }
 
 /** Does this Bash command perform a `git push`? Mirrors isGitCommit's
  *  intentionally-simple shape. Excludes `--dry-run` (sends nothing). */
 export function isGitPush(cmd: string): boolean {
-  if (!/\bgit\b/.test(cmd)) return false;
-  if (/--dry-run\b/.test(cmd)) return false;
-  return /\bgit\b[^|&;]*\bpush\b/.test(cmd);
+  return gitCommandMatches(cmd, PUSH_TAIL, DRY_RUN);
 }
 
 /** A push that wasn't interrupted, shows a positive ref-update signal, and no
@@ -246,11 +272,8 @@ export function pushSucceeded(result: BashResult | undefined): boolean {
  *  pull/merge/rebase/reset/checkout/switch/cherry-pick/am/revert. Used to
  *  decide when to reconcile HEAD. Deliberately excludes status/log/diff/push
  *  (push is handled separately) so we don't run git on every status check. */
-const HEAD_MOVING =
-  /\bgit\b[^|&;]*\b(pull|merge|rebase|reset|checkout|switch|cherry-pick|am|revert)\b/;
 export function movesHead(cmd: string): boolean {
-  if (!/\bgit\b/.test(cmd)) return false;
-  return HEAD_MOVING.test(cmd);
+  return gitCommandMatches(cmd, HEAD_MOVING_TAIL);
 }
 
 /** Reconcile the queue against the real git HEAD. The first observation only
