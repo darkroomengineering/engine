@@ -17,7 +17,7 @@ import { CLAUDE_BRIDGE_ALLOWED_TOOLS, CLAUDE_BRIDGE_TOOLS } from "./claude-bridg
 import { sanitizeOutput } from "./codex.ts";
 import { createCowWorktree } from "./cow-worktree.ts";
 import { isPlainObject } from "./merge-keyed.ts";
-import { claudePath, isoNow, isWindows } from "./platform.ts";
+import { claudePath, isoNow, isWindows, mapConcurrent } from "./platform.ts";
 import {
   collectText,
   measurementEnv,
@@ -724,18 +724,18 @@ async function inspectWorktreeChanges(
   worktreePath: string,
   baseHead: string,
   initialIgnored?: ReadonlySet<string>,
+  opts?: { readonly includeDiff?: boolean },
 ): Promise<WorktreeInspection> {
-  const headRes = await runGitIn(["rev-parse", "HEAD"], worktreePath);
+  const [headRes, statusRes] = await Promise.all([
+    runGitIn(["rev-parse", "HEAD"], worktreePath),
+    runGitIn(["status", "--porcelain", "--ignored=matching", "-z", "-uall"], worktreePath),
+  ]);
   if (headRes.exitCode !== 0) {
     return { ok: false, error: `git rev-parse HEAD failed: ${headRes.stderr.trim()}` };
   }
   const currentHead = headRes.stdout.trim();
   const headMoved = currentHead !== baseHead;
 
-  const statusRes = await runGitIn(
-    ["status", "--porcelain", "--ignored=matching", "-z", "-uall"],
-    worktreePath,
-  );
   if (statusRes.exitCode !== 0) {
     return { ok: false, error: `git status failed: ${statusRes.stderr.trim()}` };
   }
@@ -787,6 +787,10 @@ async function inspectWorktreeChanges(
 
   if (changedFiles.length === 0 && !headMoved) {
     return { ok: true, changedFiles: [], diff: "", headMoved: false, hasIgnoredFiles };
+  }
+
+  if (opts?.includeDiff === false) {
+    return { ok: true, changedFiles, diff: "", headMoved, hasIgnoredFiles };
   }
 
   const diffRes = await runGitIn(["diff", "--no-color", baseHead], worktreePath);
@@ -1873,7 +1877,10 @@ export async function landSwarmWorktrees(
     );
   }
 
-  const headRes = await runGitIn(["rev-parse", "HEAD"], resolvedRepo);
+  const [headRes, repoStatus] = await Promise.all([
+    runGitIn(["rev-parse", "HEAD"], resolvedRepo),
+    runGitIn(["status", "--porcelain", "-uall"], resolvedRepo),
+  ]);
   if (headRes.exitCode !== 0 || !headRes.stdout.trim()) {
     throw new Error(`git rev-parse HEAD failed in "${resolvedRepo}": ${headRes.stderr.trim()}`);
   }
@@ -1884,7 +1891,6 @@ export async function landSwarmWorktrees(
     );
   }
 
-  const repoStatus = await runGitIn(["status", "--porcelain", "-uall"], resolvedRepo);
   if (repoStatus.exitCode !== 0) {
     throw new Error(`git status failed in "${resolvedRepo}": ${repoStatus.stderr.trim()}`);
   }
@@ -1894,6 +1900,80 @@ export async function landSwarmWorktrees(
     );
   }
 
+  type LaneLandPrep =
+    | { readonly kind: "error"; readonly message: string }
+    | { readonly kind: "clean"; readonly laneId: string }
+    | {
+        readonly kind: "patch";
+        readonly laneId: string;
+        readonly changedFiles: readonly string[];
+        readonly diff: string;
+      };
+
+  const LAND_INSPECT_CONCURRENCY = 8;
+  const preps = await mapConcurrent(
+    worktrees,
+    LAND_INSPECT_CONCURRENCY,
+    async ({ laneId, resolvedWt }): Promise<LaneLandPrep> => {
+      const laneState = recordedStates[laneId];
+      const inspection = await inspectWorktreeChanges(resolvedWt, baseHead, undefined, {
+        includeDiff: false,
+      });
+      if (!inspection.ok) {
+        return {
+          kind: "error",
+          message: `Failed to inspect worktree for lane "${laneId}": ${inspection.error}`,
+        };
+      }
+      if (inspection.headMoved) {
+        return {
+          kind: "error",
+          message: `Refusing to land lane "${laneId}": worktree HEAD moved from ${baseHead} (unexpected commit in worktree).`,
+        };
+      }
+      if (inspection.changedFiles.length === 0) {
+        return { kind: "clean", laneId };
+      }
+
+      const outOfScope = findOutOfScopeFiles(laneState?.paths, inspection.changedFiles, repoCtx);
+      if (outOfScope.length > 0) {
+        return {
+          kind: "error",
+          message: `Refusing to land lane "${laneId}": modified files outside declared scope (${outOfScope.join(", ")}).`,
+        };
+      }
+
+      const canonical = await computeCanonicalWorktreeDiff(resolvedWt, baseHead);
+      if (!canonical.ok) {
+        return {
+          kind: "error",
+          message: `git diff failed for lane "${laneId}": ${canonical.error}`,
+        };
+      }
+      if (!laneState?.diffDigest) {
+        return {
+          kind: "error",
+          message: `Refusing to land lane "${laneId}": missing verified diffDigest in ${SWARM_ROOT_MARKER_FILE}.`,
+        };
+      }
+      if (canonical.digest !== laneState.diffDigest) {
+        return {
+          kind: "error",
+          message: `Refusing to land lane "${laneId}": worktree diff changed after verification (expected ${laneState.diffDigest.slice(0, 12)}, got ${canonical.digest.slice(0, 12)}).`,
+        };
+      }
+      if (canonical.diff.length === 0) {
+        return { kind: "clean", laneId };
+      }
+      return {
+        kind: "patch",
+        laneId,
+        changedFiles: inspection.changedFiles,
+        diff: canonical.diff,
+      };
+    },
+  );
+
   const skippedCleanLanes: string[] = [];
   const patches: Array<{
     readonly laneId: string;
@@ -1901,51 +1981,18 @@ export async function landSwarmWorktrees(
     readonly diff: string;
   }> = [];
 
-  for (const { laneId, resolvedWt } of worktrees) {
-    const laneState = recordedStates[laneId];
-    const inspection = await inspectWorktreeChanges(resolvedWt, baseHead);
-    if (!inspection.ok) {
-      throw new Error(`Failed to inspect worktree for lane "${laneId}": ${inspection.error}`);
+  for (const prep of preps) {
+    if (prep.kind === "error") {
+      throw new Error(prep.message);
     }
-    if (inspection.headMoved) {
-      throw new Error(
-        `Refusing to land lane "${laneId}": worktree HEAD moved from ${baseHead} (unexpected commit in worktree).`,
-      );
-    }
-    if (inspection.changedFiles.length === 0) {
-      skippedCleanLanes.push(laneId);
-      continue;
-    }
-
-    const outOfScope = findOutOfScopeFiles(laneState?.paths, inspection.changedFiles, repoCtx);
-    if (outOfScope.length > 0) {
-      throw new Error(
-        `Refusing to land lane "${laneId}": modified files outside declared scope (${outOfScope.join(", ")}).`,
-      );
-    }
-
-    const canonical = await computeCanonicalWorktreeDiff(resolvedWt, baseHead);
-    if (!canonical.ok) {
-      throw new Error(`git diff failed for lane "${laneId}": ${canonical.error}`);
-    }
-    if (!laneState?.diffDigest) {
-      throw new Error(
-        `Refusing to land lane "${laneId}": missing verified diffDigest in ${SWARM_ROOT_MARKER_FILE}.`,
-      );
-    }
-    if (canonical.digest !== laneState.diffDigest) {
-      throw new Error(
-        `Refusing to land lane "${laneId}": worktree diff changed after verification (expected ${laneState.diffDigest.slice(0, 12)}, got ${canonical.digest.slice(0, 12)}).`,
-      );
-    }
-    if (canonical.diff.length === 0) {
-      skippedCleanLanes.push(laneId);
+    if (prep.kind === "clean") {
+      skippedCleanLanes.push(prep.laneId);
       continue;
     }
     patches.push({
-      laneId,
-      changedFiles: inspection.changedFiles,
-      diff: canonical.diff,
+      laneId: prep.laneId,
+      changedFiles: prep.changedFiles,
+      diff: prep.diff,
     });
   }
 
