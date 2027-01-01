@@ -155,9 +155,12 @@ const isCommit = async (root: string, ref: string): Promise<boolean> =>
  *  first; "head": local HEAD. */
 async function resolveBase(root: string): Promise<string> {
   if ((await baseRefSetting(root)) === "head") return "HEAD";
-  const symbolic = await git(root, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]);
+  const [symbolic, origin] = await Promise.all([
+    git(root, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]),
+    git(root, ["remote", "get-url", "origin"]),
+  ]);
   const remoteHead = symbolic.exit === 0 ? symbolic.stdout.trim() : "";
-  const hasOrigin = (await git(root, ["remote", "get-url", "origin"])).exit === 0;
+  const hasOrigin = origin.exit === 0;
   if (hasOrigin) {
     const branch = remoteHead.startsWith("origin/") ? remoteHead.slice("origin/".length) : "main";
     // Bounded, and never prompts: a slow or unreachable remote leaves the cached ref.
@@ -176,13 +179,11 @@ async function resolveBase(root: string): Promise<string> {
   return "HEAD";
 }
 
-async function ensureIgnored(root: string): Promise<void> {
+async function ensureIgnored(root: string, commonDir: string): Promise<void> {
   if ((await git(root, ["check-ignore", "-q", `${WORKTREES_DIR}/`])).exit === 0) return;
-  const common = await git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const dir = common.stdout.trim();
-  if (common.exit !== 0 || !isAbsolute(dir)) return;
-  await mkdir(join(dir, "info"), { recursive: true });
-  const exclude = join(dir, "info", "exclude");
+  if (!isAbsolute(commonDir)) return;
+  await mkdir(join(commonDir, "info"), { recursive: true });
+  const exclude = join(commonDir, "info", "exclude");
   const current = await readFile(exclude, "utf8").catch(() => "");
   const lead = current && !current.endsWith("\n") ? "\n" : "";
   await appendFile(exclude, `${lead}/${WORKTREES_DIR}/\n`);
@@ -246,12 +247,18 @@ export async function create(raw: string): Promise<number> {
     return 1;
   }
   const cwd = input.data.cwd && isAbsolute(input.data.cwd) ? input.data.cwd : process.cwd();
-  const top = await git(cwd, ["rev-parse", "--show-toplevel"]);
-  if (top.exit !== 0 || !top.stdout.trim()) {
+  const rev = await git(cwd, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-common-dir",
+  ]);
+  const [toplevel, commonDir] = rev.stdout.trim().split("\n");
+  if (rev.exit !== 0 || !toplevel) {
     log(`${cwd} is not inside a git repository`);
     return 1;
   }
-  const root = await realpath(top.stdout.trim());
+  const root = await realpath(toplevel);
   const path = join(root, WORKTREES_DIR, name);
   const branch = `worktree-${name}`;
   for (const dir of [join(root, ".claude"), join(root, WORKTREES_DIR)]) {
@@ -260,12 +267,10 @@ export async function create(raw: string): Promise<number> {
       return 1;
     }
   }
-
-  const common = await git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  if (common.exit !== 0 || !isAbsolute(common.stdout.trim())) return 1;
+  if (!commonDir || !isAbsolute(commonDir)) return 1;
   // Git registers the worktree before checkout. Serialize reuse with creation
   // so a second hook cannot return a path whose checkout is still in progress.
-  const lock = join(common.stdout.trim(), "worktree-create", `${name}.lock`);
+  const lock = join(commonDir, "worktree-create", `${name}.lock`);
   const deadline = Date.now() + 30_000;
   let release: () => Promise<void>;
   while (true) {
@@ -293,19 +298,23 @@ export async function create(raw: string): Promise<number> {
         log(`${path} exists and is not a worktree; not touching it`);
         return 1;
       }
-      await ensureIgnored(root);
-      const branchExists =
-        (await git(root, ["rev-parse", "--verify", "-q", `refs/heads/${branch}`])).exit === 0;
+      const [, branchCheck] = await Promise.all([
+        ensureIgnored(root, commonDir),
+        git(root, ["rev-parse", "--verify", "-q", `refs/heads/${branch}`]),
+      ]);
+      const branchExists = branchCheck.exit === 0;
       const target = branchExists ? [path, branch] : ["-b", branch, path, await resolveBase(root)];
+      let marker: string | undefined;
       await createCowWorktree(root, path, target, undefined, async () => {
-        await writeFile(await provisioningMarker(path), "");
+        marker = await provisioningMarker(path);
+        await writeFile(marker, "");
       });
       if (!(await isWorktree(root, path))) {
         log(`no worktree at ${path}`);
         return 1;
       }
       await copyIncluded(root, path);
-      await unlink(await provisioningMarker(path));
+      await unlink(marker ?? (await provisioningMarker(path)));
     }
   } finally {
     await release();
