@@ -379,7 +379,7 @@ async function main() {
     if (!process.env.ENGINE_STOP_GATE && !process.env.ENGINE_STOP_GATE_CMD) return {};
     const stopPayload = parseHookObject(await Bun.stdin.text());
     const terminationReason = stringField(stopPayload.terminationReason);
-    if (terminationReason !== undefined && terminationReason !== "NO_TOOL_CALL") return {};
+    if (terminationReason !== "NO_TOOL_CALL") return {};
     const workspaceFirst = Array.isArray(stopPayload.workspacePaths)
       ? stopPayload.workspacePaths.find((p): p is string => typeof p === "string")
       : undefined;

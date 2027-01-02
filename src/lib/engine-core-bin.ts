@@ -242,17 +242,22 @@ function latestSourceMtimeMs(path: string): number {
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(path);
-  } catch {
-    return 0;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? 0 : Number.POSITIVE_INFINITY;
   }
-  if (st.isSymbolicLink()) return 0;
+  if (st.isSymbolicLink()) return Number.POSITIVE_INFINITY;
   if (st.isFile()) return st.mtimeMs;
   if (!st.isDirectory()) return 0;
   let latest = 0;
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
-    if (entry.name === "target") continue;
-    const child = latestSourceMtimeMs(join(path, entry.name));
-    if (child > latest) latest = child;
+  try {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (entry.name === "target") continue;
+      const child = latestSourceMtimeMs(join(path, entry.name));
+      if (child > latest) latest = child;
+      if (latest === Number.POSITIVE_INFINITY) return latest;
+    }
+  } catch {
+    return Number.POSITIVE_INFINITY;
   }
   return latest;
 }

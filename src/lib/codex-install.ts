@@ -166,9 +166,16 @@ async function assertFirstInstallDestinationsAbsent(
 
 const DEFAULT_CONTEXT7_URL = "https://mcp.context7.com/mcp/oauth";
 
+interface CodexMcpReplacement {
+  name: CodexManagedMcpServer;
+  previousBlock: string;
+  nextHash: string;
+}
+
 interface CodexMcpSyncResult {
   hashes: Partial<Record<CodexManagedMcpServer, string>>;
   added: Array<[CodexManagedMcpServer, string]>;
+  replaced: CodexMcpReplacement[];
   changed: boolean;
 }
 
@@ -226,6 +233,7 @@ async function syncManagedCodexMcps(
   let changed = false;
   const hashes: Partial<Record<CodexManagedMcpServer, string>> = {};
   const added: Array<[CodexManagedMcpServer, string]> = [];
+  const replaced: CodexMcpReplacement[] = [];
 
   for (const [name, spec] of desired) {
     const recordedHash = recorded[name] ?? null;
@@ -244,11 +252,13 @@ async function syncManagedCodexMcps(
         if (recordedHash === desiredHash) {
           hashes[name] = recordedHash;
         } else {
-          const replaced = replaceCodexMcpBlock(next, state.ownedBlock, name, spec);
-          if (replaced !== null) {
-            next = replaced;
+          const previousBlock = next.slice(state.ownedBlock.start, state.ownedBlock.end);
+          const updated = replaceCodexMcpBlock(next, state.ownedBlock, name, spec);
+          if (updated !== null) {
+            next = updated;
             changed = true;
             hashes[name] = desiredHash;
+            replaced.push({ name, previousBlock, nextHash: desiredHash });
           } else {
             hashes[name] = recordedHash;
           }
@@ -294,26 +304,33 @@ async function syncManagedCodexMcps(
   if (changed) {
     await commitConfigText(paths, text, next);
   }
-  return { hashes, added, changed };
+  return { hashes, added, replaced, changed };
 }
 
-/** Drop the blocks this install added from captured config.toml drift, so failure
- *  compensation keeps a concurrent user edit without re-applying unowned entries. */
-function withoutAddedCodexMcps(
+/** Undo the MCP additions and replacements this install made from captured
+ *  config.toml drift, so failure compensation keeps a concurrent user edit
+ *  without leaving unowned or hash-mismatched blocks behind. */
+function withoutSyncedCodexMcps(
   drift: CodexExplicitStateDrift,
-  added: ReadonlyArray<[CodexManagedMcpServer, string]>,
+  synced: Pick<CodexMcpSyncResult, "added" | "replaced">,
 ): CodexExplicitStateDrift {
   const config = drift.config;
-  if (!config?.present || added.length === 0) return drift;
+  if (!config?.present || (synced.added.length === 0 && synced.replaced.length === 0)) return drift;
   let text = new TextDecoder().decode(config.bytes);
-  let removedAny = false;
-  for (const [name, blockHash] of [...added].reverse()) {
+  let mutated = false;
+  for (const [name, blockHash] of [...synced.added].reverse()) {
     const state = codexMcpConfigState(text, name, blockHash);
     if (state.kind !== "present" || !state.ownedBlock) continue;
     text = removeCodexMcpBlock(text, state.ownedBlock);
-    removedAny = true;
+    mutated = true;
   }
-  if (!removedAny) return drift;
+  for (const { name, previousBlock, nextHash } of [...synced.replaced].reverse()) {
+    const state = codexMcpConfigState(text, name, nextHash);
+    if (state.kind !== "present" || !state.ownedBlock) continue;
+    text = `${text.slice(0, state.ownedBlock.start)}${previousBlock}${text.slice(state.ownedBlock.end)}`;
+    mutated = true;
+  }
+  if (!mutated) return drift;
   if (text === "") return { ...drift, config: { present: false, hash: null } };
   const bytes = new TextEncoder().encode(text);
   return { ...drift, config: { ...config, bytes, hash: contentHash(bytes) } };
@@ -393,7 +410,7 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
   }
   await assertCodexExplicitStateUnchanged(paths, explicitState);
   let operationExplicitState = explicitState;
-  let syncedMcps: CodexMcpSyncResult = { hashes: {}, added: [], changed: false };
+  let syncedMcps: CodexMcpSyncResult = { hashes: {}, added: [], replaced: [], changed: false };
   try {
     await mkdir(paths.codexHome, { recursive: true });
     await installPreparedManagedSource(paths, preparedSource);
@@ -490,8 +507,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
   } catch (cause) {
     const capturedDrift = await captureCodexExplicitStateDrift(paths, operationExplicitState);
     const explicitDrift =
-      syncedMcps.added.length > 0
-        ? withoutAddedCodexMcps(capturedDrift, syncedMcps.added)
+      syncedMcps.added.length > 0 || syncedMcps.replaced.length > 0
+        ? withoutSyncedCodexMcps(capturedDrift, syncedMcps)
         : capturedDrift;
     await stripManagedHooks(paths).catch(() => false);
     if (!previous && options.profile === "full") {
