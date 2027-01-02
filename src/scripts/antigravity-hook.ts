@@ -18,6 +18,7 @@ const HOOK_TARGETS: Record<AntigravityHookTarget, string> = {
   "spawn-cap": "src/hooks/spawn-cap.ts",
   "test-protect": "src/hooks/test-protect.ts",
   "pre-edit-validate": "src/hooks/pre-edit-validate.ts",
+  "stop-gate": "src/hooks/stop-gate.ts",
 };
 
 const HOOK_GROUPS: Record<AntigravityHookGroup, readonly AntigravityHookTarget[]> = {
@@ -372,6 +373,29 @@ async function main() {
     } else {
       throw new Error("unknown Antigravity hook target");
     }
+  }
+
+  if (targets.length === 1 && targets[0] === "stop-gate") {
+    if (!process.env.ENGINE_STOP_GATE && !process.env.ENGINE_STOP_GATE_CMD) return {};
+    const stopPayload = parseHookObject(await Bun.stdin.text());
+    const terminationReason = stringField(stopPayload.terminationReason);
+    if (terminationReason !== undefined && terminationReason !== "NO_TOOL_CALL") return {};
+    const workspaceFirst = Array.isArray(stopPayload.workspacePaths)
+      ? stopPayload.workspacePaths.find((p): p is string => typeof p === "string")
+      : undefined;
+    const cwd = validDirectory(stringField(stopPayload.cwd, workspaceFirst) ?? process.cwd());
+    const sessionId = stringField(stopPayload.conversationId, stopPayload.session_id);
+    const { evaluateStopGate } = await import("../lib/stop-gate.ts");
+    const outcome = await evaluateStopGate({
+      payload: {
+        ...(cwd ? { cwd } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+      },
+    });
+    if (outcome.action === "block") {
+      return { decision: "continue", reason: outcome.stderr };
+    }
+    return {};
   }
 
   const fallbackData = join(homedir(), ".gemini", "config", "cc-settings-data");

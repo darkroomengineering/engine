@@ -8,6 +8,7 @@ export const ANTIGRAVITY_HOOK_TARGETS = {
   "spawn-cap": "src/hooks/spawn-cap.ts",
   "test-protect": "src/hooks/test-protect.ts",
   "pre-edit-validate": "src/hooks/pre-edit-validate.ts",
+  "stop-gate": "src/hooks/stop-gate.ts",
 } as const;
 
 export const ANTIGRAVITY_HOOK_ADAPTER = "src/scripts/antigravity-hook.ts";
@@ -80,6 +81,7 @@ export function antigravityHookDefinition(runtimeRoot: string) {
       { matcher: "^write_file$", hooks: [command("test-protect", 5)] },
       { matcher: "^invoke_subagent$", hooks: [command("spawn-cap", 5)] },
     ],
+    Stop: [command("stop-gate", 300)],
   };
 }
 

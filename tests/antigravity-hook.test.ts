@@ -450,3 +450,53 @@ test("fast-safe allowlist and per-target pre-gates preserve parity on sensitive 
     expect(res.result, arg).toBeUndefined();
   }
 }, 30_000);
+
+test("stop-gate allows by default, continues on failing NO_TOOL_CALL when opted in, and skips USER_CANCELED", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "cc-agy-stop-gate-"));
+  try {
+    Bun.spawnSync(["git", "init", "-q"], { cwd: workspace });
+    const failScript = join(workspace, "fail.ts");
+    await writeFile(failScript, 'console.error("boom"); process.exit(1);\n');
+    const cmd = `${process.execPath} ${failScript}`;
+
+    const disabled = await runHook("stop-gate", {
+      hookEventName: "Stop",
+      cwd: workspace,
+      conversationId: "stop-disabled",
+      terminationReason: "NO_TOOL_CALL",
+    });
+    expect(disabled.code).toBe(0);
+    expect(disabled.result).toBeUndefined();
+
+    const blocked = await runHook(
+      "stop-gate",
+      {
+        hookEventName: "Stop",
+        cwd: workspace,
+        conversationId: "stop-blocked",
+        terminationReason: "NO_TOOL_CALL",
+      },
+      { ENGINE_STOP_GATE: "1", ENGINE_STOP_GATE_CMD: cmd },
+    );
+    expect(blocked.code).toBe(0);
+    expect(blocked.result).toMatchObject({
+      decision: "continue",
+      reason: expect.stringContaining("boom"),
+    });
+
+    const canceled = await runHook(
+      "stop-gate",
+      {
+        hookEventName: "Stop",
+        cwd: workspace,
+        conversationId: "stop-canceled",
+        terminationReason: "USER_CANCELED",
+      },
+      { ENGINE_STOP_GATE: "1", ENGINE_STOP_GATE_CMD: cmd },
+    );
+    expect(canceled.code).toBe(0);
+    expect(canceled.result).toBeUndefined();
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
