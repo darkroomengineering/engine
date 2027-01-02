@@ -190,6 +190,41 @@ describe("permissionsStrategy", () => {
     }
   });
 
+  test("upgrades remove shipped execution grants while preserving personal rules", async () => {
+    const grants = [
+      "Bash(bun:*)",
+      "Bash(bunx:*)",
+      "Bash(npm run:*)",
+      "Bash(git push:*)",
+      "Bash(gh:*)",
+      "Bash(npx react-doctor:*)",
+      "Bash(npx deslop:*)",
+    ];
+    const team = await composeSettings(join(import.meta.dir, ".."));
+    const personal = "Bash(gh issue list:*)";
+    const user = { allow: [...grants, personal], deny: ["Bash(bun:*)"] };
+    for (const baselineSettings of [undefined, { permissions: { allow: grants } }]) {
+      const ctx = makeCtx({ baselineSettings });
+      const result = await permissionsStrategy("permissions", team.permissions, user, ctx);
+      expect(result.keep).toBe(true);
+      if (!result.keep) return;
+      expect(result.value).toMatchObject({
+        allow: expect.arrayContaining([personal]),
+        deny: expect.arrayContaining(["Bash(bun:*)"]),
+      });
+      for (const grant of grants) {
+        expect(result.value).not.toMatchObject({ allow: expect.arrayContaining([grant]) });
+      }
+    }
+  });
+
+  test("a grant outside the recorded team baseline belongs to the user", async () => {
+    const ctx = makeCtx({ baselineSettings: { permissions: { allow: [] } } });
+    const user = { allow: ["Bash(gh:*)"] };
+    const result = await permissionsStrategy("permissions", {}, user, ctx);
+    expect(result).toMatchObject({ keep: true, value: user });
+  });
+
   test("retired Tool(*) allow rules are pruned; deny and ask keep them", async () => {
     const ctx = makeCtx();
     const team = { allow: ["Read", "Edit", "Grep"] };
@@ -2022,6 +2057,24 @@ describe("team-owned marketplace entries across a rerun", () => {
 });
 
 describe("autoModeStrategy", () => {
+  test("upgrades without a baseline retire only the exact setup exception", async () => {
+    const grant =
+      "Repo Setup Scripts: Running a setup or install script committed in the session's repo (`bash setup.sh`, `bun src/setup.ts`, `./setup.ps1`) is routine local setup, not untrusted code execution";
+    const personal = "Repo Setup Scripts: check the source before executing";
+    const team = await composeSettings(join(import.meta.dir, ".."));
+    const result = await autoModeStrategy(
+      "autoMode",
+      team.autoMode,
+      { allow: ["$defaults", grant, personal] },
+      makeCtx(),
+    );
+    expect(result).toMatchObject({
+      keep: true,
+      value: { allow: expect.arrayContaining([personal]) },
+    });
+    expect(result).not.toMatchObject({ value: { allow: expect.arrayContaining([grant]) } });
+  });
+
   async function merged(team: unknown, user: unknown, ctx = makeCtx()): Promise<unknown> {
     const r = await autoModeStrategy("autoMode", team, user, ctx);
     if (!r.keep) throw new Error("expected keep");

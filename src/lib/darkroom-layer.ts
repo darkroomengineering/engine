@@ -37,11 +37,7 @@ export const DARKROOM_MCP_SERVERS = ["figma"] as const;
 export const DARKROOM_HOOK_HANDLERS = ["linear-gate", "knowledge-hint", "promote-memory"] as const;
 
 export const DARKROOM_PERMISSION_ALLOW_RULES: readonly string[] = [
-  "Bash(bun:*)",
-  "Bash(bunx:*)",
   "Bash(biome:*)",
-  "Bash(npx react-doctor:*)",
-  "Bash(npx deslop:*)",
   "Bash(op vault list:*)",
   "Bash(op item list:*)",
   "Bash(op account list:*)",

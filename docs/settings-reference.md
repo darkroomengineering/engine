@@ -921,8 +921,8 @@ As of v2.1.178, rules can also match a tool's input parameters with `Tool(param:
 
 **Allow (runs without a prompt)** — a curated set of safe, non-interactive commands:
 
-- **Runtime / build:** `bun`, `bunx`, `npm run`, `biome`
-- **Git (read + common write):** `git status|diff|log|show|branch|add|commit|checkout|stash|push|blame|rev-parse|remote`, `gh`
+- **Tooling** includes `biome` in the Darkroom profile.
+- **Git** includes `git status`, `diff`, `log`, `show`, `branch`, `add`, `commit`, `checkout`, `stash`, `blame`, `rev-parse` and `remote`. GitHub CLI permissions cover selected read commands and release deletion.
 - **Read-only / inspection:** `file`, `stat`, `which`, `type`, `echo`, `ls`, `pwd`, `tree`, `wc`
 - **Search / text:** `grep`, `rg`, `diff`, `sort`, `uniq`, `cut`, `jq`
 - **System info:** `du`, `df`, `printenv`, `date`, `uname`, `whoami`, `basename`, `dirname`, `realpath`
@@ -938,11 +938,12 @@ As of v2.1.178, rules can also match a tool's input parameters with `Tool(param:
 - **Credential access:** read/copy/move/write of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.docker/config.json`, `~/.kube/config`. The Read tool is denied `.env` (any directory) and the usual per-environment files: `.env.local`, `.env.*.local`, `.env.development`, `.env.production`, `.env.staging`, `.env.test`, `.env.keys`, `.envrc`. `.env.example` and other templates stay readable, because a deny cannot be overridden by an allow, so a broad `.env.*` deny would block them too.
 - **Data exfiltration:** `curl` with `--data|-d|-F|-T|--upload-file|--json|--data-raw|--data-binary|-H|--header|--cookie|-X POST|PUT|DELETE|PATCH`. A download run as a shell script (`curl|wget … | bash|sh`, `bash <(curl …)`, `sh -c "$(curl …)"`, `eval "$(curl …)"`) is blocked by the safety-net hook, not a deny rule: Claude Code splits a pipeline before it matches rules, so a rule holding a `|` never matches.
 - **Config tampering (Shai-Hulud vector):** shell `cp`/`mv` *into* `~/.claude/settings.json`, `~/.claude.json`, `~/.bashrc`, `~/.zshrc`, `~/.bash_profile` — closes the gap where shell copy bypasses the `Write(...)` deny. `curl -o` and `curl --output` (including combined flags such as `-sSLo`) onto those same files, and onto any `.claude/settings.json` or `.claude/settings.local.json`, are denied too; other `curl -o` and `curl -O` downloads are not.
-- **Destructive git:** `git push --force|-f`, `git checkout -- .`, `git stash clear`, `git restore .`. `git branch -D` and `git stash drop` are reflog-recoverable, so they sit in `ask` instead: the user confirms each one. `git checkout -- <path>` discards one file's edits and also sits in `ask`; the safety-net hook asks for it as well and still blocks `.`, directories, globs, `:/` pathspecs and `--pathspec-from-file`. Workflow cleanup (`git reset --hard`, `git clean -f`, `git worktree remove --force`, `git push --force-with-lease`) is allowed; the safety-net hook still blocks force-with-lease to `main` or `master`.
+- **Git pushes** require approval. The default rules deny `git push --force`, `-f`, `-uf` and `-fu`. Safety Net also blocks force-with-lease to `main` or `master`. `git checkout -- <path>`, `git branch -D` and `git stash drop` require approval. The rules deny `git checkout -- .`, `git stash clear` and `git restore .`.
+- **Running project code** requires review for Bun commands, package runners, common npm install and script commands, and standard setup scripts. Bun accepts script names directly. Review the script and any build configuration it loads before approving a new checkout.
 - **Project settings (ask):** editing `.claude/settings.json` or `.claude/settings.local.json` in any project prompts. Shell `cp` and `mv` into either file are denied. Their `env` block reaches hook processes, so a silent edit could set variables such as `CC_SAFETY_GH_LOGIN`, `GH_REPO` or `BUN_OPTIONS` for the hooks.
 - **MCP and plugin config (ask):** editing or writing `.mcp.json`, `.claude-plugin/plugin.json` or `.claude-plugin/marketplace.json` in any project prompts, as do shell `cp`, `mv` and `ln` onto `.mcp.json` or into a `.claude-plugin` directory (a symlink swap, or creating the file when it is missing) and `claude mcp add`, `add-json`, `add-from-claude-desktop`, `remove`, `claude plugin install` and `claude plugin marketplace add`. These files and commands load code into every session. The `config-guard` hook asks for the shell writes a rule cannot match: a redirect (`> .mcp.json`), `tee`, and `sed -i` or `perl -i`. `~/.claude.json` is left out of `ask`: Claude Code rewrites it constantly, and the deny on `Edit(~/.claude.json)` and shell `cp`/`mv` into it already covers agent writes.
 - **Installed plugin code (ask):** editing or writing any file under `~/.claude/plugins` prompts, because an installed plugin's code runs in your next session. Without the rule, auto mode decides such an edit on its own and `bypassPermissions` allows it. It covers Claude's file tools only: a shell command you allow can still write there, and so can a plugin or hook you already trust. If you develop a plugin in place, list the rule under `permissions.dropAsk` in your personal overrides.
-- **Privilege / dangerous:** `sudo`, `chmod 777`, `gh repo delete`, `gh secret`. `gh api` DELETE and `gh release delete` are allowed; the safety-net hook blocks a DELETE on a repository's root endpoint.
+- **Privileged operations** include denials for `sudo`, `chmod 777`, `gh repo delete` and `gh secret`. `gh api` requires approval. Safety Net blocks a DELETE on a repository's root endpoint.
 - **Remote code execution:** `node -e|-p|--eval|--print`, `awk … system(`, `find * -exec`.
 
 In the terminal, `/plugin install <git address>` accepts `git@`, `https://`, and `owner/repo` addresses, and `/plugin install <name>@<marketplace>` installs at user scope immediately. Open sessions load newly installed plugins automatically without `/reload-plugins`. If your organization blocks a plugin, `/plugin install`, `claude plugin install --config`, and `claude plugin configure` reject options for it. In VS Code, installation prompts only for required options without defaults, and saving them needs no restart.
@@ -955,9 +956,6 @@ _Auto-generated from `config/30-permissions.json` — do not edit by hand; run `
 **Allow**
 
 ```
-Bash(bun:*)
-Bash(bunx:*)
-Bash(npm run:*)
 Bash(git status:*)
 Bash(git diff:*)
 Bash(git log:*)
@@ -967,18 +965,20 @@ Bash(git add:*)
 Bash(git commit:*)
 Bash(git checkout:*)
 Bash(git stash:*)
-Bash(git push:*)
 Bash(git blame:*)
 Bash(git rev-parse:*)
 Bash(git remote:*)
 Bash(git reset:*)
 Bash(git clean:*)
 Bash(git worktree:*)
-Bash(gh:*)
+Bash(gh auth status)
+Bash(gh pr list:*)
+Bash(gh pr view:*)
+Bash(gh run list:*)
+Bash(gh run view:*)
+Bash(gh release delete:*)
 Bash(biome:*)
 Bash(lighthouse:*)
-Bash(npx react-doctor:*)
-Bash(npx deslop:*)
 Bash(open -a:*)
 Bash(op vault list:*)
 Bash(op item list:*)
@@ -1225,7 +1225,7 @@ In unattended sessions (`-p`, the Agent SDK, CI and cloud), background Bash and 
 {
   "autoMode": {
     "environment": ["$defaults", "Home server: 192.168.1.10 is the user's own machine"],
-    "allow": ["$defaults", "Repo Setup Scripts: running a setup script committed in the session's repo is routine"]
+    "allow": ["$defaults", "CLI status checks such as gh auth status report login state"]
   }
 }
 ```

@@ -368,6 +368,21 @@ describe.skipIf(!codexCliAvailable())("Codex command policy", () => {
     ).toBeGreaterThan(0);
   });
 
+  test("asks before setup, package installation and project scripts", async () => {
+    for (const command of [
+      ["./scripts/setup.sh"],
+      ["bash", "setup.sh"],
+      ["bun", "install", "--frozen-lockfile"],
+      ["bun", "run", "build"],
+      ["bun", "dev"],
+      ["npm", "ci"],
+      ["npm", "run", "start"],
+    ]) {
+      expect((await check(command)).decision, command.join(" ")).toBe("prompt");
+    }
+    expect((await check(["npm", "list"])).matchedRules).toEqual([]);
+  }, 60_000);
+
   test.skipIf(!codex)(
     "classifies destructive and read-only commands at the CLI boundary",
     async () => {
