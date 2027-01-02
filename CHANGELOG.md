@@ -6,6 +6,20 @@ All notable changes to Engine are documented here. Each entry says what people u
 
 ## [Unreleased]
 
+## [18.1.0] — 2027-01-02
+
+Aligns MCP servers, the opt-in Stop verification gate, and Darkroom agents across Claude Code, Antigravity, and Codex, tightens approval prompts before running checkout setup or package scripts, and prevents stale local `engine-core` builds from breaking startup hooks.
+
+**Added:**
+- **Cross-host MCP parity (`context7`, `tldr`, `browsee`).** Codex now installs managed `context7` and bundled `native-ts` `tldr` MCP entries alongside `browsee` and `figma` (`--darkroom`), Antigravity now runs the bundled `native-ts` `tldr` codemap server by default instead of requiring archived `llm-tldr`, and Claude Code auto-wires Browsee when installed.
+- **Antigravity `Stop` verification gate and Codex `linear` agent.** Antigravity now wires the opt-in `Stop` verification gate (`ENGINE_STOP_GATE=1` / `ENGINE_STOP_GATE_CMD`), and Codex `--darkroom` installs `linear` as a read-only native agent.
+
+**Changed:**
+- **Approval required for checkout setup scripts, package runners, pushes, and `gh api`.** Claude Code retires broad auto-approvals for Bun, `npm run`, `git push`, `gh`, and repo setup scripts on upgrade while preserving personal rules and selected read-only `gh` commands; Codex prompts before running matching setup and package commands outside the sandbox.
+
+**Fixed:**
+- **Stale local `engine-core` binaries during `setup.sh`.** Installations from a checkout with an older local build now skip the stale binary and download the verified release or rebuild instead of breaking `SessionStart` hooks with missing subcommands.
+
 ## [18.0.1] — 2027-01-01
 
 Fixes cross-platform `engine-core` builds so Linux ARM64 and Windows prebuilt binaries pass release tests and publish alongside macOS and Linux x64.
