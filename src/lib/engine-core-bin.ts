@@ -3,7 +3,7 @@
 // `~/.claude/bin/engine-core(.exe)`. Fail-open: when neither a local build nor
 // a verified release binary is available, callers fall back to zero-dep JS/TS.
 
-import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -238,6 +238,50 @@ async function downloadVerifiedReleaseBinary(
   return { installed: true };
 }
 
+function latestSourceMtimeMs(path: string): number {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return 0;
+  }
+  if (st.isSymbolicLink()) return 0;
+  if (st.isFile()) return st.mtimeMs;
+  if (!st.isDirectory()) return 0;
+  let latest = 0;
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    if (entry.name === "target") continue;
+    const child = latestSourceMtimeMs(join(path, entry.name));
+    if (child > latest) latest = child;
+  }
+  return latest;
+}
+
+/**
+ * Return true when `<prebuiltPath>` is a regular file whose mtime is at least
+ * as new as the Rust crate sources under `<sourceDir>`. Prevents `setup.sh`
+ * from installing a stale `target/release/engine-core` left over from an
+ * earlier checkout after Rust subcommands or policies change.
+ */
+export function isLocalPrebuiltFresh(sourceDir: string, prebuiltPath: string): boolean {
+  let binMtime: number;
+  try {
+    const st = lstatSync(prebuiltPath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    binMtime = st.mtimeMs;
+  } catch {
+    return false;
+  }
+  for (const srcPath of [
+    resolve(sourceDir, "Cargo.toml"),
+    resolve(sourceDir, "Cargo.lock"),
+    resolve(sourceDir, "crates", "engine-core"),
+  ]) {
+    if (latestSourceMtimeMs(srcPath) > binMtime) return false;
+  }
+  return true;
+}
+
 export interface InstallEngineCoreResult {
   installed: boolean;
   path: string | null;
@@ -266,7 +310,7 @@ export async function installEngineCoreBinary(
   const dest = installedEngineCorePath(claudeDir);
   const installedDigest = readVerifiedInstalledDigest(claudeDir);
   const prebuilt = resolve(sourceDir, "target", "release", ENGINE_CORE_BIN_NAME);
-  if (existsSync(prebuilt)) {
+  if (existsSync(prebuilt) && isLocalPrebuiltFresh(sourceDir, prebuilt)) {
     const { unchanged } = await installLocalBinaryIfChanged(prebuilt, dest, installedDigest);
     progressOk(
       unchanged
