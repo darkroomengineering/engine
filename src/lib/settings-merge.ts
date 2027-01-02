@@ -244,11 +244,18 @@ export const RETIRED_PERMISSION_RULES = new Set<string>([
   "Bash(mv * ~/.bash_profile:*)",
 ]);
 
-// Allow rules cc-settings shipped as `Tool(*)`. Claude Code reads `(*)` on
-// path-scoped tools as "working directories only" and warns at startup; the
-// bare tool name is the all-paths allow these rules always meant. Pruned from
-// `allow` only, so the union merge does not keep them as user extras.
+// Path-scoped Tool(*) grants cause a startup warning. The bare tool name covers all paths.
 export const RETIRED_ALLOW_RULES = new Set<string>(["Read(*)", "Edit(*)", "Grep(*)"]);
+
+const EXECUTION_GRANTS = [
+  "Bash(bun:*)",
+  "Bash(bunx:*)",
+  "Bash(npm run:*)",
+  "Bash(git push:*)",
+  "Bash(gh:*)",
+  "Bash(npx react-doctor:*)",
+  "Bash(npx deslop:*)",
+];
 
 export function permissionRuleIsDeprecated(rule: string): boolean {
   return DEPRECATED_PERMISSION_PATTERNS.some((re) => re.test(rule));
@@ -493,14 +500,26 @@ export const permissionsStrategy: Strategy = async (_key, team, user, ctx) => {
   const u = asRecord(user);
   const { opts } = ctx;
 
+  // The union would otherwise carry broad execution grants forward as personal rules.
+  const teamAllow = stringArrayField(t, "allow");
+  const previousAllow = stringArrayField(asRecord(baselineValueAt(opts, "permissions")), "allow");
+  const retiredAllow = new Set(RETIRED_ALLOW_RULES);
+  for (const rule of EXECUTION_GRANTS) {
+    if (
+      !teamAllow?.includes(rule) &&
+      (opts.baselineSettings === undefined || previousAllow?.includes(rule))
+    ) {
+      retiredAllow.add(rule);
+    }
+  }
   const allow = await unionPermissionArray(
-    stringArrayField(t, "allow"),
+    teamAllow,
     stringArrayField(u, "allow"),
     opts,
     "allow rule",
     false,
     true,
-    RETIRED_ALLOW_RULES,
+    retiredAllow,
   );
   const deny = await unionPermissionArray(
     stringArrayField(t, "deny"),
@@ -1093,6 +1112,8 @@ export const marketplacesStrategy: Strategy = async (_key, team, user, ctx) => {
 // but "$defaults" is omitted: an explicit empty array would also wipe Claude
 // Code's built-in rules. Non-array fields (classifyAllShell): user wins.
 const AUTO_MODE_DEFAULTS = "$defaults";
+const RETIRED_SETUP_ALLOW =
+  "Repo Setup Scripts: Running a setup or install script committed in the session's repo (`bash setup.sh`, `bun src/setup.ts`, `./setup.ps1`) is routine local setup, not untrusted code execution";
 const isStrings = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((s) => typeof s === "string");
 
@@ -1114,6 +1135,7 @@ export const autoModeStrategy: Strategy = async (key, team, user, ctx) => {
           ? previous.filter((s) => s !== AUTO_MODE_DEFAULTS && !shipped.includes(s))
           : [],
       );
+      if (k === "allow" && !isStrings(previous)) retired.add(RETIRED_SETUP_ALLOW);
       const kept = [...shipped, ...u.filter((s) => !shipped.includes(s) && !retired.has(s))];
       if (t === undefined && u.length > 0 && kept.every((s) => s === AUTO_MODE_DEFAULTS)) continue;
       out[k] = kept;

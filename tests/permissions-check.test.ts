@@ -434,6 +434,35 @@ describe("shipped config: curl output, rm of system roots, git checkout", () => 
     test(`not denied: ${command}`, async () => expect(await classify(command)).not.toBe("deny"));
   }
 
+  test("repository execution and publishing require explicit review even with a saved allow", async () => {
+    const { composeSettings } = await import("../src/lib/compose-settings.ts");
+    const settings = await composeSettings(join(import.meta.dir, ".."));
+    const rules = extractBashRuleSet(settings.permissions);
+    rules.allow.push("Bash(*)");
+    for (const command of [
+      "./scripts/setup.sh",
+      "bash setup.sh",
+      "sh ./scripts/setup.sh",
+      "./setup.ps1",
+      "bun src/setup.ts",
+      "bun install --frozen-lockfile",
+      "bun run build",
+      "bun dev",
+      "bunx tool",
+      "npm ci",
+      "npm run build",
+      "npx tool",
+      "git push origin feature",
+      "git -C project push origin feature",
+      "gh api repos/owner/project",
+    ]) {
+      expect(classifyCommand(command, rules).decision, command).toBe("ask");
+    }
+    expect(classifyCommand("git push --force origin main", rules).decision).toBe("deny");
+    expect(await classify("gh pr view 1")).toBe("allow");
+    expect(JSON.stringify(settings.autoMode)).not.toContain("Repo Setup Scripts");
+  });
+
   test("git checkout -- <file> asks", async () =>
     expect(await classify("git checkout -- src/a.ts")).toBe("ask"));
 });

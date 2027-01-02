@@ -500,27 +500,11 @@ stance:
 - Anything that MUST never run belongs in `config/30-permissions.json`,
   not (only) in safety-net.
 
-**Keeping the deny-list honest against the allow-list's wholesale
-subcommands:** `config/30-permissions.json` wholesale-allows several git
-subcommands (`git branch:*`, `git checkout:*`, `git push:*`, …) because
-requiring per-flag confirmation on every `git status`/`git log`/routine
-`git push` would make the deny-list unusable. That tradeoff only holds if
-the deny-list has an explicit override for every destructive *form* of a
-wholesale-allowed subcommand — otherwise the dangerous form is silently
-auto-approved by the broad allow, with only advisory safety-net.ts between
-it and the user, contradicting the "deny-list is the boundary" claim above.
-Concretely: `git push -uf`/`-fu` (bundled short flags that still carry
-`-f`, distinct from the literal `--force`/`-f` token forms already denied)
-has its own deny entry alongside the existing `--force`/`-f` forms,
-mirroring what `safety-net.ts`'s `analyzeGitAfterVerb` treats as must-block.
-`git branch -D`/`-d -f` and `git stash drop` are reflog-recoverable, so they
-sit in the `ask` list: the broad `git branch`/`git stash` allow does not
-auto-approve them, and the user confirms each one.
-When adding a new wholesale-allowed git (or other) subcommand, enumerate its
-destructive forms against safety-net.ts's checks and close the gap in the
-deny-list rather than narrowing the allow — narrowing breaks the common
-case (an interactive human confirming a legitimate `git push --force` to
-their own fork), closing the gap doesn't.
+**Git permissions.** Broad grants such as `git branch` and `git stash`
+also cover destructive options. Add an explicit ask or deny rule for each
+destructive form. For example, `git branch -D`, `git branch -d -f` and
+`git stash drop` require review. Pushes require approval, and the default
+deny list blocks `--force`, `-f`, `-uf` and `-fu` before the ask rule applies.
 
 **Edit is wildcard-allowed (`Edit(*)`).** As of Claude Code v2.1.210,
 `Edit(path)` deny/allow rules also govern the `Write` and `NotebookEdit`
@@ -722,12 +706,12 @@ Known limits of that deny:
   after its first argument matches, for example `cp -p .claude/settings.json
   /tmp/b.json` or copying a settings file to a `.bak` inside `.claude/`.
 
-What is not guarded: arbitrary code that writes the file, such as
-`bun -e 'Bun.write(...)'` or a script run with `bun`. `Bash(bun:*)` already
-allows arbitrary code, so the permission rules cannot close this; they stop
-the plain tool and copy routes. Shell redirects (`echo ... >
-.claude/settings.local.json`), `tee` and `sed -i` fall to the ordinary Bash
-permission prompt.
+Once you approve a command, its code can write files within its operating
+system permissions. Review setup scripts, package scripts and build
+configuration before running them in an unfamiliar checkout. Claude Code
+asks about Bun commands, npm installs and scripts, and common setup
+commands. A different interpreter or invocation can fall outside these
+patterns. Use an isolated environment for untrusted repositories.
 
 ## What Engine deliberately does not do
 
