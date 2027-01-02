@@ -38,12 +38,10 @@ export const MANAGED_AGENT_SOURCE_FILES = [
   "security-reviewer.md",
   "tester.md",
 ] as const;
+export const DARKROOM_AGENT_SOURCE_FILES = ["linear.md"] as const;
 // browser.md: its tool guard is a Claude Code frontmatter hook Codex cannot run.
-export const EXCLUDED_AGENT_SOURCE_FILES = new Set([
-  "browser.md",
-  "codex-verifier.md",
-  "linear.md",
-]);
+// codex-verifier.md: Claude-to-Codex bridge; Codex uses claude-verifier.md instead.
+export const EXCLUDED_AGENT_SOURCE_FILES = new Set(["browser.md", "codex-verifier.md"]);
 /** Agent sources that exist only for standalone Codex, under `codex/agents/`.
  *  They mirror Claude-only agents in the other direction (claude-verifier is
  *  the Codex-to-Claude twin of codex-verifier) and are never installed to Claude. */
@@ -147,13 +145,24 @@ export interface CodexSentinel extends CodexOwnershipCore {
 }
 
 export const BROWSEE_MCP_SERVER = "browsee";
-const MANAGED_MCP_SERVER_NAMES = new Set([BROWSEE_MCP_SERVER]);
+export const CONTEXT7_MCP_SERVER = "context7";
+export const TLDR_MCP_SERVER = "tldr";
+export type CodexManagedMcpServer =
+  typeof BROWSEE_MCP_SERVER | typeof CONTEXT7_MCP_SERVER | typeof TLDR_MCP_SERVER;
+const MANAGED_MCP_SERVER_NAMES = new Set<string>([
+  BROWSEE_MCP_SERVER,
+  CONTEXT7_MCP_SERVER,
+  TLDR_MCP_SERVER,
+]);
 
 export type CodexOwnership = CodexOwnershipCore & {
   managed_mcp_servers?: never;
 } & (
     | { profile: "light"; managed_mcp_server_hashes?: never }
-    | { profile: "full"; managed_mcp_server_hashes?: Record<typeof BROWSEE_MCP_SERVER, string> }
+    | {
+        profile: "full";
+        managed_mcp_server_hashes?: Partial<Record<CodexManagedMcpServer, string>>;
+      }
   );
 
 export async function writeCodexSentinel(path: string, ownership: CodexOwnership): Promise<void> {
@@ -790,16 +799,29 @@ export function browseeHelperPath(homeDir: string): string | null {
   return browseeHelperCandidates(homeDir).find((path) => existsSync(path)) ?? null;
 }
 
-// The installer owns the `browsee` MCP entry only as the exact block it appends
+// The installer owns managed MCP entries only as the exact tables it appends
 // to config.toml. It edits that text directly instead of running `codex mcp
 // add/remove`: Codex 0.173.0 reserializes every global MCP entry on those
 // commands and drops `enabled_tools = []`, widening another server's tool access.
-const BROWSEE_TABLE = `[mcp_servers.${BROWSEE_MCP_SERVER}]`;
+export type CodexMcpServerSpec =
+  { kind: "http"; url: string } | { kind: "stdio"; command: string; args?: readonly string[] };
+
+function codexMcpTableHeader(name: CodexManagedMcpServer): string {
+  return `[mcp_servers.${name}]`;
+}
+
+export function codexMcpBlock(name: CodexManagedMcpServer, spec: CodexMcpServerSpec): string {
+  // JSON string / array-of-string syntax matches TOML basic-string syntax for
+  // ordinary paths and URLs; appendCodexMcpBlock parses the result back to confirm it.
+  if (spec.kind === "http") {
+    return `${codexMcpTableHeader(name)}\nurl = ${JSON.stringify(spec.url)}\n`;
+  }
+  const argsLine = spec.args !== undefined ? `args = ${JSON.stringify(spec.args)}\n` : "";
+  return `${codexMcpTableHeader(name)}\ncommand = ${JSON.stringify(spec.command)}\n${argsLine}`;
+}
 
 export function browseeMcpBlock(helper: string): string {
-  // JSON string syntax is TOML basic-string syntax for ordinary paths;
-  // appendBrowseeMcpBlock parses the result back to confirm it.
-  return `${BROWSEE_TABLE}\ncommand = ${JSON.stringify(helper)}\n`;
+  return codexMcpBlock(BROWSEE_MCP_SERVER, { kind: "stdio", command: helper });
 }
 
 function parseToml(text: string): Record<string, unknown> | null {
@@ -811,33 +833,67 @@ function parseToml(text: string): Record<string, unknown> | null {
   }
 }
 
-function browseeEntry(parsed: Record<string, unknown>): unknown {
+function codexMcpEntry(parsed: Record<string, unknown>, name: CodexManagedMcpServer): unknown {
   const servers = parsed.mcp_servers;
-  return isPlainObject(servers) ? servers[BROWSEE_MCP_SERVER] : undefined;
+  return isPlainObject(servers) ? servers[name] : undefined;
 }
 
-export type BrowseeConfigState =
+function codexMcpSpecFromEntry(entry: unknown): CodexMcpServerSpec | null {
+  if (!isPlainObject(entry)) return null;
+  const keys = Object.keys(entry);
+  if (keys.length === 1 && typeof entry.url === "string") {
+    return { kind: "http", url: entry.url };
+  }
+  if (keys.length === 1 && typeof entry.command === "string") {
+    return { kind: "stdio", command: entry.command };
+  }
+  if (
+    keys.length === 2 &&
+    typeof entry.command === "string" &&
+    Array.isArray(entry.args) &&
+    entry.args.every((arg) => typeof arg === "string")
+  ) {
+    return { kind: "stdio", command: entry.command, args: entry.args };
+  }
+  return null;
+}
+
+function codexMcpEntryMatchesSpec(entry: unknown, spec: CodexMcpServerSpec): boolean {
+  const parsed = codexMcpSpecFromEntry(entry);
+  if (!parsed || parsed.kind !== spec.kind) return false;
+  if (parsed.kind === "http" && spec.kind === "http") return parsed.url === spec.url;
+  if (parsed.kind === "stdio" && spec.kind === "stdio") {
+    if (parsed.command !== spec.command) return false;
+    if (parsed.args === undefined && spec.args === undefined) return true;
+    if (!parsed.args || !spec.args || parsed.args.length !== spec.args.length) return false;
+    return parsed.args.every((arg, i) => arg === spec.args?.[i]);
+  }
+  return false;
+}
+
+export type CodexMcpConfigState =
   | { kind: "unparseable" }
   | { kind: "absent" }
   | { kind: "present"; ownedBlock: { start: number; end: number } | null };
 
-/** Where the `browsee` entry stands in config.toml text. `ownedBlock` locates the
+export type BrowseeConfigState = CodexMcpConfigState;
+
+/** Where a managed MCP entry stands in config.toml text. `ownedBlock` locates the
  *  block whose hash the sentinel recorded, or is null when the entry is defined
  *  any other way (customized, inline table, dotted keys, subtables). */
-export function browseeConfigState(text: string, blockHash: string | null): BrowseeConfigState {
+export function codexMcpConfigState(
+  text: string,
+  name: CodexManagedMcpServer,
+  blockHash: string | null,
+): CodexMcpConfigState {
   const parsed = parseToml(text);
   if (!parsed) return { kind: "unparseable" };
-  const entry = browseeEntry(parsed);
+  const entry = codexMcpEntry(parsed, name);
   if (entry === undefined) return { kind: "absent" };
-  if (
-    blockHash === null ||
-    !isPlainObject(entry) ||
-    Object.keys(entry).length !== 1 ||
-    typeof entry.command !== "string"
-  ) {
-    return { kind: "present", ownedBlock: null };
-  }
-  const block = browseeMcpBlock(entry.command);
+  if (blockHash === null) return { kind: "present", ownedBlock: null };
+  const spec = codexMcpSpecFromEntry(entry);
+  if (!spec) return { kind: "present", ownedBlock: null };
+  const block = codexMcpBlock(name, spec);
   if (contentHash(block) !== blockHash) return { kind: "present", ownedBlock: null };
   const starts: number[] = [];
   for (let index = text.indexOf(block); index !== -1; index = text.indexOf(block, index + 1)) {
@@ -850,21 +906,51 @@ export function browseeConfigState(text: string, blockHash: string | null): Brow
   };
 }
 
-/** config.toml text with the Browsee block appended as its own table, or null when
+export function browseeConfigState(text: string, blockHash: string | null): BrowseeConfigState {
+  return codexMcpConfigState(text, BROWSEE_MCP_SERVER, blockHash);
+}
+
+/** config.toml text with a managed MCP block appended as its own table, or null when
  *  the result would not parse (for example when `mcp_servers` is an inline table). */
-export function appendBrowseeMcpBlock(text: string, helper: string): string | null {
+export function appendCodexMcpBlock(
+  text: string,
+  name: CodexManagedMcpServer,
+  spec: CodexMcpServerSpec,
+): string | null {
   const separator = text === "" ? "" : text.endsWith("\n") ? "\n" : "\n\n";
-  const next = `${text}${separator}${browseeMcpBlock(helper)}`;
+  const next = `${text}${separator}${codexMcpBlock(name, spec)}`;
   const parsed = parseToml(next);
-  const entry = parsed ? browseeEntry(parsed) : undefined;
-  return isPlainObject(entry) && entry.command === helper ? next : null;
+  const entry = parsed ? codexMcpEntry(parsed, name) : undefined;
+  return codexMcpEntryMatchesSpec(entry, spec) ? next : null;
+}
+
+export function replaceCodexMcpBlock(
+  text: string,
+  block: { start: number; end: number },
+  name: CodexManagedMcpServer,
+  spec: CodexMcpServerSpec,
+): string | null {
+  const next = `${text.slice(0, block.start)}${codexMcpBlock(name, spec)}${text.slice(block.end)}`;
+  const parsed = parseToml(next);
+  const entry = parsed ? codexMcpEntry(parsed, name) : undefined;
+  return codexMcpEntryMatchesSpec(entry, spec) ? next : null;
+}
+
+export function appendBrowseeMcpBlock(text: string, helper: string): string | null {
+  return appendCodexMcpBlock(text, BROWSEE_MCP_SERVER, { kind: "stdio", command: helper });
 }
 
 /** config.toml text without the owned block, and without the blank line
- *  appendBrowseeMcpBlock put before it. */
-export function removeBrowseeMcpBlock(text: string, block: { start: number; end: number }): string {
+ *  appendCodexMcpBlock put before (or after, when at top of file) it. */
+export function removeCodexMcpBlock(text: string, block: { start: number; end: number }): string {
   const before = text.slice(0, block.start);
-  return `${before.endsWith("\n\n") ? before.slice(0, -1) : before}${text.slice(block.end)}`;
+  const after = text.slice(block.end);
+  if (before === "" && after.startsWith("\n")) return after.slice(1);
+  return `${before.endsWith("\n\n") ? before.slice(0, -1) : before}${after}`;
+}
+
+export function removeBrowseeMcpBlock(text: string, block: { start: number; end: number }): string {
+  return removeCodexMcpBlock(text, block);
 }
 
 export async function readConfigText(paths: CodexInstallPaths): Promise<string | null> {
@@ -907,30 +993,50 @@ export async function commitConfigText(
   }
 }
 
-/** Remove the block the sentinel recorded, leaving any other `browsee` entry as the
+/** Remove every block the sentinel recorded, leaving any user-customized entry as
+ *  the user's. Returns whether config.toml was written. */
+export async function removeManagedCodexMcps(
+  paths: CodexInstallPaths,
+  recordedHashes: Record<string, string>,
+): Promise<boolean> {
+  const entries = Object.entries(recordedHashes).filter(([name]) =>
+    MANAGED_MCP_SERVER_NAMES.has(name),
+  ) as Array<[CodexManagedMcpServer, string]>;
+  if (entries.length === 0) return false;
+  const text = await readConfigText(paths);
+  if (text === null) return false;
+  let next = text;
+  let changed = false;
+  for (const [name, blockHash] of [...entries].reverse()) {
+    const state = codexMcpConfigState(next, name, blockHash);
+    if (state.kind === "unparseable") {
+      console.warn(
+        `${paths.configPath} does not parse as TOML, so cc-settings left its ${name} MCP entry in place.`,
+      );
+      return false;
+    }
+    if (state.kind === "absent") continue;
+    if (state.ownedBlock === null) {
+      console.warn(
+        `${paths.configPath} has a changed [mcp_servers.${name}] entry, so cc-settings left it in place as yours.`,
+      );
+      continue;
+    }
+    next = removeCodexMcpBlock(next, state.ownedBlock);
+    changed = true;
+  }
+  if (!changed) return false;
+  await commitConfigText(paths, text, next);
+  return true;
+}
+
+/** Remove the Browsee block the sentinel recorded, leaving any other `browsee` entry as the
  *  user's. Returns whether config.toml was written. */
 export async function removeManagedBrowseeMcp(
   paths: CodexInstallPaths,
   blockHash: string,
 ): Promise<boolean> {
-  const text = await readConfigText(paths);
-  if (text === null) return false;
-  const state = browseeConfigState(text, blockHash);
-  if (state.kind === "unparseable") {
-    console.warn(
-      `${paths.configPath} does not parse as TOML, so cc-settings left its Browsee MCP entry in place.`,
-    );
-    return false;
-  }
-  if (state.kind === "absent") return false;
-  if (state.ownedBlock === null) {
-    console.warn(
-      `${paths.configPath} has a changed [mcp_servers.browsee] entry, so cc-settings left it in place as yours.`,
-    );
-    return false;
-  }
-  await commitConfigText(paths, text, removeBrowseeMcpBlock(text, state.ownedBlock));
-  return true;
+  return await removeManagedCodexMcps(paths, { [BROWSEE_MCP_SERVER]: blockHash });
 }
 
 export async function assertCodexSentinelUnchanged(

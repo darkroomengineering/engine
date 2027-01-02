@@ -148,6 +148,7 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
       }
       expect(existsSync(join(codexSource, "plugin.json"))).toBe(true);
       expect(existsSync(join(codexSource, "skills", "fix", "SKILL.md"))).toBe(true);
+      expect(existsSync(join(codexDir, "agents", "linear.toml"))).toBe(false);
       expect(existsSync(join(codexDir, "agents", "implementer.toml"))).toBe(true);
       expect(existsSync(join(codexDir, "agents", "linear.toml"))).toBe(false);
 
@@ -257,6 +258,7 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
           `Codex --darkroom must ship ${present}`,
         ).toBe(true);
       }
+      expect(existsSync(join(codexDir, "agents", "linear.toml"))).toBe(true);
 
       // --- Antigravity ---
       const agRelease = await readJson<{ darkroom?: boolean }>(
@@ -348,6 +350,7 @@ describe("Darkroom layer E2E — Claude Code, Codex, and Antigravity", () => {
       ]) {
         expect(existsSync(join(codexSource, removed)), `Codex must strip ${removed}`).toBe(false);
       }
+      expect(existsSync(join(codexDir, "agents", "linear.toml"))).toBe(false);
 
       // Antigravity stripped
       expect(

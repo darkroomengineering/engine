@@ -9,6 +9,7 @@ import {
   type CodexSentinel,
   codexSentinelDarkroom,
   contentHash,
+  DARKROOM_AGENT_SOURCE_FILES,
   EXCLUDED_AGENT_SOURCE_FILES,
   INSTRUCTIONS_END,
   INSTRUCTIONS_START,
@@ -182,14 +183,21 @@ async function loadAgentSources(
 }
 
 /** Native agents come from two sources: the shared `agents/*.md` (minus the
- *  Claude-only agents in EXCLUDED_AGENT_SOURCE_FILES) and the Codex-only
- *  `codex/agents/*.md`. */
-export async function loadNativeAgents(sourceDir: string): Promise<NativeAgent[]> {
+ *  Claude-only agents in EXCLUDED_AGENT_SOURCE_FILES, and Darkroom-only agents
+ *  when `darkroom` is false) and the Codex-only `codex/agents/*.md`. */
+export async function loadNativeAgents(sourceDir: string, darkroom = true): Promise<NativeAgent[]> {
+  const sharedFiles = darkroom
+    ? [...MANAGED_AGENT_SOURCE_FILES, ...DARKROOM_AGENT_SOURCE_FILES]
+    : [...MANAGED_AGENT_SOURCE_FILES];
   const shared = await loadAgentSources(
     sourceDir,
     "agents",
-    MANAGED_AGENT_SOURCE_FILES,
-    new Set<string>([...MANAGED_AGENT_SOURCE_FILES, ...EXCLUDED_AGENT_SOURCE_FILES]),
+    sharedFiles,
+    new Set<string>([
+      ...MANAGED_AGENT_SOURCE_FILES,
+      ...DARKROOM_AGENT_SOURCE_FILES,
+      ...EXCLUDED_AGENT_SOURCE_FILES,
+    ]),
   );
   const codexOnly = await loadAgentSources(
     sourceDir,
@@ -203,6 +211,7 @@ export async function loadNativeAgents(sourceDir: string): Promise<NativeAgent[]
 export async function shippedNativeAgentNames(): Promise<Set<string>> {
   return new Set([
     ...MANAGED_AGENT_SOURCE_FILES.map((entry) => entry.slice(0, -3)),
+    ...DARKROOM_AGENT_SOURCE_FILES.map((entry) => entry.slice(0, -3)),
     ...CODEX_ONLY_AGENT_SOURCE_FILES.map((entry) => entry.slice(0, -3)),
     ...RETIRED_MANAGED_AGENT_NAMES,
   ]);

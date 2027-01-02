@@ -6,6 +6,7 @@ import type { McpStdioServer } from "../schemas/mcp.ts";
 import type { PersonalOverrides } from "../schemas/personal-overrides.ts";
 import { Settings } from "../schemas/settings.ts";
 import { type EngineDescriptor, ensureEngineInstalled } from "./code-intel-engine.ts";
+import { browseeHelperPath } from "./codex-install-state.ts";
 import { debug, info, progressArrow, progressOk, warn, withProgress } from "./colors.ts";
 import {
   ENGINE_JEV_PLUGIN_ID,
@@ -240,6 +241,10 @@ export async function installSettings(
     tldrEntry.command = engine.mcp.command;
     tldrEntry.args = engine.mcp.args;
     tldrEntry.serverInstructions = engine.serverInstructions;
+  }
+  const browsee = browseeHelperPath(homedir());
+  if (browsee && !Object.hasOwn(teamMcp, "browsee")) {
+    teamMcp.browsee = { command: browsee };
   }
   // One-time migration: drop the inert block a prior install wrote into
   // settings.json. Scoped to entries cc-settings itself wrote (per the

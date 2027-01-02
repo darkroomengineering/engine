@@ -7,7 +7,6 @@ import {
   type BackupManifest,
   type BackupPluginState,
   backupRelativePath,
-  BROWSEE_MCP_SERVER,
   codexCliAvailable,
   type CodexExplicitStateDrift,
   type CodexExplicitStateFile,
@@ -24,7 +23,7 @@ import {
   MAX_BACKUPS,
   readSentinel,
   removeFileWithHash,
-  removeManagedBrowseeMcp,
+  removeManagedCodexMcps,
   restoreCodexExplicitStateDrift,
   SHA256,
   SHARED_BACKUP_ID,
@@ -1130,8 +1129,10 @@ export async function removeCurrentManagedCodexState(
   if (sentinel.profile === "full") {
     await removePlugin(paths, true);
   }
-  const browseeHash = sentinel.managed_mcp_server_hashes?.[BROWSEE_MCP_SERVER];
-  if (browseeHash && (await removeManagedBrowseeMcp(paths, browseeHash))) {
+  if (
+    sentinel.managed_mcp_server_hashes &&
+    (await removeManagedCodexMcps(paths, sentinel.managed_mcp_server_hashes))
+  ) {
     await explicitStateChanged?.("config");
   }
   await removeAgentFiles(paths, sentinel.managed_agents, sentinel.managed_agent_hashes);

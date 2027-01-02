@@ -10,8 +10,10 @@
 
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { NATIVE_DEFAULT_SUMMARY, PLUGIN_INSTALL_COMMANDS } from "./claude-install-settings.ts";
+import { browseeHelperPath } from "./codex-install-state.ts";
 import { heading, palette, progressOk, success, terminalText, warn } from "./colors.ts";
 import { describeCompactionConsent } from "./compaction-consent.ts";
 import { isDarkroomMcpServer } from "./darkroom-layer.ts";
@@ -207,7 +209,9 @@ export async function readShippedMcpNames(
     mcpServers?: Record<string, unknown>;
   } | null;
   const names = Object.keys(fragment?.mcpServers ?? {});
-  return new Set(darkroom ? names : names.filter((name) => !isDarkroomMcpServer(name)));
+  const shipped = new Set(darkroom ? names : names.filter((name) => !isDarkroomMcpServer(name)));
+  if (browseeHelperPath(homedir()) !== null) shipped.add("browsee");
+  return shipped;
 }
 
 /**

@@ -357,7 +357,7 @@ export async function preflightCodexSource(
     assertRuntimeSourceFile(sourceDir, artifact, dirCache),
   );
   await assertRuntimeImportClosure(sourceDir, runtimeArtifacts);
-  return await loadNativeAgents(sourceDir);
+  return await loadNativeAgents(sourceDir, darkroom);
 }
 
 /** Relative `.ts` imports (static and dynamic) of the listed TypeScript artifacts that the list itself omits, sorted. */
