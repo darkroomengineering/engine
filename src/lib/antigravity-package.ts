@@ -8,9 +8,11 @@ import {
   antigravityHookDefinition,
 } from "./antigravity-hooks.ts";
 import { ANTIGRAVITY_PLUGIN } from "./antigravity-state.ts";
+import { resolveEngine } from "./code-intel-engine.ts";
 import {
   assertRuntimeSourceFile,
   browseeHelperPath,
+  DARKROOM_AGENT_SOURCE_FILES,
   EXCLUDED_AGENT_SOURCE_FILES,
   lstatOrNull,
   MANAGED_AGENT_SOURCE_FILES,
@@ -22,7 +24,7 @@ import { isDarkroomAgent, isDarkroomManagedPath, isDarkroomMcpServer } from "./d
 import { FRONTMATTER_RE, parseFrontmatter } from "./frontmatter.ts";
 import { readJsonOrNull } from "./json-io.ts";
 import { isPlainObject } from "./merge-keyed.ts";
-import { mapConcurrent } from "./platform.ts";
+import { durableBunPath, mapConcurrent } from "./platform.ts";
 
 export const ANTIGRAVITY_RULE_BYTES = 24_000;
 
@@ -89,9 +91,13 @@ async function antigravityAgent(sourceDir: string, filename: string): Promise<st
 
 async function antigravityMcp(
   sourceDir: string,
+  hookRoot: string,
   homeDir: string,
   darkroom = true,
 ): Promise<unknown> {
+  if (!isAbsolute(hookRoot)) {
+    throw new Error(`Antigravity MCP root must be absolute: ${hookRoot}`);
+  }
   const sourceFile = "config/20-mcp.json";
   await assertRuntimeSourceFile(sourceDir, sourceFile);
   const document = await readJsonOrNull(join(sourceDir, sourceFile));
@@ -100,6 +106,7 @@ async function antigravityMcp(
   }
   const originalServers = document.mcpServers;
   const servers = McpServers.parse(originalServers);
+  const { engine } = await resolveEngine(hookRoot);
   const entries = Object.entries(servers)
     .filter(([name]) => darkroom || !isDarkroomMcpServer(name))
     .map(([name, server]) => {
@@ -112,6 +119,27 @@ async function antigravityMcp(
       const cwd = isPlainObject(original) ? original.cwd : undefined;
       if (cwd !== undefined && (typeof cwd !== "string" || !isAbsolute(cwd))) {
         throw new Error(`Antigravity requires an absolute MCP cwd for ${name}`);
+      }
+      if (name === engine.mcpServerName) {
+        if (engine.id === "native-ts") {
+          return [
+            name,
+            {
+              command: durableBunPath(),
+              args: [
+                "--no-env-file",
+                `--config=${join(hookRoot, "src", "bunfig.toml")}`,
+                ...engine.mcp.args,
+              ],
+              env: server.env,
+              cwd,
+            },
+          ] as const;
+        }
+        return [
+          name,
+          { command: engine.mcp.command, args: engine.mcp.args, env: server.env, cwd },
+        ] as const;
       }
       return [name, { command: server.command, args: server.args, env: server.env, cwd }] as const;
     });
@@ -150,7 +178,11 @@ export async function buildAntigravityPackage(
     darkroomOrgRule = FRONTMATTER_RE.test(raw) ? raw : `---\ntrigger: always_on\n---\n\n${raw}`;
     assertAntigravityRuleSize("rules/darkroom-org.md", darkroomOrgRule);
   }
-  const allAgents = [...MANAGED_AGENT_SOURCE_FILES, ...EXCLUDED_AGENT_SOURCE_FILES].sort();
+  const allAgents = [
+    ...MANAGED_AGENT_SOURCE_FILES,
+    ...DARKROOM_AGENT_SOURCE_FILES,
+    ...EXCLUDED_AGENT_SOURCE_FILES,
+  ].sort();
   const agents = darkroom ? allAgents : allAgents.filter((file) => !isDarkroomAgent(file));
   const [agentPrompts, mcp] = await Promise.all([
     Promise.all(
@@ -158,7 +190,7 @@ export async function buildAntigravityPackage(
         async (file) => [`agents/${file}`, await antigravityAgent(sourceDir, file)] as const,
       ),
     ),
-    antigravityMcp(sourceDir, homeDir, darkroom),
+    antigravityMcp(sourceDir, hookRoot, homeDir, darkroom),
   ]);
   const runtimeFiles = runtimeSourceFiles(darkroom).filter(
     (path) => darkroom || !isDarkroomManagedPath(path),

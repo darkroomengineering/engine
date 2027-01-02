@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AUDIT_PERFORMANCE_RESOURCES } from "../src/lib/install-source-inventory.ts";
-import { createConcurrencyLimiter, mapConcurrent } from "../src/lib/platform.ts";
+import { createConcurrencyLimiter, durableBunPath, mapConcurrent } from "../src/lib/platform.ts";
 import {
   copySourceFixture,
   createStatefulCodex,
@@ -816,6 +816,28 @@ describe("Codex Browsee MCP registration", () => {
     return `[mcp_servers.browsee]\ncommand = ${JSON.stringify(helper)}\n`;
   }
 
+  function context7Block(): string {
+    return `[mcp_servers.context7]\nurl = "https://mcp.context7.com/mcp/oauth"\n`;
+  }
+
+  function tldrBlock(codexHome: string): string {
+    const managedSource = join(codexHome, "darkroom", "source");
+    const args = [
+      "--no-env-file",
+      `--config=${join(managedSource, "src", "bunfig.toml")}`,
+      join(managedSource, "src", "codemap", "mcp-server.ts"),
+    ];
+    return `[mcp_servers.tldr]\ncommand = ${JSON.stringify(durableBunPath())}\nargs = ${JSON.stringify(args)}\n`;
+  }
+
+  function baseMcpBlocks(codexHome: string): string {
+    return `${context7Block()}\n${tldrBlock(codexHome)}`;
+  }
+
+  function allMcpBlocks(codexHome: string, helper: string): string {
+    return `${baseMcpBlocks(codexHome)}\n${browseeBlock(helper)}`;
+  }
+
   function sha256(text: string): string {
     return new Bun.CryptoHasher("sha256").update(text).digest("hex");
   }
@@ -843,7 +865,7 @@ describe("Codex Browsee MCP registration", () => {
     return `${result.stdout}\n${result.stderr}`;
   }
 
-  test("install adds the block and uninstall removes it, leaving an empty allowlist untouched", async () => {
+  test("install adds managed MCP blocks and uninstall removes them, leaving an empty allowlist untouched", async () => {
     const home = await mkdtemp(join(tmpdir(), "cc-codex-browsee-register-"));
     const codexHome = join(home, ".codex");
     try {
@@ -852,10 +874,16 @@ describe("Codex Browsee MCP registration", () => {
 
       expectSuccess(await runCodex(home));
 
-      expect(await readConfig(codexHome)).toBe(`${LOCKED_SERVER}\n${browseeBlock(helper)}`);
+      expect(await readConfig(codexHome)).toBe(
+        `${LOCKED_SERVER}\n${allMcpBlocks(codexHome, helper)}`,
+      );
       expect(await sentinelOwnership(codexHome)).toEqual({
-        names: ["browsee"],
-        hashes: { browsee: sha256(browseeBlock(helper)) },
+        names: ["context7", "tldr", "browsee"],
+        hashes: {
+          context7: sha256(context7Block()),
+          tldr: sha256(tldrBlock(codexHome)),
+          browsee: sha256(browseeBlock(helper)),
+        },
       });
 
       expectSuccess(await runCodex(home, ["--uninstall"]));
@@ -866,14 +894,49 @@ describe("Codex Browsee MCP registration", () => {
     }
   });
 
-  test("install adds nothing when Browsee is not installed", async () => {
+  test("install registers context7 and tldr without browsee when Browsee is not installed", async () => {
     const home = await mkdtemp(join(tmpdir(), "cc-codex-browsee-absent-"));
     const codexHome = join(home, ".codex");
     try {
       expectSuccess(await runCodex(home));
 
-      expect(await readConfig(codexHome)).toBeNull();
-      expect(await sentinelOwnership(codexHome)).toEqual({ names: undefined, hashes: undefined });
+      expect(await readConfig(codexHome)).toBe(baseMcpBlocks(codexHome));
+      expect(await sentinelOwnership(codexHome)).toEqual({
+        names: ["context7", "tldr"],
+        hashes: {
+          context7: sha256(context7Block()),
+          tldr: sha256(tldrBlock(codexHome)),
+        },
+      });
+
+      const parsed = Bun.TOML.parse((await readConfig(codexHome)) ?? "") as {
+        mcp_servers: { tldr: { command: string; args: string[] } };
+      };
+      const init = Bun.spawnSync(
+        [parsed.mcp_servers.tldr.command, ...parsed.mcp_servers.tldr.args],
+        {
+          cwd: home,
+          env: { HOME: home, USERPROFILE: home, PATH: "", CC_ENGINE_CORE_BIN: "" },
+          stdin: Buffer.from(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "test", version: "0.1" },
+              },
+            })}\n`,
+          ),
+        },
+      );
+      expect(init.exitCode, init.stderr.toString()).toBe(0);
+      expect(JSON.parse(init.stdout.toString().trim())).toMatchObject({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { serverInfo: { name: "tldr" } },
+      });
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -891,8 +954,14 @@ describe("Codex Browsee MCP registration", () => {
       expectSuccess(await runCodex(home));
       expectSuccess(await runCodex(home));
 
-      expect(await readConfig(codexHome)).toBe(userConfig);
-      expect(await sentinelOwnership(codexHome)).toEqual({ names: undefined, hashes: undefined });
+      expect(await readConfig(codexHome)).toBe(`${userConfig}\n${baseMcpBlocks(codexHome)}`);
+      expect(await sentinelOwnership(codexHome)).toEqual({
+        names: ["context7", "tldr"],
+        hashes: {
+          context7: sha256(context7Block()),
+          tldr: sha256(tldrBlock(codexHome)),
+        },
+      });
 
       expectSuccess(await runCodex(home, ["--uninstall"]));
 
@@ -902,7 +971,7 @@ describe("Codex Browsee MCP registration", () => {
     }
   });
 
-  test("a reinstall keeps the managed block and uninstall removes it", async () => {
+  test("a reinstall keeps managed blocks and uninstall removes them", async () => {
     const home = await mkdtemp(join(tmpdir(), "cc-codex-browsee-reinstall-"));
     const codexHome = join(home, ".codex");
     try {
@@ -912,8 +981,10 @@ describe("Codex Browsee MCP registration", () => {
       expectSuccess(await runCodex(home));
       expectSuccess(await runCodex(home));
 
-      expect(await readConfig(codexHome)).toBe(`model = "gpt-5"\n\n${browseeBlock(helper)}`);
-      expect((await sentinelOwnership(codexHome)).names).toEqual(["browsee"]);
+      expect(await readConfig(codexHome)).toBe(
+        `model = "gpt-5"\n\n${allMcpBlocks(codexHome, helper)}`,
+      );
+      expect((await sentinelOwnership(codexHome)).names).toEqual(["context7", "tldr", "browsee"]);
 
       expectSuccess(await runCodex(home, ["--uninstall"]));
 
@@ -927,7 +998,7 @@ describe("Codex Browsee MCP registration", () => {
     const home = await mkdtemp(join(tmpdir(), "cc-codex-browsee-customized-"));
     const codexHome = join(home, ".codex");
     try {
-      await installBrowseeHelper(home);
+      const helper = await installBrowseeHelper(home);
       expectSuccess(await runCodex(home));
       const customized = `${await readConfig(codexHome)}args = ["--verbose"]\n`;
       await writeConfig(codexHome, customized);
@@ -935,7 +1006,7 @@ describe("Codex Browsee MCP registration", () => {
       const uninstall = await runCodex(home, ["--uninstall"]);
 
       expectSuccess(uninstall);
-      expect(await readConfig(codexHome)).toBe(customized);
+      expect(await readConfig(codexHome)).toBe(`${browseeBlock(helper)}args = ["--verbose"]\n`);
       expect(output(uninstall)).toContain("left it in place as yours");
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -981,7 +1052,7 @@ describe("Codex Browsee MCP registration", () => {
 
       expectSuccess(await runCodex(home, [], "codex", {}, REPO, project));
 
-      expect(await readConfig(codexHome)).toBe(browseeBlock(helper));
+      expect(await readConfig(codexHome)).toBe(allMcpBlocks(codexHome, helper));
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -1016,8 +1087,14 @@ describe("Codex Browsee MCP registration", () => {
 
       expectSuccess(await runCodex(home, ["--rollback"]));
 
-      expect(await readConfig(codexHome)).toBe(LOCKED_SERVER);
-      expect(await sentinelOwnership(codexHome)).toEqual({ names: undefined, hashes: undefined });
+      expect(await readConfig(codexHome)).toBe(`${LOCKED_SERVER}\n${baseMcpBlocks(codexHome)}`);
+      expect(await sentinelOwnership(codexHome)).toEqual({
+        names: ["context7", "tldr"],
+        hashes: {
+          context7: sha256(context7Block()),
+          tldr: sha256(tldrBlock(codexHome)),
+        },
+      });
     } finally {
       await rm(home, { recursive: true, force: true });
     }

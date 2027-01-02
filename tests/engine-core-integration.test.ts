@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { getContext, getImpact, getStatus, getStructure } from "../src/codemap/index.ts";
@@ -11,6 +11,7 @@ import {
   ENGINE_CORE_BIN_NAME,
   installedEngineCoreDigestPath,
   installEngineCoreBinary,
+  isLocalPrebuiltFresh,
   isVerifiedEngineCoreInstalled,
   parseSha256Sums,
   releaseAssetName,
@@ -297,6 +298,57 @@ exit 0
       }
     },
   );
+
+  test("ignores a stale local prebuilt older than crates/engine-core sources", async () => {
+    const asset = releaseAssetName();
+    if (!asset) return;
+    const dir = await mkdtemp(join(tmpdir(), "cc-core-stale-"));
+    const src = join(dir, "src");
+    const claude = join(dir, "claude");
+    const prevSkip = process.env.CC_SKIP_DEPS;
+    const prevForce = process.env.CC_INSTALL_NATIVE_BIN;
+    const prevNoBuild = process.env.CC_SKIP_NATIVE_BUILD;
+    try {
+      await Promise.all([
+        mkdir(join(src, "target", "release"), { recursive: true }),
+        mkdir(join(src, "crates", "engine-core", "src"), { recursive: true }),
+      ]);
+      const prebuiltPath = join(src, "target", "release", ENGINE_CORE_BIN_NAME);
+      const rsPath = join(src, "crates", "engine-core", "src", "main.rs");
+      await writeFile(prebuiltPath, "#!/bin/sh\necho stale-old\n");
+      await writeFile(rsPath, "fn main() {}\n");
+      const oldTime = new Date(Date.now() - 60_000);
+      await utimes(prebuiltPath, oldTime, oldTime);
+
+      expect(isLocalPrebuiltFresh(src, prebuiltPath)).toBe(false);
+
+      const freshBytes = new TextEncoder().encode("#!/bin/sh\necho fresh-release\n");
+      const digest = new Bun.CryptoHasher("sha256").update(freshBytes).digest("hex");
+      const mockFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith("SHA256SUMS.txt")) return new Response(`${digest}  ${asset}\n`);
+        if (u.endsWith(asset)) return new Response(freshBytes);
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      process.env.CC_SKIP_DEPS = "0";
+      process.env.CC_INSTALL_NATIVE_BIN = "1";
+      process.env.CC_SKIP_NATIVE_BUILD = "1";
+
+      const res = await installEngineCoreBinary(src, "18.0.1", claude, mockFetch);
+      expect(res.installed).toBe(true);
+      expect(res.source).toBe("release-download");
+      expect(await readFile(res.path as string, "utf8")).toContain("fresh-release");
+    } finally {
+      if (prevSkip === undefined) delete process.env.CC_SKIP_DEPS;
+      else process.env.CC_SKIP_DEPS = prevSkip;
+      if (prevForce === undefined) delete process.env.CC_INSTALL_NATIVE_BIN;
+      else process.env.CC_INSTALL_NATIVE_BIN = prevForce;
+      if (prevNoBuild === undefined) delete process.env.CC_SKIP_NATIVE_BUILD;
+      else process.env.CC_SKIP_NATIVE_BUILD = prevNoBuild;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("zero-dep codemap fallback when engine-core is absent", () => {

@@ -83,26 +83,29 @@ install stops before writing when the file cannot be merged into: a symlink, inv
 unexpected shape, or a group that mixes Engine and other handlers. These hooks keep their handoffs and logs in
 `$CODEX_HOME/plugins/data/darkroom-cc-settings`.
 
-The Codex package ships one MCP server, the fixed HTTPS Figma endpoint. It does not run Chrome
-DevTools from a registry package, and it leaves Context7 for the user to configure. The package
-also excludes
-Claude's `tldr` MCP server and the `codex-verifier` agent. That agent exists only to bridge from
-Claude Code into Codex. Its twin, `claude-verifier`, is installed only into Codex and bridges the
-other way: it runs the current diff past a Claude model through headless Claude Code. See
-[delegating to other models](#delegating-to-other-models).
+The Codex plugin (`--darkroom`) ships the fixed HTTPS Figma endpoint. For MCP parity across
+Claude Code, Antigravity, and Codex, a full Codex install also appends managed
+`[mcp_servers.context7]` (fixed HTTPS OAuth endpoint) and `[mcp_servers.tldr]` (Engine's bundled
+`native-ts` codemap server, or `tldr-mcp` when `CC_CODE_INTEL_ENGINE=llm-tldr`) tables to
+`$CODEX_HOME/config.toml`, plus `[mcp_servers.browsee]` when Browsee is installed. It does not run
+Chrome DevTools from a registry package. The package excludes `browser` (its guard hook is
+Claude-only) and `codex-verifier` (Claude-to-Codex bridge). Its twin, `claude-verifier`, is
+installed only into Codex and bridges the other way: it runs the current diff past a Claude model
+through headless Claude Code. With `--darkroom`, `linear` is installed as a read-only native agent.
+See [delegating to other models](#delegating-to-other-models).
 
 When Browsee is installed (its helper at
 `/Applications/browsee.app/Contents/Helpers/browsee-mcp` or the same path under
-`~/Applications`), a full install appends a `[mcp_servers.browsee]` table with that helper as its
-`command` to `$CODEX_HOME/config.toml`, so Codex drives web pages through Browsee instead of computer
-use. The installer edits only that table's text and leaves the rest of the file unchanged byte for byte; it
-does not run `codex mcp add`, because Codex 0.173.0 rewrites every MCP entry on that command and
-drops `enabled_tools = []`. It never touches an existing `browsee` entry, including one you added by
-hand, and it skips the step with a warning when `config.toml` does not parse as TOML or cannot take
-the table (an inline `mcp_servers = { ... }`). The sentinel
-records a hash of the exact table it wrote. Uninstall and switching to light remove the table only
-while it still matches that hash; once you change it (for example by adding `args`), it is yours and
-stays. A failed install leaves `config.toml` as it was. Rollback restores `config.toml` from the
+`~/Applications`), a full install appends `[mcp_servers.browsee]` alongside `context7` and `tldr`
+in `$CODEX_HOME/config.toml`. The installer edits only those tables' text and leaves the rest of
+the file unchanged byte for byte; it does not run `codex mcp add`, because Codex 0.173.0 rewrites
+every MCP entry on that command and drops `enabled_tools = []`. It never touches an existing
+user-defined entry, and skips the step with a warning when `config.toml` does not parse as TOML or
+cannot take table blocks (an inline `mcp_servers = { ... }`). The sentinel records a hash of the
+exact table it wrote for each managed server. Uninstall and switching to light remove each table
+only while it still matches that hash; once you change it (for example by adding `args`), it is
+yours and stays. A failed install leaves `config.toml` as it was. Rollback restores `config.toml`
+from the backup.
 backup as it does for every other setting, so the table comes back or goes with it.
 
 The Codex CLI version this repo was last triaged against lives in `upstream/codex-manifest.json`.
@@ -369,7 +372,6 @@ plugin-capable CLI or desktop surface, or skills installed directly at repositor
 
 Several shared workflows have narrower Codex branches:
 
-- The `tldr` code-map MCP server is not bundled. Shared workflows use `rg` and Codex native search instead.
 - `$freeze` cannot enforce a directory edit lock in Codex.
 - `$autoresearch` cannot run its Claude subprocess evaluation loop in Codex.
 - Claude agent teams and dynamic workflows are specific to Claude Code.

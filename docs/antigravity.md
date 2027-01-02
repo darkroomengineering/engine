@@ -64,9 +64,10 @@ Use `/agents` to see roles the host can invoke as subagents. Since Antigravity C
 in shared skills depend on the host and your account. [Antigravity skills](https://antigravity.google/docs/skills/)
 [Antigravity subagents](https://antigravity.google/docs/subagents/)
 
-The plugin registers Figma and Context7 over Streamable HTTP and tldr over stdio. It also includes
-the local Browsee helper when installed. Plugin MCP names have a `darkroom_` prefix.
-Authenticate with Figma when prompted.
+The plugin registers Figma and Context7 over Streamable HTTP and `tldr` over stdio using
+Engine's bundled `native-ts` codemap server (`CC_CODE_INTEL_ENGINE=llm-tldr` opts into
+`tldr-mcp`). It also includes the local Browsee helper when installed. Plugin MCP names have a
+`darkroom_` prefix. Authenticate with Figma and Context7 when prompted.
 [Antigravity MCP](https://antigravity.google/docs/mcp/)
 
 ## Hook coverage
@@ -74,6 +75,7 @@ Authenticate with Figma when prompted.
 | Antigravity event | Darkroom behavior |
 |---|---|
 | `PreToolUse` | Safety Net checks terminal commands. Test Guard checks terminal commands and native edits or writes. The edit guard validates single replacements. Config Guard checks shell writes to Antigravity configuration, Visual Proof checks GitHub submission commands, and Spawn Cap checks repeated subagent invocations. |
+| `Stop` | Opt-in Stop verification gate (`ENGINE_STOP_GATE=1` or `ENGINE_STOP_GATE_CMD`) checks dirty worktrees on `NO_TOOL_CALL` and returns `decision: "continue"` with the failing tail when verification fails. |
 
 Antigravity exposes `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`,
 `PostInvocation`, and `Stop`. The adapter reports a tool denial as a successful command
@@ -90,7 +92,7 @@ Claude Code's `PreCompact`, `PostCompact`, `Notification`, `PreModelSwitch`,
 event. Antigravity CLI 1.6.1 added Agent Plugins 1.1.0 portable `hooks.json` support (including
 `UserPromptSubmit` in local sessions, not `--remote-agent`; `/hooks` lists them read-only
 since 1.6.2), while Engine's native Antigravity
-plugin wires `PreToolUse` only. Prompt-time model routing, automatic compaction handoffs, and
+plugin wires `PreToolUse` and `Stop`. Prompt-time model routing, automatic compaction handoffs, and
 worktree cleanup remain host-specific. Freeze, Linear Gate, and the agent-scoped Browser
 Guard depend on Claude Code settings or agent tooling. Native multi-edit validation stays
 with Antigravity. [Engine hook reference](./hooks-reference.md)

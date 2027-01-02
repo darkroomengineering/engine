@@ -8,6 +8,7 @@ import {
   assertAntigravityRuleSize,
 } from "../src/lib/antigravity-package.ts";
 import { parseFrontmatter } from "../src/lib/frontmatter.ts";
+import { durableBunPath } from "../src/lib/platform.ts";
 
 const ROOT = join(import.meta.dir, "..");
 
@@ -26,7 +27,7 @@ test("the package carries the shared skills and agents, rules, hooks and MCP ser
       ],
       {
         cwd: ROOT,
-        env: { ...process.env, CC_SKIP_DEPS: "1" },
+        env: { ...process.env, CC_SKIP_DEPS: "1", CC_CODE_INTEL_ENGINE: "" },
       },
     );
     expect(build.exitCode, build.stderr.toString()).toBe(0);
@@ -103,13 +104,72 @@ test("the package carries the shared skills and agents, rules, hooks and MCP ser
       recommended: 1,
     });
     expect(offline("run-ledger.ts", ["list", "--dir", join(home, "ledger"), "--json"])).toEqual([]);
-    expect(JSON.parse(await read("mcp_config.json"))).toEqual({
+    const mcpConfig = JSON.parse(await read("mcp_config.json"));
+    expect(mcpConfig).toEqual({
       mcpServers: {
         figma: { serverUrl: "https://mcp.figma.com/mcp" },
         context7: { serverUrl: "https://mcp.context7.com/mcp/oauth" },
-        tldr: { command: "tldr-mcp", args: ["--project", "."] },
+        tldr: {
+          command: durableBunPath(),
+          args: [
+            "--no-env-file",
+            `--config=${join(destination, "src", "bunfig.toml")}`,
+            join(destination, "src", "codemap", "mcp-server.ts"),
+          ],
+        },
       },
     });
+    const tldrInit = Bun.spawnSync(
+      [mcpConfig.mcpServers.tldr.command, ...mcpConfig.mcpServers.tldr.args],
+      {
+        cwd: home,
+        env: { HOME: home, USERPROFILE: home, PATH: "", CC_ENGINE_CORE_BIN: "" },
+        stdin: Buffer.from(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2024-11-05",
+              capabilities: {},
+              clientInfo: { name: "test", version: "0.1" },
+            },
+          })}\n`,
+        ),
+      },
+    );
+    expect(tldrInit.exitCode, tldrInit.stderr.toString()).toBe(0);
+    expect(JSON.parse(tldrInit.stdout.toString().trim())).toMatchObject({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { serverInfo: { name: "tldr" } },
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("CC_CODE_INTEL_ENGINE=llm-tldr switches Antigravity tldr MCP back to tldr-mcp", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cc-agy-package-llm-tldr-"));
+  const destination = join(home, "plugin");
+  try {
+    const build = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        'import { buildAntigravityPackage } from "./src/lib/antigravity-package.ts"; await buildAntigravityPackage(Bun.argv[1], Bun.argv[2], "16.10.0", Bun.argv[2], Bun.argv[3]);',
+        ROOT,
+        destination,
+        home,
+      ],
+      {
+        cwd: ROOT,
+        env: { ...process.env, CC_SKIP_DEPS: "1", CC_CODE_INTEL_ENGINE: "llm-tldr" },
+      },
+    );
+    expect(build.exitCode, build.stderr.toString()).toBe(0);
+    const mcpConfig = JSON.parse(await readFile(join(destination, "mcp_config.json"), "utf8"));
+    expect(mcpConfig.mcpServers.tldr).toEqual({ command: "tldr-mcp", args: ["--project", "."] });
   } finally {
     await rm(home, { recursive: true, force: true });
   }

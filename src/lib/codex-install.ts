@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { resolveEngine } from "./code-intel-engine.ts";
 import {
   createCodexBackup,
   exactCompensationBackup,
@@ -15,16 +16,14 @@ import {
   restorePluginStateAndConfig,
 } from "./codex-backup.ts";
 import {
-  appendBrowseeMcpBlock,
+  appendCodexMcpBlock,
   assertCodexBoundaries,
   assertCodexExplicitStateUnchanged,
   assertCodexSentinelUnchanged,
   assertManagedAgentBoundaries,
   backupRelativePath,
   BROWSEE_MCP_SERVER,
-  browseeConfigState,
   browseeHelperPath,
-  browseeMcpBlock,
   captureCodexExplicitState,
   captureCodexExplicitStateDrift,
   codexCliAvailable,
@@ -33,6 +32,10 @@ import {
   type CodexInstallOptions,
   type CodexInstallPaths,
   codexInstallPaths,
+  type CodexManagedMcpServer,
+  codexMcpBlock,
+  codexMcpConfigState,
+  type CodexMcpServerSpec,
   type CodexPluginState,
   type CodexProfile,
   type CodexRollbackOptions,
@@ -44,6 +47,7 @@ import {
   type CodexUninstallOptions,
   commitConfigText,
   contentHash,
+  CONTEXT7_MCP_SERVER,
   copyIfPresent,
   INSTRUCTIONS_END,
   INSTRUCTIONS_START,
@@ -52,11 +56,13 @@ import {
   readConfigText,
   readSentinel,
   refreshOperationOwnedState,
-  removeBrowseeMcpBlock,
+  removeCodexMcpBlock,
   removeFileWithHash,
-  removeManagedBrowseeMcp,
+  removeManagedCodexMcps,
+  replaceCodexMcpBlock,
   restoreCodexExplicitStateDrift,
   STRICT_VERSION,
+  TLDR_MCP_SERVER,
   toPluginState,
   writeCodexSentinel,
 } from "./codex-install-state.ts";
@@ -92,6 +98,7 @@ import {
 import { readJsonOrNull } from "./json-io.ts";
 import { formatLegacyCodexSkillOverlap, scanLegacyCodexSkills } from "./managed-skills.ts";
 import { isPlainObject } from "./merge-keyed.ts";
+import { durableBunPath } from "./platform.ts";
 import { compareVersion } from "./version-delta.ts";
 
 export { listCodexSharedBackupIds } from "./codex-backup.ts";
@@ -157,66 +164,175 @@ async function assertFirstInstallDestinationsAbsent(
   return pluginState;
 }
 
-type BrowseeMcpOwnership =
-  | { kind: "unmanaged" }
-  | { kind: "kept"; blockHash: string }
-  | { kind: "added"; blockHash: string };
+const DEFAULT_CONTEXT7_URL = "https://mcp.context7.com/mcp/oauth";
 
-/** Add the Browsee block to config.toml when Browsee is installed and no `browsee`
- *  entry exists. An entry stays managed only while it is still the exact block the
- *  sentinel recorded; any other `browsee` entry belongs to the user. */
-async function syncBrowseeMcp(
-  paths: CodexInstallPaths,
-  previous: CodexSentinel | null,
-): Promise<BrowseeMcpOwnership> {
-  const recordedHash = previous?.managed_mcp_server_hashes?.[BROWSEE_MCP_SERVER] ?? null;
-  const helper = browseeHelperPath(paths.homeDir);
-  if (recordedHash === null && helper === null) return { kind: "unmanaged" };
-  const text = await readConfigText(paths);
-  const state = browseeConfigState(text ?? "", recordedHash);
-  if (state.kind === "unparseable") {
-    console.warn(
-      `${paths.configPath} does not parse as TOML, so cc-settings did not add Browsee's MCP server to it.`,
-    );
-    return recordedHash === null
-      ? { kind: "unmanaged" }
-      : { kind: "kept", blockHash: recordedHash };
-  }
-  if (state.kind === "present") {
-    if (state.ownedBlock && recordedHash !== null) return { kind: "kept", blockHash: recordedHash };
-    if (recordedHash !== null) {
-      console.warn(
-        `${paths.configPath} has a changed [mcp_servers.browsee] entry, so cc-settings now leaves it to you.`,
-      );
-    }
-    return { kind: "unmanaged" };
-  }
-  if (helper === null) return { kind: "unmanaged" };
-  const next = appendBrowseeMcpBlock(text ?? "", helper);
-  if (next === null) {
-    console.warn(
-      `${paths.configPath} cannot take a [mcp_servers.browsee] table (is mcp_servers an inline table?), so cc-settings did not add Browsee's MCP server to it.`,
-    );
-    return { kind: "unmanaged" };
-  }
-  await commitConfigText(paths, text, next);
-  return { kind: "added", blockHash: contentHash(browseeMcpBlock(helper)) };
+interface CodexMcpReplacement {
+  name: CodexManagedMcpServer;
+  previousBlock: string;
+  nextHash: string;
 }
 
-/** Drop the block this install added from captured config.toml drift, so failure
- *  compensation keeps a concurrent user edit without re-applying an unowned entry. */
-function withoutAddedBrowsee(
+interface CodexMcpSyncResult {
+  hashes: Partial<Record<CodexManagedMcpServer, string>>;
+  added: Array<[CodexManagedMcpServer, string]>;
+  replaced: CodexMcpReplacement[];
+  changed: boolean;
+}
+
+async function resolveContext7Url(sourceDir: string): Promise<string> {
+  const doc = await readJsonOrNull(join(sourceDir, "config", "20-mcp.json"));
+  const servers = isPlainObject(doc) && isPlainObject(doc.mcpServers) ? doc.mcpServers : null;
+  const context7 = servers && isPlainObject(servers.context7) ? servers.context7 : null;
+  return typeof context7?.url === "string" && context7.url.length > 0
+    ? context7.url
+    : DEFAULT_CONTEXT7_URL;
+}
+
+async function desiredCodexMcpSpecs(
+  sourceDir: string,
+  paths: CodexInstallPaths,
+): Promise<Array<[CodexManagedMcpServer, CodexMcpServerSpec]>> {
+  const [context7Url, { engine }] = await Promise.all([
+    resolveContext7Url(sourceDir),
+    resolveEngine(paths.managedSource),
+  ]);
+  const tldrSpec: CodexMcpServerSpec =
+    engine.id === "native-ts"
+      ? {
+          kind: "stdio",
+          command: durableBunPath(),
+          args: [
+            "--no-env-file",
+            `--config=${join(paths.managedSource, "src", "bunfig.toml")}`,
+            ...engine.mcp.args,
+          ],
+        }
+      : { kind: "stdio", command: engine.mcp.command, args: engine.mcp.args };
+  const specs: Array<[CodexManagedMcpServer, CodexMcpServerSpec]> = [
+    [CONTEXT7_MCP_SERVER, { kind: "http", url: context7Url }],
+    [TLDR_MCP_SERVER, tldrSpec],
+  ];
+  const helper = browseeHelperPath(paths.homeDir);
+  if (helper !== null) specs.push([BROWSEE_MCP_SERVER, { kind: "stdio", command: helper }]);
+  return specs;
+}
+
+/** Add or update Engine-managed MCP tables in config.toml (`context7`, `tldr`,
+ *  and `browsee` when installed). An entry stays managed only while it is still
+ *  the exact block the sentinel recorded; any other entry belongs to the user. */
+async function syncManagedCodexMcps(
+  sourceDir: string,
+  paths: CodexInstallPaths,
+  previous: CodexSentinel | null,
+): Promise<CodexMcpSyncResult> {
+  const desired = await desiredCodexMcpSpecs(sourceDir, paths);
+  const desiredByName = new Map(desired);
+  const recorded = previous?.managed_mcp_server_hashes ?? {};
+  const text = await readConfigText(paths);
+  let next = text ?? "";
+  let changed = false;
+  const hashes: Partial<Record<CodexManagedMcpServer, string>> = {};
+  const added: Array<[CodexManagedMcpServer, string]> = [];
+  const replaced: CodexMcpReplacement[] = [];
+
+  for (const [name, spec] of desired) {
+    const recordedHash = recorded[name] ?? null;
+    const state = codexMcpConfigState(next, name, recordedHash);
+    if (state.kind === "unparseable") {
+      console.warn(
+        `${paths.configPath} does not parse as TOML, so cc-settings did not add ${name}'s MCP server to it.`,
+      );
+      if (recordedHash !== null) hashes[name] = recordedHash;
+      continue;
+    }
+    const desiredBlock = codexMcpBlock(name, spec);
+    const desiredHash = contentHash(desiredBlock);
+    if (state.kind === "present") {
+      if (state.ownedBlock && recordedHash !== null) {
+        if (recordedHash === desiredHash) {
+          hashes[name] = recordedHash;
+        } else {
+          const previousBlock = next.slice(state.ownedBlock.start, state.ownedBlock.end);
+          const updated = replaceCodexMcpBlock(next, state.ownedBlock, name, spec);
+          if (updated !== null) {
+            next = updated;
+            changed = true;
+            hashes[name] = desiredHash;
+            replaced.push({ name, previousBlock, nextHash: desiredHash });
+          } else {
+            hashes[name] = recordedHash;
+          }
+        }
+      } else if (recordedHash !== null) {
+        console.warn(
+          `${paths.configPath} has a changed [mcp_servers.${name}] entry, so cc-settings now leaves it to you.`,
+        );
+      }
+      continue;
+    }
+    const appended = appendCodexMcpBlock(next, name, spec);
+    if (appended === null) {
+      console.warn(
+        `${paths.configPath} cannot take a [mcp_servers.${name}] table (is mcp_servers an inline table?), so cc-settings did not add ${name}'s MCP server to it.`,
+      );
+      continue;
+    }
+    next = appended;
+    changed = true;
+    hashes[name] = desiredHash;
+    added.push([name, desiredHash]);
+  }
+
+  // Preserve ownership of any previously managed server that is currently absent
+  // from desired (e.g. Browsee uninstalled while its block still sits in config.toml).
+  for (const [name, recordedHash] of Object.entries(recorded) as Array<
+    [CodexManagedMcpServer, string]
+  >) {
+    if (desiredByName.has(name)) continue;
+    const state = codexMcpConfigState(next, name, recordedHash);
+    if (state.kind === "unparseable") {
+      hashes[name] = recordedHash;
+    } else if (state.kind === "present" && state.ownedBlock) {
+      hashes[name] = recordedHash;
+    } else if (state.kind === "present") {
+      console.warn(
+        `${paths.configPath} has a changed [mcp_servers.${name}] entry, so cc-settings now leaves it to you.`,
+      );
+    }
+  }
+
+  if (changed) {
+    await commitConfigText(paths, text, next);
+  }
+  return { hashes, added, replaced, changed };
+}
+
+/** Undo the MCP additions and replacements this install made from captured
+ *  config.toml drift, so failure compensation keeps a concurrent user edit
+ *  without leaving unowned or hash-mismatched blocks behind. */
+function withoutSyncedCodexMcps(
   drift: CodexExplicitStateDrift,
-  blockHash: string,
+  synced: Pick<CodexMcpSyncResult, "added" | "replaced">,
 ): CodexExplicitStateDrift {
   const config = drift.config;
-  if (!config?.present) return drift;
-  const text = new TextDecoder().decode(config.bytes);
-  const state = browseeConfigState(text, blockHash);
-  if (state.kind !== "present" || !state.ownedBlock) return drift;
-  const remaining = removeBrowseeMcpBlock(text, state.ownedBlock);
-  if (remaining === "") return { ...drift, config: { present: false, hash: null } };
-  const bytes = new TextEncoder().encode(remaining);
+  if (!config?.present || (synced.added.length === 0 && synced.replaced.length === 0)) return drift;
+  let text = new TextDecoder().decode(config.bytes);
+  let mutated = false;
+  for (const [name, blockHash] of [...synced.added].reverse()) {
+    const state = codexMcpConfigState(text, name, blockHash);
+    if (state.kind !== "present" || !state.ownedBlock) continue;
+    text = removeCodexMcpBlock(text, state.ownedBlock);
+    mutated = true;
+  }
+  for (const { name, previousBlock, nextHash } of [...synced.replaced].reverse()) {
+    const state = codexMcpConfigState(text, name, nextHash);
+    if (state.kind !== "present" || !state.ownedBlock) continue;
+    text = `${text.slice(0, state.ownedBlock.start)}${previousBlock}${text.slice(state.ownedBlock.end)}`;
+    mutated = true;
+  }
+  if (!mutated) return drift;
+  if (text === "") return { ...drift, config: { present: false, hash: null } };
+  const bytes = new TextEncoder().encode(text);
   return { ...drift, config: { ...config, bytes, hash: contentHash(bytes) } };
 }
 
@@ -294,7 +410,7 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
   }
   await assertCodexExplicitStateUnchanged(paths, explicitState);
   let operationExplicitState = explicitState;
-  let browsee: BrowseeMcpOwnership = { kind: "unmanaged" };
+  let syncedMcps: CodexMcpSyncResult = { hashes: {}, added: [], replaced: [], changed: false };
   try {
     await mkdir(paths.codexHome, { recursive: true });
     await installPreparedManagedSource(paths, preparedSource);
@@ -335,8 +451,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
       const ruleBytes = await readFile(ruleSource);
       await writeFile(ruleDestination, ruleBytes);
       managedRuleHash = contentHash(ruleBytes);
-      browsee = await syncBrowseeMcp(paths, previous);
-      if (browsee.kind === "added") {
+      syncedMcps = await syncManagedCodexMcps(sourceDir, paths, previous);
+      if (syncedMcps.changed) {
         operationExplicitState = await refreshOperationOwnedState(
           paths,
           operationExplicitState,
@@ -351,8 +467,10 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
       if (previous?.profile === "full") {
         await removePlugin(paths, true);
       }
-      const recordedHash = previous?.managed_mcp_server_hashes?.[BROWSEE_MCP_SERVER];
-      if (recordedHash && (await removeManagedBrowseeMcp(paths, recordedHash))) {
+      if (
+        previous?.managed_mcp_server_hashes &&
+        (await removeManagedCodexMcps(paths, previous.managed_mcp_server_hashes))
+      ) {
         operationExplicitState = await refreshOperationOwnedState(
           paths,
           operationExplicitState,
@@ -380,8 +498,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
         : {
             ...ownershipCore,
             profile: "full",
-            ...(browsee.kind !== "unmanaged"
-              ? { managed_mcp_server_hashes: { [BROWSEE_MCP_SERVER]: browsee.blockHash } }
+            ...(Object.keys(syncedMcps.hashes).length > 0
+              ? { managed_mcp_server_hashes: syncedMcps.hashes }
               : {}),
           },
     );
@@ -389,8 +507,8 @@ export async function installCodex(options: CodexInstallOptions): Promise<string
   } catch (cause) {
     const capturedDrift = await captureCodexExplicitStateDrift(paths, operationExplicitState);
     const explicitDrift =
-      browsee.kind === "added"
-        ? withoutAddedBrowsee(capturedDrift, browsee.blockHash)
+      syncedMcps.added.length > 0 || syncedMcps.replaced.length > 0
+        ? withoutSyncedCodexMcps(capturedDrift, syncedMcps)
         : capturedDrift;
     await stripManagedHooks(paths).catch(() => false);
     if (!previous && options.profile === "full") {
@@ -762,7 +880,7 @@ export async function dryRunCodex(options: CodexDryRunOptions): Promise<string[]
           `install native role agents in ${paths.agentsDir}`,
           `install ${join(paths.rulesDir, MANAGED_RULE_NAME)}`,
           "install darkroom@cc-settings through the Codex plugin CLI",
-          `add a [mcp_servers.browsee] table for Browsee's MCP helper to ${paths.configPath} when Browsee is installed and no browsee entry exists`,
+          `add managed [mcp_servers.{context7,tldr,browsee}] tables to ${paths.configPath} (skipping existing user entries and browsee when uninstalled)`,
           `merge cc-settings hooks into ${paths.hooksPath}`,
         ]
       : ["skip Codex plugin, native role agents, and command rules (light profile)"]),

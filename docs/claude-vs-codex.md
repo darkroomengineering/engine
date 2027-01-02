@@ -31,10 +31,10 @@ you need that exact workflow.
 |---|---|---|
 | Shared standards | `CLAUDE.md`, `AGENTS.md`, rules, and profiles | Managed block in native `AGENTS.md` plus command policy |
 | Shared skills | All 26 under `~/.claude/skills` | All 26 through `darkroom@cc-settings` |
-| Role agents | All roles, including the Claude-to-Codex `codex-verifier` | Native role agents except `codex-verifier`, plus the Codex-to-Claude `claude-verifier` |
+| Role agents | All roles, including `codex-verifier` (and `linear` with `--darkroom`) | Native role agents except `codex-verifier` and `browser`, plus `claude-verifier` (and `linear` with `--darkroom`) |
 | Delegation tiers | Opus 5.6 session, Fable 5.2 advisor and planner; Opus 5.6 for `maestro` and `security-reviewer`, Sonnet 5.6 for read-only fan-out and `implementer`, the session model for `tester` and `deslopper` | One session model; native agents inherit it |
 | Hooks | Full Claude hook set from composed settings | Compatible plugin subset; user reviews trust through `/hooks` |
-| MCP servers | Context7, TLDR, and Figma; Chrome DevTools inside the `tester` and `browser` agents | Fixed HTTPS Figma server only |
+| MCP servers | Context7, `tldr` (`native-ts`), Browsee (when installed), Figma (`--darkroom`); Chrome DevTools inside `tester` and `browser` | Context7, `tldr` (`native-ts`), Browsee (when installed), and Figma (`--darkroom`) |
 | Runtime source | Self-contained managed source under `~/.claude/src` | Allowlisted source under `$CODEX_HOME/darkroom/source` |
 | Custom statusline | Yes | No arbitrary statusline API; use `/status` |
 | Backups and ownership | Claude-specific store and sentinel | Codex-specific store and sentinel |
@@ -51,7 +51,7 @@ skip most full-profile automation. See [installation](./install.md#full-and-ligh
 
 | Skill or capability | Claude Code | Standalone Codex |
 |---|---|---|
-| Context7 lookup | Installed in the full profile | Available only when the user configured a reviewed server |
+| Context7 lookup | Installed in the full profile | Installed in the full profile (`[mcp_servers.context7]`) |
 | `freeze` | Enforces a directory edit boundary through Claude hooks | Unsupported as enforcement; file ownership is a convention only |
 | `autoresearch` | Runs the controlled Claude subprocess optimization loop | Unsupported until Codex has an equivalent measured harness |
 | `codex` bridge | Calls Codex as a second model family (runs on Codex's configured default model) | Never invokes Codex recursively; `claude-verifier` or `claude-run.ts` calls Claude for a second family, read-only |
