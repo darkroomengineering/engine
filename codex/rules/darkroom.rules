@@ -1,4 +1,36 @@
 prefix_rule(
+    pattern = [["bun", "bunx", "npx"]],
+    decision = "prompt",
+    justification = "Bun can run a project script by name. Package runners can execute code from a checkout or a downloaded package.",
+    match = ["bun run build", "bun install --frozen-lockfile", "bun dev", "bun src/setup.ts", "bunx tool", "npx tool"],
+    not_match = ["git status", "npm --version"],
+)
+
+prefix_rule(
+    pattern = ["npm", ["install", "i", "ci", "run", "run-script", "start", "test", "exec"]],
+    decision = "prompt",
+    justification = "Package installation and npm scripts can execute project or dependency code.",
+    match = ["npm install", "npm ci", "npm run build", "npm exec tool"],
+    not_match = ["npm --version", "npm list"],
+)
+
+prefix_rule(
+    pattern = [["./setup.sh", "./scripts/setup.sh", "./setup.ps1", "./scripts/setup.ps1"]],
+    decision = "prompt",
+    justification = "A checkout controls its setup scripts.",
+    match = ["./scripts/setup.sh", "./setup.sh --darkroom", "./setup.ps1"],
+    not_match = ["git status", "./scripts/status.sh"],
+)
+
+prefix_rule(
+    pattern = [["bash", "sh"], ["setup.sh", "./setup.sh", "scripts/setup.sh", "./scripts/setup.sh"]],
+    decision = "prompt",
+    justification = "Invoking a setup script through a shell still runs code from the checkout.",
+    match = ["bash setup.sh", "sh ./scripts/setup.sh"],
+    not_match = ["bash --version", "sh scripts/status.sh"],
+)
+
+prefix_rule(
     pattern = ["git", "push", ["--force", "-f"]],
     decision = "forbidden",
     justification = "Force-pushing rewrites shared history.",

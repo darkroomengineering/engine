@@ -128,7 +128,12 @@ policy.
 | A Safety Net block, such as a force push to `main` | Doesn't run the command and shows the reason. |
 | A Safety Net question, such as a push to `main`, a push the hook can't read, or `git checkout -- <file>` | Doesn't run the command. The message gives the reason and tells the agent to leave it to you: run it in your own terminal if you want it. |
 | `forbidden` in `darkroom.rules`, such as `git push --force` | Doesn't run the command. |
-| `prompt` in `darkroom.rules`, such as `git push`, `sudo` or `rm -rf` | Asks you before running it. `codex exec` has nobody to ask, so it refuses. |
+| `prompt` in `darkroom.rules` | Requests approval for matching commands outside the sandbox. The active approval policy can refuse the request. |
+
+Engine requests review for Bun commands (including shorthand script names), `bunx`, `npx`,
+common npm installs and scripts, and direct or shell invocations of standard setup scripts.
+Codex compares command prefixes. Wrappers and other spellings can fall outside these
+rules. Commands inside the sandbox can still run project code.
 
 Claude Code shows Safety Net questions as a permission prompt. Codex hooks have no way to ask, so
 `src/scripts/codex-hook.ts` turns every question into a block. If Safety Net crashes or times out,
